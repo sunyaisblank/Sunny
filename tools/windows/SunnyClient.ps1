@@ -10,11 +10,14 @@ param(
     [string]$DockerContext = 'desktop-linux',
     [string]$SessionDirectory,
     [ValidateRange(5, 30)][int]$StartupSeconds = 15,
-    [ValidateRange(5, 30)][int]$CleanupSeconds = 15
+    [ValidateRange(5, 30)][int]$CleanupSeconds = 15,
+    [switch]$Native,
+    [string]$InstallRoot
 )
 
 # The MCP client owns one stdio session. Windows owns its loopback SSH forward;
 # Docker owns only the matching Linux Sunny process and named project volume.
+# -Native runs the current installed sunny-mcp.exe instead (PowerShell 7).
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -198,6 +201,52 @@ function Recover-SunnyClient([string]$Directory, [int]$Seconds) {
     return [ordered]@{schema_version=1;operation='recover';owner=$state.owner;containers_absent=$true;project_volume_removed=$false}
 }
 
+function Invoke-SunnyNativeClient([string]$Root, [string]$ConfigurationPath) {
+    # Self-contained: the install root holds only this script, so it uses no
+    # other operator. stdout belongs to the server; nothing else writes to it.
+    if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'The native server launcher requires PowerShell 7 (pwsh.exe).' }
+    if (-not $Root) {
+        if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; supply -InstallRoot.' }
+        $Root = Join-Path $env:LOCALAPPDATA 'Programs\Sunny'
+    }
+    $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $statePath = Join-Path $Root 'state.json'
+    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf) -or (Get-Item -LiteralPath $statePath).Length -gt 1048576) {
+        throw ('Sunny is not installed in ' + $Root + '.')
+    }
+    $state = [IO.File]::ReadAllText($statePath, [Text.UTF8Encoding]::new($false, $true)) | ConvertFrom-Json
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($state.native_state_schema_version -ne 1 -or $state.owner_sid -cne $owner -or $state.root -ine $Root -or
+        $null -eq $state.current -or $state.current.id -cnotmatch '^sunny-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}(-modified)?(-[a-z0-9]{1,16})?-windows-x64$') {
+        throw 'No current native Sunny installation is recorded for this user.'
+    }
+    $executable = Join-Path $Root ('versions\' + $state.current.id + '\bin\sunny-mcp.exe')
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant() -cne $state.current.server_sha256) {
+        throw 'The installed server is missing or changed; run Sunny.ps1 -Native -Action Status.'
+    }
+    if (-not $ConfigurationPath) { $ConfigurationPath = Join-Path $Root 'configuration.json' }
+    if (-not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) { throw 'No configuration exists; run Sunny.ps1 -Native -Action Configure.' }
+    foreach ($key in @('SUNNY_CONFIG_PATH', 'SUNNY_ABLETON_HOST', 'SUNNY_TCP_PORT', 'SUNNY_WORKSPACE_PATH', 'SUNNY_WORKSPACE_RECOVERY', 'SUNNY_BIND_HOST')) {
+        if (Test-Path ('Env:' + $key)) { throw ('Remove inherited ambiguous setting before this explicit launcher: ' + $key) }
+    }
+    $env:SUNNY_CONFIG_PATH = [IO.Path]::GetFullPath($ConfigurationPath)
+    $job = New-SunnyClientJob
+    $process = $null
+    try {
+        # The job closes with this launcher, so the server cannot outlive it.
+        $process = Start-SunnyClientStdio $executable @() $job
+        $process.WaitForExit()
+        return [int]$process.ExitCode
+    } finally {
+        if ($null -ne $process) {
+            if (-not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(2000) }
+            $process.Dispose()
+        }
+        $job.Dispose()
+    }
+}
+
 function Invoke-SunnyClient([string]$Operation, [string]$ConnectionPath, [string]$ArtifactRoot,
     [string]$Hash, [string]$ImmutableImage, [string]$ConfigurationPath, [string]$Volume,
     [string]$Context, [int]$StartupBudget, [int]$CleanupBudget) {
@@ -297,6 +346,10 @@ function Invoke-SunnyClient([string]$Operation, [string]$ConnectionPath, [string
 if ($MyInvocation.InvocationName -ne '.') {
     try {
         if ($Action -eq 'Recover') { Recover-SunnyClient $SessionDirectory $CleanupSeconds | ConvertTo-Json -Depth 8; exit 0 }
+        if ($Native) {
+            if ($Action -ne 'Run') { throw 'The native launcher supports -Action Run; use Sunny.ps1 -Native for lifecycle actions.' }
+            exit (Invoke-SunnyNativeClient $InstallRoot $ConfigurationFile)
+        }
         $result = Invoke-SunnyClient $Action $ConnectionFile $ReleaseDirectory $ExpectedManifestSHA256 $ImageId $ConfigurationFile $WorkspaceVolume $DockerContext $StartupSeconds $CleanupSeconds
         if ($Action -eq 'Plan') { $result | ConvertTo-Json -Depth 12; exit 0 }
         exit $result

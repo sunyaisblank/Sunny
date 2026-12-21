@@ -16,7 +16,7 @@ Follow a musical request through these boundaries:
 | MIDI, notation and target compilation | `src/infrastructure/formats/` |
 | Native planning, durable dispatch, receipts and reconciliation | `src/infrastructure/ableton/` |
 | Live's native objects and main-thread execution | `remote_script/Sunny/` |
-| Locked delivery and Windows operation | `tools/release.py`, `Dockerfile`, `tools/windows/` |
+| Locked delivery and Windows operation | `tools/release.py`, `Dockerfile`, `cmake/WindowsPackage.cmake`, `tools/windows/` |
 
 The core owns musical meaning. MCP owns the public request boundary and session;
 it delegates domain edits to the core. Native realization keeps operational
@@ -61,7 +61,9 @@ Visual Studio Clang tools, Ninja and Python 3.10+. The build selects `clang-cl`
 instead of `cl`: MSVC rejects the `consteval` MIDI types in the tests and needs
 over 17 GB for one optimized source. `cl` remains the compiler for the separate
 Max package. The Windows tests create symbolic links, which needs Developer Mode
-or the symbolic-link privilege.
+or the symbolic-link privilege. `cmake --build --preset release --target
+sunny-windows-package` then writes the installable native package to `.bin/package/`
+([installation](operations.md#native-windows-installation)).
 
 `cmake --preset debug` builds into `.bin-debug/`. To install the server, libraries, headers and
 CMake package files, run `cmake --install .bin --prefix /your/prefix`.
@@ -145,7 +147,10 @@ uv run pytest tests/python/
 ```
 
 On Windows, `test_windows_history_crash.py` attaches a debugger to the built server
-and kills it at each flush, rename and temporary write.
+and kills it at each flush, rename and temporary write. `test_windows_native_package.py`
+packages the build and runs install, update, rollback, interrupted update and uninstall
+in temporary roots; `test_windows_installed_server.py` drives the installed server
+through its MCP client entry against the modelled Live. Both need PowerShell 7.
 
 The explicit native directory must contain the extension; pytest and the stub
 checker refuse a different installed copy. Without that selector, pytest honours
@@ -181,7 +186,7 @@ and Windows fixture results remain distinct from final released-image and native
 | `apps/` | The `sunny-mcp` entry point |
 | `remote_script/Sunny/` | The native Live Remote Script, configuration consumer and shared bridge contract |
 | `release/`, `tools/release.py`, `Dockerfile` | Locked paired image/native/operator release producer and verifier |
-| `tools/windows/` | Managed Windows installation, transfer, stdio launcher, doctor and scoped recovery |
+| `tools/windows/` | Native Windows package lifecycle, stdio launcher and doctor; Docker-release installation, transfer and scoped recovery |
 | `tools/live_qualification/` | Developer POSIX final-host kit and all 23 original obligations |
 | `python/sunny/` | Python package |
 | `max-package/` | Max externals, help patchers and reference pages |

@@ -1,14 +1,26 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Install', 'Status', 'Recover', 'Rollback', 'Uninstall', 'Confirm')]
+    [ValidateSet('Plan', 'Install', 'Update', 'Configure', 'Status', 'Recover', 'Rollback', 'Uninstall', 'Confirm')]
     [string]$Action = 'Plan',
     [string]$UserLibraryPath,
     [string]$ReleaseDirectory,
     [string]$ExpectedManifestSHA256,
-    [string]$DoctorReport
+    [string]$DoctorReport,
+    [switch]$Native,
+    [string]$Package,
+    [string]$ExpectedPackageSHA256,
+    [string]$InstallRoot,
+    [string]$WorkspaceDirectory,
+    [string]$ClientConfigPath,
+    [string]$LiveHost,
+    [ValidateRange(0, 65535)][int]$LivePort = 0,
+    [switch]$RemoveWorkspace
 )
 
-# Windows PowerShell 5.1. No process is stopped and no access setting is changed.
+# Release mode (Windows PowerShell 5.1) installs the Remote Script of a Docker
+# release into Live's User Library. -Native (PowerShell 7) installs the native
+# server package per user, optionally with its paired Remote Script.
+# No process is stopped and no access setting is changed.
 # Dot sourcing exposes the same filesystem operations to isolated Windows tests.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -515,8 +527,735 @@ function Invoke-SunnyLifecycle([string]$Operation, [string]$Library, [string]$Re
     } finally { $lock.Dispose() }
 }
 
+# --- Native Windows server package (PowerShell 7) -------------------------
+# <root>\versions\<id>\ holds each verified package; state.json names the
+# current and previous versions and is the only activation pointer. It is
+# replaced atomically, so an interrupted change leaves the earlier version in
+# service. A paired User Library receives each version's own Remote Script in
+# the same transaction, so server and bridge are activated together.
+
+$script:SunnyPackageId = '^sunny-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}(-modified)?(-[a-z0-9]{1,16})?-windows-x64$'
+$script:SunnyPackagePath = '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$'
+$script:SunnyNativeEnvironment = @('SUNNY_CONFIG_PATH', 'SUNNY_ABLETON_HOST', 'SUNNY_TCP_PORT',
+    'SUNNY_WORKSPACE_PATH', 'SUNNY_WORKSPACE_RECOVERY', 'SUNNY_BIND_HOST')
+
+function Get-SunnyFileHash([string]$Path) {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Assert-SunnyLocalDataPath([string]$Path, [string]$Purpose) {
+    # Native history and the installed program need a fixed local NTFS folder
+    # that no synchronization client rewrites underneath the server.
+    $full = Assert-SunnyPhysicalPath $Path
+    if ([IO.Path]::GetPathRoot($full).TrimEnd('\') -ieq $full) { throw ($Purpose + ' cannot be a drive root.') }
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+    if ($drive.DriveType -ne [IO.DriveType]::Fixed -or $drive.DriveFormat -cne 'NTFS') {
+        throw ($Purpose + ' must be on a fixed local NTFS drive.')
+    }
+    foreach ($name in @('OneDrive', 'OneDriveConsumer', 'OneDriveCommercial')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($value -and ($full + '\').StartsWith($value.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw ($Purpose + ' cannot be inside OneDrive; Sunny refuses native history in synchronized folders.')
+        }
+    }
+    $cursor = $full
+    while ($cursor) {
+        if ((Test-Path -LiteralPath $cursor) -and (Test-SunnyCloudPath $cursor)) {
+            throw ($Purpose + ' cannot be inside a cloud-synchronized folder.')
+        }
+        $parent = [IO.Path]::GetDirectoryName($cursor)
+        if (-not $parent -or $parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+    return $full
+}
+
+function Get-SunnyNativePaths([string]$Root) {
+    if (-not $Root) {
+        if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; supply -InstallRoot.' }
+        $Root = Join-Path $env:LOCALAPPDATA 'Programs\Sunny'
+    }
+    $full = Assert-SunnyLocalDataPath $Root 'The install root'
+    return [ordered]@{
+        root = $full; state = (Join-Path $full 'state.json'); lock = (Join-Path $full 'operation.lock')
+        versions = (Join-Path $full 'versions'); staging = (Join-Path $full 'staging')
+        launcher = (Join-Path $full 'SunnyClient.ps1'); configuration = (Join-Path $full 'configuration.json')
+    }
+}
+
+function Read-SunnyPackageJson([byte[]]$Bytes) {
+    if ($Bytes.Length -gt 1048576) { throw 'The package manifest exceeds 1 MiB.' }
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+    return ConvertTo-SunnyMap ($text | ConvertFrom-Json)
+}
+
+function Assert-SunnyPackageManifest($Manifest, [string]$Id) {
+    if ($Manifest.package_schema_version -ne 1 -or $Manifest.product.name -cne 'Sunny' -or
+        $Manifest.product.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+        $Manifest.package.id -cne $Id -or $Manifest.package.platform -cne 'windows-x64' -or
+        $Manifest.source.revision -cnotmatch '^[0-9a-f]{40}$' -or $Manifest.source.modified -isnot [bool] -or
+        $Manifest.bridge.source_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $Manifest.server.path -cne 'bin/sunny-mcp.exe' -or $Manifest.server.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $Manifest.files -isnot [array] -or $Manifest.files.Count -gt 1024) {
+        throw 'Unsupported or incomplete Sunny Windows package manifest.'
+    }
+    Assert-SunnyFileMap $Manifest.bridge.files
+    $rows = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    [long]$total = 0
+    foreach ($row in $Manifest.files) {
+        if ($row.path -isnot [string] -or $row.path -cnotmatch $script:SunnyPackagePath -or $row.path -ieq 'package.json' -or
+            @($row.path.Split('/') | Where-Object { $_ -in @('.', '..') }).Count -or $rows.ContainsKey($row.path) -or
+            $row.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $row.bytes -isnot [ValueType] -or $row.bytes -lt 0) {
+            throw 'Unsafe or colliding package entry.'
+        }
+        $rows[$row.path] = $row
+        $total += $row.bytes
+    }
+    if ($total -gt 1073741824) { throw 'The package exceeds 1 GiB.' }
+    $bridgeRows = @($rows.Keys | Where-Object { $_.StartsWith('remote_script/Sunny/', [StringComparison]::OrdinalIgnoreCase) })
+    if ($bridgeRows.Count -ne $Manifest.bridge.files.Count) { throw 'Package and bridge inventories disagree.' }
+    foreach ($name in $Manifest.bridge.files.Keys) {
+        $row = $rows['remote_script/Sunny/' + $name]
+        if ($null -eq $row -or $row.sha256 -cne $Manifest.bridge.files[$name].sha256 -or
+            $row.bytes -ne $Manifest.bridge.files[$name].bytes) { throw 'Package and bridge checksums disagree.' }
+    }
+    if ($rows['bin/sunny-mcp.exe'].sha256 -cne $Manifest.server.sha256) { throw 'Package and server checksums disagree.' }
+    foreach ($required in @('Sunny.ps1', 'SunnyClient.ps1', 'SunnyDoctor.ps1', 'SunnyRemote.ps1')) {
+        if (-not $rows.ContainsKey('installer/windows/' + $required)) { throw ('The package has no ' + $required + '.') }
+    }
+    return $rows
+}
+
+function New-SunnyVersionMetadata($Manifest, [string]$PackageHash, [string]$ManifestHash) {
+    return [ordered]@{
+        id = $Manifest.package.id; version = $Manifest.product.version; package_sha256 = $PackageHash
+        manifest_sha256 = $ManifestHash; source_revision = $Manifest.source.revision
+        source_modified = $Manifest.source.modified; bridge_source_sha256 = $Manifest.bridge.source_sha256
+        contract = $Manifest.bridge.contract; server_sha256 = $Manifest.server.sha256
+    }
+}
+
+function Read-SunnyPackage([string]$Path, [string]$ExpectedHash) {
+    if ($ExpectedHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Supply the separately retained lowercase SHA256 of the package archive.' }
+    if (-not $Path) { throw 'Supply -Package with the path of a Sunny Windows package archive.' }
+    $full = Assert-SunnyPhysicalPath $Path
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw 'The package archive does not exist.' }
+    if ((Get-SunnyFileHash $full) -cne $ExpectedHash) { throw 'Package checksum mismatch. No installation change was made.' }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($full)
+    try {
+        $top = $null
+        $entries = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        if ($zip.Entries.Count -gt 2048) { throw 'The package has too many entries.' }
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName -cnotmatch '^([A-Za-z0-9_.-]+)/(.*)$') { throw 'The package must hold one top folder.' }
+            if ($null -eq $top) { $top = $Matches[1] } elseif ($top -cne $Matches[1]) { throw 'The package must hold one top folder.' }
+            $relative = $Matches[2]
+            if ($relative -eq '' -or $relative.EndsWith('/')) {
+                if ($entry.Length -ne 0 -or ($relative -ne '' -and $relative.TrimEnd('/') -cnotmatch $script:SunnyPackagePath)) { throw 'Unsafe package folder entry.' }
+                continue
+            }
+            if ($relative -cnotmatch $script:SunnyPackagePath -or $entries.ContainsKey($relative)) { throw 'Unsafe or colliding package entry.' }
+            $entries[$relative] = $entry
+        }
+        if ($top -cnotmatch $script:SunnyPackageId) { throw 'This is not a Sunny Windows package.' }
+        if (-not $entries.ContainsKey('package.json') -or $entries['package.json'].Length -gt 1048576) { throw 'The package has no bounded manifest.' }
+        $stream = $entries['package.json'].Open()
+        $buffer = [IO.MemoryStream]::new()
+        try { $stream.CopyTo($buffer) } finally { $stream.Dispose() }
+        $bytes = $buffer.ToArray()
+        $manifest = Read-SunnyPackageJson $bytes
+        $rows = Assert-SunnyPackageManifest $manifest $top
+        if ($entries.Count -ne $rows.Count + 1) { throw 'The package contains unlisted files.' }
+        foreach ($name in $rows.Keys) {
+            if (-not $entries.ContainsKey($name) -or $entries[$name].Length -ne $rows[$name].bytes) { throw ('Package entry differs from its manifest: ' + $name) }
+        }
+    } finally { $zip.Dispose() }
+    return [ordered]@{ path = $full; id = $top; manifest = $manifest; manifest_bytes = $bytes; rows = $rows
+        metadata = (New-SunnyVersionMetadata $manifest $ExpectedHash (Get-SunnyBytesSha256 $bytes)) }
+}
+
+function Get-SunnyBytesSha256([byte[]]$Bytes) {
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($digest.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $digest.Dispose() }
+}
+
+function Expand-SunnyPackage($Package, [string]$Destination) {
+    # Verify each file while writing it; nothing outside $Destination is touched.
+    $null = [IO.Directory]::CreateDirectory($Destination)
+    $zip = [IO.Compression.ZipFile]::OpenRead($Package.path)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $relative = $entry.FullName.Substring($Package.id.Length + 1)
+            if ($relative -eq '' -or $relative.EndsWith('/')) { continue }
+            $target = Join-Path $Destination $relative.Replace('/', '\')
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            $expected = if ($relative -ieq 'package.json') { @{ bytes = $Package.manifest_bytes.Length; sha256 = $Package.metadata.manifest_sha256 } } else { $Package.rows[$relative] }
+            $source = $entry.Open()
+            $output = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+            try {
+                $buffer = [byte[]]::new(1048576); [long]$written = 0
+                while (($count = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $written += $count
+                    if ($written -gt $expected.bytes) { throw ('Package entry is longer than its manifest: ' + $relative) }
+                    $hash.AppendData($buffer, 0, $count); $output.Write($buffer, 0, $count)
+                }
+                $output.Flush($true)
+                $digest = [BitConverter]::ToString($hash.GetHashAndReset()).Replace('-', '').ToLowerInvariant()
+                if ($written -ne $expected.bytes -or $digest -cne $expected.sha256) { throw ('Package entry checksum mismatch: ' + $relative) }
+            } finally { $hash.Dispose(); $output.Dispose(); $source.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+}
+
+function Get-SunnyVersionDirectory($Paths, $Metadata) {
+    if ($Metadata.id -cnotmatch $script:SunnyPackageId) { throw 'Invalid recorded package identity.' }
+    return Join-Path $Paths.versions $Metadata.id
+}
+
+function Read-SunnyVersionManifest($Paths, $Metadata) {
+    $path = Join-Path (Get-SunnyVersionDirectory $Paths $Metadata) 'package.json'
+    $null = Assert-SunnyPhysicalPath $path
+    $bytes = [IO.File]::ReadAllBytes($path)
+    if ((Get-SunnyBytesSha256 $bytes) -cne $Metadata.manifest_sha256) { throw ('Installed package manifest changed: ' + $Metadata.id) }
+    $manifest = Read-SunnyPackageJson $bytes
+    return [ordered]@{ manifest = $manifest; rows = (Assert-SunnyPackageManifest $manifest $Metadata.id) }
+}
+
+function Assert-SunnyVersionTree($Paths, $Metadata) {
+    $directory = Get-SunnyVersionDirectory $Paths $Metadata
+    $installed = Read-SunnyVersionManifest $Paths $Metadata
+    $seen = 0
+    foreach ($item in Get-ChildItem -LiteralPath $directory -Recurse -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'An installed version contains a linked entry.' }
+        if ($item.PSIsContainer) { continue }
+        $relative = $item.FullName.Substring($directory.Length + 1).Replace('\', '/')
+        if ($relative -ieq 'package.json') { continue }
+        $row = $installed.rows[$relative]
+        if ($null -eq $row) { throw ('Unmanaged file in an installed version: ' + $relative) }
+        if ($item.Length -ne $row.bytes -or (Get-SunnyFileHash $item.FullName) -cne $row.sha256) {
+            throw ('Installed file changed: ' + $Metadata.id + '/' + $relative)
+        }
+        $seen++
+    }
+    if ($seen -ne $installed.rows.Count) { throw ('An installed version is incomplete: ' + $Metadata.id) }
+    return $installed
+}
+
+function Remove-SunnyVersionTree($Paths, [string]$Id, [switch]$Unverified) {
+    # Remove only files the package listed, then folders left empty. Anything
+    # else stays where it is and is reported.
+    $directory = Join-Path $Paths.versions $Id
+    if (-not (Test-Path -LiteralPath $directory)) { return $null }
+    $null = Assert-SunnyPhysicalPath $directory
+    $manifestPath = Join-Path $directory 'package.json'
+    $names = @()
+    if (Test-Path -LiteralPath $manifestPath) {
+        try { $names = @((Read-SunnyPackageJson ([IO.File]::ReadAllBytes($manifestPath))).files | ForEach-Object { $_.path }) }
+        catch { if (-not $Unverified) { throw } }
+    }
+    foreach ($name in $names) {
+        if ($name -cnotmatch $script:SunnyPackagePath) { continue }
+        $file = Join-Path $directory $name.Replace('/', '\')
+        if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::Delete($file) }
+    }
+    if (Test-Path -LiteralPath $manifestPath) { [IO.File]::Delete($manifestPath) }
+    foreach ($folder in @(Get-ChildItem -LiteralPath $directory -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending) + @(Get-Item -LiteralPath $directory)) {
+        if (-not @(Get-ChildItem -LiteralPath $folder.FullName -Force).Count) { [IO.Directory]::Delete($folder.FullName) }
+    }
+    if (Test-Path -LiteralPath $directory) { return $directory }
+    return $null
+}
+
+function Remove-SunnyStaging($Paths, [string]$Name) {
+    # The journal names the staging folder before its first file exists.
+    if (-not $Name -or $Name -cnotmatch '^[0-9a-f]{32}$') { return }
+    $directory = Join-Path $Paths.staging $Name
+    if (Test-Path -LiteralPath $directory) {
+        foreach ($item in Get-ChildItem -LiteralPath $directory -Recurse -Force) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Staging contains a linked entry; it was preserved.' }
+        }
+        Remove-Item -LiteralPath $directory -Recurse -Force
+    }
+    if ((Test-Path -LiteralPath $Paths.staging) -and -not @(Get-ChildItem -LiteralPath $Paths.staging -Force).Count) {
+        [IO.Directory]::Delete($Paths.staging)
+    }
+}
+
+function New-SunnyNativeState($Paths) {
+    return [ordered]@{
+        native_state_schema_version = 1; owner_sid = (Get-SunnyOwner); root = $Paths.root
+        current = $null; previous = $null; pending = $null; user_library = $null
+        library_management_created = $false; launcher_sha256 = $null; configured = $null
+    }
+}
+
+function Read-SunnyNativeState($Paths, [switch]$AllowMissing) {
+    if (-not (Test-Path -LiteralPath $Paths.state)) {
+        if ($AllowMissing) { return New-SunnyNativeState $Paths }
+        throw ('Sunny is not installed in ' + $Paths.root + '.')
+    }
+    $null = Assert-SunnyPhysicalPath $Paths.state
+    if ((Get-Item -LiteralPath $Paths.state).Length -gt 1048576) { throw 'The native install state exceeds 1 MiB.' }
+    $state = Read-SunnyJson $Paths.state
+    if ($state.native_state_schema_version -ne 1 -or $state.owner_sid -cne (Get-SunnyOwner) -or $state.root -ine $Paths.root) {
+        throw 'The native install state belongs to another user, folder, or unsupported schema.'
+    }
+    foreach ($metadata in @($state.current, $state.previous)) {
+        if ($null -ne $metadata -and ($metadata.id -cnotmatch $script:SunnyPackageId -or
+            $metadata.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$' -or $metadata.server_sha256 -cnotmatch '^[0-9a-f]{64}$')) {
+            throw 'The native install state records an invalid version.'
+        }
+    }
+    return $state
+}
+
+function Get-SunnyLibraryRelease($Paths, $Metadata) {
+    $installed = Read-SunnyVersionManifest $Paths $Metadata
+    return [ordered]@{
+        source = Join-Path (Get-SunnyVersionDirectory $Paths $Metadata) 'remote_script\Sunny'
+        metadata = [ordered]@{
+            manifest_sha256 = $Metadata.package_sha256; source_revision = $Metadata.source_revision; image_id = $null
+            bridge_source_sha256 = $installed.manifest.bridge.source_sha256; contract = $installed.manifest.bridge.contract
+            files = $installed.manifest.bridge.files
+        }
+    }
+}
+
+function Get-SunnyLibraryPackages([string]$Library) {
+    # The package checksums of the library's active and previous bridges.
+    $paths = Get-SunnyPaths $Library
+    $state = Read-SunnyState $paths
+    $active = if ($null -ne $state.active) { $state.active.manifest_sha256 } else { $null }
+    $previous = if ($null -ne $state.previous) { $state.previous.manifest_sha256 } else { $null }
+    return [ordered]@{ active = $active; previous = $previous; pending = ($null -ne $state.pending) }
+}
+
+function Invoke-SunnyLibraryChange([string]$Library, [string]$Kind, $Release) {
+    $paths = Get-SunnyPaths $Library
+    Assert-SunnyLiveClosed
+    if (-not (Test-Path -LiteralPath $paths.managed)) {
+        if (Test-Path -LiteralPath $paths.active) { throw 'An unregistered Sunny folder exists in the User Library; it will not be overwritten.' }
+        [IO.Directory]::CreateDirectory($paths.managed) | Out-Null
+    }
+    $lock = [IO.File]::Open($paths.lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $state = Read-SunnyState $paths -AllowInitialize
+        if (-not (Test-Path -LiteralPath $paths.state)) { Write-SunnyState $paths.state $state }
+        $state = Recover-SunnyTransaction $paths $state
+        if ($Kind -ceq 'install') {
+            if ($null -eq $state.active -or $state.active.manifest_sha256 -cne $Release.metadata.manifest_sha256) {
+                $state = Set-SunnyRelease $paths $state $Release
+            }
+        } elseif ($Kind -ceq 'rollback') {
+            if ($null -eq $state.previous) { throw 'The User Library has no previous Sunny bridge.' }
+            $state = Set-SunnyRelease $paths $state ([ordered]@{ source = $paths.previous; metadata = $state.previous }) -AllowUnconfirmed
+        } elseif ($null -ne $state.active) {
+            $state = Set-SunnyRelease $paths $state $null
+        }
+        return $state
+    } finally { $lock.Dispose() }
+}
+
+function Remove-SunnyLibraryManagement([string]$Library) {
+    # After uninstall, remove the retained bridge backup and management state
+    # that this installer created. Unknown content is preserved.
+    $paths = Get-SunnyPaths $Library
+    $state = Read-SunnyState $paths
+    if ($null -ne $state.active -or $null -ne $state.pending) { return $paths.managed }
+    if ($null -ne $state.previous) { Remove-SunnyTree $paths.previous $state.previous }
+    foreach ($name in @('state.json', 'operation.lock')) {
+        $file = Join-Path $paths.managed $name
+        if (Test-Path -LiteralPath $file) { [IO.File]::Delete($file) }
+    }
+    if (-not @(Get-ChildItem -LiteralPath $paths.managed -Force).Count) { [IO.Directory]::Delete($paths.managed); return $null }
+    return $paths.managed
+}
+
+function Update-SunnyLauncher($Paths, $State) {
+    # The MCP client entry runs this stable copy of the current SunnyClient.ps1.
+    $row = (Read-SunnyVersionManifest $Paths $State.current).rows['installer/windows/SunnyClient.ps1']
+    $source = Join-Path (Get-SunnyVersionDirectory $Paths $State.current) 'installer\windows\SunnyClient.ps1'
+    if ((Get-SunnyFileHash $source) -cne $row.sha256) { throw 'The installed launcher changed after installation.' }
+    $temporary = $Paths.launcher + '.writing'
+    if (Test-Path -LiteralPath $temporary) { [IO.File]::Delete($temporary) }
+    [IO.File]::Copy($source, $temporary)
+    if (Test-Path -LiteralPath $Paths.launcher) { [IO.File]::Replace($temporary, $Paths.launcher, [NullString]::Value) }
+    else { [IO.File]::Move($temporary, $Paths.launcher) }
+    $State.launcher_sha256 = $row.sha256
+}
+
+function Complete-SunnyNative($Paths, $State) {
+    # After the pointer commit: refresh the launcher and retire the version
+    # displaced from the two retained slots.
+    $pending = $State.pending
+    if ($null -ne $State.current) { Update-SunnyLauncher $Paths $State }
+    $retire = $pending.retire
+    if ($null -ne $retire -and $retire.id -cne $State.current.id -and
+        ($null -eq $State.previous -or $retire.id -cne $State.previous.id)) {
+        $left = Remove-SunnyVersionTree $Paths $retire.id
+        if ($left) { [Console]::Error.WriteLine('Sunny kept unlisted files in ' + $left) }
+    }
+    Remove-SunnyStaging $Paths $pending.staging
+    $State.pending = $null
+    Write-SunnyState $Paths.state $State
+    return $State
+}
+
+function Recover-SunnyNative($Paths, $State) {
+    $pending = $State.pending
+    if ($null -eq $pending) { return $State }
+    if ($pending.phase -ceq 'committed') { return Complete-SunnyNative $Paths $State }
+    if ($pending.phase -cne 'prepared') { throw 'Finish the interrupted uninstall with -Action Uninstall.' }
+    # Before the commit, the recorded current version is still in service:
+    # return the paired library to its bridge and discard the incoming files.
+    if ($pending.library) {
+        $library = Get-SunnyLibraryPackages $pending.library
+        if ($library.active -cne $pending.library_before) {
+            $kind = if ($null -eq $pending.library_before) { 'uninstall' } else { 'rollback' }
+            $null = Invoke-SunnyLibraryChange $pending.library $kind $null
+        }
+    }
+    if ($pending.operation -ceq 'install') {
+        Remove-SunnyStaging $Paths $pending.staging
+        $id = $pending.target.id
+        if (($null -eq $State.current -or $State.current.id -cne $id) -and ($null -eq $State.previous -or $State.previous.id -cne $id)) {
+            $null = Remove-SunnyVersionTree $Paths $id -Unverified
+        }
+    }
+    $State.pending = $null
+    Write-SunnyState $Paths.state $State
+    return $State
+}
+
+function Install-SunnyNative($Paths, $State, $Package, [string]$Library) {
+    $target = $Package.metadata
+    if ($null -ne $State.current -and $State.current.id -ceq $target.id) {
+        if ($State.current.package_sha256 -cne $target.package_sha256) {
+            throw 'A different package with the same identity is installed; uninstall it before installing this one.'
+        }
+        $null = Assert-SunnyVersionTree $Paths $State.current
+        if ($Library -and -not $State.user_library) { return Join-SunnyLibrary $Paths $State $Library }
+        return $State
+    }
+    if ($null -ne $State.previous -and $State.previous.id -ceq $target.id) { throw 'This package is the recorded previous version; use -Action Rollback.' }
+    $directory = Get-SunnyVersionDirectory $Paths $target
+    if (Test-Path -LiteralPath $directory) { throw ('An unregistered version folder exists; move it aside before installing: ' + $directory) }
+    if ($Library -and $null -ne $State.current -and -not $State.user_library) {
+        throw 'Pair the User Library with the current version first (-Action Install with its own package), then update.'
+    }
+    $libraryBefore = if ($Library) { (Get-SunnyLibraryPackages $Library).active } else { $null }
+    if ($Library -and $null -ne $State.current -and $libraryBefore -cne $State.current.package_sha256) {
+        throw 'The User Library bridge does not belong to the current server version; resolve it before updating.'
+    }
+    $created = $Library -and -not $State.user_library -and -not (Test-Path -LiteralPath (Get-SunnyPaths $Library).managed)
+    $staging = [Guid]::NewGuid().ToString('N')
+    $State.pending = [ordered]@{
+        phase = 'prepared'; operation = 'install'; target = $target; staging = $staging; retire = $State.previous
+        library = if ($Library) { $Library } else { $null }; library_before = $libraryBefore
+        started_at = [DateTime]::UtcNow.ToString('o')
+    }
+    Write-SunnyState $Paths.state $State
+    $stage = Join-Path $Paths.staging $staging
+    Expand-SunnyPackage $Package $stage
+    $null = [IO.Directory]::CreateDirectory($Paths.versions)
+    Move-SunnyDirectory $stage $directory
+    $null = Assert-SunnyVersionTree $Paths $target
+    if ($Library) { $null = Invoke-SunnyLibraryChange $Library 'install' (Get-SunnyLibraryRelease $Paths $target) }
+    # The single atomic state replacement switches server and bridge together.
+    $State.previous = $State.current
+    $State.current = $target
+    if ($Library -and -not $State.user_library) { $State.user_library = $Library; $State.library_management_created = [bool]$created }
+    $State.pending.phase = 'committed'
+    Write-SunnyState $Paths.state $State
+    return Complete-SunnyNative $Paths $State
+}
+
+function Join-SunnyLibrary($Paths, $State, [string]$Library) {
+    # Pair a User Library with an already current version.
+    $before = Get-SunnyLibraryPackages $Library
+    $created = -not (Test-Path -LiteralPath (Get-SunnyPaths $Library).managed)
+    $State.pending = [ordered]@{ phase = 'prepared'; operation = 'pair'; target = $State.current; staging = $null; retire = $null
+        library = $Library; library_before = $before.active; started_at = [DateTime]::UtcNow.ToString('o') }
+    Write-SunnyState $Paths.state $State
+    $null = Invoke-SunnyLibraryChange $Library 'install' (Get-SunnyLibraryRelease $Paths $State.current)
+    $State.user_library = $Library
+    $State.library_management_created = $created
+    $State.pending.phase = 'committed'
+    Write-SunnyState $Paths.state $State
+    return Complete-SunnyNative $Paths $State
+}
+
+function Undo-SunnyNative($Paths, $State) {
+    if ($null -eq $State.previous) { throw 'No recorded previous version is available for rollback.' }
+    $null = Assert-SunnyVersionTree $Paths $State.previous
+    $library = $State.user_library
+    if ($library) {
+        $observed = Get-SunnyLibraryPackages $library
+        if ($observed.active -cne $State.current.package_sha256 -or $observed.previous -cne $State.previous.package_sha256) {
+            throw 'The User Library bridges do not match the current and previous server versions; no change was made.'
+        }
+    }
+    $State.pending = [ordered]@{ phase = 'prepared'; operation = 'rollback'; target = $State.previous; staging = $null; retire = $null
+        library = $library; library_before = if ($library) { $State.current.package_sha256 } else { $null }
+        started_at = [DateTime]::UtcNow.ToString('o') }
+    Write-SunnyState $Paths.state $State
+    if ($library) { $null = Invoke-SunnyLibraryChange $library 'rollback' $null }
+    $current = $State.current
+    $State.current = $State.previous
+    $State.previous = $current
+    $State.pending.phase = 'committed'
+    Write-SunnyState $Paths.state $State
+    return Complete-SunnyNative $Paths $State
+}
+
+function Get-SunnyClientDocument([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $null = Assert-SunnyPhysicalPath $Path
+    if ((Get-Item -LiteralPath $Path).Length -gt 1048576) { throw 'The MCP client configuration exceeds 1 MiB.' }
+    $text = [IO.File]::ReadAllText($Path, [Text.UTF8Encoding]::new($false, $true))
+    if (-not $text.Trim()) { return [ordered]@{} }
+    $document = $text | ConvertFrom-Json -AsHashtable -Depth 100
+    if ($document -isnot [Collections.IDictionary]) { throw 'The MCP client configuration is not a JSON object.' }
+    return $document
+}
+
+function Write-SunnyTextFile([string]$Path, [string]$Text) {
+    $temporary = $Path + '.writing'
+    if (Test-Path -LiteralPath $temporary) { [IO.File]::Delete($temporary) }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+    $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) } else { [IO.File]::Move($temporary, $Path) }
+}
+
+function Test-SunnySameJson($Left, $Right) {
+    return ($Left | ConvertTo-Json -Depth 20 -Compress) -ceq ($Right | ConvertTo-Json -Depth 20 -Compress)
+}
+
+function Remove-SunnyClientEntry($Configured) {
+    # Remove only the entry this installer wrote, unchanged. Returns a retained path or $null.
+    $document = Get-SunnyClientDocument $Configured.client_config_path
+    if ($null -eq $document) { return $null }
+    $servers = $document['mcpServers']
+    if ($servers -isnot [Collections.IDictionary] -or -not $servers.Contains($Configured.server_name)) { return $null }
+    if (-not (Test-SunnySameJson $servers[$Configured.server_name] $Configured.entry)) { return $Configured.client_config_path }
+    $servers.Remove($Configured.server_name)
+    if ($Configured.client_config_created -and $servers.Count -eq 0 -and $document.Count -eq 1) {
+        [IO.File]::Delete($Configured.client_config_path)
+    } else {
+        Write-SunnyTextFile $Configured.client_config_path (($document | ConvertTo-Json -Depth 100) + "`n")
+    }
+    return $null
+}
+
+function Test-SunnyServerConfiguration([string]$Executable, [string]$Path) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
+    $start.ArgumentList.Add('--validate-config'); $start.ArgumentList.Add($Path)
+    $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+    foreach ($key in $script:SunnyNativeEnvironment) { $null = $start.Environment.Remove($key) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync(); $errors = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(20000)) { $process.Kill(); throw 'Configuration validation did not finish.' }
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw ('The server refused the configuration: ' + $errors.Result.Trim()) }
+        return $output.Result
+    } finally { $process.Dispose() }
+}
+
+function Set-SunnyNativeConfiguration($Paths, $State, [string]$Workspace, [string]$ClientConfig, [string]$LiveHost, [int]$LivePort) {
+    if ($null -eq $State.current) { throw 'Install Sunny before configuring it.' }
+    if (-not $Workspace) {
+        if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set; supply -WorkspaceDirectory.' }
+        $Workspace = Join-Path $env:LOCALAPPDATA 'Sunny\Workspaces\Default'
+    }
+    $Workspace = Assert-SunnyLocalDataPath $Workspace 'The workspace folder'
+    if (-not $ClientConfig) {
+        if (-not $env:APPDATA) { throw 'APPDATA is not set; supply -ClientConfigPath.' }
+        $ClientConfig = Join-Path $env:APPDATA 'Claude\claude_desktop_config.json'
+    }
+    $ClientConfig = Assert-SunnyPhysicalPath $ClientConfig
+    if (($LiveHost -and -not $LivePort) -or ($LivePort -and -not $LiveHost)) { throw 'Supply both -LiveHost and -LivePort, or neither for offline authoring.' }
+    $transport = if ($LiveHost) { [ordered]@{ mode = 'tcp'; host = $LiveHost; port = $LivePort } } else { [ordered]@{ mode = 'offline' } }
+    $previous = $State.configured
+    $workspaceCreated = -not (Test-Path -LiteralPath $Workspace)
+    if ($null -ne $previous -and $previous.workspace_directory -ieq $Workspace) { $workspaceCreated = $previous.workspace_created }
+    $null = [IO.Directory]::CreateDirectory($Workspace)
+    $configuration = [ordered]@{
+        configuration_schema_version = 1
+        client = [ordered]@{ transport = $transport; workspace = [ordered]@{ path = (Join-Path $Workspace 'workspace.sunny.json'); recovery = 'none' } }
+    }
+    $text = ($configuration | ConvertTo-Json -Depth 8) + "`n"
+    $candidate = $Paths.configuration + '.candidate'
+    if (Test-Path -LiteralPath $candidate) { [IO.File]::Delete($candidate) }
+    [IO.File]::WriteAllText($candidate, $text, [Text.UTF8Encoding]::new($false))
+    try {
+        $executable = Join-Path (Get-SunnyVersionDirectory $Paths $State.current) 'bin\sunny-mcp.exe'
+        $null = Test-SunnyServerConfiguration $executable $candidate
+    } finally { [IO.File]::Delete($candidate) }
+    Write-SunnyTextFile $Paths.configuration $text
+    $shell = [Environment]::ProcessPath
+    if (-not $shell -or [IO.Path]::GetFileName($shell) -ine 'pwsh.exe') { throw 'Run Configure from PowerShell 7 (pwsh.exe).' }
+    $entry = [ordered]@{ command = $shell; args = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $Paths.launcher,
+        '-Action', 'Run', '-Native', '-InstallRoot', $Paths.root) }
+    if ($null -ne $previous -and $previous.client_config_path -ine $ClientConfig) {
+        $retained = Remove-SunnyClientEntry $previous
+        if ($retained) { [Console]::Error.WriteLine('Sunny kept a changed MCP entry in ' + $retained) }
+    }
+    $document = Get-SunnyClientDocument $ClientConfig
+    $created = $null -eq $document
+    if ($null -ne $previous -and $previous.client_config_path -ieq $ClientConfig) { $created = $previous.client_config_created }
+    if ($null -eq $document) { $document = [ordered]@{}; $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ClientConfig)) }
+    if (-not $document.Contains('mcpServers')) { $document['mcpServers'] = [ordered]@{} }
+    $servers = $document['mcpServers']
+    if ($servers -isnot [Collections.IDictionary]) { throw 'mcpServers in the MCP client configuration is not an object.' }
+    if ($servers.Contains('sunny') -and -not ($null -ne $previous -and $previous.client_config_path -ieq $ClientConfig -and
+        (Test-SunnySameJson $servers['sunny'] $previous.entry))) {
+        throw 'The MCP client configuration already has a "sunny" entry that this installer did not write; remove or rename it first.'
+    }
+    $servers['sunny'] = $entry
+    Write-SunnyTextFile $ClientConfig (($document | ConvertTo-Json -Depth 100) + "`n")
+    $State.configured = [ordered]@{
+        configuration_sha256 = (Get-SunnyFileHash $Paths.configuration); transport = $transport
+        workspace_directory = $Workspace; workspace_created = $workspaceCreated
+        client_config_path = $ClientConfig; client_config_created = $created; server_name = 'sunny'; entry = $entry
+    }
+    Write-SunnyState $Paths.state $State
+    return $State
+}
+
+function Uninstall-SunnyNative($Paths, $State, [bool]$RemoveWorkspace) {
+    $retained = [Collections.Generic.List[string]]::new()
+    $State.pending = [ordered]@{ phase = 'uninstalling'; started_at = [DateTime]::UtcNow.ToString('o') }
+    Write-SunnyState $Paths.state $State
+    if ($State.user_library -and (Test-Path -LiteralPath (Get-SunnyPaths $State.user_library).managed)) {
+        $null = Invoke-SunnyLibraryChange $State.user_library 'uninstall' $null
+        if ($State.library_management_created) {
+            $left = Remove-SunnyLibraryManagement $State.user_library
+            if ($left) { $retained.Add($left) }
+        }
+    }
+    $configured = $State.configured
+    if ($null -ne $configured) {
+        $left = Remove-SunnyClientEntry $configured
+        if ($left) { $retained.Add($left) }
+        if (Test-Path -LiteralPath $Paths.configuration) {
+            if ((Get-SunnyFileHash $Paths.configuration) -ceq $configured.configuration_sha256) { [IO.File]::Delete($Paths.configuration) }
+            else { $retained.Add($Paths.configuration) }
+        }
+        if ($RemoveWorkspace -and (Test-Path -LiteralPath $configured.workspace_directory)) {
+            $null = Assert-SunnyPhysicalPath $configured.workspace_directory
+            Remove-Item -LiteralPath $configured.workspace_directory -Recurse -Force
+        } elseif (Test-Path -LiteralPath $configured.workspace_directory) { $retained.Add($configured.workspace_directory) }
+    }
+    foreach ($metadata in @($State.current, $State.previous)) {
+        if ($null -eq $metadata) { continue }
+        $left = Remove-SunnyVersionTree $Paths $metadata.id -Unverified
+        if ($left) { $retained.Add($left) }
+    }
+    if (Test-Path -LiteralPath $Paths.staging) { $retained.Add($Paths.staging) }
+    if ((Test-Path -LiteralPath $Paths.versions) -and -not @(Get-ChildItem -LiteralPath $Paths.versions -Force).Count) { [IO.Directory]::Delete($Paths.versions) }
+    if (Test-Path -LiteralPath $Paths.launcher) {
+        if ($State.launcher_sha256 -and (Get-SunnyFileHash $Paths.launcher) -ceq $State.launcher_sha256) { [IO.File]::Delete($Paths.launcher) }
+        else { $retained.Add($Paths.launcher) }
+    }
+    [IO.File]::Delete($Paths.state)
+    return $retained
+}
+
+function Get-SunnyNativeStatus($Paths, $State) {
+    $valid = $false; $diagnostic = $null
+    if ($null -ne $State.current) {
+        try { $null = Assert-SunnyVersionTree $Paths $State.current; $valid = $true } catch { $diagnostic = $_.Exception.Message }
+    }
+    $library = $null
+    if ($State.user_library) { try { $library = Get-SunnyLibraryPackages $State.user_library } catch { $library = $_.Exception.Message } }
+    return [ordered]@{
+        operation = 'status'; install_root = $Paths.root; current = $State.current; previous = $State.previous
+        pending = $State.pending; current_files_valid = $valid; diagnostic = $diagnostic
+        launcher = if (Test-Path -LiteralPath $Paths.launcher) { $Paths.launcher } else { $null }
+        configured = $State.configured; user_library = $State.user_library; user_library_bridges = $library
+        observed_at = [DateTime]::UtcNow.ToString('o')
+    }
+}
+
+function Invoke-SunnyNative([string]$Operation, [string]$Root, [string]$Package, [string]$Hash, [string]$Library,
+    [string]$Workspace, [string]$ClientConfig, [string]$LiveHost, [int]$LivePort, [bool]$RemoveWorkspace) {
+    if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'The native Windows lifecycle requires PowerShell 7 (pwsh.exe).' }
+    if ($Operation -ceq 'Confirm') { throw 'Confirm applies to a release-mode User Library; run it without -Native.' }
+    $paths = Get-SunnyNativePaths $Root
+    if ($Library) { $Library = (Get-SunnyPaths $Library).library }
+    $incoming = if ($Operation -in @('Plan', 'Install', 'Update')) { Read-SunnyPackage $Package $Hash } else { $null }
+    if ($Operation -ceq 'Status' -or $Operation -ceq 'Plan') {
+        $state = Read-SunnyNativeState $paths -AllowMissing
+        $status = Get-SunnyNativeStatus $paths $state
+        $status.operation = $Operation.ToLowerInvariant()
+        if ($incoming) { $status.package = $incoming.metadata }
+        return $status
+    }
+    if (-not (Test-Path -LiteralPath $paths.state) -and $Operation -cne 'Install') { throw ('Sunny is not installed in ' + $paths.root + '.') }
+    $null = [IO.Directory]::CreateDirectory($paths.root)
+    $lock = [IO.File]::Open($paths.lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $removeRoot = $false
+    try {
+        $state = Read-SunnyNativeState $paths -AllowMissing
+        if (-not (Test-Path -LiteralPath $paths.state)) { Write-SunnyState $paths.state $state }
+        if ($Operation -ceq 'Uninstall') {
+            if ($null -ne $state.pending -and $state.pending.phase -cne 'uninstalling') { $state = Recover-SunnyNative $paths $state }
+            $retained = Uninstall-SunnyNative $paths $state $RemoveWorkspace
+            $removeRoot = $true
+            return [ordered]@{ operation = 'uninstall'; install_root = $paths.root; retained = @($retained)
+                workspace_removed = $RemoveWorkspace; next_step = 'Remove Sunny from its Control Surface slot in Live if it was selected.' }
+        }
+        $state = Recover-SunnyNative $paths $state
+        if ($Library -and $state.user_library -and $state.user_library -ine $Library) { throw 'This installation is paired with another User Library.' }
+        $before = $state.current
+        if ($Operation -in @('Install', 'Update', 'Rollback')) {
+            if ($Operation -ceq 'Update' -and $null -eq $state.current) { throw 'Nothing is installed to update; use -Action Install.' }
+            try {
+                if ($Operation -ceq 'Rollback') { $state = Undo-SunnyNative $paths $state }
+                else { $state = Install-SunnyNative $paths $state $incoming $(if ($Library) { $Library } else { $state.user_library }) }
+            } catch {
+                # A failed change before its commit returns to the recorded
+                # version now; after the commit it completes. Either way the
+                # journal is retained if this recovery cannot finish.
+                $failure = $_
+                try { $null = Recover-SunnyNative $paths (Read-SunnyNativeState $paths) }
+                catch { [Console]::Error.WriteLine('Sunny kept the interrupted change for -Action Recover: ' + $_.Exception.Message) }
+                throw $failure
+            }
+        } elseif ($Operation -ceq 'Recover') {
+            # Recovery already ran above.
+        } elseif ($Operation -ceq 'Configure') {
+            $state = Set-SunnyNativeConfiguration $paths $state $Workspace $ClientConfig $LiveHost $LivePort
+        }
+        $result = Get-SunnyNativeStatus $paths $state
+        $result.operation = $Operation.ToLowerInvariant()
+        $result.changed = -not (Test-SunnySameJson $before $state.current) -or $Operation -ceq 'Configure'
+        return $result
+    } finally {
+        $lock.Dispose()
+        if ($removeRoot) {
+            [IO.File]::Delete($paths.lock)
+            if (-not @(Get-ChildItem -LiteralPath $paths.root -Force).Count) { [IO.Directory]::Delete($paths.root) }
+        }
+    }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     try {
+        if ($Native) {
+            $nativeArguments = @{
+                Operation = $Action; Root = $InstallRoot; Package = $Package; Hash = $ExpectedPackageSHA256
+                Library = $UserLibraryPath; Workspace = $WorkspaceDirectory; ClientConfig = $ClientConfigPath
+                LiveHost = $LiveHost; LivePort = $LivePort; RemoveWorkspace = [bool]$RemoveWorkspace
+            }
+            Invoke-SunnyNative @nativeArguments | ConvertTo-Json -Depth 30
+            exit 0
+        }
         Invoke-SunnyLifecycle $Action $UserLibraryPath $ReleaseDirectory $ExpectedManifestSHA256 $DoctorReport | ConvertTo-Json -Depth 30
         exit 0
     } catch {

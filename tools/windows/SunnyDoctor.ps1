@@ -8,13 +8,15 @@ param(
     [ValidateRange(5,30)][int]$CleanupSeconds=15,
     [string]$ExportPath,[string]$SessionDirectory,
     [ValidateRange(0,60)][double]$PollSeconds=0,
-    [ValidateRange(0.05,5)][double]$PollInterval=0.25,[switch]$IncludeMessages
+    [ValidateRange(0.05,5)][double]$PollInterval=0.25,[switch]$IncludeMessages,
+    [switch]$Native,[string]$InstallRoot
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $script:SunnyDoctorScriptFile=$PSCommandPath
 
 # One fixed verified Windows launcher, no arbitrary command/tool, no Python.
+# -Native diagnoses the current installed sunny-mcp.exe in the same private job.
 # Optional log reads stay in the same owned session and share its finite deadline.
 function Initialize-SunnyDoctorTypes {
  if ('SunnyDoctorProcess' -as [type]) { return }
@@ -370,10 +372,11 @@ function Invoke-SunnyDoctorPolling($Call,$Pump,[Diagnostics.Stopwatch]$Watch,[do
 }
 function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[string]$WorkingDirectory,$Release,
  [string]$Context,[int]$Seconds,[int]$CleanupBudget,[string]$StatePath,$State,
- [double]$Polling=0,[double]$Interval=0.25,[bool]$Messages=$false) {
+ [double]$Polling=0,[double]$Interval=0.25,[bool]$Messages=$false,[switch]$Native) {
  Assert-SunnyDoctorPolling $Polling $Interval $Messages
  Initialize-SunnyDoctorTypes
- $report=[ordered]@{schema_version=1;request_id=[Guid]::NewGuid().ToString('N');observed_at=0.0;success=$false;read_only_ready=$false;checks=@();doctor=$null;logs=$null;cleanup=$null;launcher='windows_verified_client';unknowns=@('Installed host/library, audio, licences and musical mutations require independent qualification.','A finite read-only observation cannot qualify subsequent musical effects or synchronous kernel/Live stalls.')}
+ $launcher=if($Native){'windows_native_server'}else{'windows_verified_client'}
+ $report=[ordered]@{schema_version=1;request_id=[Guid]::NewGuid().ToString('N');observed_at=0.0;success=$false;read_only_ready=$false;checks=@();doctor=$null;logs=$null;cleanup=$null;launcher=$launcher;unknowns=@('Installed host/library, audio, licences and musical mutations require independent qualification.','A finite read-only observation cannot qualify subsequent musical effects or synchronous kernel/Live stalls.')}
  $started=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
  $owned=$null;$watch=[Diagnostics.Stopwatch]::StartNew()
  $phase='client_launch';$jobAbsent=$false;$protocolComplete=$false
@@ -399,7 +402,7 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
      # Decode incrementally without manufacturing replacement text in split UTF8.
      $characters=$io.decoder.GetChars($io.err,0,$count,$io.chars,0,($count-eq0))
      $null=$io.stderr.Append($io.chars,0,$characters)
-     Capture-SunnyDoctorScope $io $owned $Context $StatePath $State
+     if(-not$Native){Capture-SunnyDoctorScope $io $owned $Context $StatePath $State}
     }
     $stream=if($channel-eq'out'){$owned.Output}else{$owned.Error}
     $io[$channel+'Task']=if($count-gt0){$stream.ReadAsync($io[$channel],0,4096)}else{$null}
@@ -457,8 +460,10 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
    Assert-SunnyDoctorPayload $structured $report.request_id $Release $started
    if(-not(Test-SunnyDoctorEqual $structured $doctor)){throw 'Doctor structured/text content differs.'}
   }
-  if($null-eq$io.scope){Capture-SunnyDoctorScope $io $owned $Context $StatePath $State}
-  if($null-eq$io.scope){throw 'Client owned cleanup scope was not captured.'}
+  if(-not$Native){
+   if($null-eq$io.scope){Capture-SunnyDoctorScope $io $owned $Context $StatePath $State}
+   if($null-eq$io.scope){throw 'Client owned cleanup scope was not captured.'}
+  }
   $report.doctor=$doctor;$report.success=$doctor.success;$report.read_only_ready=$doctor.read_only_ready;$protocolComplete=$true
   if($Polling-gt0){
    $phase='native_logs';$io.deadline=[Math]::Min([double]$Seconds,$watch.Elapsed.TotalSeconds+$Polling)
@@ -495,16 +500,19 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
       $report.checks+=@{layer='stdio_close';status='fail';code='protocol_close_incomplete';message='The owned launcher did not close with a zero exit and bounded protocol-only output.';next_step='Inspect the scoped launcher status; repeat only read-only diagnosis.'}
      }
     }
-    if($null-eq$io.scope){throw 'Client container scope was not proved; retain the doctor recovery state.'}
-    $scope=$io.scope;$remaining=$CleanupBudget-$cleanupWatch.Elapsed.TotalSeconds
-    if($remaining-le0){throw 'Doctor cleanup budget expired.'}
-    $remaining=[Math]::Floor($remaining);if($remaining-lt1){throw 'Doctor cleanup budget expired.'}
-    Remove-SunnyClientContainers (Get-Command docker.exe -ErrorAction Stop).Source $scope.context $scope.daemon_id $scope.owner $remaining
-    if(Test-Path -LiteralPath $scope.directory){Remove-SunnyClientSessionDirectory $scope.directory}
+    if(-not$Native){
+     # The native server has no container; job absence is its complete scope.
+     if($null-eq$io.scope){throw 'Client container scope was not proved; retain the doctor recovery state.'}
+     $scope=$io.scope;$remaining=$CleanupBudget-$cleanupWatch.Elapsed.TotalSeconds
+     if($remaining-le0){throw 'Doctor cleanup budget expired.'}
+     $remaining=[Math]::Floor($remaining);if($remaining-lt1){throw 'Doctor cleanup budget expired.'}
+     Remove-SunnyClientContainers (Get-Command docker.exe -ErrorAction Stop).Source $scope.context $scope.daemon_id $scope.owner $remaining
+     if(Test-Path -LiteralPath $scope.directory){Remove-SunnyClientSessionDirectory $scope.directory}
+    }
     $clean=$true
    }
   }catch{ }
-  $report.cleanup=@{success=$clean;owned_job_absent=$jobAbsent;container_absence_confirmed=$clean;project_volume_removed=$false;recovery_directory=if($clean){$null}else{[IO.Path]::GetDirectoryName($StatePath)}}
+  $report.cleanup=@{success=$clean;owned_job_absent=$jobAbsent;container_absence_confirmed=if($Native){$null}else{$clean};project_volume_removed=$false;recovery_directory=if($clean){$null}else{[IO.Path]::GetDirectoryName($StatePath)}}
   if(-not$clean){$report.success=$false;$report.read_only_ready=$false;$report.checks+=@{layer='cleanup';status='fail';code='owned_cleanup_unconfirmed';message='Owned process or original-daemon container absence was not fully proved.';next_step='Retain the recovery directory; use Recover with the same trusted release after the recorded process has exited.'}}
   $report.observed_at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
   try{$State.cleanup_confirmed=$clean;Write-SunnyDoctorState $StatePath $State}catch{
@@ -636,6 +644,57 @@ function Invoke-SunnyDoctor([string]$Route,[string]$ArtifactRoot,[string]$Hash,[
  if($Export){Export-SunnyDoctorReport $Export $report}
  return $report
 }
+function Invoke-SunnyNativeDoctor([string]$Root,[int]$Seconds,[int]$CleanupBudget,[string]$Export,
+ [double]$Polling=0,[double]$Interval=0.25,[bool]$Messages=$false) {
+ Assert-SunnyDoctorPolling $Polling $Interval $Messages
+ if($PSVersionTable.PSVersion.Major-lt7-or-not[Environment]::Is64BitProcess){throw 'The native doctor requires 64-bit PowerShell 7 (pwsh.exe).'}
+ $preflight=[Diagnostics.Stopwatch]::StartNew()
+ if(-not$Root){if(-not$env:LOCALAPPDATA){throw 'LOCALAPPDATA is not set; supply -InstallRoot.'};$Root=Join-Path $env:LOCALAPPDATA 'Programs\Sunny'}
+ $Root=Assert-SunnyDoctorPath $Root
+ $state=ConvertFrom-SunnyDoctorJson (Read-SunnyDoctorFile (Join-Path $Root 'state.json') 1048576)
+ if($state-isnot[Collections.IDictionary]-or$state.native_state_schema_version-ne1-or$null-eq$state.current-or
+  $state.current.id-isnot[string]-or$state.current.id-cnotmatch'^sunny-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}(-modified)?(-[a-z0-9]{1,16})?-windows-x64$'-or
+  $state.current.manifest_sha256-isnot[string]){throw 'No current native Sunny installation is recorded.'}
+ $version=Join-Path $Root ('versions\'+$state.current.id)
+ $manifestBytes=Read-SunnyDoctorFile (Join-Path $version 'package.json') 1048576
+ $digest=[Security.Cryptography.SHA256]::Create()
+ try{$actual=[BitConverter]::ToString($digest.ComputeHash($manifestBytes)).Replace('-','').ToLowerInvariant()}finally{$digest.Dispose()}
+ if($actual-cne$state.current.manifest_sha256){throw 'The installed package manifest changed after installation.'}
+ $manifest=ConvertFrom-SunnyDoctorJson $manifestBytes
+ # Run only as the current version's own doctor, then load its verified helpers.
+ $sources=@{}
+ foreach($name in @('SunnyDoctor.ps1','Sunny.ps1','SunnyRemote.ps1')){
+  $rows=@($manifest.files|Where-Object{$_.path-ceq('installer/windows/'+$name)})
+  if($rows.Count-ne1){throw 'The installed package does not register this doctor.'}
+  $path=if($name-ceq'SunnyDoctor.ps1'){$script:SunnyDoctorScriptFile}else{Join-Path $version ('installer\windows\'+$name)}
+  $bytes=Read-SunnyDoctorFile $path 131072
+  $digest=[Security.Cryptography.SHA256]::Create();try{$actual=[BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()}finally{$digest.Dispose()}
+  if($actual-cne$rows[0].sha256){throw ('Run the doctor of the current installed version: '+(Join-Path $version 'installer\windows\SunnyDoctor.ps1'))}
+  $sources[$name]=$bytes
+ }
+ foreach($name in @('Sunny.ps1','SunnyRemote.ps1')){. ([ScriptBlock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($sources[$name])))}
+ $paths=Get-SunnyNativePaths $Root
+ $null=Assert-SunnyVersionTree $paths (Read-SunnyNativeState $paths).current
+ $configuration=Join-Path $Root 'configuration.json'
+ if(-not(Test-Path -LiteralPath $configuration -PathType Leaf)){throw 'No configuration exists; run Sunny.ps1 -Native -Action Configure.'}
+ foreach($key in $script:SunnyNativeEnvironment){if(Test-Path ('Env:'+$key)){throw ('Remove inherited ambiguous setting before diagnosis: '+$key)}}
+ if($preflight.Elapsed.TotalSeconds-ge$Seconds){throw 'Doctor deadline expired during installation preflight; no server was started.'}
+ $owner=[Guid]::NewGuid().ToString('N');$directory=Join-Path ([IO.Path]::GetTempPath()) ('Sunny-doctor-'+$owner)
+ $null=[IO.Directory]::CreateDirectory($directory);$statePath=Join-Path $directory 'doctor.json'
+ $record=@{schema_version=1;owner_sid=(Get-SunnyOwner);owner=$owner;parent_pid=$PID;parent_started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString();child_pid=$null;child_started=$null;client_scope=$null;cleanup_confirmed=$false;manifest_sha256=$state.current.manifest_sha256;operator_sources=@{}}
+ Write-SunnyDoctorState $statePath $record -Initial
+ $executable=Join-Path $version 'bin\sunny-mcp.exe'
+ $remaining=[int][Math]::Floor($Seconds-$preflight.Elapsed.TotalSeconds)
+ if($remaining-lt1){throw 'Doctor deadline expired before launching.'}
+ # The private job inherits only this variable; it is removed again at once.
+ $env:SUNNY_CONFIG_PATH=$configuration
+ try{$report=Invoke-SunnyDoctorExchange $executable @() (Join-Path $version 'bin') $manifest $null $remaining $CleanupBudget $statePath $record $Polling $Interval $Messages -Native}
+ finally{Remove-Item Env:SUNNY_CONFIG_PATH -ErrorAction SilentlyContinue}
+ $report.selected_package=@{id=$state.current.id;package_sha256=$state.current.package_sha256;install_root=$Root}
+ if($report.cleanup.success){[IO.File]::Delete($statePath);[IO.Directory]::Delete($directory)}
+ if($Export){Export-SunnyDoctorReport $Export $report}
+ return $report
+}
 function Recover-SunnyDoctor([string]$Directory,[string]$ArtifactRoot,[string]$Hash,[int]$Seconds) {
  $budget=[Diagnostics.Stopwatch]::StartNew()
  $captured=Get-SunnyDoctorSources $ArtifactRoot $Hash
@@ -686,7 +745,10 @@ function Recover-SunnyDoctor([string]$Directory,[string]$ArtifactRoot,[string]$H
 }
 if($MyInvocation.InvocationName-ne'.'){
  try{
-  if($Action-ceq'Recover'){$result=Recover-SunnyDoctor $SessionDirectory $ReleaseDirectory $ExpectedManifestSHA256 $CleanupSeconds}else{
+  if($Native){
+   if($Action-cne'Diagnose'){throw 'The native server needs no container recovery; its private job ends with the doctor.'}
+   $result=Invoke-SunnyNativeDoctor $InstallRoot $TimeoutSeconds $CleanupSeconds $ExportPath $PollSeconds $PollInterval ([bool]$IncludeMessages)
+  }elseif($Action-ceq'Recover'){$result=Recover-SunnyDoctor $SessionDirectory $ReleaseDirectory $ExpectedManifestSHA256 $CleanupSeconds}else{
    $result=Invoke-SunnyDoctor $ConnectionFile $ReleaseDirectory $ExpectedManifestSHA256 $ImageId $ConfigurationFile $WorkspaceVolume $DockerContext $TimeoutSeconds $CleanupSeconds $ExportPath $PollSeconds $PollInterval ([bool]$IncludeMessages)
   }
   $result|ConvertTo-Json -Depth 16

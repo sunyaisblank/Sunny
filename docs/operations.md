@@ -1,13 +1,14 @@
 # Installing and operating Sunny
 
-Use this guide for the paired Docker/Windows release, configuration, installation, recovery and diagnosis. These procedures describe the supported operating profile; final native qualification is still open.
+Use this guide for the native Windows package, the Linux Docker release, configuration, installation, recovery and diagnosis. These procedures describe the supported operating profiles; final native qualification is still open.
 
 [Sunny](../README.md) · [Authoring](authoring.md) · [Operation](operations.md) · [Development](development.md) · [Qualification](qualification.md)
 
 ## Find a procedure
 
 - [Supported profile](#delivery-and-supported-profiles)
-- [Build, verify and load a release](#the-paired-offline-release)
+- [Native Windows installation](#native-windows-installation)
+- [Build, verify and load a Docker release](#the-paired-offline-release)
 - [Runtime configuration](#external-runtime-configuration-and-mcp)
 - [Windows transfer and installation](#windows-run-transfer-and-installation)
 - [Authority and uncertain outcomes](#native-authority-failures-and-persistence)
@@ -18,14 +19,15 @@ Use this guide for the paired Docker/Windows release, configuration, installatio
 
 ## Delivery and supported profiles
 
-Docker is the normal MCP delivery path. Live and its Sunny Remote Script remain native on the
-Live PC. The intended primary profile is a Windows 11 client with 64-bit Windows PowerShell
-5.1/.NET, Windows OpenSSH and a local Docker Desktop Linux/amd64 engine, paired with Windows
-Live 12.4.5 Suite. The normal Windows operator needs no installed Python interpreter.
+On Windows, the MCP server is the native `sunny-mcp.exe` from the Windows package, installed per
+user with PowerShell 7 and paired with the Sunny Remote Script for Windows Live 12.4.5 Suite. It
+needs neither Docker, WSL nor Python. The verified Docker release is the Linux delivery route; a
+Windows client may also run it through Docker Desktop with the operators described below.
 
 | Profile | Available implementation | Qualification boundary |
 |---|---|---|
-| Windows client, Linux/amd64 Docker Desktop, native Windows Live 12.4.5 Suite | Verified release, managed installer, transfer, stdio launcher, doctor and recovery | Final integrated release, both actual hosts, UI and audio remain pending |
+| Native Windows 10/11 x64 server and Windows Live 12.4.5 Suite | Package build, per-user install, configure, stdio launcher, doctor, update, rollback and uninstall | Final integrated release, actual host, UI and audio remain pending |
+| Linux/amd64 Docker release (also through Docker Desktop on a Windows client) | Verified release, managed installer, transfer, stdio launcher, doctor and recovery | Final integrated release, both actual hosts, UI and audio remain pending |
 | Live 12.3.x | Finite managed-authoring compatibility retained | Exact patch, edition, installed devices and host remain unqualified |
 | Live 11 | Limited legacy note operations | Version-specific runtime types and real-host behaviour remain unqualified |
 | POSIX native executable or developer Python tooling | Source build, offline tools, direct diagnostics and qualification kit | Development profile; does not replace the Windows operator |
@@ -54,9 +56,96 @@ direction does not establish the other. Sunny never installs keys, accepts a cha
 enables sshd, changes firewall or persistent execution policy, stops Live, or changes licensing. A remote
 command below is a final-stage procedure after that setup, not permission to establish access.
 
+## Native Windows installation
+
+Build and package from a checkout in an x64 Visual Studio developer shell (`vcvars64.bat`) with
+the Visual Studio Clang tools, CMake 3.28+ and Ninja:
+
+```powershell
+cmake --preset release
+cmake --build --preset release
+ctest --preset release
+cmake --build --preset release --target sunny-windows-package
+```
+
+The package is one versioned zip, `.bin\package\sunny-VERSION-REVISION-windows-x64.zip`, with
+its SHA256 in the adjacent `.zip.sha256`. A zip suits the per-user install: Windows reads it
+without extra tools, and like the Docker release it carries a manifest (`package.json`) with the
+size and SHA256 of every other file. It holds `bin\sunny-mcp.exe` with the Visual C++ runtime
+DLLs it imports (the packaging step reads the server's imports and fails if any DLL is neither
+bundled nor part of Windows), the paired Remote Script in `remote_script\Sunny` (the same bridge
+hash as the server), the operators in `installer\windows` and these guides in `operator`. A
+`-modified` identity means tracked files differed from the recorded revision. Retain the archive
+checksum separately when you copy the package to another machine.
+
+The lifecycle runs in PowerShell 7 (`pwsh`) as the current user, without administrator rights.
+Use the checkout's `tools\windows\Sunny.ps1` for a local build, or the `installer\windows\Sunny.ps1`
+inside an expanded copy of the package:
+
+```powershell
+$package = 'D:\Sunny\sunny-0.4.0-REVISION-windows-x64.zip'
+$sha256 = 'REPLACE_WITH_SEPARATELY_RETAINED_LOWERCASE_SHA256'
+$sunny = 'C:\Path\To\installer\windows\Sunny.ps1'
+pwsh -File $sunny -Native -Action Plan -Package $package -ExpectedPackageSHA256 $sha256
+pwsh -File $sunny -Native -Action Install -Package $package -ExpectedPackageSHA256 $sha256
+pwsh -File $sunny -Native -Action Configure
+pwsh -File $sunny -Native -Action Status
+```
+
+`Install` verifies the archive checksum, the manifest and each file as it is extracted into
+`%LOCALAPPDATA%\Programs\Sunny\versions\PACKAGE_ID`; `state.json` beside it names the current
+and previous versions and is the only activation pointer, replaced atomically. A failed or
+interrupted install leaves the earlier current version in service; the next operation removes
+the unfinished copy (`-Action Recover` does only that). `-InstallRoot` selects another fixed local
+NTFS folder outside OneDrive.
+
+`Configure` writes `configuration.json` in the install root, creates the workspace folder
+`%LOCALAPPDATA%\Sunny\Workspaces\Default` (or `-WorkspaceDirectory`, which must be a fixed local
+NTFS folder outside OneDrive and other synchronized folders, because Sunny refuses native history
+there), has the installed server validate the configuration, and adds a `sunny` entry to Claude
+Desktop's `%APPDATA%\Claude\claude_desktop_config.json` (or `-ClientConfigPath` for another MCP
+client's JSON file with an `mcpServers` object). It preserves the file's other entries and refuses
+to replace a `sunny` entry that it did not write. The entry runs
+`pwsh -NoLogo -NoProfile -NonInteractive -File %LOCALAPPDATA%\Programs\Sunny\SunnyClient.ps1
+-Action Run -Native`, which checks the current server's SHA256 and runs it over the client's
+own stdin and stdout in a private Windows job, so the server ends with its launcher. Without
+`-LiveHost` the configuration is offline: theory, document and notation tools work and native
+tools report unavailable Live. For Live on this machine, add the bridge address from the native
+configuration, for example `-LiveHost 127.0.0.1 -LivePort 9001`, and run Configure again.
+
+Install the Remote Script with the server by adding `-UserLibraryPath 'D:\Actual User Library'`
+to the first `Install`. Both then come from the same package, and every later update and
+rollback switches them together; a library whose bridge does not match the current server is
+refused before any change. Save Sets and quit Live first, then select Sunny in Live as described
+under [installation](#windows-run-transfer-and-installation). For a separate Live PC, install the
+same package there with `-UserLibraryPath`.
+
+Diagnose with the installed version's doctor. It checks the installed files, starts the server in
+a private job and makes the same read-only `doctor_ableton` call as the Docker doctor; it returns
+0 only when the paired bridge is ready:
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'Programs\Sunny'
+$id = (Get-Content (Join-Path $root 'state.json') -Raw | ConvertFrom-Json).current.id
+pwsh -File (Join-Path $root "versions\$id\installer\windows\SunnyDoctor.ps1") -Native -TimeoutSeconds 60
+# Add -ExportPath 'D:\Sunny Diagnostics\report.json' to keep a report for Confirm.
+```
+
+Close the authoring MCP session first; the doctor starts its own server against the same
+workspace. To update, run `-Action Update` with the newer package and its checksum. The version it
+replaces becomes the previous one; Sunny keeps only the current and previous versions.
+`-Action Rollback` swaps them, with the paired Remote Script; it does not downgrade workspace data
+(see [schema migration](#schema-migration-and-rollback)). With a paired library, an update that
+would retire an earlier bridge first needs that library's `Confirm` as described below.
+`-Action Uninstall` removes the versions, launcher, configuration and state it created, the MCP
+entry if unchanged, and a paired Remote Script; it keeps the workspace unless you add
+`-RemoveWorkspace`, and reports anything else it kept. Remove Sunny from its Live Control Surface
+slot afterwards.
+
 ## The paired offline release
 
-A maintainer builds a release from a clean committed checkout with Python 3.10+ and Docker Buildx:
+The Docker release is the Linux delivery route. A maintainer builds a release from a clean
+committed checkout with Python 3.10+ and Docker Buildx:
 
 ```bash
 python3 tools/release.py build --output /new/path/sunny-release --tag sunny-mcp:local-release
@@ -91,8 +180,8 @@ different identities. Never substitute a tag or describe a local ID as a publish
 Publication remains pending an explicitly approved registry destination, visibility and retention.
 The manifest's qualification fields remain pending until the required evidence exists.
 
-On a normal Windows client, verify the independently retained manifest checksum and archive
-checksum before loading; no Python is needed. The following uses the manifest only as data and
+On a Windows client that runs the Docker release through Docker Desktop, verify the independently
+retained manifest checksum and archive checksum before loading; no Python is needed. The following uses the manifest only as data and
 selects the destination store's actual immutable ID:
 
 ```powershell
@@ -570,11 +659,13 @@ read-only operations over the approved final SSH connection. In-bridge logging s
 channel and cannot diagnose a missing bridge or service another request while one is running.
 MCP diagnostics go to stderr; container logs do not replace independent native evidence.
 
-The release's `operator/doctor.py` is a separate POSIX/developer option requiring Python. It admits
-direct attached `docker run -i` with explicit external JSON or supported POSIX native commands,
-owns its container label/CID and exact daemon, and has finite protocol/poll/cleanup budgets.
-Windows native commands, arbitrary wrappers including SunnyClient, `docker exec`, detached and TTY
-launches are refused by that Python CLI. Normal Windows operators use SunnyDoctor instead.
+The release's `operator/doctor.py` is a separate developer option requiring Python. It admits
+direct attached `docker run -i` with explicit external JSON or a native command, owns its
+container label/CID and exact daemon, and has finite protocol/poll/cleanup budgets. A native
+command runs in a private POSIX session or, on Windows, in a kill-on-close Job Object that it joins
+before running, so cleanup covers every descendant. Wrappers around Docker, `docker exec`,
+detached and TTY launches are refused by that Python CLI. Normal Windows operators use
+SunnyDoctor instead.
 
 Local Windows fixtures cover literal MCP pipes, strict receipts, suspended/job/descendant cleanup,
 UTF-8 and original JSON surrogate checks, NTFS link/permission refusals, finite polling/retention,

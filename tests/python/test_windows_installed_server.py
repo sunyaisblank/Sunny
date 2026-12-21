@@ -1,0 +1,143 @@
+"""The installed native server, launched exactly as the configured MCP client entry runs it.
+
+The package is installed into a temporary per-user root and configured for the
+real TCP bridge of the modelled Live (only the Live provider is modelled). The
+MCP client's own command line drives authoring, saving, reopening, recovery
+after the launcher is killed, managed realization and the native doctor.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+from native_package import Operators, make_package
+from test_live_end_to_end import _McpClient
+from test_mcp_realization_workflow import NativeWorkflow, _author, _literal_notes, _ok, _realize
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Native Windows installation")
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """Install and configure one package for the modelled Live's actual bridge port."""
+    workflow = NativeWorkflow(tmp_path / "live", monkeypatch)
+    try:
+        operators = Operators(tmp_path / "user")
+        package = make_package(tmp_path / "packages", "e2e")
+        operators.install(package)
+        operators.configure(
+            "-LiveHost", "127.0.0.1", "-LivePort", str(workflow.surface._server.bound_port)
+        )
+        # The configured file, not the legacy environment, selects the workspace.
+        monkeypatch.delenv("SUNNY_WORKSPACE_PATH", raising=False)
+        workflow.workspace = operators.workspace / "workspace.sunny.json"
+        workflow.server_workspace = str(workflow.workspace)
+        yield workflow, operators
+        operators.run("Uninstall", "-RemoveWorkspace")
+        assert not operators.root.exists()
+    finally:
+        workflow.close()
+
+
+@contextmanager
+def server(operators: Operators):
+    """Run the MCP entry over real pipes and pin native authority with the doctor tool."""
+    client = _McpClient(None, 0, host=None, command=operators.entry())
+    try:
+        deadline = time.monotonic() + 10.0
+        while not (readiness := client.call("doctor_ableton")).get("read_only_ready"):
+            assert time.monotonic() < deadline, readiness
+            threading.Event().wait(0.1)
+        yield client
+    finally:
+        client.close()
+
+
+def _servers(root: Path) -> list[str]:
+    """List running sunny-mcp.exe processes started from this install root."""
+    query = (
+        "Get-Process sunny-mcp -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '"
+        + str(root).replace("'", "''")
+        + "\\*' } | ForEach-Object { $_.Id }"
+    )
+    completed = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", query],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return completed.stdout.split()
+
+
+def test_installed_server_authors_reopens_recovers_and_realizes(installed):
+    """Author, save, reopen, survive a killed launcher and realize against modelled Live."""
+    workflow, operators = installed
+    with server(operators) as client:
+        _author(client, workflow)
+        created = _realize(client, "project_realization_create")
+        assert created["success"] and created["history_saved"], created
+        clip = workflow.live.song.tracks[1].clip_slots[0].clip
+        assert _literal_notes(clip) == [(1, 60, 0.0, 1.0, 80.0), (2, 67, 2.0, 0.5, 72.0)]
+        _ok(client, "workspace_save", path=workflow.server_workspace)
+    with server(operators) as reopened:
+        saved_revision = _ok(reopened, "get_project_json", score_id=1)["project"]["revision"]
+        durable = _ok(reopened, "project_realization_inspect", attempt_id=created["attempt_id"])
+        assert durable["receipt"] == created["receipt"]
+        _ok(
+            reopened,
+            "score_transpose",
+            score_id=1,
+            region={"start_bar": 1, "end_bar": 1},
+            interval={"chromatic": 2, "diatonic": 1},
+        )
+        updated = _realize(reopened, "project_realization_update")
+        assert updated["success"] and updated["history_saved"], updated
+        assert _literal_notes(clip)[0][1] == 62
+        # Kill the launcher without closing stdin; its job must take the server down.
+        reopened._process.kill()
+        reopened._process.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while _servers(operators.root):
+            assert time.monotonic() < deadline, "the installed server outlived its launcher"
+            time.sleep(0.1)
+    with server(operators) as recovered:
+        receipt = _ok(recovered, "project_realization_inspect", attempt_id=updated["attempt_id"])
+        assert receipt["receipt"] == updated["receipt"] and receipt["dispatch_fenced"]
+        # Reopen restores the last save; the durable history kept the later
+        # update, and nothing was replayed into Live by the restart.
+        assert (
+            _ok(recovered, "get_project_json", score_id=1)["project"]["revision"] == saved_revision
+        )
+        assert _literal_notes(clip)[0][1] == 62
+        assert workflow.managed_calls.count("sunny_managed_create_clip") == 1
+        assert workflow.managed_calls.count("sunny_managed_update_notes") == 1
+    assert len(workflow.live.song.tracks) == 2
+    version = operators.root / "versions" / operators.state()["current"]["id"]
+    doctor = subprocess.run(
+        operators.command(
+            version / "installer" / "windows" / "SunnyDoctor.ps1",
+            "-Native",
+            "-InstallRoot",
+            str(operators.root),
+            "-TimeoutSeconds",
+            "30",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env=operators.environment,
+    )
+    report = json.loads(doctor.stdout)
+    assert doctor.returncode == 0 and report["read_only_ready"], doctor.stdout + doctor.stderr
+    assert report["launcher"] == "windows_native_server" and report["cleanup"]["owned_job_absent"]
+    assert (
+        report["doctor"]["observed_bridge"]["source_sha256"]
+        == (operators.state()["current"]["bridge_source_sha256"])
+    )

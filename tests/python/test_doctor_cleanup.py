@@ -14,7 +14,6 @@ from test_doctor import (  # noqa: F401
     _sunny_mcp_binary,
     doctor,
     native_boundary,
-    owned_native_process,
 )
 
 
@@ -71,16 +70,36 @@ def test_unsupported_cleanup_profiles_decline_before_any_process(command, monkey
     assert report["cleanup"] is None and not report["success"]
 
 
-def test_windows_native_declines_before_spawn_without_claiming_job_ownership(monkeypatch):
-    """The unsupported Windows native profile must never claim descendant containment."""
-    monkeypatch.setattr(doctor, "PLATFORM", "win32")
-    monkeypatch.setattr(doctor.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("Spawned"))
-    report = doctor.diagnose(["sunny-mcp.exe"], 1)
-    assert report["checks"][-1]["code"] == "unsupported_cleanup_profile"
-    assert report["cleanup"] is None and report["doctor"] is None
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object containment witness")
+@pytest.mark.parametrize("parent_exits", [False, True])
+def test_actual_windows_job_cleanup_stops_owned_descendants_even_after_parent_exit(parent_exits):
+    """OS process absence proves a native wrapper cannot leave a child running."""
+    program = f"""import json,os,subprocess,sys,time
+child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+request=json.loads(sys.stdin.readline())
+print(json.dumps({{"jsonrpc":"2.0","id":request["id"],
+    "result":{{"pid":child.pid,"parent":os.getpid()}}}}),flush=True)
+if not {parent_exits!r}: time.sleep(30)
+"""
+    client = doctor.StdioClient([sys.executable, "-u", "-c", program], time.monotonic() + 3)
+    identifiers = client.request("ping", {})
+    if parent_exits:
+        client.process.wait(timeout=2)
+    started = time.monotonic()
+    cleanup = client.close(3)
+    assert cleanup["success"] and cleanup["process_group_empty"], cleanup
+    assert cleanup["process_scope"] == "owned_windows_job"
+    assert cleanup["process_exited"] and time.monotonic() - started < 3.2
+    assert client.close(3) is cleanup
+    listing = subprocess.run(
+        ["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True, timeout=10
+    ).stdout
+    running = {int(row.split('","')[1]) for row in listing.splitlines() if row.count('","') >= 2}
+    assert running.isdisjoint(identifiers.values()), identifiers
 
 
-@owned_native_process
 @pytest.mark.usefixtures("native_boundary")
 def test_unconfirmed_cleanup_invalidates_an_actual_healthy_diagnosis(monkeypatch):
     """Installer confirmation must decline incomplete cleanup despite real fresh native reads."""

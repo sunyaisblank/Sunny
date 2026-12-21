@@ -96,8 +96,110 @@ def _unsupported_launch():
         "client_launch",
         "unsupported_cleanup_profile",
         "This launch profile cannot establish exclusive bounded cleanup ownership.",
-        "Use direct docker run -i or POSIX native; Windows native and Docker exec are unsupported.",
+        "Use direct docker run -i or a native executable; Docker exec is unsupported.",
     )
+
+
+class _WindowsJob:
+    """A kill-on-close Job Object that owns a suspended process before any of its code runs."""
+
+    def __init__(self):
+        """Create the private job; descendants inherit it, so absence covers the whole tree."""
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [
+                ("per_process_user_time", ctypes.c_int64),
+                ("per_job_user_time", ctypes.c_int64),
+                ("flags", wintypes.DWORD),
+                ("minimum_working_set", ctypes.c_size_t),
+                ("maximum_working_set", ctypes.c_size_t),
+                ("active_process_limit", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t),
+                ("priority_class", wintypes.DWORD),
+                ("scheduling_class", wintypes.DWORD),
+            ]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [
+                ("basic", Basic),
+                ("io", ctypes.c_uint64 * 6),
+                ("process_memory", ctypes.c_size_t),
+                ("job_memory", ctypes.c_size_t),
+                ("peak_process_memory", ctypes.c_size_t),
+                ("peak_job_memory", ctypes.c_size_t),
+            ]
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [
+                ("times", ctypes.c_int64 * 4),
+                ("page_faults", wintypes.DWORD),
+                ("total_processes", wintypes.DWORD),
+                ("active_processes", wintypes.DWORD),
+                ("terminated_processes", wintypes.DWORD),
+            ]
+
+        self._accounting_type = Accounting
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel.SetInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        )
+        kernel.QueryInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        )
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self._kernel = kernel
+        self._ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
+        self._ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        self._handle = kernel.CreateJobObjectW(None, None)
+        if not self._handle:
+            raise OSError(ctypes.get_last_error(), "CreateJobObject failed")  # type: ignore[attr-defined]
+        limits = Extended()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(
+            self._handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            self.close()
+            raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")  # type: ignore[attr-defined]
+
+    def admit(self, process: subprocess.Popen) -> None:
+        """Assign the still-suspended process, then let it run inside the job."""
+        handle = int(process._handle)  # type: ignore[attr-defined]
+        if not self._kernel.AssignProcessToJobObject(self._handle, handle):
+            raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")  # type: ignore[attr-defined]
+        if self._ntdll.NtResumeProcess(handle) != 0:
+            raise OSError("NtResumeProcess failed")
+
+    def active(self) -> int:
+        """Count the job's live processes, including descendants and orphans."""
+        info = self._accounting_type()
+        if not self._kernel.QueryInformationJobObject(
+            self._handle, 1, ctypes.byref(info), ctypes.sizeof(info), None
+        ):
+            raise OSError(ctypes.get_last_error(), "QueryInformationJobObject failed")  # type: ignore[attr-defined]
+        return int(info.active_processes)
+
+    def terminate(self) -> None:
+        """Stop every process in the job."""
+        if not self._kernel.TerminateJobObject(self._handle, 1):
+            raise OSError(ctypes.get_last_error(), "TerminateJobObject failed")  # type: ignore[attr-defined]
+
+    def close(self) -> None:
+        """Release the handle; kill-on-close stops anything still running."""
+        if self._handle:
+            self._kernel.CloseHandle(self._handle)
+            self._handle = None
 
 
 def _docker_arguments(command: list[str]) -> list[str] | None:
@@ -389,10 +491,9 @@ class StdioClient:
         self._cleanup = None
         self.environment = dict(os.environ)
         self.docker = None
+        self.job = None
         self.supervised = False
         arguments = _docker_arguments(command)
-        if arguments is None and PLATFORM == "win32":
-            raise _unsupported_launch()
         if shutil.which(command[0], path=self.environment.get("PATH")) is None:
             raise DiagnosticFailure(
                 "client_launch",
@@ -413,6 +514,8 @@ class StdioClient:
                     "--_supervise-native",
                     *command,
                 ]
+            elif PLATFORM == "win32":
+                self.job = _WindowsJob()
             self.process = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
@@ -420,8 +523,19 @@ class StdioClient:
                 stderr=subprocess.PIPE,
                 env=self.environment,
                 start_new_session=os.name == "posix",
+                creationflags=0x4 if self.job else 0,  # CREATE_SUSPENDED until job admission
             )
+            if self.job:
+                try:
+                    self.job.admit(self.process)
+                except OSError:
+                    self.process.kill()
+                    self.process.wait(timeout=1)
+                    self.job.close()
+                    raise
         except OSError as exc:
+            if self.job:
+                self.job.close()
             if self.docker:
                 try:
                     self.docker.directory.cleanup()
@@ -565,6 +679,8 @@ class StdioClient:
         return value
 
     def _group_empty(self):
+        if self.job:
+            return self.job.active() == 0 and self.process.poll() is not None
         if os.name != "posix":
             return self.process.poll() is not None
         try:
@@ -586,7 +702,7 @@ class StdioClient:
                 os.killpg(self.process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-        elif self.process.poll() is None:
+        elif not self.job and self.process.poll() is None:
             self.process.terminate()  # Windows Docker CLI only; daemon cleanup is explicit.
         grace = min(deadline, time.monotonic() + 1.2)
         while time.monotonic() < grace:
@@ -599,6 +715,8 @@ class StdioClient:
                 os.killpg(self.process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        elif self.job:
+            self.job.terminate()
         elif self.process.poll() is None:
             self.process.kill()
         while time.monotonic() < deadline:
@@ -620,6 +738,8 @@ class StdioClient:
             elapsed_seconds=0.0,
             process_scope="owned_posix_session"
             if os.name == "posix"
+            else "owned_windows_job"
+            if self.job
             else "direct_windows_docker_cli",
             process_exited=False,
             process_group_empty=None,
@@ -642,7 +762,9 @@ class StdioClient:
             # the CLI ended. Only this launch's unique label may reconcile it.
             result["container"] = self.docker.close(deadline - 0.2)
         result["process_exited"] = self.process.poll() is not None
-        result["process_group_empty"] = empty if os.name == "posix" else None
+        result["process_group_empty"] = empty if os.name == "posix" or self.job else None
+        if self.job:
+            self.job.close()
         result["success"] = (
             empty
             and result["process_exited"]

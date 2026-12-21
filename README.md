@@ -14,7 +14,7 @@ record verification for each source revision.
 ## Start here
 
 - [Author music](docs/authoring.md): the project model, a first phrase, editing and native realization.
-- [Install and operate](docs/operations.md): the paired release, Windows/Docker setup, configuration, backup and recovery.
+- [Install and operate](docs/operations.md): the native Windows package, the Linux Docker release, configuration, backup and recovery.
 - [Develop Sunny](docs/development.md): build, tests, source ownership and optional analysis tools.
 - [Final qualification](docs/qualification.md): the remaining exact-host, save/reopen, visual and audio checks.
 
@@ -66,7 +66,32 @@ The executable is `.bin/sunny-mcp` (`.bin/sunny-mcp.exe` on Windows). `tools/lis
 inventory. [Development](docs/development.md) explains the other build profiles
 and checks; normal development needs no Live installation.
 
-The Windows server is a native program. It keeps workspaces and native realization
+## Install on Windows
+
+On Windows, Sunny is a native program; it needs neither Docker, WSL nor Python
+to run. After the build above, in the same developer shell, package it:
+
+```powershell
+cmake --build --preset release --target sunny-windows-package
+```
+
+This writes `.bin/package/sunny-VERSION-REVISION-windows-x64.zip` and its
+`.zip.sha256`. Install, configure and check it from PowerShell 7 (`pwsh`), with no
+administrator rights:
+
+```powershell
+$package = (Resolve-Path .bin\package\sunny-*-windows-x64.zip).Path
+$sha256 = (Get-Content "$package.sha256").Split(' ')[0]
+pwsh -File tools\windows\Sunny.ps1 -Native -Action Install -Package $package -ExpectedPackageSHA256 $sha256
+pwsh -File tools\windows\Sunny.ps1 -Native -Action Configure
+```
+
+Sunny installs into `%LOCALAPPDATA%\Programs\Sunny`, keeps its workspace in
+`%LOCALAPPDATA%\Sunny\Workspaces\Default` and adds a `sunny` entry to Claude
+Desktop's MCP configuration. [Operation](docs/operations.md#native-windows-installation)
+covers the Live connection, diagnosis, update, rollback and uninstall.
+
+The Windows server keeps workspaces and native realization
 history on a fixed local NTFS drive, in files only your account and the machine's
 administrators can read. Save the workspace in an ordinary folder: OneDrive and
 other cloud-synchronized folders, network and removable drives, and drive roots
@@ -74,9 +99,10 @@ can hold the authored workspace, but Sunny refuses to keep native history there.
 
 ## Use it with Live
 
-Docker is the normal delivery path. The production profile pairs a Windows 11
-client running a Linux/amd64 Docker Desktop engine with native Windows Live
-12.4.5 Suite. The Windows operators need no installed Python interpreter.
+On Windows, the native package carries the server and its paired Sunny Remote
+Script; install both together with `-UserLibraryPath` and select Sunny as a
+Control Surface in Live 12.4.5 Suite. On Linux, the verified Docker release
+delivers the server, with the Remote Script installed on the Live PC.
 
 For ongoing work, save the workspace, establish fresh authority with
 `doctor_ableton`, then use the managed `project_realization_*` plan, apply,

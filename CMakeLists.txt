@@ -387,7 +387,11 @@ install(
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 if(TARGET sunny-mcp)
-    install(TARGETS sunny-mcp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS sunny-mcp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT SunnyRuntime)
+    if(WIN32)
+        include(cmake/WindowsPackage.cmake)
+    endif()
 endif()
 if(TARGET sunny_native)
     if(SKBUILD)
