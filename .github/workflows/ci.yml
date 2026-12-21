@@ -17,13 +17,19 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-format cmake ninja-build python3-dev
+          sudo apt-get install -y cmake ninja-build python3-dev
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+
+      # Formatting differs between clang-format releases, so the version is exact.
       - name: Check C++ formatting
         run: >-
           find include src tests apps max-package -type f
           \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \)
-          -print0 | xargs -0 clang-format --dry-run --Werror
+          -print0 | xargs -0 uvx clang-format==18.1.8 --dry-run --Werror
 
       - name: Configure CMake
         run: cmake --preset release

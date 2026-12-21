@@ -341,19 +341,16 @@ std::vector<MidiNote> generate_close_voicing(std::span<const PitchClass> pitch_c
         return {};
     }
 
-    std::vector<MidiNote> voicing;
-    voicing.reserve(pitch_classes.size());
-
     auto base = pitch_octave_to_midi(pitch_classes[0], root_octave);
     if (!base) {
         return {};
     }
 
-    voicing.push_back(*base);
+    std::vector<MidiNote> voicing(pitch_classes.size(), *base);
 
     // Add remaining notes in ascending order within one octave
     for (std::size_t i = 1; i < pitch_classes.size(); ++i) {
-        MidiNote last = voicing.back();
+        MidiNote last = voicing[i - 1];
         PitchClass target_pc = pitch_classes[i];
 
         // Find next occurrence of this PC above the last note; adjust in
@@ -370,7 +367,7 @@ std::vector<MidiNote> generate_close_voicing(std::span<const PitchClass> pitch_c
             candidate_val -= 12; // Wrap if needed
         }
 
-        voicing.push_back(MidiNote::from_int(candidate_val).value_or(candidate));
+        voicing[i] = MidiNote::from_int(candidate_val).value_or(candidate);
     }
 
     return voicing;
