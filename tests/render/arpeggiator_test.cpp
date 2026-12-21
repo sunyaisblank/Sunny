@@ -15,7 +15,7 @@ using Catch::Matchers::Equals;
 
 TEST_CASE("Arpeggiator direction Up", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
     arp.set_notes({60, 64, 67}); // C, E, G
 
     SECTION("Pattern is sorted ascending") {
@@ -29,7 +29,7 @@ TEST_CASE("Arpeggiator direction Up", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator direction Down", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Down);
+    REQUIRE(arp.set_direction(ArpDirection::Down).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("Pattern is sorted descending") {
@@ -43,7 +43,7 @@ TEST_CASE("Arpeggiator direction Down", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator direction UpDown", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::UpDown);
+    REQUIRE(arp.set_direction(ArpDirection::UpDown).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("Pattern goes up then down (exclusive)") {
@@ -59,8 +59,8 @@ TEST_CASE("Arpeggiator direction UpDown", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator octave range", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
-    arp.set_octave_range(2);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
+    REQUIRE(arp.set_octave_range(2).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("Pattern spans multiple octaves") {
@@ -81,7 +81,7 @@ TEST_CASE("Arpeggiator octave range", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator step sequencing", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("next() cycles through pattern") {
@@ -106,7 +106,7 @@ TEST_CASE("Arpeggiator step sequencing", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator with ChordVoicing", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
 
     ChordVoicing voicing;
     voicing.notes = {60, 64, 67, 71}; // Cmaj7
@@ -173,7 +173,7 @@ TEST_CASE("Arpeggiator edge cases", "[arpeggio][render]") {
     }
 
     SECTION("Direction Order preserves input order") {
-        arp.set_direction(ArpDirection::Order);
+        REQUIRE(arp.set_direction(ArpDirection::Order).has_value());
         arp.set_notes({67, 60, 64}); // G, C, E (out of order)
 
         auto pattern = arp.generate_pattern();

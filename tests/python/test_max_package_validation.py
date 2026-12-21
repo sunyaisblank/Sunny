@@ -335,10 +335,12 @@ def test_max_archive_checksum_collision_rolls_back_only_its_new_zip(tmp_path: Pa
     # Inject the competing writer at the filesystem rename boundary; all real archive and
     # publication operations still execute through CMake's original file command.
     driver.write_text(
+        # Compare the canonical filename used by file(RENAME), including Windows separators.
+        f'set(_collision "{archive.resolve().as_posix()}.sha256")\n'
         "macro(file)\n"
         '  if("${ARGV0}" STREQUAL "RENAME" AND\n'
-        '     "${ARGV2}" STREQUAL "${SUNNY_MAX_ARCHIVE}.sha256")\n'
-        '    _file(WRITE "${SUNNY_MAX_ARCHIVE}.sha256" "competing checksum")\n'
+        '     "${ARGV2}" STREQUAL "${_collision}")\n'
+        '    _file(WRITE "${_collision}" "competing checksum")\n'
         "  endif()\n"
         "  _file(${ARGV})\n"
         "endmacro()\n"

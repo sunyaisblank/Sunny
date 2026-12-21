@@ -826,7 +826,10 @@ def build_release(output: Path, tag: str) -> dict:
         context = Path(directory) / "source"
         context.mkdir()
         source_tar = Path(directory) / "source.tar"
-        run("git", "archive", "--format=tar", "--output=" + str(source_tar), revision, cwd=ROOT)
+        # Git for Windows otherwise rewrites committed line endings while archiving.
+        literal = ("-c", "core.autocrlf=false")
+        archive = ("archive", "--format=tar", "--output=" + str(source_tar), revision)
+        run("git", *literal, *archive, cwd=ROOT)
         with tarfile.open(source_tar) as source:
             for entry in source.getmembers():
                 require(

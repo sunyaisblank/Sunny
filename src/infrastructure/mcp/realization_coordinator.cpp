@@ -30,8 +30,8 @@ struct ReplyBytes {
         }
         value += bytes * count;
     }
-    void add_json(const json& value, std::size_t count = 1) {
-        const auto bytes = managed_detail::json_wire_bound(value);
+    void add_json(const json& document, std::size_t count = 1) {
+        const auto bytes = managed_detail::json_wire_bound(document);
         if (!bytes)
             valid = false;
         else
@@ -157,15 +157,15 @@ bool compact_final_reservation_fits(const json& selection, const json& plan) {
             for (const auto& entry : effects.at("entries")) {
                 // Full retained IR and residuals remain in the returned plan,
                 // never in compact final evidence or phase summaries.
-                json selected = json::object();
+                json selected_fields = json::object();
                 for (const auto* field : {"enable_modes",
                                           "setup_modes",
                                           "setup_properties",
                                           "setup_physical_intents",
                                           "physical_intents",
                                           "final_modes"})
-                    selected[field] = entry.at(field);
-                bytes.add_json(selected, 2);
+                    selected_fields[field] = entry.at(field);
+                bytes.add_json(selected_fields, 2);
                 resolutions(entry.at("setup_physical_intents"));
                 resolutions(entry.at("physical_intents"));
                 if (!entry.at("final_modes").empty())

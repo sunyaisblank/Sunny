@@ -82,14 +82,17 @@ class WorkspaceWriter {
         }
 
         static HANDLE inspect(const std::filesystem::path& name, bool directory = false) {
-            return CreateFileW(name.c_str(),
-                               FILE_READ_ATTRIBUTES,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr,
-                               OPEN_EXISTING,
-                               FILE_FLAG_OPEN_REPARSE_POINT |
-                                   (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0),
-                               nullptr);
+            // NTFS ignores delete sharing on attribute-only directory opens.
+            // File probes only compare identities and permit atomic replacement.
+            return CreateFileW(
+                name.c_str(),
+                directory ? FILE_READ_ATTRIBUTES | FILE_TRAVERSE : FILE_READ_ATTRIBUTES,
+                directory ? FILE_SHARE_READ | FILE_SHARE_WRITE
+                          : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0),
+                nullptr);
         }
 
         void check() const {
@@ -1095,10 +1098,94 @@ class TemporaryFile {
 std::optional<std::string>
 confirm_loaded_native_namespace(const std::filesystem::path& path,
                                 const NativeWorkspaceMetadata& expected) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     static_cast<void>(path);
     static_cast<void>(expected);
     return "Native namespace directory durability requires the primary POSIX Docker server";
+#else
+    const auto matches = [&](const std::string& bytes) {
+        try {
+            const auto document = parse_bytes(bytes);
+            if (document.at("format") != "sunny-workspace" ||
+                document.at("version") != WORKSPACE_SCHEMA_VERSION)
+                return false;
+            const auto& native = document.at("native_realization");
+            if (!native.is_object() || native.size() != 2 ||
+                native.at("workspace_namespace") != expected.workspace_namespace)
+                return false;
+            const auto& base = native.at("history_base_directory");
+            // A same-namespace older snapshot may omit the operational location;
+            // the already retained current location is preserved by publication.
+            return base.is_null() ||
+                   (expected.history_base_directory && base == *expected.history_base_directory);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+    if (!path.is_absolute() || path.root_name().native().size() != 2 ||
+        path.native().find(L':', 2) != std::wstring::npos ||
+        GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED)
+        return "Native workspace must be on a fixed local volume";
+    std::vector<std::unique_ptr<TemporaryFile>> parents;
+    auto current = path.root_path();
+    for (const auto& part : path.relative_path().parent_path()) {
+        if (part.empty() || part.native().back() == L'.' || part.native().back() == L' ')
+            return "Ambiguous native workspace path";
+        current /= part;
+        auto parent = std::make_unique<TemporaryFile>();
+        parent->handle =
+            CreateFileW(current.c_str(),
+                        current == path.parent_path() ? GENERIC_READ | GENERIC_WRITE
+                                                      : FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                        nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (parent->handle == INVALID_HANDLE_VALUE ||
+            !GetFileInformationByHandle(parent->handle, &info) ||
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            return "Native workspace directory unavailable or redirected";
+        parents.push_back(std::move(parent));
+    }
+    wchar_t volume[32]{};
+    if (parents.empty() ||
+        !GetVolumeInformationByHandleW(
+            parents.back()->handle, nullptr, 0, nullptr, nullptr, nullptr, volume, 32) ||
+        std::wstring_view(volume) != L"NTFS")
+        return "Workspace history shadow requires NTFS";
+    TemporaryFile file;
+    file.handle = CreateFileW(path.c_str(),
+                              GENERIC_READ | GENERIC_WRITE,
+                              0,
+                              nullptr,
+                              OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT,
+                              nullptr);
+    const auto namespace_matches = [&]() {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (file.handle == INVALID_HANDLE_VALUE || GetFileType(file.handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(file.handle, &info) || info.nNumberOfLinks != 1 ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+            !SetFilePointerEx(file.handle, {}, nullptr, FILE_BEGIN))
+            return false;
+        std::string bytes;
+        std::array<char, 16384> block{};
+        DWORD read{};
+        do {
+            if (!ReadFile(
+                    file.handle, block.data(), static_cast<DWORD>(block.size()), &read, nullptr))
+                return false;
+            bytes.append(block.data(), read);
+        } while (read);
+        return matches(bytes);
+    };
+    if (!namespace_matches()) return "Native workspace namespace changed after parsing";
+    if (!FlushFileBuffers(file.handle) || !FlushFileBuffers(parents.back()->handle))
+        return system_failure("Native namespace synchronization failed");
 #else
     TemporaryFile file, directory;
     file.descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -1123,23 +1210,7 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
             if (count == 0) break;
             bytes.append(buffer.data(), static_cast<std::size_t>(count));
         }
-        try {
-            const auto document = parse_bytes(bytes);
-            if (document.at("format") != "sunny-workspace" ||
-                document.at("version") != WORKSPACE_SCHEMA_VERSION)
-                return false;
-            const auto& native = document.at("native_realization");
-            if (!native.is_object() || native.size() != 2 ||
-                native.at("workspace_namespace") != expected.workspace_namespace)
-                return false;
-            const auto& base = native.at("history_base_directory");
-            // A same-namespace older snapshot may omit the operational location;
-            // the already retained current location is preserved by publication.
-            return base.is_null() ||
-                   (expected.history_base_directory && base == *expected.history_base_directory);
-        } catch (const std::exception&) {
-            return false;
-        }
+        return matches(bytes);
     };
     if (!namespace_matches()) return "Native workspace namespace changed after parsing";
     const auto synchronize = [](int descriptor) {
@@ -1158,6 +1229,7 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
         return system_failure("Cannot recheck native namespace workspace");
     if (!S_ISREG(named.st_mode) || named.st_dev != held.st_dev || named.st_ino != held.st_ino)
         return "Native namespace workspace changed during synchronization";
+#endif
     if (!namespace_matches()) return "Native workspace namespace changed during synchronization";
     return std::nullopt;
 #endif
@@ -1304,8 +1376,40 @@ FileReplacement replace_file(const std::filesystem::path& destination,
         result.committed = true;
         if (injected(WorkspaceIoPhase::DirectorySync)) return result;
 #ifdef _WIN32
-            // MoveFileEx write-through does not expose the POSIX directory fsync proof.
-            // The caller reports durability_confirmed=false, distinct from an I/O error.
+        // Confirm the authored file separately from native mutation history.
+        // Write-through replacement alone does not synchronize the parent directory.
+        // Leave durability unconfirmed on unsupported volumes or directory handles.
+        const auto root = std::filesystem::absolute(directory).root_path();
+        if (::GetDriveTypeW(root.c_str()) != DRIVE_FIXED) return result;
+        TemporaryFile parent;
+        parent.handle = ::CreateFileW(directory.c_str(),
+                                      GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                      nullptr);
+        if (parent.handle == INVALID_HANDLE_VALUE) return result;
+        BY_HANDLE_FILE_INFORMATION info{};
+        wchar_t filesystem[32]{};
+        if (!::GetFileInformationByHandle(parent.handle, &info) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            !::GetVolumeInformationByHandleW(
+                parent.handle, nullptr, 0, nullptr, nullptr, nullptr, filesystem, 32) ||
+            std::wstring_view(filesystem) != L"NTFS")
+            return result;
+        if (!::FlushFileBuffers(parent.handle)) {
+            result.error =
+                system_failure("Workspace directory synchronization failed after replacement");
+            return result;
+        }
+        const HANDLE synchronized = std::exchange(parent.handle, INVALID_HANDLE_VALUE);
+        if (!::CloseHandle(synchronized)) {
+            result.error = system_failure("Workspace directory close failed after synchronization");
+            return result;
+        }
+        result.durable = true;
 #else
         int flags = O_RDONLY | O_CLOEXEC;
 #ifdef O_DIRECTORY

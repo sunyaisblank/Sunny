@@ -103,10 +103,11 @@ const json* payload(const LomRequest& request) {
 
 std::optional<std::size_t> lookup(const json& population, std::string_view name) {
     std::optional<std::size_t> result;
+    const std::string key(name);
     for (std::size_t i = 0; i < population.size(); ++i) {
         const auto& member = population[i];
-        if (member.at("name") == name || member.at("original_name") == name) {
-            if (result || member.at("original_name") != name) return std::nullopt;
+        if (member.at("name") == key || member.at("original_name") == key) {
+            if (result || member.at("original_name") != key) return std::nullopt;
             result = i;
         }
     }
@@ -141,7 +142,8 @@ bool modes_valid(const LiveNativeParameterCapability& entry,
     auto enum_mode =
         [&](std::string_view name, std::string_view label, bool off_on, bool eligible = true) {
             if (!lookup(population, name) || !modes.contains(name) ||
-                !descriptor(modes.at(name), true, eligible) || modes.at(name).at("label") != label)
+                !descriptor(modes.at(name), true, eligible) ||
+                modes.at(name).at("label") != std::string(label))
                 return false;
             if (!off_on) return true;
             const auto& items = modes.at(name).at("value_items");

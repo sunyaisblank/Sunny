@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -23,6 +24,9 @@ SPEC = importlib.util.spec_from_file_location("sunny_doctor", ROOT / "tools" / "
 assert SPEC and SPEC.loader
 doctor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(doctor)
+owned_native_process = pytest.mark.skipif(
+    os.name == "nt", reason="The doctor declines native Windows processes without job ownership"
+)
 
 EPOCH_A, EPOCH_B = "a" * 32, "b" * 32
 PAGE = json.loads(
@@ -278,7 +282,8 @@ def test_export_is_exclusive_private_and_capped_including_newline(tmp_path):
     overhead = len(json.dumps({"text": ""}, indent=2).encode()) + 1
     doctor.export_report(path, {"text": "x" * (doctor.MAX_EXPORT_BYTES - overhead)})
     assert path.stat().st_size == doctor.MAX_EXPORT_BYTES
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":  # Windows exports inherit the directory's ACL.
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     previous = path.read_bytes()
     with pytest.raises(FileExistsError):
         doctor.export_report(path, {"text": "replacement"})
@@ -313,6 +318,7 @@ def test_export_omits_oversized_records_without_losing_cursor_facts(tmp_path):
     assert len(report["logs"]["records"]) == 1000  # The caller's evidence stays intact.
 
 
+@owned_native_process
 def test_actual_process_launch_failure_has_its_own_layer(tmp_path):
     """A missing executable is distinct from bridge/Live failure."""
     report = doctor.diagnose([str(tmp_path / "missing-command")], 1)
@@ -341,9 +347,11 @@ def test_cli_explicit_export_is_reviewable_and_default_diagnosis_writes_nothing(
     assert exported.returncode == 1
     assert json.loads(path.read_text()) == json.loads(exported.stdout)
     assert path.stat().st_size <= doctor.MAX_EXPORT_BYTES
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":  # Windows exports inherit the directory's ACL.
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@owned_native_process
 @pytest.mark.parametrize(
     "program,code",
     [
@@ -363,6 +371,7 @@ def test_actual_stdio_rejects_literal_malformed_or_silent_process(program, code)
     assert time.monotonic() - started < 2.0
 
 
+@owned_native_process
 def test_actual_stdio_discards_unscoped_doctor_payload():
     """A different MCP command cannot inject project content into a scoped export."""
     program = """import sys,json
@@ -424,6 +433,7 @@ def native_boundary(monkeypatch):
         main_thread.stop()
 
 
+@owned_native_process
 def test_real_stdio_tcp_doctor_polls_without_snapshot_or_mutation(native_boundary, monkeypatch):
     """An actual binary, sockets, handler and scheduled native reads prove the path."""
     live, surface, requests = native_boundary
@@ -472,6 +482,7 @@ def test_real_stdio_tcp_doctor_polls_without_snapshot_or_mutation(native_boundar
     assert live.song._flags == before and list(live.song.tracks) == []
 
 
+@owned_native_process
 def test_real_stdio_tcp_mismatch_declines_readiness(native_boundary, monkeypatch):
     """An actual different bridge identity is reported before session or state reads."""
     _, surface, requests = native_boundary
@@ -485,6 +496,7 @@ def test_real_stdio_tcp_mismatch_declines_readiness(native_boundary, monkeypatch
     assert [request["name"] for request in requests] == ["sunny_get_target_profile"]
 
 
+@owned_native_process
 def test_real_doctor_does_not_reuse_cached_readiness_after_disconnect(native_boundary):
     """The same launched server becomes unready when its native bridge disappears."""
     _, surface, _ = native_boundary
@@ -510,6 +522,7 @@ def test_real_doctor_does_not_reuse_cached_readiness_after_disconnect(native_bou
         client.close()
 
 
+@owned_native_process
 def test_real_doctor_unconfigured_host_keeps_launch_and_native_layers_separate(monkeypatch):
     """Protocol startup succeeds even when native host configuration is absent."""
     monkeypatch.delenv("SUNNY_ABLETON_HOST", raising=False)
@@ -522,6 +535,7 @@ def test_real_doctor_unconfigured_host_keeps_launch_and_native_layers_separate(m
     assert report["doctor"]["session"] is None
 
 
+@owned_native_process
 def test_real_stdio_tcp_deadline_stops_diagnosis_when_live_does_not_schedule(native_boundary):
     """A native scheduler stall expires the local diagnosis without claiming readiness."""
     _, surface, requests = native_boundary
@@ -536,6 +550,7 @@ def test_real_stdio_tcp_deadline_stops_diagnosis_when_live_does_not_schedule(nat
     assert requests == []  # No queued native read began before the client deadline.
 
 
+@owned_native_process
 def test_expired_stdio_deadline_sends_no_request():
     """Deadline expiry prevents a queued extra poll even before writing protocol bytes."""
     client = doctor.StdioClient([sys.executable, "-u", "-c", "import time; time.sleep(10)"], 0)

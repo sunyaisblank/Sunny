@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.28)
 
+# A Visual Studio shell offers cl.exe first. It rejects the consteval MIDI types
+# in aggregates and needs over 17 GB for one optimized MCP source, so select the
+# supported Clang driver unless the caller chose a compiler.
+if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles" AND
+   NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX} AND NOT CMAKE_TOOLCHAIN_FILE)
+    find_program(_sunny_clang_cl clang-cl)
+    if(_sunny_clang_cl)
+        set(CMAKE_CXX_COMPILER "${_sunny_clang_cl}" CACHE FILEPATH "C++ compiler")
+    endif()
+endif()
+
 project(
     Sunny
     VERSION 0.4.0
@@ -24,6 +35,10 @@ endif()
 option(SUNNY_BUILD_TESTS "Build the C++ test suite" ON)
 option(SUNNY_BUILD_PYTHON_BINDINGS "Build the Python extension" ON)
 option(SUNNY_BUILD_MCP_SERVER "Build the MCP server" ON)
+option(SUNNY_WINDOWS_NTFS_HISTORY "Enable verified local Windows NTFS realization history" OFF)
+if(SUNNY_WINDOWS_NTFS_HISTORY AND NOT WIN32)
+    message(FATAL_ERROR "SUNNY_WINDOWS_NTFS_HISTORY requires Windows")
+endif()
 option(SUNNY_MULL_INSTRUMENT "Instrument Sunny targets with Mull" OFF)
 
 # Both native and deployed Python peers consume this one machine-readable
@@ -95,6 +110,7 @@ configure_file(
 include(cmake/Dependencies.cmake)
 include(cmake/Warnings.cmake)
 include(cmake/Architecture.cmake)
+include(cmake/Windows.cmake)
 
 add_library(sunny_core STATIC)
 add_library(sunny::core ALIAS sunny_core)
@@ -300,6 +316,16 @@ target_sources(
         src/infrastructure/orchestrator.cpp
 )
 sunny_enable_warnings(sunny_infrastructure)
+if(SUNNY_WINDOWS_NTFS_HISTORY)
+    set_property(SOURCE
+        src/infrastructure/ableton/realization_store.cpp
+        src/infrastructure/mcp/workspace_state.cpp
+        src/infrastructure/mcp/workspace_tools.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS SUNNY_WINDOWS_NTFS_HISTORY=1)
+endif()
+if(WIN32)
+    target_link_libraries(sunny_infrastructure PRIVATE ws2_32)
+endif()
 
 sunny_verify_layer(
     LAYER core
@@ -345,6 +371,7 @@ if(SUNNY_BUILD_MCP_SERVER)
     add_executable(sunny-mcp apps/sunny_mcp.cpp)
     target_link_libraries(sunny-mcp PRIVATE sunny::infrastructure)
     sunny_enable_warnings(sunny-mcp)
+    sunny_use_utf8_code_page(sunny-mcp)
 endif()
 
 if(SUNNY_BUILD_PYTHON_BINDINGS)

@@ -56,6 +56,15 @@ cmake --build --preset release
 ctest --preset release          # C++ tests
 ```
 
+On Windows, use an x64 Visual Studio developer shell (`vcvars64.bat`) with the
+Visual Studio Clang tools, Ninja and Python 3.10+. The build selects `clang-cl`
+instead of `cl`: MSVC rejects the `consteval` MIDI types in the tests and needs
+over 17 GB for one optimized source. `cl` remains the compiler for the separate
+Max package. `cmake --preset windows-ntfs` builds the opt-in
+[history writer](../README.md#build-the-engine) into `.bin-windows-ntfs/`; the
+default Windows build keeps native history read-only and skips the tests that
+write it.
+
 `cmake --preset debug` builds into `.bin-debug/`. To install the server, libraries, headers and
 CMake package files, run `cmake --install .bin --prefix /your/prefix`.
 
@@ -124,6 +133,21 @@ SUNNY_NATIVE_BUILD_DIR=/tmp/sunny-build/python \
 SUNNY_MCP_BINARY=/tmp/sunny-build/sunny-mcp \
 uv run pytest tests/python/
 ```
+
+In PowerShell, the same checks without Make are:
+
+```powershell
+$env:SUNNY_NATIVE_BUILD_DIR = "$PWD/.bin/python"
+$env:SUNNY_MCP_BINARY = "$PWD/.bin/sunny-mcp.exe"
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy python/sunny --ignore-missing-imports
+uv run python tests/python/run_native_stubtest.py
+uv run pytest tests/python/
+```
+
+To run the native writing workflows on Windows, select
+`.bin-windows-ntfs/sunny-mcp.exe` and set `SUNNY_TEST_WINDOWS_NTFS_HISTORY=1`.
 
 The explicit native directory must contain the extension; pytest and the stub
 checker refuse a different installed copy. Without that selector, pytest honours

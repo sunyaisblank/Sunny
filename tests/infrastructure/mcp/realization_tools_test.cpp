@@ -120,7 +120,7 @@ struct Fixture {
 
 TEST_CASE("Ordinary native history survives restart with query-only original tokens",
           "[mcp][ordinary][restart]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Durable native writing uses the primary POSIX Docker profile");
 #else
     class QueryOnly final : public LomTransport {
@@ -190,7 +190,7 @@ TEST_CASE("Ordinary native history survives restart with query-only original tok
 
 TEST_CASE("Selected native project plans fit the real public apply byte limit",
           "[mcp][realization][coordinator][capacity]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Native planning uses the primary POSIX Docker history admission");
 #else
     Directory directory;
@@ -271,7 +271,7 @@ TEST_CASE("Native product requires durable namespace before any bridge operation
 
 TEST_CASE("Native creation is durably fenced and never duplicated after a lost reply",
           "[mcp][realization][fence][restart]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Native mutation durability is qualified on the primary Linux Docker storage");
 #else
     Directory directory;
@@ -359,7 +359,7 @@ TEST_CASE("Workspace native namespace migration and malformed references are exp
 
 TEST_CASE("Legacy backup recovery retains the migrated native namespace and dispatch fences",
           "[mcp][workspace][realization][migration][backup]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Native dispatch uses primary POSIX Docker storage");
 #else
     Directory directory;
@@ -441,16 +441,18 @@ class QueryTransport final : public LomTransport {
     }
 };
 
+#if !defined(_WIN32) || defined(SUNNY_WINDOWS_NTFS_HISTORY)
 std::string ledger_bytes(const RealizationStore& store) {
     std::ifstream input(store.directory() / "ledger.json", std::ios::binary);
     REQUIRE(input);
     return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
 }
+#endif
 } // namespace
 
 TEST_CASE("Original native token remains queryable without current workspace durability",
           "[mcp][realization][reconcile][readonly]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Native fences use qualified POSIX durability");
 #else
     Directory directory;
@@ -490,7 +492,7 @@ TEST_CASE("Original native token remains queryable without current workspace dur
 
 TEST_CASE("Actual token query evidence remains visible when native history cannot publish",
           "[mcp][realization][reconcile][readonly][durability]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Native fences use qualified POSIX durability");
 #else
     Directory directory;
@@ -542,7 +544,7 @@ TEST_CASE("Actual token query evidence remains visible when native history canno
 
 TEST_CASE("Failed token query is not reported as freshly observed native evidence",
           "[mcp][realization][reconcile][readonly][truthful]") {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
     SKIP("Native fences use qualified POSIX durability");
 #else
     Directory directory;

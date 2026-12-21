@@ -16,8 +16,8 @@ using Catch::Matchers::WithinAbs;
 
 TEST_CASE("LFO sine waveform", "[modulation][render]") {
     Lfo lfo;
-    lfo.set_waveform(LfoWaveform::Sine);
-    lfo.set_frequency(1.0); // 1 Hz
+    REQUIRE(lfo.set_waveform(LfoWaveform::Sine).has_value());
+    REQUIRE(lfo.set_frequency(1.0).has_value()); // 1 Hz
 
     SECTION("Starts at zero") {
         double value = *lfo.process(1000.0); // First sample
@@ -61,8 +61,8 @@ TEST_CASE("LFO sine waveform", "[modulation][render]") {
 
 TEST_CASE("LFO square waveform", "[modulation][render]") {
     Lfo lfo;
-    lfo.set_waveform(LfoWaveform::Square);
-    lfo.set_frequency(1.0);
+    REQUIRE(lfo.set_waveform(LfoWaveform::Square).has_value());
+    REQUIRE(lfo.set_frequency(1.0).has_value());
 
     SECTION("Only outputs +1 or -1") {
         double sample_rate = 1000.0;
@@ -76,8 +76,8 @@ TEST_CASE("LFO square waveform", "[modulation][render]") {
 
 TEST_CASE("LFO triangle waveform", "[modulation][render]") {
     Lfo lfo;
-    lfo.set_waveform(LfoWaveform::Triangle);
-    lfo.set_frequency(1.0);
+    REQUIRE(lfo.set_waveform(LfoWaveform::Triangle).has_value());
+    REQUIRE(lfo.set_frequency(1.0).has_value());
 
     SECTION("Output range is [-1, 1]") {
         double sample_rate = 1000.0;
@@ -97,10 +97,10 @@ TEST_CASE("LFO triangle waveform", "[modulation][render]") {
 
 TEST_CASE("Envelope ADSR", "[modulation][render]") {
     Envelope env;
-    env.set_attack(0.01);
-    env.set_decay(0.01);
-    env.set_sustain(0.5);
-    env.set_release(0.01);
+    REQUIRE(env.set_attack(0.01).has_value());
+    REQUIRE(env.set_decay(0.01).has_value());
+    REQUIRE(env.set_sustain(0.5).has_value());
+    REQUIRE(env.set_release(0.01).has_value());
 
     double sample_rate = 44100.0;
 
@@ -159,23 +159,23 @@ TEST_CASE("Sample and Hold", "[modulation][render]") {
     }
 
     SECTION("Trigger captures value") {
-        sah.trigger(0.75);
+        REQUIRE(sah.trigger(0.75).has_value());
         REQUIRE(sah.value() == 0.75);
     }
 
     SECTION("Value held until next trigger") {
-        sah.trigger(0.5);
+        REQUIRE(sah.trigger(0.5).has_value());
         REQUIRE(sah.value() == 0.5);
 
         // Value doesn't change without trigger
         REQUIRE(sah.value() == 0.5);
 
-        sah.trigger(0.8);
+        REQUIRE(sah.trigger(0.8).has_value());
         REQUIRE(sah.value() == 0.8);
     }
 
     SECTION("Reset clears value") {
-        sah.trigger(1.0);
+        REQUIRE(sah.trigger(1.0).has_value());
         sah.reset();
         REQUIRE(sah.value() == 0.0);
     }
@@ -518,7 +518,7 @@ TEST_CASE("LFO block processing is scalar-equivalent and validates before mutati
     Lfo block_lfo;
     Lfo scalar_lfo;
     for (auto* lfo : {&block_lfo, &scalar_lfo}) {
-        lfo->set_waveform(LfoWaveform::Random);
+        REQUIRE(lfo->set_waveform(LfoWaveform::Random).has_value());
         lfo->set_seed(42);
         REQUIRE(lfo->set_frequency(4.0));
     }
@@ -595,8 +595,8 @@ TEST_CASE("Envelope block processing is scalar-equivalent and all-or-none",
 TEST_CASE("Random LFO is reproducible by seed and reset", "[modulation][render]") {
     Lfo first;
     Lfo second;
-    first.set_waveform(LfoWaveform::Random);
-    second.set_waveform(LfoWaveform::Random);
+    REQUIRE(first.set_waveform(LfoWaveform::Random).has_value());
+    REQUIRE(second.set_waveform(LfoWaveform::Random).has_value());
     first.set_seed(42);
     second.set_seed(42);
     REQUIRE(first.set_frequency(1.0));

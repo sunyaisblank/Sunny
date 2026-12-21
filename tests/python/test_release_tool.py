@@ -812,6 +812,8 @@ def test_build_freezes_actual_committed_tree_before_concurrent_edits(
             "-qm",
             "fixture",
         ),
+        # Git for Windows enables this by default; archived bytes must stay literal.
+        ("config", "core.autocrlf", "true"),
     ):
         subprocess.run(["git", *arguments], cwd=repository, check=True, capture_output=True)
     revision = subprocess.check_output(
@@ -944,6 +946,7 @@ def test_oci_config_rootfs_matches_uncompressed_layer_bytes(release_tool, tmp_pa
         release_tool.verify_release(root)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="The locked builder stage runs only in Linux")
 def test_builder_records_actual_dependencies_tools_and_binary(release_tool, tmp_path, monkeypatch):
     """Record provenance from real tiny Git checkouts and literal generated payload bytes."""
     fixture = tmp_path / "fixture"

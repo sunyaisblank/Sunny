@@ -76,8 +76,16 @@ class Processes:
 
     def files(self) -> dict[str, bytes]:
         """Compare actual main, backup and namespace bytes after a refusal."""
+
+        def content(path: Path) -> bytes:
+            if os.name == "nt" and path.name.endswith("lock"):
+                # A held Windows byte lock also refuses reads; compare file identity.
+                status = path.stat()
+                return f"lock {status.st_ino} {status.st_size}".encode()
+            return path.read_bytes()
+
         return {
-            path.relative_to(self.directory).as_posix(): path.read_bytes()
+            path.relative_to(self.directory).as_posix(): content(path)
             for path in self.directory.rglob("*")
             if path.is_file()
         }

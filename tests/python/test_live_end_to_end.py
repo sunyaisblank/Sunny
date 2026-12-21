@@ -36,13 +36,24 @@ RESPONSE_TIMEOUT_SECONDS = 120.0
 def _sunny_mcp_binary() -> Path:
     configured = os.environ.get("SUNNY_MCP_BINARY")
     candidates = [Path(configured)] if configured else []
-    candidates += [PROJECT_ROOT / ".bin" / "sunny-mcp", PROJECT_ROOT / ".bin-python" / "sunny-mcp"]
+    executable = "sunny-mcp.exe" if os.name == "nt" else "sunny-mcp"
+    candidates += [PROJECT_ROOT / build / executable for build in (".bin", ".bin-python")]
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     pytest.skip(
         "sunny-mcp is not built: set SUNNY_MCP_BINARY or build the sunny-mcp target into .bin"
     )
+
+
+def _require_native_history(command: Any = None) -> None:
+    """Skip native writing where the default Windows build declines it by design.
+
+    test_runtime_configuration checks that the binary matches the declared profile.
+    """
+    profile = os.environ.get("SUNNY_TEST_WINDOWS_NTFS_HISTORY", "0")
+    if os.name == "nt" and not command and profile == "0":
+        pytest.skip("Read-only history build; select the windows-ntfs server to write")
 
 
 class _LiveMainThread:
@@ -159,6 +170,7 @@ def bridge(request, monkeypatch, tmp_path):
     image with ordinary bridge networking, so the same tests cover the container.
     """
     command = os.environ.get("SUNNY_MCP_COMMAND")
+    _require_native_history(command)
     binary = None if command else _sunny_mcp_binary()
     # Tests may request another Live version with indirect parametrisation.
     live = LiveSet(getattr(request, "param", (12, 4, 0))).install(monkeypatch)

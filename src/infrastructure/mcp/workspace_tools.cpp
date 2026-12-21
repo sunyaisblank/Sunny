@@ -59,7 +59,12 @@ void register_workspace_tools(McpServer& server, const McpSession& session) {
                 session.realization->metadata.history_base_directory.swap(
                     metadata.history_base_directory);
                 session.realization->namespace_is_new = false;
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
+                // An NTFS workspace flush does not qualify the separate native history ledger.
+                session.realization->namespace_saved_durably = false;
+#else
                 session.realization->namespace_saved_durably = saved.durability_confirmed;
+#endif
                 session.realization->workspace_path.swap(source_path);
             }
             json response = {{"success", saved.success},

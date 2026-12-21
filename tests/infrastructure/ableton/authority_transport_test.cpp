@@ -20,6 +20,9 @@ struct Directory {
     }
 };
 std::shared_ptr<RealizationStore> open(Directory& d) {
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
+    SKIP("Read-only history build; the windows-ntfs preset runs this test");
+#endif
     auto r = RealizationStore::open(d.path, ns, RealizationStoreMode::InitializeNew);
     REQUIRE(r);
     return std::move(*r);
@@ -450,12 +453,14 @@ TEST_CASE("Legacy store preserves old bytes until deliberate family publication"
     const auto path = store->directory() / "ledger.json";
     std::ifstream f(path);
     std::string before((std::istreambuf_iterator<char>(f)), {});
+    f.close();
     REQUIRE(json::parse(before).at("schema_version") == 2);
     store.reset();
     auto existing = RealizationStore::open(d.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE(existing);
     std::ifstream unchanged(path);
     std::string bytes((std::istreambuf_iterator<char>(unchanged)), {});
+    unchanged.close(); // Windows readers held without FILE_SHARE_DELETE block publication.
     REQUIRE(bytes == before);
     GatewayPeer peer;
     peer.store = std::move(*existing);

@@ -163,6 +163,7 @@ class TcpServer:
                                     _versioned_response({"success": False, "error": BUSY_ERROR})
                                 ).encode("utf-8")
                                 client.sendall(struct.pack(">I", len(payload)) + payload)
+                                self._drain_rejected(client)
                             except OSError:
                                 pass
                         continue
@@ -193,19 +194,20 @@ class TcpServer:
         peer = None
         try:
             peer = PeerControl(client)
-            with client:
-                with peer_scope(peer):
-                    self._handle_client(client)
+            with peer_scope(peer):
+                self._handle_client(client)
         except Exception:
             if not self._stop_requested.is_set():
                 logger.exception("Client request failed")
         finally:
             if peer is not None:
                 peer.close()
-            client.close()
+            # Free admission before the close is visible, so a client that
+            # reconnects on EOF is not declined as busy.
             with self._lock:
                 if self._client_socket is client:
                     self._client_socket = None
+            client.close()
             logger.info("Client disconnected")
 
     def shutdown(self) -> None:
@@ -217,6 +219,23 @@ class TcpServer:
                 self._close_socket(self._server_socket)
             if self._client_socket and not self._request_in_progress:
                 self._close_socket(self._client_socket)
+
+    @staticmethod
+    def _drain_rejected(client: socket.socket) -> None:
+        """Let a declined client read its reply before the connection closes.
+
+        Closing with unread request bytes resets the connection, and Windows then
+        discards the busy frame the client has not read yet.
+        """
+        client.shutdown(socket.SHUT_WR)
+        deadline = time.monotonic() + BUSY_RESPONSE_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            client.settimeout(remaining)
+            if not client.recv(65536):
+                return
 
     @staticmethod
     def _close_socket(sock: socket.socket) -> None:

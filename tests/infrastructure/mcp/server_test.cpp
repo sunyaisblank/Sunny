@@ -1359,6 +1359,9 @@ class ClipSlotModelTransport final : public LomTransport {
     std::vector<LomRequest> wire;
     std::shared_ptr<RealizationStore> history;
     ClipSlotModelTransport() {
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
+        SKIP("Read-only history build; the windows-ntfs preset runs this test");
+#endif
         static std::atomic<unsigned> nonce{};
         directory_ = std::filesystem::temp_directory_path() /
                      ("sunny-mcp-ordinary-" +

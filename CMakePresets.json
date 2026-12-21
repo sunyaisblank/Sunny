@@ -27,6 +27,24 @@
                 "SUNNY_BUILD_TESTS": "ON",
                 "SUNNY_BUILD_PYTHON_BINDINGS": "ON"
             }
+        },
+        {
+            "name": "windows-ntfs",
+            "displayName": "Windows local MCP with NTFS history",
+            "inherits": "release",
+            "binaryDir": "${sourceDir}/.bin-windows-ntfs",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_CXX_COMPILER": "clang-cl",
+                "CMAKE_CXX_SCAN_FOR_MODULES": "OFF",
+                "SUNNY_BUILD_PYTHON_BINDINGS": "OFF",
+                "SUNNY_BUILD_MCP_SERVER": "ON",
+                "SUNNY_WINDOWS_NTFS_HISTORY": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -37,6 +55,10 @@
         {
             "name": "debug",
             "configurePreset": "debug"
+        },
+        {
+            "name": "windows-ntfs",
+            "configurePreset": "windows-ntfs"
         }
     ],
     "testPresets": [
@@ -52,6 +74,16 @@
             "configurePreset": "debug",
             "output": {
                 "outputOnFailure": true
+            }
+        },
+        {
+            "name": "windows-ntfs",
+            "configurePreset": "windows-ntfs",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
             }
         }
     ]

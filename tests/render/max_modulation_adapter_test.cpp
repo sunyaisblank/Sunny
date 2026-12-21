@@ -3,10 +3,13 @@
  * @brief Adversarial tests for the bounded Max control/audio ownership boundary
  */
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <sunny/max/modulation_adapter.hpp>
 #include <thread>
 #include <vector>
@@ -17,6 +20,43 @@ using sunny::max::LfoAdapter;
 using sunny::max::MAX_CONTROL_QUEUE_CAPACITY;
 using sunny::max::SampleAndHoldAdapter;
 using sunny::render::LfoWaveform;
+
+TEST_CASE("Max LFO matches the continuous sine across mixed DSP callback lengths",
+          "[max-adapter][lfo][render]") {
+    for (const std::size_t rate : {44100U, 48000U, 96000U}) {
+        CAPTURE(rate);
+        LfoAdapter adapter;
+        constexpr double tone = 440.0;
+        constexpr std::array<std::size_t, 6> blocks{1, 64, 127, 256, 17, 512};
+        REQUIRE(adapter.configure_dsp(static_cast<double>(rate), 512));
+        REQUIRE(adapter.publish_waveform(LfoWaveform::Sine));
+        REQUIRE(adapter.publish_frequency(tone));
+        REQUIRE(adapter.publish_phase(0.0));
+        double peak_error = 0.0;
+        double energy = 0.0;
+        std::size_t offset = 0;
+        std::size_t callback = 0;
+        while (offset < rate) {
+            const auto frames = std::min(rate - offset, blocks[callback++ % blocks.size()]);
+            std::array<double, 514> samples{};
+            samples.fill(2.0);
+            double* output = samples.data() + 1;
+            REQUIRE(adapter.process(static_cast<std::int64_t>(frames), 0, nullptr, 1, &output));
+            REQUIRE(samples.front() == 2.0);
+            REQUIRE(samples[frames + 1] == 2.0);
+            for (std::size_t index = 0; index < frames; ++index) {
+                const auto time = static_cast<double>(offset + index) / static_cast<double>(rate);
+                const auto expected = std::sin(2.0 * std::numbers::pi * tone * time);
+                peak_error = std::max(peak_error, std::abs(output[index] - expected));
+                energy += output[index] * output[index];
+            }
+            offset += frames;
+        }
+        CHECK(peak_error < 1e-9);
+        CHECK(std::abs(energy / static_cast<double>(rate) - 0.5) < 1e-10);
+        CHECK(adapter.status().process_failures == 0);
+    }
+}
 
 TEST_CASE("Max LFO adapter requires setup and applies controls at a block boundary",
           "[max-adapter][lfo]") {

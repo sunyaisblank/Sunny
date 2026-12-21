@@ -20,6 +20,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#undef CreateDirectory
+#include "ntfs_history.hpp"
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -295,10 +297,10 @@ LegacyStoredWorkflow decode_workflow(const json& v, const std::string& ns) {
     return w;
 }
 
-json ledger_json(const std::string& ns,
-                 const std::map<std::string, RealizationStoredAttempt>& attempts,
-                 const std::map<std::string, OrdinaryStoredAttempt>& ordinary,
-                 const std::map<std::string, LegacyStoredWorkflow>& legacy) {
+[[maybe_unused]] json ledger_json(const std::string& ns,
+                                  const std::map<std::string, RealizationStoredAttempt>& attempts,
+                                  const std::map<std::string, OrdinaryStoredAttempt>& ordinary,
+                                  const std::map<std::string, LegacyStoredWorkflow>& legacy) {
     json records = json::array();
     for (const auto& [id, attempt] : attempts) {
         static_cast<void>(id);
@@ -586,10 +588,7 @@ struct RealizationStore::Impl {
     std::string disk_bytes;
     std::optional<std::string> blocked;
 #ifdef _WIN32
-    HANDLE lock = INVALID_HANDLE_VALUE;
-    ~Impl() {
-        if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
-    }
+    ntfs_history::Ledger windows_ledger;
 #else
     int directory_fd = -1;
     int lock_fd = -1;
@@ -599,7 +598,9 @@ struct RealizationStore::Impl {
     }
 #endif
     void validate_location() const {
-#ifndef _WIN32
+#ifdef _WIN32
+        windows_ledger.validate();
+#else
         struct stat held_directory {
         }, named_directory{}, held_lock{}, named_lock{};
         const auto same = [](const struct stat& held, const struct stat& named) {
@@ -621,17 +622,7 @@ struct RealizationStore::Impl {
             if (entry.path().filename().string().starts_with(temporary_prefix))
                 deny("Realization ledger has orphaned temporary history; native writes blocked");
 #ifdef _WIN32
-        std::ifstream file(path / ledger_name, std::ios::binary);
-        if (!file) deny("Existing realization ledger is missing or unreadable");
-        std::string result;
-        std::array<char, 16384> buffer{};
-        while (file) {
-            file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            result.append(buffer.data(), static_cast<std::size_t>(file.gcount()));
-            if (result.size() > REALIZATION_STORE_MAX_BYTES)
-                deny("Realization ledger exceeds 64 MiB");
-        }
-        if (!file.eof() || file.bad()) deny("Realization ledger read failed");
+        auto result = windows_ledger.read(ledger_name, REALIZATION_STORE_MAX_BYTES);
 #else
         Descriptor file{openat(directory_fd, ledger_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
         if (file.value < 0) deny(io_error("Existing realization ledger is missing or unreadable"));
@@ -676,14 +667,14 @@ struct RealizationStore::Impl {
         bool committed = false;
         try {
             if (blocked) deny(*blocked);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
             static_cast<void>(candidate);
             static_cast<void>(fault);
             static_cast<void>(initialize);
             static_cast<void>(ordinary_candidate);
             static_cast<void>(legacy_candidate);
-            deny("Native realization writes unsupported: confirmed directory durability is "
-                 "unavailable on Windows");
+            deny("Native realization writes unsupported: the opt-in NTFS history writer is "
+                 "disabled");
 #else
             validate_location();
             if (!initialize) verify_unchanged();
@@ -699,6 +690,10 @@ struct RealizationStore::Impl {
                 if (fault && fault(phase)) deny("Injected realization ledger I/O failure");
             };
             inject(RealizationStoreIoPhase::CreateTemporary);
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+            windows_ledger.replace(
+                ledger_name, temporary_prefix, encoded, initialize, disk_bytes, inject);
+#else
             static std::atomic<std::uint64_t> nonce{};
             std::string temporary;
             Descriptor file;
@@ -743,14 +738,20 @@ struct RealizationStore::Impl {
             if (renameat(directory_fd, temporary.c_str(), directory_fd, ledger_name) != 0)
                 deny(io_error("Realization atomic replacement failed"));
             cleanup.name.clear();
+#endif
             committed = true;
             attempts.swap(candidate);
             ordinary_attempts.swap(candidate_ordinary);
             legacy_workflows.swap(candidate_legacy);
             disk_bytes.swap(encoded);
             inject(RealizationStoreIoPhase::DirectorySync);
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+            windows_ledger.sync_directory();
+            verify_unchanged();
+#else
             if (!synchronize(directory_fd))
                 deny(io_error("Realization directory synchronization failed"));
+#endif
             // A replacement during file I/O also revokes this call's permit.
             validate_location();
             return {};
@@ -812,10 +813,32 @@ RealizationStore::open(const fs::path& base,
         auto impl = std::make_unique<Impl>();
         impl->ns = ns;
         impl->path = base / ns;
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+        if (mode == RealizationStoreMode::InitializeNew && fault &&
+            fault(RealizationStoreIoPhase::CreateDirectory))
+            deny("Injected namespace creation failure");
+        impl->windows_ledger.bind(impl->path, mode == RealizationStoreMode::InitializeNew);
+        if (mode == RealizationStoreMode::InitializeNew) {
+            const auto initialized = impl->write({}, fault, true);
+            if (!initialized) return std::unexpected(initialized.error());
+            committed = true;
+        } else {
+            impl->disk_bytes = impl->read();
+            impl->attempts =
+                decode(impl->disk_bytes, ns, &impl->ordinary_attempts, &impl->legacy_workflows);
+        }
+        if (fault && fault(RealizationStoreIoPhase::ParentDirectorySync))
+            deny("Injected namespace parent synchronization failure");
+        if (!committed) {
+            impl->windows_ledger.confirm_recovery(ledger_name);
+            impl->verify_unchanged();
+        }
+        impl->windows_ledger.sync_parent();
+#else
         if (mode == RealizationStoreMode::InitializeNew) {
 #ifdef _WIN32
-            deny("Native realization initialization unsupported: confirmed directory durability is "
-                 "unavailable on Windows");
+            deny("Native realization initialization unsupported: the opt-in NTFS history writer is "
+                 "disabled");
 #else
             if (fault && fault(RealizationStoreIoPhase::CreateDirectory))
                 deny("Injected namespace creation failure");
@@ -826,20 +849,12 @@ RealizationStore::open(const fs::path& base,
         if (!fs::is_directory(fs::symlink_status(impl->path)))
             deny("Existing realization namespace directory is missing or redirected");
 #ifdef _WIN32
-        impl->lock = CreateFileW((impl->path / ".lock").c_str(),
-                                 GENERIC_READ | GENERIC_WRITE,
-                                 0,
-                                 nullptr,
-                                 OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL,
-                                 nullptr);
-        if (impl->lock == INVALID_HANDLE_VALUE)
-            deny("Realization namespace is locked or its lock history is missing");
+        impl->windows_ledger.bind(impl->path, false);
         impl->disk_bytes = impl->read();
         impl->attempts =
             decode(impl->disk_bytes, ns, &impl->ordinary_attempts, &impl->legacy_workflows);
-        impl->blocked = "Native realization writes unsupported: confirmed directory durability is "
-                        "unavailable on Windows";
+        impl->blocked = "Native realization writes unsupported: the opt-in NTFS history writer is "
+                        "disabled";
 #else
         impl->directory_fd =
             ::open(impl->path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -868,6 +883,7 @@ RealizationStore::open(const fs::path& base,
         Descriptor parent{::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         if (parent.value < 0 || !synchronize(parent.value))
             deny(io_error("Realization namespace parent synchronization failed"));
+#endif
 #endif
         return std::unique_ptr<RealizationStore>(new RealizationStore(std::move(impl)));
     } catch (const std::exception& error) {

@@ -1,4 +1,10 @@
 include(Catch)
+if(WIN32)
+    configure_file("${PROJECT_SOURCE_DIR}/cmake/CatchDiscovery.cmake.in" CatchDiscovery.cmake @ONLY)
+    set(_CATCH_DISCOVER_TESTS_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/CatchDiscovery.cmake")
+endif()
+# Catch2 returns 4 when every selected test was skipped.
+set(_sunny_test_properties PROPERTIES SKIP_RETURN_CODE 4)
 
 add_test(
     NAME architecture.layer-policy-rejections
@@ -92,7 +98,8 @@ target_sources(
         core/voice_leading/voice_leading_test.cpp
 )
 sunny_enable_warnings(sunny_core_tests)
-catch_discover_tests(sunny_core_tests TEST_PREFIX "core.")
+sunny_use_utf8_code_page(sunny_core_tests)
+catch_discover_tests(sunny_core_tests TEST_PREFIX "core." ${_sunny_test_properties})
 
 add_executable(sunny_render_tests)
 target_link_libraries(
@@ -111,7 +118,8 @@ target_sources(
         render/transport_test.cpp
 )
 sunny_enable_warnings(sunny_render_tests)
-catch_discover_tests(sunny_render_tests TEST_PREFIX "render.")
+sunny_use_utf8_code_page(sunny_render_tests)
+catch_discover_tests(sunny_render_tests TEST_PREFIX "render." ${_sunny_test_properties})
 
 add_executable(sunny_infrastructure_tests)
 target_link_libraries(
@@ -176,5 +184,19 @@ target_sources(
         infrastructure/mcp/request_control_test.cpp
         infrastructure/orchestrator_test.cpp
 )
+if(SUNNY_WINDOWS_NTFS_HISTORY)
+    target_compile_definitions(sunny_infrastructure_tests PRIVATE SUNNY_WINDOWS_NTFS_HISTORY=1)
+endif()
 sunny_enable_warnings(sunny_infrastructure_tests)
-catch_discover_tests(sunny_infrastructure_tests TEST_PREFIX "infrastructure.")
+sunny_use_utf8_code_page(sunny_infrastructure_tests)
+catch_discover_tests(sunny_infrastructure_tests TEST_PREFIX "infrastructure." ${_sunny_test_properties})
+
+if(WIN32 AND TARGET sunny-mcp)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME infrastructure.windows_history_stdio
+            COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/windows_history_stdio.py"
+                "$<TARGET_FILE:sunny-mcp>" "$<BOOL:${SUNNY_WINDOWS_NTFS_HISTORY}>")
+        set_tests_properties(infrastructure.windows_history_stdio PROPERTIES TIMEOUT 100)
+    endif()
+endif()

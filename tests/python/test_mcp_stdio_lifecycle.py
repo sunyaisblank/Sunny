@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import selectors
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 
@@ -39,16 +39,15 @@ def running():
                 "params": {"protocolVersion": "2025-11-25"},
             },
         )
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            payload = b""
-            deadline = time.monotonic() + 3
-            while b"\n" not in payload:
-                assert selector.select(max(0, deadline - time.monotonic())), "No initialize reply"
-                part = os.read(process.stdout.fileno(), 4096)
-                assert part, "Sunny exited before initialize"
-                payload += part
-        assert json.loads(payload)["id"] == 1
+        # Windows select() accepts sockets only. Read exactly one line and stop before
+        # testing backpressure, so nothing can drain the inventory response.
+        result: list[bytes] = []
+        reader = threading.Thread(target=lambda: result.append(process.stdout.readline()))
+        reader.start()
+        reader.join(timeout=3)
+        assert not reader.is_alive(), "No initialize reply"
+        assert result and result[0], "Sunny exited before initialize"
+        assert json.loads(result[0])["id"] == 1
         yield process
     finally:
         if process.poll() is None:

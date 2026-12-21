@@ -100,10 +100,10 @@ static Score make_score(std::vector<std::uint64_t> part_ids) {
 
 TEST_CASE("T1 passes when all Parts have profiles", "[timbre-ir][validation]") {
     auto score = make_score({1, 2, 3});
-    std::vector<TimbreProfile> profiles;
-    profiles.push_back(make_valid_profile(PartId{1}));
-    profiles.push_back(make_valid_profile(PartId{2}));
-    profiles.push_back(make_valid_profile(PartId{3}));
+    std::vector<TimbreProfile> profiles(3);
+    profiles[0] = make_valid_profile(PartId{1});
+    profiles[1] = make_valid_profile(PartId{2});
+    profiles[2] = make_valid_profile(PartId{3});
 
     auto diags = validate_timbre_correspondence(score, profiles);
     CHECK(diags.empty());
@@ -111,8 +111,8 @@ TEST_CASE("T1 passes when all Parts have profiles", "[timbre-ir][validation]") {
 
 TEST_CASE("T1 Error for missing TimbreProfile", "[timbre-ir][validation]") {
     auto score = make_score({1, 2, 3});
-    std::vector<TimbreProfile> profiles;
-    profiles.push_back(make_valid_profile(PartId{1}));
+    std::vector<TimbreProfile> profiles(1);
+    profiles[0] = make_valid_profile(PartId{1});
     // Parts 2 and 3 have no profile
 
     auto diags = validate_timbre_correspondence(score, profiles);
@@ -124,11 +124,11 @@ TEST_CASE("T1 Error for missing TimbreProfile", "[timbre-ir][validation]") {
 TEST_CASE("T1 requires an exact one-to-one Part-to-Timbre correspondence",
           "[timbre-ir][validation][correspondence]") {
     auto score = make_score({1, 2});
-    std::vector<TimbreProfile> profiles;
-    profiles.push_back(make_valid_profile(PartId{1}));
-    profiles.push_back(make_valid_profile(PartId{1}));
-    profiles.back().id = TimbreProfileId{99};
-    profiles.push_back(make_valid_profile(PartId{999}));
+    std::vector<TimbreProfile> profiles(3);
+    profiles[0] = make_valid_profile(PartId{1});
+    profiles[1] = make_valid_profile(PartId{1});
+    profiles[1].id = TimbreProfileId{99};
+    profiles[2] = make_valid_profile(PartId{999});
     profiles.back().id = TimbreProfileId{100};
 
     const auto diags = validate_timbre_correspondence(score, profiles);

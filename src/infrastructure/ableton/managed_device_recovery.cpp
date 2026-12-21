@@ -266,9 +266,10 @@ void mode_delta(IntentState& state, const json& declarations) {
 }
 const json* parameter(const json& member, std::string_view name) {
     const json* found = nullptr;
+    const std::string key(name);
     for (const auto& item : member.at("parameters"))
-        if (item.at("name") == name || item.at("original_name") == name) {
-            if (found || item.at("original_name") != name) return nullptr;
+        if (item.at("name") == key || item.at("original_name") == key) {
+            if (found || item.at("original_name") != key) return nullptr;
             found = &item;
         }
     return found;

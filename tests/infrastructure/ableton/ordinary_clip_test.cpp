@@ -53,6 +53,9 @@ struct Directory {
     }
 };
 std::shared_ptr<RealizationStore> store(Directory& directory) {
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
+    SKIP("Read-only history build; the windows-ntfs preset runs this test");
+#endif
     auto opened = RealizationStore::open(directory.path, ns, RealizationStoreMode::InitializeNew);
     REQUIRE(opened);
     return std::move(*opened);

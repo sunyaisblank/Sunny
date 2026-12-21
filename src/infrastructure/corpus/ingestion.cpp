@@ -80,7 +80,7 @@ KeyEstimate estimate_key(const std::array<std::uint32_t, 12>& pc_hist) {
         observed[i] = static_cast<float>(pc_hist[i]);
         total += pc_hist[i];
     }
-    if (total == 0) return {0, false, 0.0f};
+    if (total == 0) return {PitchClass{}, false, 0.0f};
 
     float best_r = -2.0f;
     PitchClass best_tonic = 0;

@@ -158,7 +158,7 @@ Result<BassRequirements> requirements(SpelledPitch bass,
     BassRequirements result{*bass_midi, {}};
     for (const auto& fig : symbol.figures) {
         const int target_letter = bass.letter + fig.interval - 1;
-        const int letter = target_letter % 7;
+        const auto letter = static_cast<std::uint8_t>(target_letter % 7);
         const int degree = (letter - root.letter + 7) % 7;
         // Spell each scale degree on the next letter above the tonic.
         // This keeps Cb/B#, and chromatic Bb versus A#, distinct.

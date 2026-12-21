@@ -8,7 +8,8 @@
  *           scripted loopback peer
  */
 
-#include <arpa/inet.h>
+#include "../../../src/infrastructure/ableton/socket_platform.hpp"
+
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -20,18 +21,16 @@
 #include <functional>
 #include <future>
 #include <mutex>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <poll.h>
 #include <string>
 #include <sunny/infrastructure/ableton/transport.hpp>
 #include <sunny/infrastructure/request_control.hpp>
-#include <sys/socket.h>
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <sys/wait.h>
+#endif
 #include <thread>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -41,7 +40,7 @@ using namespace std::chrono_literals;
 namespace {
 
 std::optional<std::string>
-read_frame(int client,
+read_frame(net::Socket client,
            std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
     const auto read_exact = [client, deadline](char* data, std::size_t size) {
         std::size_t received = 0;
@@ -49,16 +48,13 @@ read_frame(int client,
             if (deadline) {
                 if (std::chrono::steady_clock::now() >= *deadline) return false;
                 pollfd descriptor{client, POLLIN, 0};
-                const auto ready = ::poll(&descriptor, 1, 10);
-                if (ready < 0 && errno == EINTR) continue;
+                const auto ready = net::poll(&descriptor, 10);
+                if (ready < 0 && net::interrupted()) continue;
                 if (ready < 0) return false;
                 if (ready == 0) continue;
             }
-            const auto count =
-                ::recv(client, data + received, size - received, deadline ? MSG_DONTWAIT : 0);
-            if (deadline && count < 0 &&
-                (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
-                continue;
+            const auto count = ::recv(client, data + received, net::count(size - received), 0);
+            if (deadline && count < 0 && (net::interrupted() || net::would_block())) continue;
             if (count <= 0) return false;
             received += static_cast<std::size_t>(count);
         }
@@ -72,10 +68,10 @@ read_frame(int client,
     return payload;
 }
 
-void write_bytes(int client, const std::string& bytes) {
+void write_bytes(net::Socket client, const std::string& bytes) {
     // MSG_NOSIGNAL: a scripted late write to a client that already left must
     // not kill the test process.
-    (void)::send(client, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    (void)::send(client, bytes.data(), net::count(bytes.size()), net::send_flags);
 }
 
 std::string frame(const std::string& payload) {
@@ -88,7 +84,7 @@ std::string response_with_value(const std::string& value_json) {
     return R"({"bridge_protocol_version":47,"success":true,"value":)" + value_json + "}";
 }
 
-bool answer_identity_request(int client, const std::string& request) {
+bool answer_identity_request(net::Socket client, const std::string& request) {
     const auto value = nlohmann::json::parse(request);
     if (value.value("name", "") != "sunny_get_target_profile") return false;
     const auto profile = target_profile_to_json(modeled_target_profile({12, 4, 0, "12.4.0"}));
@@ -101,20 +97,24 @@ bool answer_identity_request(int client, const std::string& request) {
 /// sessions model the Remote Script, which serves one client at a time.
 class ScriptedPeer {
   public:
-    using Session = std::function<void(int client)>;
+    using Session = std::function<void(net::Socket client)>;
 
     explicit ScriptedPeer(std::vector<Session> sessions, int family = AF_INET)
         : sessions_(std::move(sessions)) {
-        listener_ = ::socket(family, SOCK_STREAM, 0);
-        REQUIRE(listener_ >= 0);
+        listener_ = net::open(family);
+        REQUIRE(listener_ != net::invalid);
         int reuse = 1;
-        ::setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        ::setsockopt(listener_,
+                     SOL_SOCKET,
+                     SO_REUSEADDR,
+                     reinterpret_cast<const char*>(&reuse),
+                     sizeof(reuse));
         if (family == AF_INET6) {
             sockaddr_in6 address{};
             address.sin6_family = AF_INET6;
             address.sin6_addr = in6addr_loopback;
             bound_ = ::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
-            socklen_t size = sizeof(address);
+            net::Length size = sizeof(address);
             ::getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size);
             port_ = ntohs(address.sin6_port);
         } else {
@@ -122,7 +122,7 @@ class ScriptedPeer {
             address.sin_family = AF_INET;
             address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             bound_ = ::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
-            socklen_t size = sizeof(address);
+            net::Length size = sizeof(address);
             ::getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size);
             port_ = ntohs(address.sin_port);
         }
@@ -150,8 +150,8 @@ class ScriptedPeer {
     /// Refuse further connections, as a Remote Script that has unloaded.
     void stop_listening() {
         std::lock_guard lock(listener_mutex_);
-        if (listener_ >= 0) ::close(listener_);
-        listener_ = -1;
+        if (listener_ != net::invalid) net::close(listener_);
+        listener_ = net::invalid;
     }
 
     /// Block until `count` sessions have returned and their sockets are closed.
@@ -166,20 +166,20 @@ class ScriptedPeer {
   private:
     void serve() {
         for (auto& session : sessions_) {
-            int client = -1;
-            while (!stop_ && client < 0) {
-                int listener = -1;
+            net::Socket client = net::invalid;
+            while (!stop_ && client == net::invalid) {
+                net::Socket listener = net::invalid;
                 {
                     std::lock_guard lock(listener_mutex_);
                     listener = listener_;
                 }
-                if (listener < 0) return;
+                if (listener == net::invalid) return;
                 pollfd descriptor{listener, POLLIN, 0};
-                if (::poll(&descriptor, 1, 20) > 0) client = ::accept(listener, nullptr, nullptr);
+                if (net::poll(&descriptor, 20) > 0) client = ::accept(listener, nullptr, nullptr);
             }
-            if (client < 0) return;
+            if (client == net::invalid) return;
             session(client);
-            ::close(client);
+            net::close(client);
             {
                 std::lock_guard lock(mutex_);
                 ++closed_;
@@ -189,7 +189,7 @@ class ScriptedPeer {
     }
 
     std::vector<Session> sessions_;
-    int listener_{-1};
+    net::Socket listener_{net::invalid};
     bool bound_{false};
     std::uint16_t port_{0};
     std::thread thread_;
@@ -201,7 +201,7 @@ class ScriptedPeer {
 };
 
 ScriptedPeer::Session answer_each_request_with(std::string value_json) {
-    return [value = std::move(value_json)](int client) {
+    return [value = std::move(value_json)](net::Socket client) {
         while (const auto request = read_frame(client)) {
             if (!answer_identity_request(client, *request))
                 write_bytes(client, frame(response_with_value(value)));
@@ -210,7 +210,7 @@ ScriptedPeer::Session answer_each_request_with(std::string value_json) {
 }
 
 ScriptedPeer::Session answer_one_request_with(std::string value_json) {
-    return [value = std::move(value_json)](int client) {
+    return [value = std::move(value_json)](net::Socket client) {
         while (const auto request = read_frame(client)) {
             if (answer_identity_request(client, *request)) continue;
             write_bytes(client, frame(response_with_value(value)));
@@ -256,6 +256,7 @@ std::shared_ptr<RequestControl> admitted_control() {
         "legacy_ableton_request");
 }
 
+#ifndef _WIN32
 /// A real exec'ed resolver fault peer; no substitute for transport process ownership.
 class ResolverPeer {
   public:
@@ -313,6 +314,7 @@ class ResolverPeer {
   private:
     std::string path_, pid_path_;
 };
+#endif
 
 } // namespace
 
@@ -337,7 +339,8 @@ TEST_CASE("CommandBuffer records send calls", "[bridge][transport]") {
 TEST_CASE("CommandBuffer records send_notes calls", "[bridge][transport]") {
     CommandBuffer buf;
 
-    std::vector<LomNoteData> notes = {{60, 0.0, 1.0, 100, false}, {64, 1.0, 0.5, 80, false}};
+    constexpr sunny::core::MidiNote middle_c{60}, e{64};
+    std::vector<LomNoteData> notes = {{middle_c, 0.0, 1.0, 100, false}, {e, 1.0, 0.5, 80, false}};
 
     auto resp = buf.send_notes(LomPaths::clip(0, 0), notes);
     CHECK(resp.success);
@@ -532,7 +535,7 @@ TEST_CASE("an idle connection closed by the peer is replaced before the next req
 
 TEST_CASE("ensure_connected replaces an idle connection closed by the peer",
           "[bridge][transport][loopback][lifecycle]") {
-    ScriptedPeer peer({[](int) {}, answer_each_request_with("2")});
+    ScriptedPeer peer({[](net::Socket) {}, answer_each_request_with("2")});
     TcpTransport transport(loopback_config(peer.port()));
     REQUIRE(transport.connect());
 
@@ -560,7 +563,7 @@ TEST_CASE("a request after the peer vanished while idle is declined as not sent"
 
 TEST_CASE("a response later than the deadline is indeterminate and never answers a later request",
           "[bridge][transport][loopback][lifecycle][indeterminate]") {
-    ScriptedPeer peer({[](int client) {
+    ScriptedPeer peer({[](net::Socket client) {
                            const auto identity = read_frame(client);
                            if (!identity || !answer_identity_request(client, *identity)) return;
                            if (!read_frame(client)) return;
@@ -591,7 +594,7 @@ TEST_CASE("a response later than the deadline is indeterminate and never answers
 
 TEST_CASE("the response deadline bounds the whole response rather than each receive",
           "[bridge][transport][loopback][lifecycle][indeterminate]") {
-    ScriptedPeer peer({[](int client) {
+    ScriptedPeer peer({[](net::Socket client) {
         const auto identity = read_frame(client);
         if (!identity || !answer_identity_request(client, *identity)) return;
         if (!read_frame(client)) return;
@@ -682,7 +685,7 @@ TEST_CASE(
         else
             profile["adapter"]["contract"] = "documented_public";
         std::atomic<unsigned> identity_reads = 0, ordinary_requests = 0, diagnostic_reads = 0;
-        ScriptedPeer peer({[&](int client) {
+        ScriptedPeer peer({[&](net::Socket client) {
             while (const auto request = read_frame(client)) {
                 const auto wire = nlohmann::json::parse(*request);
                 const auto name = wire.at("name").get<std::string>();
@@ -735,7 +738,7 @@ TEST_CASE("Matching source handshake is cached per socket and refreshed after re
     auto mismatched = matched;
     mismatched["adapter"]["source_sha256"] = std::string(64, '0');
     const auto session = [&](const nlohmann::json& profile, unsigned request_limit) {
-        return [&, profile, request_limit](int client) {
+        return [&, profile, request_limit](net::Socket client) {
             unsigned ordinary_in_session = 0;
             while (const auto request = read_frame(client)) {
                 const auto wire = nlohmann::json::parse(*request);
@@ -772,7 +775,7 @@ TEST_CASE("Matching source handshake is cached per socket and refreshed after re
 TEST_CASE("An uncertain read-only identity handshake never sends the caller mutation",
           "[bridge][transport][loopback][source-identity]") {
     std::atomic<unsigned> frames = 0;
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         if (const auto request = read_frame(client)) {
             ++frames;
             const auto wire = nlohmann::json::parse(*request);
@@ -788,10 +791,11 @@ TEST_CASE("An uncertain read-only identity handshake never sends the caller muta
     const auto declined = transport.send(prepared_mutation());
     CHECK_FALSE(declined.success);
     CHECK(declined.delivery == LomDeliveryState::NotSent);
-    CHECK(frames == 1);
     CHECK_FALSE(transport.is_connected());
     CHECK(transport.bridge_identity_error().has_value());
+    // The client timeout can precede the peer thread reading the queued frame.
     peer.wait_for_closed_sessions(1);
+    CHECK(frames == 1);
 }
 
 TEST_CASE("Numeric endpoints need no hostname resolver runtime",
@@ -804,6 +808,7 @@ TEST_CASE("Numeric endpoints need no hostname resolver runtime",
     CHECK(transport.send(tempo_request()).success);
 }
 
+#ifndef _WIN32
 TEST_CASE("Docker hostname is passed literally to the isolated owned resolver",
           "[bridge][transport][loopback][resolution]") {
     ScriptedPeer peer({answer_each_request_with("1")});
@@ -873,21 +878,25 @@ TEST_CASE("Resolver failures are finite and every owned resolver PID is reaped",
     }
 }
 
+#endif
+
 TEST_CASE("A stalled large request expires during send and is never replayed",
           "[bridge][transport][loopback][deadline]") {
     std::atomic<unsigned> full_requests = 0;
     std::promise<std::chrono::steady_clock::time_point> handshake_observed;
     auto exchange_start = handshake_observed.get_future();
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         int window = 1024;
-        ::setsockopt(client, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+        ::setsockopt(
+            client, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&window), sizeof(window));
         const auto identity = read_frame(client);
         if (!identity) return;
         handshake_observed.set_value(std::chrono::steady_clock::now());
         if (!answer_identity_request(client, *identity)) return;
         std::this_thread::sleep_for(300ms);
         window = 1024 * 1024;
-        ::setsockopt(client, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+        ::setsockopt(
+            client, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&window), sizeof(window));
         // A tiny receive window may continue delivering a queued fragment
         // long after the sender closes. Bound the peer's entire drain rather
         // than resetting SO_RCVTIMEO every time a few more bytes arrive.
@@ -898,7 +907,8 @@ TEST_CASE("A stalled large request expires during send and is never replayed",
     TcpTransport transport(config);
     REQUIRE(transport.connect());
     RequestControlScope origin_scope(admitted_control());
-    const std::vector<LomNoteData> notes(50000, LomNoteData{60, 0.0, 1.0, 100, false});
+    constexpr sunny::core::MidiNote middle_c{60};
+    const std::vector<LomNoteData> notes(50000, LomNoteData{middle_c, 0.0, 1.0, 100, false});
     REQUIRE(LomProtocol::validate_notes(LomPaths::clip(0, 0), notes));
     const auto payload =
         LomProtocol::serialize_request(LomProtocol::add_new_notes(LomPaths::clip(0, 0), notes));
@@ -929,7 +939,7 @@ TEST_CASE("Queued literal busy admission is NotSent and never reconnects or repl
           "[bridge][transport][loopback][busy]") {
     std::atomic<unsigned> frames = 0;
     std::atomic<bool> busy_sent = false;
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         write_bytes(
             client,
             frame(
@@ -960,7 +970,7 @@ TEST_CASE("A literal malformed acknowledgment abandons the socket before any lat
           "[bridge][transport][loopback][indeterminate]") {
     std::atomic<unsigned> ordinary_requests = 0;
     ScriptedPeer peer(
-        {[&](int client) {
+        {[&](net::Socket client) {
              const auto identity = read_frame(client);
              if (!identity || !answer_identity_request(client, *identity)) return;
              if (!read_frame(client)) return;
@@ -990,7 +1000,7 @@ TEST_CASE("A literal malformed acknowledgment abandons the socket before any lat
 TEST_CASE("Request revocation before write is definitively NotSent",
           "[bridge][transport][loopback][request-control]") {
     std::atomic<int> frames{0};
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         while (read_frame(client))
             ++frames;
     }});
@@ -1013,7 +1023,7 @@ TEST_CASE("Physical stateful frames require the immutable admitted epoch before 
     for (const auto* fault : {"no_control", "absent", "malformed", "bridge", "document", "raw"}) {
         INFO(fault);
         std::atomic<unsigned> frames{0};
-        ScriptedPeer peer({[&](int client) {
+        ScriptedPeer peer({[&](net::Socket client) {
             while (read_frame(client))
                 ++frames;
         }});
@@ -1054,7 +1064,7 @@ TEST_CASE("Physical stateful frames require the immutable admitted epoch before 
 TEST_CASE("A matching typed frame passes the physical gate once without silently replaying",
           "[bridge][transport][loopback][native-origin]") {
     std::atomic<unsigned> identities{0}, prepared{0};
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         while (const auto payload = read_frame(client)) {
             if (answer_identity_request(client, *payload)) {
                 ++identities;
@@ -1083,7 +1093,7 @@ TEST_CASE("A matching typed frame passes the physical gate once without silently
 TEST_CASE("Retained read-only previews do not drain after EOF",
           "[bridge][transport][loopback][native-origin][request-control]") {
     std::atomic<unsigned> frames{0};
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         while (read_frame(client))
             ++frames;
     }});
@@ -1110,7 +1120,7 @@ TEST_CASE("Retained read-only previews do not drain after EOF",
 TEST_CASE("EOF permits read-only native drain but no later native effect",
           "[bridge][transport][loopback][request-control]") {
     std::atomic<int> reads{0}, effects{0};
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         while (const auto payload = read_frame(client)) {
             if (answer_identity_request(client, *payload)) continue;
             const auto request = nlohmann::json::parse(*payload);
@@ -1139,7 +1149,7 @@ TEST_CASE("Cancellation after complete native frame is indeterminate and closes 
           "[bridge][transport][loopback][request-control]") {
     auto control = std::make_shared<RequestControl>("number:3", "tools/call");
     std::atomic<int> complete_requests{0};
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         const auto identity = read_frame(client);
         if (!identity || !answer_identity_request(client, *identity)) return;
         if (!read_frame(client)) return;
@@ -1164,7 +1174,7 @@ TEST_CASE("Cancellation after complete native frame is indeterminate and closes 
 TEST_CASE("Owning absolute request deadline caps the configured native exchange budget",
           "[bridge][transport][loopback][request-control]") {
     std::atomic<int> requests{0};
-    ScriptedPeer peer({[&](int client) {
+    ScriptedPeer peer({[&](net::Socket client) {
         const auto identity = read_frame(client);
         if (!identity || !answer_identity_request(client, *identity)) return;
         if (read_frame(client)) ++requests;
@@ -1184,6 +1194,27 @@ TEST_CASE("Owning absolute request deadline caps the configured native exchange 
     CHECK(requests == 1);
 }
 
+#ifdef _WIN32
+TEST_CASE("Native hostname resolution follows request revocation and validates UTF-8",
+          "[bridge][transport][resolution][request-control]") {
+    auto config = loopback_config(1, "localhost");
+    config.resolver_executable.clear();
+    auto control = std::make_shared<RequestControl>("number:5", "tools/call");
+    RequestControlScope scope(control);
+    TcpTransport transport(config);
+    SECTION("already cancelled") {
+        control->cancelled = true;
+        CHECK_FALSE(transport.connect());
+        CHECK(transport.last_connect_failure() == ConnectFailure::RequestRevoked);
+    }
+    SECTION("invalid UTF-8") {
+        config.host = "\xff";
+        TcpTransport invalid(config);
+        CHECK_FALSE(invalid.connect());
+        CHECK(invalid.last_connect_failure() == ConnectFailure::InvalidConfiguration);
+    }
+}
+#else
 TEST_CASE("Cancelling actual DNS cleanup reaps the exact owned child",
           "[bridge][transport][resolution][request-control]") {
     ResolverPeer resolver("time.sleep(30)");
@@ -1208,3 +1239,4 @@ TEST_CASE("Cancelling actual DNS cleanup reaps the exact owned child",
     revoke.join();
     resolver.check_reaped();
 }
+#endif

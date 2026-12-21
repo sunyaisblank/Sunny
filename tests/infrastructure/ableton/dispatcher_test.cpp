@@ -7,21 +7,23 @@
  *           offline decline, framed request/response over a real socket
  */
 
-#include <arpa/inet.h>
+#include "../../../src/infrastructure/ableton/socket_platform.hpp"
+
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
 #include <memory>
-#include <netinet/in.h>
 #include <string>
 #include <sunny/infrastructure/ableton/dispatcher.hpp>
 #include <sunny/infrastructure/ableton/transport.hpp>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 using namespace sunny::infrastructure;
+
+namespace {
+constexpr sunny::core::MidiNote middle_c{60};
+} // namespace
 
 // =============================================================================
 // Translation table
@@ -159,7 +161,8 @@ TEST_CASE("dispatcher declines malformed AddNotes without recording a send",
     BridgeMessage message;
     message.type = BridgeMessageType::AddNotes;
     message.path = "song/tracks/0/clip_slots/0/clip";
-    message.notes.push_back({60, sunny::core::Beat{0, 1}, sunny::core::Beat{0, 1}, 100, false});
+    message.notes.push_back(
+        {middle_c, sunny::core::Beat{0, 1}, sunny::core::Beat{0, 1}, 100, false});
 
     const auto report = dispatcher.dispatch({message});
     CHECK_FALSE(report.all_ok());
@@ -224,7 +227,8 @@ std::vector<BridgeMessage> create_notes_delete_batch() {
     BridgeMessage notes_msg;
     notes_msg.type = BridgeMessageType::AddNotes;
     notes_msg.path = "song/tracks/0/clip_slots/0/clip";
-    notes_msg.notes.push_back({60, sunny::core::Beat{0, 1}, sunny::core::Beat{1, 4}, 100, false});
+    notes_msg.notes.push_back(
+        {middle_c, sunny::core::Beat{0, 1}, sunny::core::Beat{1, 4}, 100, false});
 
     BridgeMessage delete_msg;
     delete_msg.type = BridgeMessageType::CallMethod;
@@ -275,11 +279,15 @@ class LoopbackServer {
   public:
     explicit LoopbackServer(std::string response_json, std::uint16_t requested_port = 0)
         : response_(std::move(response_json)) {
-        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        REQUIRE(listen_fd_ >= 0);
+        listen_fd_ = net::open(AF_INET);
+        REQUIRE(listen_fd_ != net::invalid);
 
         int reuse = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        ::setsockopt(listen_fd_,
+                     SOL_SOCKET,
+                     SO_REUSEADDR,
+                     reinterpret_cast<const char*>(&reuse),
+                     sizeof(reuse));
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -288,7 +296,7 @@ class LoopbackServer {
         REQUIRE(::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
         REQUIRE(::listen(listen_fd_, 1) == 0);
 
-        socklen_t len = sizeof(addr);
+        net::Length len = sizeof(addr);
         REQUIRE(::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
         port_ = ntohs(addr.sin_port);
 
@@ -297,12 +305,12 @@ class LoopbackServer {
 
     ~LoopbackServer() {
         stop_ = true;
-        const int client = client_fd_.exchange(-1);
-        if (client >= 0) {
-            ::shutdown(client, SHUT_RDWR);
-            ::close(client);
+        const net::Socket client = client_fd_.exchange(net::invalid);
+        if (client != net::invalid) {
+            ::shutdown(client, net::shutdown_both);
+            net::close(client);
         }
-        if (listen_fd_ >= 0) ::close(listen_fd_);
+        if (listen_fd_ != net::invalid) net::close(listen_fd_);
         if (thread_.joinable()) thread_.join();
     }
 
@@ -311,8 +319,8 @@ class LoopbackServer {
 
   private:
     void serve() {
-        int client = ::accept(listen_fd_, nullptr, nullptr);
-        if (client < 0) return;
+        net::Socket client = ::accept(listen_fd_, nullptr, nullptr);
+        if (client == net::invalid) return;
         client_fd_ = client;
 
         while (!stop_) {
@@ -340,17 +348,17 @@ class LoopbackServer {
                 ++served_;
 
             std::uint32_t resp_len = htonl(static_cast<std::uint32_t>(response.size()));
-            ::send(client, &resp_len, sizeof(resp_len), 0);
-            ::send(client, response.data(), response.size(), 0);
+            ::send(client, reinterpret_cast<const char*>(&resp_len), sizeof(resp_len), 0);
+            ::send(client, response.data(), net::count(response.size()), 0);
         }
-        if (client_fd_.exchange(-1) >= 0) ::close(client);
+        if (client_fd_.exchange(net::invalid) != net::invalid) net::close(client);
     }
 
-    static bool recv_exact(int fd, void* buf, std::size_t n) {
+    static bool recv_exact(net::Socket fd, void* buf, std::size_t n) {
         auto* p = static_cast<char*>(buf);
         std::size_t got = 0;
         while (got < n) {
-            ssize_t r = ::recv(fd, p + got, n - got, 0);
+            const auto r = ::recv(fd, p + got, net::count(n - got), 0);
             if (r <= 0) return false;
             got += static_cast<std::size_t>(r);
         }
@@ -358,17 +366,17 @@ class LoopbackServer {
     }
 
     std::string response_;
-    int listen_fd_{-1};
+    net::Socket listen_fd_{net::invalid};
     std::uint16_t port_{0};
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<std::size_t> served_{0};
-    std::atomic<int> client_fd_{-1};
+    std::atomic<net::Socket> client_fd_{net::invalid};
 };
 
 std::uint16_t unused_loopback_port() {
-    const int socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(socket_fd >= 0);
+    const net::Socket socket_fd = net::open(AF_INET);
+    REQUIRE(socket_fd != net::invalid);
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -376,10 +384,10 @@ std::uint16_t unused_loopback_port() {
     addr.sin_port = 0;
     REQUIRE(::bind(socket_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 
-    socklen_t len = sizeof(addr);
+    net::Length len = sizeof(addr);
     REQUIRE(::getsockname(socket_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
     const auto port = ntohs(addr.sin_port);
-    ::close(socket_fd);
+    net::close(socket_fd);
     return port;
 }
 

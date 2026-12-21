@@ -972,6 +972,29 @@ TEST_CASE("Workspace namespace switch preserves unresolved Set-wide native "
 #endif
 }
 
+#ifdef _WIN32
+TEST_CASE("Windows workspace writer keeps its parent directory pinned until release",
+          "[mcp][workspace][writer][persistence]") {
+    Directory directory;
+    const auto parent = directory.path / "parent";
+    const auto moved = directory.path / "moved";
+    REQUIRE(fs::create_directory(parent));
+    std::error_code error;
+    {
+        Fixture fixture;
+        const auto file = parent / "workspace.json";
+        REQUIRE(save_workspace(fixture.session, file).success);
+        fs::rename(parent, moved, error);
+        REQUIRE(error);
+        REQUIRE(fs::is_regular_file(file));
+        REQUIRE_FALSE(fs::exists(moved));
+    }
+    fs::rename(parent, moved, error);
+    REQUIRE_FALSE(error);
+    REQUIRE(fs::is_regular_file(moved / "workspace.json"));
+}
+#endif
+
 TEST_CASE("Writer lock replacement before atomic publication preserves the main file",
           "[mcp][workspace][writer][persistence]") {
     Directory directory;

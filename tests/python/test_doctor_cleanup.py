@@ -10,7 +10,12 @@ import time
 from pathlib import Path
 
 import pytest
-from test_doctor import _sunny_mcp_binary, doctor, native_boundary  # noqa: F401
+from test_doctor import (  # noqa: F401
+    _sunny_mcp_binary,
+    doctor,
+    native_boundary,
+    owned_native_process,
+)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux descendant reaping witness")
@@ -75,6 +80,7 @@ def test_windows_native_declines_before_spawn_without_claiming_job_ownership(mon
     assert report["cleanup"] is None and report["doctor"] is None
 
 
+@owned_native_process
 @pytest.mark.usefixtures("native_boundary")
 def test_unconfirmed_cleanup_invalidates_an_actual_healthy_diagnosis(monkeypatch):
     """Installer confirmation must decline incomplete cleanup despite real fresh native reads."""

@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sunny/infrastructure/runtime_configuration.hpp>
@@ -16,6 +18,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <io.h>
+#include <share.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -246,8 +249,15 @@ std::uint16_t legacy_port(const RuntimeEnvironment& environment) {
 }
 void exclusive_write(const std::filesystem::path& output, const std::string& body) {
 #ifdef _WIN32
-    const int descriptor =
-        _wopen(output.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    int descriptor = -1;
+    const auto status = _wsopen_s(&descriptor,
+                                  output.c_str(),
+                                  _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+                                  _SH_DENYNO,
+                                  _S_IREAD | _S_IWRITE);
+    if (status != 0)
+        throw std::system_error(
+            status, std::generic_category(), "Cannot create exclusive migration output");
 #else
     const int descriptor = ::open(output.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 #endif
@@ -285,13 +295,27 @@ void exclusive_write(const std::filesystem::path& output, const std::string& bod
 } // namespace
 
 RuntimeEnvironment runtime_environment() {
+    const auto lookup = [](const char* key) -> std::optional<std::string> {
+#ifdef _WIN32
+        char* value = nullptr;
+        std::size_t size = 0;
+        const auto status = _dupenv_s(&value, &size, key);
+        std::unique_ptr<char, decltype(&std::free)> cleanup(value, &std::free);
+        if (status != 0) throw std::system_error(status, std::generic_category(), key);
+#else
+        const char* value = std::getenv(key);
+#endif
+        if (!value) return std::nullopt;
+        return std::string(value);
+    };
     RuntimeEnvironment result;
     for (const auto* key : legacy_keys)
-        if (const auto* value = std::getenv(key))
-            result.emplace(key, *value ? text(value, SUNNY_CONFIGURATION_MAX_PATH_BYTES, key) : "");
-    if (const auto* selected = std::getenv("SUNNY_CONFIG_PATH"))
+        if (const auto value = lookup(key))
+            result.emplace(
+                key, !value->empty() ? text(*value, SUNNY_CONFIGURATION_MAX_PATH_BYTES, key) : "");
+    if (const auto selected = lookup("SUNNY_CONFIG_PATH"))
         result.emplace("SUNNY_CONFIG_PATH",
-                       text(selected, SUNNY_CONFIGURATION_MAX_PATH_BYTES, "SUNNY_CONFIG_PATH"));
+                       text(*selected, SUNNY_CONFIGURATION_MAX_PATH_BYTES, "SUNNY_CONFIG_PATH"));
     return result;
 }
 void validate_runtime_configuration(std::string_view bytes) {

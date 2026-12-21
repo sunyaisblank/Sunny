@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import socket
 import struct
 import threading
@@ -11,6 +12,7 @@ import time
 from contextlib import contextmanager
 
 import pytest
+from Sunny.native_control import PeerControl
 from Sunny.server import TcpServer
 
 
@@ -157,13 +159,34 @@ def test_idle_owner_remains_usable_past_partial_frame_deadline_and_rejects_extra
             assert receive(owner)["value"] == {"second": 2}
 
 
+def test_client_reconnecting_on_eof_is_not_declined_for_its_own_old_connection(monkeypatch):
+    """Admission is released before a dropped client can observe the close."""
+    close = PeerControl.close
+
+    def slow_close(peer):
+        time.sleep(0.2)
+        close(peer)
+
+    monkeypatch.setattr(PeerControl, "close", slow_close)
+    with running(lambda request: {"success": True}, 0.05) as server:
+        with socket.create_connection(("127.0.0.1", server.bound_port), 1) as stalled:
+            stalled.sendall(b"\0\0")
+            assert stalled.recv(1) == b""
+        with socket.create_connection(("127.0.0.1", server.bound_port), 1) as replacement:
+            send(replacement, {})
+            assert receive(replacement)["success"] is True
+
+
 def test_listener_failure_closes_idle_worker_without_leaving_a_receiver_alive():
     """An actual listener failure releases the idle worker even without explicit shutdown."""
     with running(lambda request: {"success": True}) as server:
         with socket.create_connection(("127.0.0.1", server.bound_port), 1) as owner:
             send(owner, {})
             assert receive(owner)["success"]
-            server._server_socket.shutdown(socket.SHUT_RDWR)
+            if os.name == "nt":  # Winsock cannot shut down an unconnected listener.
+                server._server_socket.close()
+            else:
+                server._server_socket.shutdown(socket.SHUT_RDWR)
             worker = server._client_thread
             worker.join(1)
             assert not worker.is_alive()

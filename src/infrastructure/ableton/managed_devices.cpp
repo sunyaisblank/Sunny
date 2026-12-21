@@ -643,7 +643,7 @@ bool device_readonly_body_valid(const json& preview, std::string_view authority_
                      "host_qualified",
                      "opaque_state_observed"}) ||
             !integer(preview.at("schema_version"), 1) || preview.at("schema_version") != 1 ||
-            preview.at("authority_origin") != authority_origin ||
+            preview.at("authority_origin") != std::string(authority_origin) ||
             preview.at("native_mutation_started") != false ||
             preview.at("native_knob_only") != true || preview.at("host_qualified") != false ||
             preview.at("opaque_state_observed") != false)

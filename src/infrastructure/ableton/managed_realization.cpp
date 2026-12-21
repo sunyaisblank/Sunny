@@ -459,8 +459,8 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
             observation,
             intent.at("geometry"),
             std::ranges::find(properties, json("end_marker")) != properties.end());
-        for (const auto& [name, expected] : flags.items())
-            if (update.at(name) != expected) return false;
+        for (const auto& [flag, expected] : flags.items())
+            if (update.at(flag) != expected) return false;
         return true;
     }
     if (name == "sunny_managed_revise_note_population") {

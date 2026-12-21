@@ -24,6 +24,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace sunny::infrastructure {
@@ -141,6 +146,111 @@ class StdioIo final : public McpIo {
   private:
     int input_flags_ = -1, output_flags_ = -1;
     struct sigaction previous_pipe_ {};
+    std::array<char, 16384> buffer_{};
+    std::size_t offset_ = 0, available_ = 0;
+};
+#else
+// The standalone Windows server accepts byte pipes only. A console or file
+// cannot supply the same bounded cancellation and output guarantees.
+class StdioIo final : public McpIo {
+    class Pipe {
+      public:
+        explicit Pipe(DWORD stream) : handle_(::GetStdHandle(stream)) {
+            DWORD flags = 0;
+            if (::GetFileType(handle_) != FILE_TYPE_PIPE ||
+                !::GetNamedPipeInfo(handle_, &flags, nullptr, nullptr, nullptr) ||
+                (flags & PIPE_TYPE_MESSAGE) != 0 ||
+                !::GetNamedPipeHandleStateW(
+                    handle_, &previous_, nullptr, nullptr, nullptr, nullptr, 0))
+                throw std::runtime_error("Windows MCP stdio requires byte pipes");
+            DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+            if (!::SetNamedPipeHandleState(handle_, &mode, nullptr, nullptr))
+                throw std::runtime_error("Cannot bound Windows MCP pipe");
+        }
+        Pipe(const Pipe&) = delete;
+        Pipe& operator=(const Pipe&) = delete;
+        ~Pipe() { ::SetNamedPipeHandleState(handle_, &previous_, nullptr, nullptr); }
+        HANDLE get() const noexcept { return handle_; }
+
+      private:
+        HANDLE handle_;
+        DWORD previous_ = 0;
+    };
+
+    // Pipe buffers can be 4 KiB and a Windows sleep can last a 16 ms scheduler
+    // tick. Yield while a transfer is moving so large messages meet the output
+    // deadline; sleep once the peer has been idle.
+    class Pace {
+      public:
+        void progressed() noexcept { last_ = std::chrono::steady_clock::now(); }
+        void wait() const {
+            if (std::chrono::steady_clock::now() - last_ < std::chrono::milliseconds(5))
+                std::this_thread::yield();
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+      private:
+        std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+    };
+
+  public:
+    McpReadResult read(char& byte, const std::atomic<bool>& running) override {
+        while (running.load()) {
+            if (offset_ < available_) {
+                byte = buffer_[offset_++];
+                return McpReadResult::Byte;
+            }
+            DWORD count = 0;
+            if (!::ReadFile(input_.get(),
+                            buffer_.data(),
+                            static_cast<DWORD>(buffer_.size()),
+                            &count,
+                            nullptr)) {
+                const DWORD error = ::GetLastError();
+                if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED)
+                    return McpReadResult::End;
+                if (error != ERROR_NO_DATA) throw std::runtime_error("MCP input read failed");
+            }
+            if (!count) {
+                input_pace_.wait();
+                continue;
+            }
+            input_pace_.progressed();
+            offset_ = 0;
+            available_ = count;
+        }
+        return McpReadResult::Stopped;
+    }
+
+    bool write(std::string_view line,
+               std::chrono::steady_clock::time_point deadline,
+               const std::atomic<bool>& running) override {
+        std::size_t chunk = 4096;
+        Pace pace;
+        while (!line.empty() && running.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            DWORD count = 0;
+            const auto requested = static_cast<DWORD>(std::min(chunk, line.size()));
+            if (!::WriteFile(output_.get(), line.data(), requested, &count, nullptr)) return false;
+            if (count) {
+                line.remove_prefix(count);
+                chunk = 4096;
+                pace.progressed();
+            } else if (requested > 1) {
+                // Some byte pipes accept only writes that fit the current buffer.
+                chunk = requested / 2;
+            } else {
+                pace.wait();
+                chunk = 4096;
+            }
+        }
+        return line.empty();
+    }
+
+  private:
+    Pipe input_{STD_INPUT_HANDLE}, output_{STD_OUTPUT_HANDLE};
+    Pace input_pace_;
     std::array<char, 16384> buffer_{};
     std::size_t offset_ = 0, available_ = 0;
 };
@@ -391,13 +501,8 @@ void McpServer::set_tool_executor(McpToolExecutor executor) {
 }
 
 void McpServer::run() {
-#ifndef _WIN32
     StdioIo io;
     run(io);
-#else
-    throw std::runtime_error("The supported Windows MCP client runs Sunny in Docker; bounded "
-                             "standalone stdio requires POSIX");
-#endif
 }
 
 void McpServer::run(std::istream& input, std::ostream& output) {
@@ -801,7 +906,8 @@ nlohmann::json McpServer::process_request(const nlohmann::json& message) {
     if (params.contains("_meta") && params["_meta"].is_object() &&
         params["_meta"].contains("io.modelcontextprotocol/protocolVersion")) {
         const auto& version = params["_meta"]["io.modelcontextprotocol/protocolVersion"];
-        if (!version.is_string() || version != MODERN_PROTOCOL_VERSION) {
+        if (!version.is_string() ||
+            version.get_ref<const std::string&>() != MODERN_PROTOCOL_VERSION) {
             return {{"jsonrpc", "2.0"},
                     {"id", id},
                     {"error",

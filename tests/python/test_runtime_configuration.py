@@ -54,7 +54,7 @@ def test_both_roles_accept_typed_endpoints_and_spaced_paths(host, port):
         b'{"configuration_schema_version":1.0,"client":{}}',
         b'{"configuration_schema_version":1}',
         b'{"configuration_schema_version":1,"native":{"bridge":{"bind_host":"127.0.0.1","port":NaN}}}',
-        b"{" + b" " * 65536 + b"}",
+        pytest.param(b"{" + b" " * 65536 + b"}", id="oversized-json"),
         b'{"x":' + b"[" * 9 + b"0" + b"]" * 9 + b"}",
         b"\xff{}",
     ],
@@ -175,7 +175,8 @@ def test_native_cli_standalone_migration_requires_no_live_import(tmp_path):
 @pytest.fixture
 def binary():
     """Require an actual configuration-capable build, without qualifying stale binaries."""
-    selected = Path(os.environ.get("SUNNY_MCP_BINARY", ROOT / ".bin/sunny-mcp"))
+    executable = "sunny-mcp.exe" if os.name == "nt" else "sunny-mcp"
+    selected = Path(os.environ.get("SUNNY_MCP_BINARY", ROOT / ".bin" / executable))
     if not selected.is_file():
         pytest.skip("new configuration-capable sunny-mcp has not been built")
     result = subprocess.run(
@@ -302,6 +303,19 @@ def test_actual_json_offline_save_restart_and_explicit_backup(binary, tmp_path, 
         assert "error" not in authored, authored
         saved = client.call("workspace_save", path=str(workspace))
         assert saved["success"] and saved["durability_confirmed"], saved
+        if os.name == "nt":
+            # The harness declares the selected CMake profile independently of the reply.
+            profile = os.environ.get("SUNNY_TEST_WINDOWS_NTFS_HISTORY", "0")
+            assert profile in {"0", "1"}
+            expected = profile == "1"
+            assert saved["native_history_available"] is expected, saved
+            ns = json.loads(workspace.read_bytes())["native_realization"]["workspace_namespace"]
+            ledger = directory / ns / "ledger.json"
+            if expected:
+                record = json.loads(ledger.read_bytes())
+                assert record["workspace_namespace"] == ns and not record["attempts"]
+            else:
+                assert not ledger.exists()
         saved = client.call("workspace_save", path=str(workspace))
         assert saved["success"], saved
     finally:
@@ -316,6 +330,25 @@ def test_actual_json_offline_save_restart_and_explicit_backup(binary, tmp_path, 
     assert recovered.returncode == 0 and "restored explicit backup" in recovered.stderr
     assert workspace.read_bytes() == b"corrupted main preserved"
     assert workspace.with_name(workspace.name + ".bak").read_bytes() == bytes_before
+
+
+def test_non_ascii_workspace_path_is_utf8_in_tools_and_environment(binary, tmp_path, monkeypatch):
+    """The named file is written literally, whatever the machine's legacy code page is."""
+    from test_live_end_to_end import _McpClient
+
+    for key in (*configuration.LEGACY_KEYS, "SUNNY_CONFIG_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    workspace = tmp_path / "\u00dcbung \u97f3\u697d.json"
+    client = _McpClient(None, 0, host=None, command=[str(binary)])
+    try:
+        saved = client.call("workspace_save", path=str(workspace))
+        assert saved["success"], saved
+    finally:
+        client.close()
+    assert json.loads(workspace.read_bytes())["format"] == "sunny-workspace"
+    restarted = run_binary(binary, environment={"SUNNY_WORKSPACE_PATH": str(workspace)})
+    assert restarted.returncode == 0, restarted.stderr
+    assert "restored authored workspace" in restarted.stderr
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2"])

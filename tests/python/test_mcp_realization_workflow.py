@@ -27,7 +27,12 @@ from live_model import Clip, LiveSet, MidiNoteVector, Track
 from Sunny import surface as surface_module
 from Sunny.build_identity import BRIDGE_SOURCE_SHA256
 from Sunny.surface import SunnyControlSurface
-from test_live_end_to_end import _LiveMainThread, _McpClient, _sunny_mcp_binary
+from test_live_end_to_end import (
+    _LiveMainThread,
+    _McpClient,
+    _require_native_history,
+    _sunny_mcp_binary,
+)
 
 
 class NativeWorkflow:
@@ -191,6 +196,7 @@ class NativeWorkflow:
 
     def history_ledger(self) -> Path:
         """Return the actual host ledger backing the immutable native receipt namespace."""
+        _require_native_history(self.command)
         metadata = json.loads(self.workspace.read_text())["native_realization"]
         return (
             self.host_path(metadata["history_base_directory"])
@@ -229,6 +235,7 @@ def _realize(client, name):
 
 
 def _author(client, workflow):
+    _require_native_history(workflow.command)
     _ok(
         client,
         "score_create",

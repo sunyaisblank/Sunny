@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from test_live_end_to_end import _require_native_history
 from test_mcp_native_effect_workflow import effect_workflow as effect_workflow
 from test_mcp_native_mixer_workflow import mixer_workflow as mixer_workflow
 from test_mcp_native_project_portfolio import author_complete_portfolio
@@ -55,6 +56,7 @@ def test_existing_active_effect_target_outside_native_domain_refuses_before_note
 ):
     """Current active neutral Eq8 targets can be formatter-admitted before notes."""
     workflow = native_admission_workflow
+    _require_native_history(workflow.command)
     with workflow.process() as client:
         authored = author_complete_portfolio(client, workflow)
         selection = _selection(client, authored, lane=False)

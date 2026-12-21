@@ -271,10 +271,10 @@ struct TcpConfig {
  * LomRequests to JSON, sends them, and deserialises responses.
  *
  * Wire protocol: 4-byte big-endian length prefix + UTF-8 JSON payload.
- * Uses POSIX sockets; compatible with WSL2 connecting to Windows host.
+ * Uses Winsock or POSIX sockets; compatible with WSL2 connecting to Windows host.
  * Hostname resolution in the supported POSIX container/WSL client requires
  * Python 3 with its socket/JSON standard library; numeric literals bypass it.
- * A native Windows client resolver/socket profile is not implemented here.
+ * Windows uses Winsock and cancellable GetAddrInfoExW hostname resolution.
  *
  * The connection persists across requests. Before each request the transport
  * checks whether the peer closed the idle connection (a Remote Script reload,

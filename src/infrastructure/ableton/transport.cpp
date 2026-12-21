@@ -4,12 +4,13 @@
  *
  *
  * CommandBuffer: recording transport (test double and offline compilation).
- * TcpTransport: live POSIX-socket connection to the Sunny Remote Script
+ * TcpTransport: live socket connection to the Sunny Remote Script
  *                 TCP server (4-byte big-endian length prefix + JSON).
  */
 
+#include "socket_platform.hpp"
+
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -19,22 +20,20 @@
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #endif
-#include <fcntl.h>
 #include <limits>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
 #include <string>
 #include <string_view>
 #include <sunny/infrastructure/ableton/transport.hpp>
 #include <sunny/infrastructure/request_control.hpp>
-#include <sys/socket.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <spawn.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#else
+#include <mstcpip.h>
+#endif
 #include <type_traits>
-#include <unistd.h>
 #include <utility>
 
 namespace sunny::infrastructure {
@@ -226,7 +225,7 @@ void shift_indexed_counts(std::map<std::string, std::uint32_t>& counts,
 class TcpTransport::SocketHandle {
   public:
     SocketHandle() = default;
-    explicit SocketHandle(int descriptor) noexcept : descriptor_(descriptor) {}
+    explicit SocketHandle(net::Socket descriptor) noexcept : descriptor_(descriptor) {}
 
     ~SocketHandle() { reset(); }
 
@@ -240,18 +239,20 @@ class TcpTransport::SocketHandle {
         return *this;
     }
 
-    [[nodiscard]] int get() const noexcept { return descriptor_; }
-    [[nodiscard]] explicit operator bool() const noexcept { return descriptor_ >= 0; }
+    [[nodiscard]] net::Socket get() const noexcept { return descriptor_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return descriptor_ != net::invalid; }
 
-    [[nodiscard]] int release() noexcept { return std::exchange(descriptor_, -1); }
+    [[nodiscard]] net::Socket release() noexcept {
+        return std::exchange(descriptor_, net::invalid);
+    }
 
-    void reset(int descriptor = -1) noexcept {
-        if (descriptor_ >= 0) ::close(descriptor_);
+    void reset(net::Socket descriptor = net::invalid) noexcept {
+        if (descriptor_ != net::invalid) net::close(descriptor_);
         descriptor_ = descriptor;
     }
 
   private:
-    int descriptor_{-1};
+    net::Socket descriptor_{net::invalid};
 };
 
 // =============================================================================
@@ -363,7 +364,7 @@ void CommandBuffer::set_target_snapshot(AbletonTargetSnapshot snapshot) {
 }
 
 // =============================================================================
-// TcpTransport — POSIX socket implementation
+// TcpTransport — socket implementation
 // =============================================================================
 
 std::string_view describe(ConnectFailure failure) noexcept {
@@ -373,9 +374,13 @@ std::string_view describe(ConnectFailure failure) noexcept {
     case ConnectFailure::HostUnresolved:
         return "the host name did not resolve to an address";
     case ConnectFailure::ResolverUnavailable:
+#ifdef _WIN32
+        return "the Windows hostname resolver could not run or returned invalid data";
+#else
         return "the owned Python 3 hostname resolver could not run or returned invalid data; "
                "install Python 3 with its socket and JSON standard library, or use a numeric "
                "address";
+#endif
     case ConnectFailure::Busy:
         return "the Sunny bridge already has an active client; close that client and retry "
                "explicitly";
@@ -441,7 +446,7 @@ std::string indeterminate(std::string_view reason) {
 
 struct ResolvedAddress {
     sockaddr_storage storage{};
-    socklen_t size{};
+    net::Length size{};
 };
 
 using AddressResult = std::expected<std::vector<ResolvedAddress>, ConnectFailure>;
@@ -462,14 +467,95 @@ std::vector<ResolvedAddress> numeric_addresses(const TcpConfig& config) {
         if ((address->ai_family == AF_INET || address->ai_family == AF_INET6) &&
             address->ai_addrlen <= sizeof(sockaddr_storage)) {
             ResolvedAddress item;
-            item.size = address->ai_addrlen;
-            std::memcpy(&item.storage, address->ai_addr, item.size);
+            item.size = static_cast<net::Length>(address->ai_addrlen);
+            std::memcpy(&item.storage, address->ai_addr, address->ai_addrlen);
             result.push_back(item);
         }
     }
     return result;
 }
 
+#ifdef _WIN32
+AddressResult resolve_hostname(const TcpConfig& config,
+                               std::chrono::steady_clock::time_point deadline) {
+    if (request_revoked(true)) return std::unexpected(ConnectFailure::RequestRevoked);
+    if (std::chrono::steady_clock::now() >= deadline)
+        return std::unexpected(ConnectFailure::TimedOut);
+    std::wstring host(config.host.size(), L'\0');
+    const int length = ::MultiByteToWideChar(CP_UTF8,
+                                             MB_ERR_INVALID_CHARS,
+                                             config.host.data(),
+                                             static_cast<int>(config.host.size()),
+                                             host.data(),
+                                             static_cast<int>(host.size()));
+    if (!length) return std::unexpected(ConnectFailure::InvalidConfiguration);
+    host.resize(static_cast<std::size_t>(length));
+    const auto service = std::to_wstring(config.port);
+    ADDRINFOEXW hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_NUMERICSERV;
+    ADDRINFOEXW* resolved = nullptr;
+    OVERLAPPED operation{};
+    operation.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!operation.hEvent) return std::unexpected(ConnectFailure::ResolverUnavailable);
+    HANDLE cancellation = nullptr;
+    int status = ::GetAddrInfoExW(host.c_str(),
+                                  service.c_str(),
+                                  NS_ALL,
+                                  nullptr,
+                                  &hints,
+                                  &resolved,
+                                  nullptr,
+                                  &operation,
+                                  nullptr,
+                                  &cancellation);
+    std::optional<ConnectFailure> failure;
+    if (status == WSA_IO_PENDING) {
+        while (true) {
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if (request_revoked(true))
+                failure = ConnectFailure::RequestRevoked;
+            else if (remaining <= std::chrono::steady_clock::duration::zero())
+                failure = ConnectFailure::TimedOut;
+            else {
+                const auto wait = ::WaitForSingleObject(
+                    operation.hEvent,
+                    static_cast<DWORD>(std::min(10, poll_milliseconds(remaining))));
+                if (wait == WAIT_TIMEOUT) continue;
+                if (wait == WAIT_OBJECT_0) break;
+                failure = ConnectFailure::ResolverUnavailable;
+            }
+            // Cancellation races completion. Keep all buffers alive through the final notification.
+            ::GetAddrInfoExCancel(&cancellation);
+            ::WaitForSingleObject(operation.hEvent, INFINITE);
+            break;
+        }
+        status = ::GetAddrInfoExOverlappedResult(&operation);
+    }
+    ::CloseHandle(operation.hEvent);
+    const std::unique_ptr<ADDRINFOEXW, decltype(&::FreeAddrInfoExW)> cleanup(resolved,
+                                                                             &::FreeAddrInfoExW);
+    if (failure) return std::unexpected(*failure);
+    if (status == WSAHOST_NOT_FOUND || status == WSANO_DATA)
+        return std::unexpected(ConnectFailure::HostUnresolved);
+    if (status != 0) return std::unexpected(ConnectFailure::ResolverUnavailable);
+    std::vector<ResolvedAddress> result;
+    for (const auto* address = resolved; address; address = address->ai_next) {
+        if (address->ai_family != AF_INET && address->ai_family != AF_INET6) continue;
+        if (!address->ai_addr || address->ai_addrlen > sizeof(sockaddr_storage) ||
+            result.size() >= 64)
+            return std::unexpected(ConnectFailure::ResolverUnavailable);
+        ResolvedAddress item;
+        item.size = static_cast<net::Length>(address->ai_addrlen);
+        std::memcpy(&item.storage, address->ai_addr, address->ai_addrlen);
+        result.push_back(item);
+    }
+    if (result.empty()) return std::unexpected(ConnectFailure::HostUnresolved);
+    return result;
+}
+#else
 /// Each hostname lookup owns one exec'ed resolver process and one capped pipe.
 /// Unlike a detached DNS thread, its lifetime ends before connect() returns.
 AddressResult resolve_hostname(const TcpConfig& config,
@@ -636,6 +722,7 @@ except Exception: sys.exit(3)
     }
     return result;
 }
+#endif
 
 } // namespace
 
@@ -674,11 +761,14 @@ bool TcpTransport::connect() {
     if (request_revoked(true)) return fail(ConnectFailure::RequestRevoked);
     const Deadline deadline =
         request_bounded_deadline(std::chrono::steady_clock::now() + config_.connect_timeout);
+    if (!net::ready()) return fail(ConnectFailure::SocketError);
     auto addresses = numeric_addresses(config_);
     if (addresses.empty()) {
+#ifndef _WIN32
         if (config_.resolver_executable.empty() || config_.resolver_executable.size() > 4096 ||
             config_.resolver_executable.find('\0') != std::string::npos)
             return fail(ConnectFailure::ResolverUnavailable);
+#endif
         auto resolved = resolve_hostname(config_, deadline);
         if (!resolved) return fail(resolved.error());
         addresses = std::move(*resolved);
@@ -686,39 +776,65 @@ bool TcpTransport::connect() {
     const auto attempt = [&](const ResolvedAddress& address) -> std::optional<ConnectFailure> {
         if (request_revoked(true)) return ConnectFailure::RequestRevoked;
         if (std::chrono::steady_clock::now() >= deadline) return ConnectFailure::TimedOut;
-        SocketHandle candidate{::socket(address.storage.ss_family, SOCK_STREAM, IPPROTO_TCP)};
-        if (!candidate) return ConnectFailure::SocketError;
-        if (::fcntl(candidate.get(), F_SETFD, FD_CLOEXEC) < 0) {
-            return ConnectFailure::SocketError;
-        }
-        const int original_flags = ::fcntl(candidate.get(), F_GETFL, 0);
-        if (original_flags < 0 ||
-            ::fcntl(candidate.get(), F_SETFL, original_flags | O_NONBLOCK) < 0) {
-            return ConnectFailure::SocketError;
-        }
+        SocketHandle candidate{net::open(address.storage.ss_family)};
+        if (!candidate || !net::nonblocking(candidate.get())) return ConnectFailure::SocketError;
 
+#ifdef _WIN32
+        // Keep the local send queue bounded so a stalled peer exerts back pressure.
+        const int buffer_size = 64 * 1024;
+        if (::setsockopt(candidate.get(),
+                         SOL_SOCKET,
+                         SO_SNDBUF,
+                         reinterpret_cast<const char*>(&buffer_size),
+                         sizeof(buffer_size)) != 0)
+            return ConnectFailure::SocketError;
+        // Winsock retries refused local connections by default. A local RST
+        // must leave time to try the next resolved address (e.g. localhost).
+        const auto* endpoint = reinterpret_cast<const sockaddr*>(&address.storage);
+        if ((endpoint->sa_family == AF_INET &&
+             (ntohl(reinterpret_cast<const sockaddr_in*>(endpoint)->sin_addr.s_addr) >> 24) ==
+                 127) ||
+            (endpoint->sa_family == AF_INET6 &&
+             IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6*>(endpoint)->sin6_addr))) {
+            TCP_INITIAL_RTO_PARAMETERS options{TCP_INITIAL_RTO_DEFAULT_RTT,
+                                               TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS};
+            DWORD returned = 0;
+            if (::WSAIoctl(candidate.get(),
+                           SIO_TCP_INITIAL_RTO,
+                           &options,
+                           sizeof(options),
+                           nullptr,
+                           0,
+                           &returned,
+                           nullptr,
+                           nullptr) != 0)
+                return ConnectFailure::SocketError;
+        }
+#endif
         if (::connect(candidate.get(),
                       reinterpret_cast<const sockaddr*>(&address.storage),
                       address.size) < 0) {
-            if (errno != EINPROGRESS) return ConnectFailure::Refused;
+            if (!net::connecting()) return ConnectFailure::Refused;
             pollfd descriptor{candidate.get(), POLLOUT, 0};
             int ready = 0;
             do {
                 if (request_revoked(true)) return ConnectFailure::RequestRevoked;
                 if (std::chrono::steady_clock::now() >= deadline) return ConnectFailure::TimedOut;
-                ready = ::poll(
+                ready = net::poll(
                     &descriptor,
-                    1,
                     std::min(50, poll_milliseconds(deadline - std::chrono::steady_clock::now())));
-            } while (ready == 0 || (ready < 0 && errno == EINTR));
+            } while (ready == 0 || (ready < 0 && net::interrupted()));
             if (ready < 0) return ConnectFailure::SocketError;
             int socket_error = 0;
-            socklen_t error_size = sizeof(socket_error);
-            if (::getsockopt(candidate.get(), SOL_SOCKET, SO_ERROR, &socket_error, &error_size) !=
-                0) {
+            net::Length error_size = sizeof(socket_error);
+            if (::getsockopt(candidate.get(),
+                             SOL_SOCKET,
+                             SO_ERROR,
+                             reinterpret_cast<char*>(&socket_error),
+                             &error_size) != 0) {
                 return ConnectFailure::SocketError;
             }
-            if (socket_error == ETIMEDOUT) return ConnectFailure::TimedOut;
+            if (socket_error == net::timed_out) return ConnectFailure::TimedOut;
             if (socket_error != 0) return ConnectFailure::Refused;
         }
 
@@ -765,14 +881,14 @@ TcpTransport::IdlePeer TcpTransport::idle_peer_state() const {
     pollfd descriptor{socket_->get(), POLLIN, 0};
     int ready = 0;
     do {
-        ready = ::poll(&descriptor, 1, 0);
-    } while (ready < 0 && errno == EINTR);
+        ready = net::poll(&descriptor, 0);
+    } while (ready < 0 && net::interrupted());
     if (ready == 0) return IdlePeer::Quiet;
     if (ready < 0) return IdlePeer::Closed;
     char byte;
-    const auto received = ::recv(socket_->get(), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    const auto received = ::recv(socket_->get(), &byte, 1, MSG_PEEK);
     if (received > 0) return IdlePeer::UnsolicitedData;
-    if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return IdlePeer::Quiet;
+    if (received < 0 && (net::would_block())) return IdlePeer::Quiet;
     return IdlePeer::Closed;
 }
 
@@ -814,13 +930,16 @@ TcpTransport::send_all(const void* data, std::size_t n, Deadline deadline, bool 
         if (remaining <= std::chrono::steady_clock::duration::zero())
             return Receipt::DeadlineExpired;
         pollfd descriptor{socket_->get(), POLLOUT, 0};
-        const auto ready = ::poll(&descriptor, 1, std::min(50, poll_milliseconds(remaining)));
-        if (ready < 0 && errno == EINTR) continue;
+        const auto ready = net::poll(&descriptor, std::min(50, poll_milliseconds(remaining)));
+        if (ready < 0 && net::interrupted()) continue;
         if (ready == 0) continue;
         if (ready < 0) return Receipt::ConnectionClosed;
         if (request_revoked(read_only)) return Receipt::RequestRevoked;
-        auto r = ::send(socket_->get(), ptr + sent, n - sent, MSG_NOSIGNAL);
-        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        // Winsock can queue an entire oversized send despite a small SO_SNDBUF.
+        // Return to cancellation and deadline checks after each bounded write.
+        const auto chunk = std::min<std::size_t>(n - sent, 64 * 1024);
+        const auto r = ::send(socket_->get(), ptr + sent, net::count(chunk), net::send_flags);
+        if (r < 0 && (net::interrupted() || net::would_block())) continue;
         if (r <= 0) return Receipt::ConnectionClosed;
         sent += static_cast<std::size_t>(r);
     }
@@ -837,12 +956,12 @@ TcpTransport::recv_all(void* data, std::size_t n, Deadline deadline, bool read_o
         if (remaining <= std::chrono::steady_clock::duration::zero())
             return Receipt::DeadlineExpired;
         pollfd descriptor{socket_->get(), POLLIN, 0};
-        const int ready = ::poll(&descriptor, 1, std::min(50, poll_milliseconds(remaining)));
-        if (ready < 0 && errno == EINTR) continue;
+        const int ready = net::poll(&descriptor, std::min(50, poll_milliseconds(remaining)));
+        if (ready < 0 && net::interrupted()) continue;
         if (ready == 0) continue;
         if (ready < 0) return Receipt::ConnectionClosed;
-        const auto r = ::recv(socket_->get(), ptr + received, n - received, 0);
-        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        const auto r = ::recv(socket_->get(), ptr + received, net::count(n - received), 0);
+        if (r < 0 && (net::interrupted() || net::would_block())) continue;
         if (r <= 0) return Receipt::ConnectionClosed;
         received += static_cast<std::size_t>(r);
     }

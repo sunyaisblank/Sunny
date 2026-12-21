@@ -155,7 +155,7 @@ TEST_CASE("Transport state management", "[transport][render]") {
 
     SECTION("Stop resets to beginning") {
         transport.play();
-        transport.advance(1000);
+        REQUIRE(transport.advance(1000).has_value());
         transport.stop();
 
         REQUIRE(transport.state() == TransportState::Stopped);
@@ -164,7 +164,7 @@ TEST_CASE("Transport state management", "[transport][render]") {
 
     SECTION("Pause maintains position") {
         transport.play();
-        transport.advance(1000);
+        REQUIRE(transport.advance(1000).has_value());
         transport.pause();
 
         REQUIRE(transport.state() == TransportState::Paused);
@@ -180,16 +180,16 @@ TEST_CASE("Tempo control", "[transport][render]") {
     }
 
     SECTION("Set valid tempo") {
-        transport.set_tempo(140.0);
+        REQUIRE(transport.set_tempo(140.0).has_value());
         REQUIRE(transport.tempo() == 140.0);
     }
 
     SECTION("Reject out-of-range tempo") {
-        transport.set_tempo(10.0);           // Too slow
-        REQUIRE(transport.tempo() == 120.0); // Unchanged
+        REQUIRE_FALSE(transport.set_tempo(10.0).has_value()); // Too slow
+        REQUIRE(transport.tempo() == 120.0);                  // Unchanged
 
-        transport.set_tempo(1500.0);         // Too fast
-        REQUIRE(transport.tempo() == 120.0); // Unchanged
+        REQUIRE_FALSE(transport.set_tempo(1500.0).has_value()); // Too fast
+        REQUIRE(transport.tempo() == 120.0);                    // Unchanged
     }
 }
 
@@ -198,24 +198,24 @@ TEST_CASE("Position tracking", "[transport][render]") {
 
     SECTION("Advance increases position") {
         transport.play();
-        transport.advance(480);
+        REQUIRE(transport.advance(480).has_value());
 
         auto pos = transport.position();
         REQUIRE(pos.ticks == 480);
     }
 
     SECTION("Advance only when playing") {
-        transport.advance(480); // Not playing
+        REQUIRE(transport.advance(480).has_value()); // Not playing
         REQUIRE(transport.position().ticks == 0);
 
         transport.play();
-        transport.advance(480);
+        REQUIRE(transport.advance(480).has_value());
         REQUIRE(transport.position().ticks == 480);
     }
 
     SECTION("Position distinguishes Sunny whole-note units from quarter-note host beats") {
         transport.play();
-        transport.advance(480); // One quarter note at 480 PPQ.
+        REQUIRE(transport.advance(480).has_value()); // One quarter note at 480 PPQ.
 
         auto pos = transport.position();
         auto beats = pos.to_beats();
@@ -236,21 +236,21 @@ TEST_CASE("Event scheduling", "[transport][render]") {
     transport.set_note_off_callback([&](const NoteEvent&) { note_off_count++; });
 
     SECTION("Scheduled events dispatch at correct tick") {
-        transport.schedule_note(480, 60, Beat{1, 1}, 100);
+        REQUIRE(transport.schedule_note(480, 60, Beat{1, 1}, 100).has_value());
         transport.play();
 
-        transport.advance(240); // Not yet
+        REQUIRE(transport.advance(240).has_value()); // Not yet
         REQUIRE(note_on_count == 0);
 
-        transport.advance(240); // Now at tick 480
+        REQUIRE(transport.advance(240).has_value()); // Now at tick 480
         REQUIRE(note_on_count == 1);
     }
 
     SECTION("Clear removes scheduled events") {
-        transport.schedule_note(480, 60, Beat{1, 1}, 100);
+        REQUIRE(transport.schedule_note(480, 60, Beat{1, 1}, 100).has_value());
         transport.clear_scheduled();
         transport.play();
-        transport.advance(960);
+        REQUIRE(transport.advance(960).has_value());
 
         REQUIRE(note_on_count == 0);
     }

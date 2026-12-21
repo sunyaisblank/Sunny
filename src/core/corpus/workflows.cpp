@@ -59,12 +59,12 @@ bool contains_case_insensitive(const std::string& value, const std::string& toke
 }
 
 std::optional<std::uint8_t> cadence_code(const std::string& name) {
-    if (name == "PAC") return 0;
-    if (name == "IAC") return 1;
-    if (name == "HC") return 2;
-    if (name == "DC") return 3;
-    if (name == "PC") return 4;
-    if (name == "Phrygian") return 5;
+    if (name == "PAC") return std::uint8_t{0};
+    if (name == "IAC") return std::uint8_t{1};
+    if (name == "HC") return std::uint8_t{2};
+    if (name == "DC") return std::uint8_t{3};
+    if (name == "PC") return std::uint8_t{4};
+    if (name == "Phrygian") return std::uint8_t{5};
     return std::nullopt;
 }
 
@@ -1545,9 +1545,9 @@ Result<void> detect_signature_patterns(CorpusDatabase& corpus,
     // comparative composer baseline, and the target is excluded from it.
     for (const auto& [_, work] : corpus.works) {
         if (!work.analysis_complete || work.metadata.composer.value == 0) continue;
-        const auto evidence = work.analysis.evidence.find("harmonic");
-        if (evidence != work.analysis.evidence.end() &&
-            evidence->second.kind == AnalysisEvidenceKind::Unavailable)
+        const auto harmonic_evidence = work.analysis.evidence.find("harmonic");
+        if (harmonic_evidence != work.analysis.evidence.end() &&
+            harmonic_evidence->second.kind == AnalysisEvidenceKind::Unavailable)
             continue;
         auto& counts = work.metadata.composer == composer_id ? target : baseline;
         const auto before = counts.windows;

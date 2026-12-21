@@ -771,9 +771,9 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
         for (const auto& directive : part.part_directives) {
             std::optional<std::uint8_t> controller;
             if (directive.directive == DirectiveType::SustainingPedal)
-                controller = 64;
+                controller = std::uint8_t{64};
             else if (directive.directive == DirectiveType::UnaCorda)
-                controller = 67;
+                controller = std::uint8_t{67};
 
             if (!controller) {
                 report.diagnostics.push_back(

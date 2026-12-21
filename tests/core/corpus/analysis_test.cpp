@@ -29,7 +29,7 @@ Score make_basic_score() {
     spec.total_bars = 4;
     spec.bpm = 120.0;
     spec.key_root = SpelledPitch{0, 0, 4}; // C
-    spec.key_accidentals = 0;
+    spec.key_accidentals = std::int8_t{0};
     spec.time_sig_num = 4;
     spec.time_sig_den = 4;
 
@@ -544,7 +544,8 @@ TEST_CASE("a G major arpeggio is wholly diatonic in G major",
     CHECK(voice.note_count == 4);
     CHECK(voice.chromaticism_rate == Catch::Approx(0.0f));
     CHECK(voice.scale_degree_distribution ==
-          std::map<std::uint8_t, std::uint32_t>{{1, 1}, {3, 2}, {5, 1}});
+          std::map<std::uint8_t, std::uint32_t>{
+              {std::uint8_t{1}, 1}, {std::uint8_t{3}, 2}, {std::uint8_t{5}, 1}});
 }
 
 TEST_CASE("one chromatic tone in five gives chromaticism 0.2 and a complete histogram",
@@ -565,7 +566,11 @@ TEST_CASE("one chromatic tone in five gives chromaticism 0.2 and a complete hist
     CHECK(voice.chromaticism_rate == Catch::Approx(0.2f));
     CHECK(histogram_total(voice.scale_degree_distribution) == 5);
     CHECK(voice.scale_degree_distribution ==
-          std::map<std::uint8_t, std::uint32_t>{{0, 1}, {1, 1}, {2, 1}, {3, 1}, {5, 1}});
+          std::map<std::uint8_t, std::uint32_t>{{std::uint8_t{0}, 1},
+                                                {std::uint8_t{1}, 1},
+                                                {std::uint8_t{2}, 1},
+                                                {std::uint8_t{3}, 1},
+                                                {std::uint8_t{5}, 1}});
 }
 
 TEST_CASE("a tied continuation counts as one sounding note without an extra interval or onset",
@@ -579,8 +584,9 @@ TEST_CASE("a tied continuation counts as one sounding note without an extra inte
 
     const auto voice = analyze_melodic(score)->per_voice_analysis.at(0);
     CHECK(voice.note_count == 4);
-    CHECK(voice.interval_distribution ==
-          std::map<std::int8_t, std::uint32_t>{{-3, 1}, {3, 1}, {4, 1}});
+    CHECK(voice.interval_distribution == std::map<std::int8_t, std::uint32_t>{{std::int8_t{-3}, 1},
+                                                                              {std::int8_t{3}, 1},
+                                                                              {std::int8_t{4}, 1}});
     CHECK(histogram_total(voice.scale_degree_distribution) == 4);
 
     const auto rhythm = analyze_rhythmic(score);
@@ -657,7 +663,8 @@ TEST_CASE("all structural melodic lanes retain MIDI zero and their exact attack 
     CHECK(high.voice_index == 5);
     CHECK(high.note_count == 4);
     CHECK(high.chromaticism_rate == Catch::Approx(0.5f));
-    CHECK(high.scale_degree_distribution == std::map<std::uint8_t, std::uint32_t>{{0, 2}, {7, 2}});
+    CHECK(high.scale_degree_distribution ==
+          std::map<std::uint8_t, std::uint32_t>{{std::uint8_t{0}, 2}, {std::uint8_t{7}, 2}});
     CHECK(melody->primary_melody_voice == score.parts[0].id);
     CHECK(melody->primary_melody_voice_index == 5);
 }
@@ -674,7 +681,7 @@ TEST_CASE("melodic interval inventory retains the full directed MIDI span",
     const auto melody = analyze_melodic(score);
     REQUIRE(melody);
     CHECK(melody->per_voice_analysis.at(0).interval_distribution ==
-          std::map<std::int8_t, std::uint32_t>{{127, 1}});
+          std::map<std::int8_t, std::uint32_t>{{std::int8_t{127}, 1}});
 }
 
 TEST_CASE("tied duplicate unisons do not conceal a lower newly attacked melody note",
@@ -700,7 +707,7 @@ TEST_CASE("tied duplicate unisons do not conceal a lower newly attacked melody n
     REQUIRE(melody);
     CHECK(melody->per_voice_analysis.at(0).note_count == 2);
     CHECK(melody->per_voice_analysis.at(0).interval_distribution ==
-          std::map<std::int8_t, std::uint32_t>{{-3, 1}});
+          std::map<std::int8_t, std::uint32_t>{{std::int8_t{-3}, 1}});
     const auto rhythm = analyze_rhythmic(score);
     REQUIRE(rhythm);
     CHECK(rhythm->onset_density == std::vector<float>{4.0f});
@@ -828,7 +835,8 @@ TEST_CASE("intra-bar voice leading observes actual simultaneous lane changes",
     CHECK(motion->parallel_fifths_count == 1);
     CHECK(motion->parallel_octaves_count == 0);
     CHECK(motion->parallel_motion_proportion == 1.0f);
-    CHECK(motion->spacing_distribution == std::map<std::int8_t, std::uint32_t>{{7, 2}});
+    CHECK(motion->spacing_distribution ==
+          std::map<std::int8_t, std::uint32_t>{{std::int8_t{7}, 2}});
 }
 
 TEST_CASE("projection errors propagate from every projection-based corpus domain",

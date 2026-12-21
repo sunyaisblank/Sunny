@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <sunny/core/voice_leading/constraints.hpp>
 #include <sunny/core/voice_leading/voice_leading.hpp>
 
@@ -30,13 +31,14 @@ VLConstraintConfig default_constraint_config() {
     };
 
     // SATB ranges
-    config.voice_ranges = {
-        {40, 60}, // Bass: E2-C4
-        {48, 67}, // Tenor: C3-G4
-        {55, 77}, // Alto: G3-F5
-        {60, 84}, // Soprano: C4-C6
+    constexpr VoiceRange satb[] = {
+        {MidiNote{40}, MidiNote{60}}, // Bass: E2-C4
+        {MidiNote{48}, MidiNote{67}}, // Tenor: C3-G4
+        {MidiNote{55}, MidiNote{77}}, // Alto: G3-F5
+        {MidiNote{60}, MidiNote{84}}, // Soprano: C4-C6
     };
 
+    config.voice_ranges.assign(std::begin(satb), std::end(satb));
     config.key_root = 0;
     config.is_minor = false;
     config.max_leap = 12;

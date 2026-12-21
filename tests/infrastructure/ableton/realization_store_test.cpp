@@ -4,7 +4,13 @@
 #include <fstream>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
-#ifndef _WIN32
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef CreateDirectory
+#elif !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -265,7 +271,7 @@ class Peer final : public LomTransport {
     LomResponse send(const LomRequest& request) override {
         requests.push_back(request);
         if (mutation_marker && request.property_or_method == "sunny_managed_create_clip") {
-            std::ofstream file(*mutation_marker);
+            std::ofstream file(*mutation_marker, std::ios::binary);
             file << "one simulated native mutation\n";
         }
         if (responses.empty())
@@ -317,7 +323,7 @@ TEST_CASE("Realization semantic identity admits complete closed geometry and dis
     CHECK_FALSE(realization_note_identity(original.desired_note_keys, invalid));
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
 TEST_CASE("Windows native realization initialization refuses unconfirmed durability",
           "[realization-store][managed]") {
     Directory directory;
@@ -326,6 +332,33 @@ TEST_CASE("Windows native realization initialization refuses unconfirmed durabil
     REQUIRE_FALSE(result);
     CHECK_FALSE(result.error().committed);
     CHECK_FALSE(fs::exists(directory.path / ns));
+}
+
+TEST_CASE("Default Windows history inspects existing NTFS records but grants no new dispatch",
+          "[realization-store][managed][readonly]") {
+    Directory directory;
+    const auto location = directory.path / ns;
+    REQUIRE(fs::create_directory(location));
+    write(location / ".lock", "");
+    const json ledger{{"format", "sunny-realization-ledger"},
+                      {"schema_version", 2},
+                      {"workspace_namespace", ns},
+                      {"attempts", json::array()},
+                      {"ordinary_attempts", json::array()}};
+    const auto path = location / "ledger.json";
+    write(path, ledger.dump(2) + "\n");
+    const auto prior = read(path);
+    {
+        auto opened =
+            RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
+        REQUIRE(opened);
+        REQUIRE_FALSE((*opened)->native_writes_available());
+        CHECK_FALSE((*opened)->fence(intent()));
+        CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
+    }
+    CHECK(read(path) == prior);
+    fs::create_hard_link(path, directory.path / "alias");
+    CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
 }
 #else
 TEST_CASE("Durable fresh fences return one consumable permit and restored fences remain query-only",
@@ -608,6 +641,7 @@ TEST_CASE("Lifetime process lock excludes a second writer and initialization nev
     Directory directory;
     auto store = initialize(directory);
     CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
+#ifndef _WIN32
     const auto child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -619,6 +653,7 @@ TEST_CASE("Lifetime process lock excludes a second writer and initialization nev
     REQUIRE(waitpid(child, &status, 0) == child);
     REQUIRE(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+#endif
     store.reset();
     auto reopened = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE(reopened);
@@ -635,6 +670,77 @@ TEST_CASE("Lifetime process lock excludes a second writer and initialization nev
         directory.path, "../../outside", RealizationStoreMode::InitializeNew));
 }
 
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+TEST_CASE("NTFS writer rejects a byte-identical ledger replaced before commit",
+          "[realization-store][managed][lock]") {
+    Directory directory;
+    auto store = initialize(directory);
+    const auto path = store->directory() / "ledger.json";
+    const auto prior = read(path);
+    bool swapped = false;
+    const auto attempt = store->fence(intent(), [&](auto phase) {
+        if (phase == RealizationStoreIoPhase::Replace) {
+            fs::rename(path, store->directory() / "displaced.json");
+            write(path, prior);
+            swapped = true;
+        }
+        return false;
+    });
+    REQUIRE(swapped);
+    REQUIRE_FALSE(attempt);
+    CHECK_FALSE(attempt.error().committed);
+    CHECK_FALSE(store->native_writes_available());
+    CHECK(read(path) == prior);
+}
+
+TEST_CASE("NTFS writer rejects redirected lock and ledger entries",
+          "[realization-store][managed][lock]") {
+    for (const auto* name : {".lock", "ledger.json"}) {
+        Directory directory;
+        auto store = initialize(directory);
+        const auto path = store->directory() / name;
+        store.reset();
+        fs::create_hard_link(path, directory.path / "unexpected");
+        CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
+    }
+}
+
+TEST_CASE("NTFS history pins every ancestor while a writer is open",
+          "[realization-store][managed][lock]") {
+    Directory directory;
+    const auto ancestor = directory.path / "ancestor";
+    const auto base = ancestor / "base";
+    REQUIRE(fs::create_directories(base));
+    auto store = RealizationStore::open(base, ns, RealizationStoreMode::InitializeNew);
+    REQUIRE(store);
+    std::error_code error;
+    const auto moved = directory.path / "moved";
+    fs::rename(ancestor, moved, error);
+    REQUIRE(error);
+    REQUIRE(fs::exists(base / ns / ".lock"));
+    store->reset();
+    fs::rename(ancestor, moved, error);
+    REQUIRE_FALSE(error);
+    REQUIRE(fs::exists(moved / "base" / ns / ".lock"));
+}
+
+TEST_CASE("NTFS writer holds the namespace and lock against replacement",
+          "[realization-store][managed][lock]") {
+    Directory directory;
+    auto store = initialize(directory);
+    const auto path = directory.path / ns;
+    std::error_code error;
+    fs::rename(path, directory.path / "moved", error);
+    REQUIRE(error);
+    error.clear();
+    fs::rename(path / ".lock", path / ".old-lock", error);
+    REQUIRE(error);
+    REQUIRE(fs::exists(path / ".lock"));
+    store.reset();
+    auto reopened = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
+    REQUIRE(reopened);
+}
+#else
 TEST_CASE("Replacement namespace or lock inodes exclude the old handle even when another process "
           "locks identical history",
           "[realization-store][managed][lock]") {
@@ -741,6 +847,7 @@ TEST_CASE("Replacing a namespace during publication revokes the current dispatch
     no_temporaries(displaced);
 }
 
+#endif
 TEST_CASE("Strict realization codec blocks corrupt foreign duplicate and incomplete histories",
           "[realization-store][managed][codec]") {
     Directory directory;
@@ -879,6 +986,26 @@ TEST_CASE("External ledger replacement conflicts poison the existing writer befo
     CHECK(json::parse(read(path))["attempts"].empty());
 }
 
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+TEST_CASE("NTFS abandoned fence helper", "[.ntfs-child]") {
+    const auto path = fs::current_path();
+    REQUIRE(path.filename().native().starts_with(L"sunny-realization-store-"));
+    REQUIRE(read(path / "child-fixture") == "abandon");
+    auto opened = RealizationStore::open(path, ns, RealizationStoreMode::OpenExisting);
+    REQUIRE(opened);
+    auto fenced = (*opened)->fence(intent());
+    REQUIRE(fenced);
+    auto prepared = fenced->take_prepared();
+    REQUIRE(prepared);
+    Peer peer;
+    peer.mutation_marker = path / "simulated-mutation";
+    const auto outcome = execute_managed_operation(*prepared, peer);
+    REQUIRE(outcome);
+    REQUIRE(outcome->outcome == ManagedOperationOutcome::Indeterminate);
+    ::ExitProcess(42); // No receipt save and no unwinding of the store.
+}
+#endif
+
 TEST_CASE("Process loss after a durable fence and simulated mutation restores query-only history",
           "[realization-store][managed][crash]") {
     Directory directory;
@@ -886,6 +1013,37 @@ TEST_CASE("Process loss after a durable fence and simulated mutation restores qu
     store.reset();
     const auto original = intent();
     const auto marker = directory.path / "simulated-mutation";
+#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+    write(directory.path / "child-fixture", "abandon");
+    std::wstring image(32768, L'\0');
+    const auto size = ::GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size()));
+    REQUIRE(size > 0);
+    REQUIRE(size < image.size());
+    image.resize(size);
+    std::wstring args = L"sys-test [ntfs-child]";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    REQUIRE(::CreateProcessW(image.c_str(),
+                             args.data(),
+                             nullptr,
+                             nullptr,
+                             FALSE,
+                             CREATE_NO_WINDOW,
+                             nullptr,
+                             directory.path.c_str(),
+                             &startup,
+                             &process));
+    ::CloseHandle(process.hThread);
+    const auto wait = ::WaitForSingleObject(process.hProcess, 30000);
+    if (wait != WAIT_OBJECT_0) ::TerminateProcess(process.hProcess, 1);
+    DWORD status = 0;
+    const auto fetched = ::GetExitCodeProcess(process.hProcess, &status);
+    ::CloseHandle(process.hProcess);
+    REQUIRE(wait == WAIT_OBJECT_0);
+    REQUIRE(fetched);
+    REQUIRE(status == 42);
+#else
     const auto child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -906,6 +1064,7 @@ TEST_CASE("Process loss after a durable fence and simulated mutation restores qu
     REQUIRE(waitpid(child, &status, 0) == child);
     REQUIRE(WIFEXITED(status));
     REQUIRE(WEXITSTATUS(status) == 0);
+#endif
     CHECK(read(marker) == "one simulated native mutation\n");
     auto restored = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE(restored);
