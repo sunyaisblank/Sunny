@@ -304,18 +304,11 @@ def test_actual_json_offline_save_restart_and_explicit_backup(binary, tmp_path, 
         saved = client.call("workspace_save", path=str(workspace))
         assert saved["success"] and saved["durability_confirmed"], saved
         if os.name == "nt":
-            # The harness declares the selected CMake profile independently of the reply.
-            profile = os.environ.get("SUNNY_TEST_WINDOWS_NTFS_HISTORY", "0")
-            assert profile in {"0", "1"}
-            expected = profile == "1"
-            assert saved["native_history_available"] is expected, saved
+            assert saved["native_history_available"] is True, saved
             ns = json.loads(workspace.read_bytes())["native_realization"]["workspace_namespace"]
             ledger = directory / ns / "ledger.json"
-            if expected:
-                record = json.loads(ledger.read_bytes())
-                assert record["workspace_namespace"] == ns and not record["attempts"]
-            else:
-                assert not ledger.exists()
+            record = json.loads(ledger.read_bytes())
+            assert record["workspace_namespace"] == ns and not record["attempts"]
         saved = client.call("workspace_save", path=str(workspace))
         assert saved["success"], saved
     finally:

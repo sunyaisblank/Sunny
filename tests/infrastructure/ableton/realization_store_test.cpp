@@ -4,7 +4,8 @@
 #include <fstream>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
-#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+#include <thread>
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -323,44 +324,6 @@ TEST_CASE("Realization semantic identity admits complete closed geometry and dis
     CHECK_FALSE(realization_note_identity(original.desired_note_keys, invalid));
 }
 
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-TEST_CASE("Windows native realization initialization refuses unconfirmed durability",
-          "[realization-store][managed]") {
-    Directory directory;
-    const auto result =
-        RealizationStore::open(directory.path, ns, RealizationStoreMode::InitializeNew);
-    REQUIRE_FALSE(result);
-    CHECK_FALSE(result.error().committed);
-    CHECK_FALSE(fs::exists(directory.path / ns));
-}
-
-TEST_CASE("Default Windows history inspects existing NTFS records but grants no new dispatch",
-          "[realization-store][managed][readonly]") {
-    Directory directory;
-    const auto location = directory.path / ns;
-    REQUIRE(fs::create_directory(location));
-    write(location / ".lock", "");
-    const json ledger{{"format", "sunny-realization-ledger"},
-                      {"schema_version", 2},
-                      {"workspace_namespace", ns},
-                      {"attempts", json::array()},
-                      {"ordinary_attempts", json::array()}};
-    const auto path = location / "ledger.json";
-    write(path, ledger.dump(2) + "\n");
-    const auto prior = read(path);
-    {
-        auto opened =
-            RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
-        REQUIRE(opened);
-        REQUIRE_FALSE((*opened)->native_writes_available());
-        CHECK_FALSE((*opened)->fence(intent()));
-        CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
-    }
-    CHECK(read(path) == prior);
-    fs::create_hard_link(path, directory.path / "alias");
-    CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
-}
-#else
 TEST_CASE("Durable fresh fences return one consumable permit and restored fences remain query-only",
           "[realization-store][managed][durability]") {
     Directory directory;
@@ -670,7 +633,7 @@ TEST_CASE("Lifetime process lock excludes a second writer and initialization nev
         directory.path, "../../outside", RealizationStoreMode::InitializeNew));
 }
 
-#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+#ifdef _WIN32
 TEST_CASE("NTFS writer rejects a byte-identical ledger replaced before commit",
           "[realization-store][managed][lock]") {
     Directory directory;
@@ -739,6 +702,90 @@ TEST_CASE("NTFS writer holds the namespace and lock against replacement",
     store.reset();
     auto reopened = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE(reopened);
+}
+
+TEST_CASE("NTFS publication tolerates readers and never commits past a holder that forbids it",
+          "[realization-store][managed][fault]") {
+    Directory directory;
+    auto store = initialize(directory);
+    const auto path = store->directory() / "ledger.json";
+    const auto before = read(path);
+    const auto hold = [&](DWORD share) {
+        const auto handle = ::CreateFileW(path.c_str(),
+                                          GENERIC_READ,
+                                          share,
+                                          nullptr,
+                                          OPEN_EXISTING,
+                                          FILE_ATTRIBUTE_NORMAL,
+                                          nullptr);
+        REQUIRE(handle != INVALID_HANDLE_VALUE);
+        return handle;
+    };
+    // A synchronization or search service shares everything while it reads.
+    auto reader = hold(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    CHECK(store->fence(intent()));
+    ::CloseHandle(reader);
+    const auto fenced = read(path);
+    CHECK(fenced != before);
+
+    // A scanner that forbids replacement delays publication, then releases it.
+    reader = hold(FILE_SHARE_READ);
+    std::thread scanner([reader] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        ::CloseHandle(reader);
+    });
+    const auto delayed = store->fence(intent("22222222222222222222222222222222"));
+    scanner.join();
+    CHECK(delayed);
+    const auto second = read(path);
+
+    // Windows itself refuses the rename for as long as this handle exists.
+    reader = hold(FILE_SHARE_READ);
+    const auto refused = store->fence(intent("33333333333333333333333333333333"));
+    REQUIRE_FALSE(refused);
+    CHECK_FALSE(refused.error().committed);
+    CHECK_FALSE(store->native_writes_available());
+    ::CloseHandle(reader);
+    CHECK(read(path) == second);
+    no_temporaries(store->directory());
+    store.reset();
+    const auto restored =
+        RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
+    REQUIRE(restored);
+    CHECK((*restored)->attempts().size() == 2);
+}
+
+TEST_CASE("NTFS history works beside a workspace whose ledger names exceed MAX_PATH",
+          "[realization-store][managed]") {
+    Directory directory;
+    auto base = directory.path;
+    while (base.native().size() < 235)
+        base /= std::wstring(std::min<std::size_t>(40, 240 - base.native().size()), L'x');
+    REQUIRE(fs::create_directories(base));
+    REQUIRE((base / ns / "ledger.json").native().size() > MAX_PATH);
+    {
+        auto store = RealizationStore::open(base, ns, RealizationStoreMode::InitializeNew);
+        INFO((store ? std::string{} : store.error().message));
+        REQUIRE(store);
+        REQUIRE((*store)->fence(intent()));
+    }
+    {
+        const auto restored = RealizationStore::open(base, ns, RealizationStoreMode::OpenExisting);
+        REQUIRE(restored);
+        CHECK((*restored)->find(token));
+    }
+    // Ordinary cleanup cannot name these entries without the extended prefix.
+    fs::remove_all(L"\\\\?\\" + (base / ns).native());
+}
+
+TEST_CASE("Native history refuses device paths with the supported location in the message",
+          "[realization-store][managed]") {
+    Directory directory;
+    const auto refused = RealizationStore::open(
+        L"\\\\?\\" + directory.path.native(), ns, RealizationStoreMode::InitializeNew);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().message.find("fixed local drive") != std::string::npos);
+    CHECK_FALSE(fs::exists(directory.path / ns));
 }
 #else
 TEST_CASE("Replacement namespace or lock inodes exclude the old handle even when another process "
@@ -986,7 +1033,7 @@ TEST_CASE("External ledger replacement conflicts poison the existing writer befo
     CHECK(json::parse(read(path))["attempts"].empty());
 }
 
-#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+#ifdef _WIN32
 TEST_CASE("NTFS abandoned fence helper", "[.ntfs-child]") {
     const auto path = fs::current_path();
     REQUIRE(path.filename().native().starts_with(L"sunny-realization-store-"));
@@ -1013,7 +1060,7 @@ TEST_CASE("Process loss after a durable fence and simulated mutation restores qu
     store.reset();
     const auto original = intent();
     const auto marker = directory.path / "simulated-mutation";
-#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+#ifdef _WIN32
     write(directory.path / "child-fixture", "abandon");
     std::wstring image(32768, L'\0');
     const auto size = ::GetModuleFileNameW(nullptr, image.data(), static_cast<DWORD>(image.size()));
@@ -1136,4 +1183,3 @@ TEST_CASE("Schema1 migration preserves complete existing managed records and sep
     CHECK((*reopened)->find(token)->dispatch_ordinal == 1);
     CHECK((*reopened)->find_ordinary(std::string(32, '2'))->dispatch_ordinal == 1);
 }
-#endif

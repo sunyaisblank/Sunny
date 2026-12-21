@@ -46,16 +46,6 @@ def _sunny_mcp_binary() -> Path:
     )
 
 
-def _require_native_history(command: Any = None) -> None:
-    """Skip native writing where the default Windows build declines it by design.
-
-    test_runtime_configuration checks that the binary matches the declared profile.
-    """
-    profile = os.environ.get("SUNNY_TEST_WINDOWS_NTFS_HISTORY", "0")
-    if os.name == "nt" and not command and profile == "0":
-        pytest.skip("Read-only history build; select the windows-ntfs server to write")
-
-
 class _LiveMainThread:
     """Run callbacks scheduled with ``schedule_message`` serially on one thread."""
 
@@ -170,7 +160,6 @@ def bridge(request, monkeypatch, tmp_path):
     image with ordinary bridge networking, so the same tests cover the container.
     """
     command = os.environ.get("SUNNY_MCP_COMMAND")
-    _require_native_history(command)
     binary = None if command else _sunny_mcp_binary()
     # Tests may request another Live version with indirect parametrisation.
     live = LiveSet(getattr(request, "param", (12, 4, 0))).install(monkeypatch)

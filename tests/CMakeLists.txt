@@ -184,8 +184,8 @@ target_sources(
         infrastructure/mcp/request_control_test.cpp
         infrastructure/orchestrator_test.cpp
 )
-if(SUNNY_WINDOWS_NTFS_HISTORY)
-    target_compile_definitions(sunny_infrastructure_tests PRIVATE SUNNY_WINDOWS_NTFS_HISTORY=1)
+if(WIN32)
+    target_link_libraries(sunny_infrastructure_tests PRIVATE cldapi)
 endif()
 sunny_enable_warnings(sunny_infrastructure_tests)
 sunny_use_utf8_code_page(sunny_infrastructure_tests)
@@ -196,7 +196,7 @@ if(WIN32 AND TARGET sunny-mcp)
     if(Python3_Interpreter_FOUND)
         add_test(NAME infrastructure.windows_history_stdio
             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/windows_history_stdio.py"
-                "$<TARGET_FILE:sunny-mcp>" "$<BOOL:${SUNNY_WINDOWS_NTFS_HISTORY}>")
+                "$<TARGET_FILE:sunny-mcp>")
         set_tests_properties(infrastructure.windows_history_stdio PROPERTIES TIMEOUT 100)
     endif()
 endif()

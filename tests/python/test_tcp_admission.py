@@ -177,6 +177,75 @@ def test_client_reconnecting_on_eof_is_not_declined_for_its_own_old_connection(m
             assert receive(replacement)["success"] is True
 
 
+def test_hostile_declined_clients_cannot_starve_the_owner_admission_or_shutdown():
+    """Flooding and silent extras each cost the listener one bounded drain."""
+    stop = threading.Event()
+    with running(lambda request: {"success": True, "value": request}) as server:
+        address = ("127.0.0.1", server.bound_port)
+
+        def hostile(flood):
+            while not stop.is_set():
+                try:
+                    with socket.create_connection(address, 0.5) as extra:
+                        extra.settimeout(0.5)
+                        while flood and not stop.is_set():
+                            extra.sendall(b"x" * 65536)
+                        stop.wait(0.5)
+                except OSError:
+                    stop.wait(0.01)
+
+        clients = [
+            threading.Thread(target=hostile, args=(index % 2 == 0,), daemon=True)
+            for index in range(4)
+        ]
+        try:
+            with socket.create_connection(address, 1) as owner:
+                owner.settimeout(1)
+                send(owner, 0)
+                assert receive(owner)["value"] == 0
+                for client in clients:
+                    client.start()
+                slowest, finish, count = 0.0, time.monotonic() + 1.5, 0
+                while time.monotonic() < finish:
+                    count += 1
+                    started = time.monotonic()
+                    send(owner, count)
+                    assert receive(owner)["value"] == count
+                    slowest = max(slowest, time.monotonic() - started)
+                # One drain lasts 0.25 s. The owner never waits for even one.
+                assert slowest < 0.25
+            released(server)
+            started = time.monotonic()
+            server.shutdown()
+            assert time.monotonic() - started < 0.1
+            deadline = started + 0.25 + 0.25  # One drain, then scheduling allowance.
+            while server._started and server._server_socket is not None:
+                assert time.monotonic() < deadline, "A declined client delayed shutdown"
+                time.sleep(0.005)
+        finally:
+            stop.set()
+            for client in clients:
+                if client.ident is not None:
+                    client.join(2)
+
+
+def test_one_silent_declined_client_holds_the_listener_only_for_the_stated_bound():
+    """A client that neither reads nor closes delays the next accept by one deadline."""
+    with running(lambda request: {"success": True}) as server:
+        address = ("127.0.0.1", server.bound_port)
+        with socket.create_connection(address, 1) as owner:
+            send(owner, {})
+            assert receive(owner)["success"]
+            with (
+                socket.create_connection(address, 1) as silent,
+                socket.create_connection(address, 1) as following,
+            ):
+                started = time.monotonic()
+                assert receive(following)["success"] is False
+                assert time.monotonic() - started < 0.25 + 0.15
+                assert receive(silent)["success"] is False
+
+
 def test_listener_failure_closes_idle_worker_without_leaving_a_receiver_alive():
     """An actual listener failure releases the idle worker even without explicit shutdown."""
     with running(lambda request: {"success": True}) as server:

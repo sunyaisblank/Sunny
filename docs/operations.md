@@ -403,9 +403,20 @@ writer is refused; open/save/applied recovery reserve their destinations too. In
 paths remain independent. Stop the owner before replacing a container or restoring data. OS locks
 release after exit/crash. Keep stable hidden `.sunny-writer.lock` sidecars; replacement/deletion revokes
 publication until restart. Parent-directory aliases share ownership, while final-file symlinks and
-hardlinks are refused because atomic replacement splits their identities. Separate Linux-process
-and intermediate named-volume witnesses exist; final-image and native Windows writer behaviour
-remain qualification boundaries. See [writer admission](https://github.com/sunyaisblank/Sunny/issues/39).
+hardlinks are refused because atomic replacement splits their identities. Separate Linux-process,
+native Windows-process and intermediate named-volume witnesses exist; final-image behaviour
+remains a qualification boundary. See [writer admission](https://github.com/sunyaisblank/Sunny/issues/39).
+
+If native history reports `orphaned temporary history`, a crash interrupted a write before it was
+published. Stop Sunny, keep a copy of the namespace folder, move the named `.ledger-tmp-*` file out
+of it and reopen. `ledger.json` holds the last published state. Never edit, replace or delete
+`ledger.json` or `.lock`.
+
+On native Windows, save the workspace in a folder on a fixed local NTFS drive outside OneDrive and
+other synchronized folders. The workspace records the absolute location of its history. To back up,
+stop Sunny and copy the whole folder: the workspace, `.bak`, the hidden lock files and the
+32-character namespace folder. Restore it to the same path. A restored older ledger does not undo
+later changes in Live, so reconcile before writing again.
 
 ### Schema migration and rollback
 

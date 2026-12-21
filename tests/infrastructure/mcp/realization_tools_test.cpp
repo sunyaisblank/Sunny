@@ -6,6 +6,15 @@
 #include <sunny/infrastructure/mcp/project_tools.hpp>
 #include <sunny/infrastructure/mcp/score_tools.hpp>
 #include <sunny/infrastructure/mcp/workspace_state.hpp>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// windows.h must precede the Cloud Files declarations.
+#include <cfapi.h>
+#undef small
+#endif
 
 using namespace sunny::infrastructure;
 using namespace sunny::core;
@@ -120,9 +129,6 @@ struct Fixture {
 
 TEST_CASE("Ordinary native history survives restart with query-only original tokens",
           "[mcp][ordinary][restart]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Durable native writing uses the primary POSIX Docker profile");
-#else
     class QueryOnly final : public LomTransport {
       public:
         unsigned queries = 0;
@@ -185,14 +191,64 @@ TEST_CASE("Ordinary native history survives restart with query-only original tok
     const auto after = workspace_to_json(restored.session);
     REQUIRE(after);
     CHECK(*after == *before);
-#endif
 }
+
+#ifdef _WIN32
+TEST_CASE("Cloud-synchronized folders keep authored work but refuse native history",
+          "[mcp][workspace][realization]") {
+    Directory directory;
+    const auto cloud = directory.path / "cloud";
+    const auto local = directory.path / "local";
+    REQUIRE(fs::create_directories(cloud / "project"));
+    REQUIRE(fs::create_directory(local));
+    // An actual Cloud Files registration, as OneDrive makes for its folder.
+    CF_SYNC_REGISTRATION registration{};
+    registration.StructSize = sizeof(registration);
+    registration.ProviderName = L"Sunny test";
+    registration.ProviderVersion = L"1";
+    CF_SYNC_POLICIES policies{};
+    policies.StructSize = sizeof(policies);
+    policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
+    policies.Population.Primary = CF_POPULATION_POLICY_ALWAYS_FULL;
+    REQUIRE(SUCCEEDED(
+        ::CfRegisterSyncRoot(cloud.c_str(), &registration, &policies, CF_REGISTER_FLAG_NONE)));
+    struct Unregister {
+        const fs::path& root;
+        ~Unregister() { ::CfUnregisterSyncRoot(root.c_str()); }
+    } const unregister{cloud};
+
+    LostReplyTransport transport;
+    Fixture fixture(&transport);
+    transport.session = &fixture.session;
+    const auto workspace = cloud / "project" / "workspace.json";
+    const auto refused = fixture.call("workspace_save", {{"path", workspace.string()}});
+    CHECK(refused.at("success") == true);
+    CHECK(refused.at("native_history_available") == false);
+    CHECK(refused.at("native_history_error").get<std::string>().find("OneDrive") !=
+          std::string::npos);
+    const auto& ns = fixture.session.realization->metadata.workspace_namespace;
+    CHECK_FALSE(fs::exists(cloud / "project" / ns));
+    const auto declined = fixture.call("project_realization_create", fixture.revision_arguments());
+    CHECK(declined.at("success") == false);
+    CHECK(declined.at("error").get<std::string>().find("OneDrive") != std::string::npos);
+    CHECK(transport.mutations == 0);
+
+    // The message's advice works in the same session.
+    const auto moved =
+        fixture.call("workspace_save", {{"path", (local / "workspace.json").string()}});
+    CHECK(moved.at("native_history_available") == true);
+    CHECK(fs::exists(local / ns / "ledger.json"));
+    // The abandoned cloud copy never gains a second history.
+    Fixture reopened(&transport);
+    REQUIRE(open_workspace(reopened.session, workspace));
+    CHECK(reopened.call("workspace_save", {{"path", (directory.path / "copy.json").string()}})
+              .at("native_history_available") == false);
+    CHECK_FALSE(fs::exists(directory.path / ns));
+}
+#endif
 
 TEST_CASE("Selected native project plans fit the real public apply byte limit",
           "[mcp][realization][coordinator][capacity]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Native planning uses the primary POSIX Docker history admission");
-#else
     Directory directory;
     LostReplyTransport transport;
     Fixture fixture(&transport);
@@ -249,7 +305,6 @@ TEST_CASE("Selected native project plans fit the real public apply byte limit",
     CHECK(transport.mutations == 0);
     REQUIRE(fixture.session.realization->store);
     CHECK(fixture.session.realization->store->attempts().empty());
-#endif
 }
 
 TEST_CASE("Native product requires durable namespace before any bridge operation",
@@ -271,9 +326,6 @@ TEST_CASE("Native product requires durable namespace before any bridge operation
 
 TEST_CASE("Native creation is durably fenced and never duplicated after a lost reply",
           "[mcp][realization][fence][restart]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Native mutation durability is qualified on the primary Linux Docker storage");
-#else
     Directory directory;
     LostReplyTransport transport;
     std::string attempt_id;
@@ -330,7 +382,6 @@ TEST_CASE("Native creation is durably fenced and never duplicated after a lost r
         CHECK_FALSE(fs::exists(directory.path / namespace_id / "ledger.json"));
         CHECK(transport.mutations == 1);
     }
-#endif
 }
 
 TEST_CASE("Workspace native namespace migration and malformed references are explicit",
@@ -359,9 +410,6 @@ TEST_CASE("Workspace native namespace migration and malformed references are exp
 
 TEST_CASE("Legacy backup recovery retains the migrated native namespace and dispatch fences",
           "[mcp][workspace][realization][migration][backup]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Native dispatch uses primary POSIX Docker storage");
-#else
     Directory directory;
     LostReplyTransport transport;
     const auto workspace = directory.path / "legacy.json";
@@ -406,7 +454,6 @@ TEST_CASE("Legacy backup recovery retains the migrated native namespace and disp
     CHECK(repeated.at("state") == "reconciliation_required");
     CHECK(repeated.at("attempt_id") == attempt_id);
     CHECK(transport.mutations == 1);
-#endif
 }
 
 namespace {
@@ -441,20 +488,15 @@ class QueryTransport final : public LomTransport {
     }
 };
 
-#if !defined(_WIN32) || defined(SUNNY_WINDOWS_NTFS_HISTORY)
 std::string ledger_bytes(const RealizationStore& store) {
     std::ifstream input(store.directory() / "ledger.json", std::ios::binary);
     REQUIRE(input);
     return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
 }
-#endif
 } // namespace
 
 TEST_CASE("Original native token remains queryable without current workspace durability",
           "[mcp][realization][reconcile][readonly]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Native fences use qualified POSIX durability");
-#else
     Directory directory;
     QueryTransport transport;
     Fixture fixture(&transport);
@@ -487,14 +529,10 @@ TEST_CASE("Original native token remains queryable without current workspace dur
     CHECK(denied.at("attempt_id") == token);
     CHECK(transport.requests.size() == after_query);
     CHECK(transport.creation.mutations == 1);
-#endif
 }
 
 TEST_CASE("Actual token query evidence remains visible when native history cannot publish",
           "[mcp][realization][reconcile][readonly][durability]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Native fences use qualified POSIX durability");
-#else
     Directory directory;
     QueryTransport transport;
     Fixture fixture(&transport);
@@ -539,14 +577,10 @@ TEST_CASE("Actual token query evidence remains visible when native history canno
     CHECK(denied.at("state") == "reconciliation_required");
     CHECK(transport.requests.size() == after_query);
     CHECK(transport.creation.mutations == 1);
-#endif
 }
 
 TEST_CASE("Failed token query is not reported as freshly observed native evidence",
           "[mcp][realization][reconcile][readonly][truthful]") {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    SKIP("Native fences use qualified POSIX durability");
-#else
     Directory directory;
     QueryTransport transport;
     Fixture fixture(&transport);
@@ -570,5 +604,4 @@ TEST_CASE("Failed token query is not reported as freshly observed native evidenc
     CHECK(reconciled.at("retry_authorized") == false);
     CHECK(transport.requests.back().property_or_method == "sunny_managed_operation");
     CHECK(transport.creation.mutations == 1);
-#endif
 }

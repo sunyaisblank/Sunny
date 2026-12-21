@@ -91,14 +91,18 @@ last valid backup. A version-1 previous main is backed up as a canonical version
 with its old authored content and the current native namespace and history location. This prevents
 backup recovery from inventing another namespace and losing existing dispatch fences. Each replacement creates an exclusive temporary file in the same directory,
 checks complete writes, synchronizes the file, atomically renames it over the destination, and
-synchronizes the directory on POSIX platforms. Temporary files are removed after pre-replacement
+synchronizes the directory. Temporary files are removed after pre-replacement
 failures. The platform contract follows the [POSIX filesystem synchronization rationale](https://pubs.opengroup.org/onlinepubs/9799919799/xrat/V4_xbd_chap01.html).
 
 Save reports `committed` separately from `durability_confirmed`. Failure before replacement
 preserves the old main bytes. Failure after replacement reports the new visible file as committed
 and durability as unconfirmed. The Windows implementation uses checked Win32 writes,
-`FlushFileBuffers`, and write-through replacement; it reports directory durability as unconfirmed
-because it cannot establish the POSIX directory synchronization proof.
+`FlushFileBuffers`, and write-through replacement, then flushes the containing directory. It
+reports durability as confirmed only on a fixed local NTFS drive.
+
+Workspace, backup, lock and history files are created for their owner alone: mode 0600 on POSIX,
+and on Windows a protected access list that admits the user, SYSTEM and Administrators and
+inherits nothing from the folder. Replacement keeps the new file's access.
 
 `workspace_recover_backup` explicitly validates `.bak` and previews it by default. `apply=true`
 loads that supported snapshot transactionally without changing the main file. A corrupt main is
@@ -142,6 +146,34 @@ durability cannot become authorized merely by reopening history in another direc
 
 The history store checks its held directory and writer-lock identities against the named paths
 before and after reads and publication. Replacing either path revokes the stale handle's authority.
-Windows can
-inspect existing history but declines native dispatch until a supported directory-durability
-primitive is available. The primary Docker server uses the POSIX implementation on every host.
+
+### Windows history
+
+Windows gives the same guarantees on a fixed local NTFS drive. Windows
+[always caches file-system metadata](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching)
+until the file is flushed, so a rename alone is not durable. One publication therefore:
+
+1. creates a private temporary that Windows deletes if the process dies;
+2. writes it and calls `FlushFileBuffers`;
+3. checks that the current ledger is still the file and the bytes this writer last read;
+4. renames the held temporary over the ledger with
+   [`FILE_RENAME_POSIX_SEMANTICS`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information),
+   so a backup, search or antivirus reader does not block it;
+5. flushes the renamed file and then its directory, and only then issues the permit.
+
+A sharing refusal in steps 3 and 4 is retried for one second; nothing is published before the
+rename succeeds. Every directory from the drive root to the namespace is held open without delete
+sharing, so none can be renamed or replaced while the writer lives. The lock file is open for
+writing without write sharing; its handle is not inheritable and Windows closes it when the
+process ends.
+
+Native history is refused, and the authored save still succeeds, on network, removable or non-NTFS
+drives, in a drive root, where a recorded path or file is a junction, symbolic link or hardlink,
+and in a folder that a Cloud Files provider such as OneDrive synchronizes. Synchronization can
+restore an older ledger while Sunny is stopped, which would silently remove a dispatch fence. A
+synchronizer that does not register with Windows cannot be detected. Because a refused location never issued a permit, a later
+save to a supported folder in the same session establishes the history.
+
+An interrupted publication on POSIX, or a power failure on Windows, can leave a `.ledger-tmp-*`
+file. It was never published and no permit depended on it, but opening the history refuses writes
+until an operator moves it aside.

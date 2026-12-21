@@ -35,10 +35,6 @@ endif()
 option(SUNNY_BUILD_TESTS "Build the C++ test suite" ON)
 option(SUNNY_BUILD_PYTHON_BINDINGS "Build the Python extension" ON)
 option(SUNNY_BUILD_MCP_SERVER "Build the MCP server" ON)
-option(SUNNY_WINDOWS_NTFS_HISTORY "Enable verified local Windows NTFS realization history" OFF)
-if(SUNNY_WINDOWS_NTFS_HISTORY AND NOT WIN32)
-    message(FATAL_ERROR "SUNNY_WINDOWS_NTFS_HISTORY requires Windows")
-endif()
 option(SUNNY_MULL_INSTRUMENT "Instrument Sunny targets with Mull" OFF)
 
 # Both native and deployed Python peers consume this one machine-readable
@@ -316,13 +312,6 @@ target_sources(
         src/infrastructure/orchestrator.cpp
 )
 sunny_enable_warnings(sunny_infrastructure)
-if(SUNNY_WINDOWS_NTFS_HISTORY)
-    set_property(SOURCE
-        src/infrastructure/ableton/realization_store.cpp
-        src/infrastructure/mcp/workspace_state.cpp
-        src/infrastructure/mcp/workspace_tools.cpp
-        APPEND PROPERTY COMPILE_DEFINITIONS SUNNY_WINDOWS_NTFS_HISTORY=1)
-endif()
 if(WIN32)
     target_link_libraries(sunny_infrastructure PRIVATE ws2_32)
 endif()

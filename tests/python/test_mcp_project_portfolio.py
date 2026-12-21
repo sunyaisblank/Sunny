@@ -11,7 +11,6 @@ from fractions import Fraction
 
 import mido
 import pytest
-from test_live_end_to_end import _require_native_history
 from test_mcp_native_device_workflow import _source, _timbre
 from test_mcp_native_effect_workflow import (
     _assert_native_effect_values,
@@ -251,7 +250,6 @@ def portfolio_native(tmp_path, monkeypatch):
 def test_existing_public_native_phases_and_lost_reply(portfolio_native):
     """Run existing native phases; Root connects the pending coordinator, Mixer and Return steps."""
     workflow = portfolio_native
-    _require_native_history(workflow.command)
     with workflow.process() as client:
         author_two_parts(client)
         sources = {part: source_for(client, part) for part in (1, 2)}

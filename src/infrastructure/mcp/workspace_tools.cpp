@@ -58,13 +58,10 @@ void register_workspace_tools(McpServer& server, const McpSession& session) {
                     metadata.workspace_namespace);
                 session.realization->metadata.history_base_directory.swap(
                     metadata.history_base_directory);
-                session.realization->namespace_is_new = false;
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-                // An NTFS workspace flush does not qualify the separate native history ledger.
-                session.realization->namespace_saved_durably = false;
-#else
+                // A refused location holds no history and permitted no dispatch, so a
+                // later save elsewhere in this session may still establish it.
+                if (session.realization->store) session.realization->namespace_is_new = false;
                 session.realization->namespace_saved_durably = saved.durability_confirmed;
-#endif
                 session.realization->workspace_path.swap(source_path);
             }
             json response = {{"success", saved.success},

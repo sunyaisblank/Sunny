@@ -40,7 +40,8 @@ std::shared_ptr<RealizationStore> history(const McpSession& session, bool mutati
         throw std::runtime_error("Save this workspace durably before native authoring");
     if (!runtime.metadata.history_base_directory)
         throw std::runtime_error(
-            "Save this workspace durably through workspace_save; native history is unavailable");
+            "Save this workspace durably through workspace_save; native history is unavailable" +
+            (runtime.history_error ? ": " + *runtime.history_error : std::string{}));
     if (!runtime.store) {
         auto opened = RealizationStore::open(*runtime.metadata.history_base_directory,
                                              runtime.metadata.workspace_namespace,

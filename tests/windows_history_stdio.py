@@ -2,14 +2,23 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-def exercise(exe: Path, writer: bool) -> None:
-    """Check only the authority granted by the selected native build."""
+def access(path: Path) -> str:
+    """Read the literal access list Windows holds for one file or directory."""
+    with tempfile.TemporaryDirectory() as d:
+        saved = Path(d) / "access"
+        subprocess.run(["icacls", path, "/save", saved], check=True, capture_output=True)
+        return saved.read_text("utf-16-le").splitlines()[1]
+
+
+def exercise(exe: Path) -> None:
+    """Use only the public tools, independent processes and literal files."""
 
     def calls(*tools):
         env = {k: v for k, v in os.environ.items() if not k.startswith("SUNNY_")}
@@ -52,6 +61,12 @@ def exercise(exe: Path, writer: bool) -> None:
         return results
 
     with tempfile.TemporaryDirectory() as d:
+        # Every new file here would otherwise inherit full access for everyone.
+        subprocess.run(
+            ["icacls", d, "/grant", "*S-1-1-0:(OI)(CI)F"], check=True, capture_output=True
+        )
+        user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+        user = user.strip().split(",")[1].strip('"')
         path = Path(d) / "first.json"
 
         save = ("workspace_save", path)
@@ -62,18 +77,11 @@ def exercise(exe: Path, writer: bool) -> None:
             result["success"]
             and result["committed"]
             and result["durability_confirmed"]
-            and result["native_history_available"] == writer
+            and result["native_history_available"]
         )
         original = path.read_bytes()
         ns = json.loads(original)["native_realization"]["workspace_namespace"]
         ledger = path.parent / ns / "ledger.json"
-        if not writer:
-            assert not ledger.exists()
-            opened, inspected, saved = calls(load, history, save)
-            assert opened["success"] and not opened["native_namespace_durability_confirmed"]
-            assert not inspected["success"] and not saved["native_history_available"]
-            assert saved["success"] and not ledger.exists()
-            return
         baseline = ledger.read_bytes()
         record = json.loads(baseline)
         assert (
@@ -92,6 +100,19 @@ def exercise(exe: Path, writer: bool) -> None:
         assert b["backup_updated"] and b["native_history_available"] and b["durability_confirmed"]
         assert path.with_name("first.json.bak").read_bytes() == original
         assert ledger.read_bytes() == baseline
+        # POSIX writes these with mode 0600: only the user and the system's own
+        # administrators may read them, whatever the folder grants.
+        private = f"D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        sidecar = path.with_name(".first.json.sunny-writer.lock")
+        for file in (
+            path,
+            path.with_name("first.json.bak"),
+            sidecar,
+            ledger,
+            ledger.parent / ".lock",
+            ledger.parent,
+        ):
+            assert access(file) == private, (file, access(file))
         alias = path.parent / "linked"
         os.link(ledger, alias)
         a, h, b = calls(load, history, save)
@@ -125,8 +146,10 @@ def exercise(exe: Path, writer: bool) -> None:
             assert not inspected["mutation_dispatched"] and ledger.read_bytes() == baseline
 
         lock = ledger.parent / ".lock"
-        with lock.open("rb"):
+        with lock.open("r+b"):  # Another holder that could write
             refused()
+        with lock.open("rb"), ledger.open("rb"):  # A backup tool only reads
+            recovered()
         recovered()
         os.link(lock, alias)
         refused()
@@ -149,8 +172,17 @@ def exercise(exe: Path, writer: bool) -> None:
             ledger.write_bytes(baseline)
             recovered()
 
+        # Stopped-writer backup: lose everything, then restore the copied folder.
+        with tempfile.TemporaryDirectory() as elsewhere:
+            archive = Path(elsewhere) / "archive"
+            shutil.copytree(d, archive)
+            shutil.rmtree(ledger.parent)
+            path.unlink()
+            shutil.copytree(archive, d, dirs_exist_ok=True)
+        recovered()
+
 
 if __name__ == "__main__":
-    if not __debug__ or sys.argv[2] not in ("0", "1"):
-        raise RuntimeError("Expected assertions and a binary history mode")
-    exercise(Path(sys.argv[1]).resolve(strict=True), sys.argv[2] == "1")
+    if not __debug__:
+        raise RuntimeError("Expected assertions")
+    exercise(Path(sys.argv[1]).resolve(strict=True))

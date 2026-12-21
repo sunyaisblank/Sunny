@@ -113,8 +113,7 @@ class McpServer {
     /**
      * @brief Run the server on the process's stdio (blocking)
      *
-     * Uses finite, interruptible POSIX pipe/file adapters. The supported Windows
-     * client runs this Linux executable in Docker.
+     * Uses finite, interruptible pipe or file adapters; Windows requires byte pipes.
      */
     void run();
 

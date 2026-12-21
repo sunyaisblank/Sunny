@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 
 import pytest
-from test_live_end_to_end import _require_native_history
 from test_mcp_native_effect_workflow import (
     _assert_native_effect_values,
     _effect_selections,
@@ -110,7 +109,6 @@ def author_complete_portfolio(client, workflow):
 
 def test_two_part_return_static_lane_combined_revision_and_retirement(whole_public_workflow):
     """Real signal order and captured IDs remain stable across every selected domain."""
-    _require_native_history(whole_public_workflow.command)
     workflow = whole_public_workflow
     with workflow.process() as client:
         selected = author_complete_portfolio(client, workflow)

@@ -66,28 +66,11 @@ The executable is `.bin/sunny-mcp` (`.bin/sunny-mcp.exe` on Windows). `tools/lis
 inventory. [Development](docs/development.md) explains the other build profiles
 and checks; normal development needs no Live installation.
 
-A native Windows build can inspect existing local realization history by
-default. To enable writing in a separate build directory, configure with
-`-DSUNNY_WINDOWS_NTFS_HISTORY=ON`. Use a fixed local NTFS volume with
-directory synchronization permissions. The writer refuses redirected paths,
-aliased files and missing history for an existing namespace. Save a new
-workspace first. On reopen, use `ordinary_clip_history` to check the saved
-ledger without dispatching a mutation. This build option grants no Live
-authority and does not change the Docker release profile.
-
-The `windows-ntfs` preset builds and tests the local history writer from the same
-shell. It keeps the regular release and debug build directories separate.
-
-```powershell
-cmake --preset windows-ntfs
-cmake --build --preset windows-ntfs
-ctest --preset windows-ntfs
-```
-
-Select `.bin-windows-ntfs/sunny-mcp.exe` explicitly in your local MCP client.
-The history test uses disposable workspaces. It checks save, reopen, backup and
-recovery across independent processes and refuses redirected or conflicting
-history. Creating test links requires Windows symbolic-link permission.
+The Windows server is a native program. It keeps workspaces and native realization
+history on a fixed local NTFS drive, in files only your account and the machine's
+administrators can read. Save the workspace in an ordinary folder: OneDrive and
+other cloud-synchronized folders, network and removable drives, and drive roots
+can hold the authored workspace, but Sunny refuses to keep native history there.
 
 ## Use it with Live
 

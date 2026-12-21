@@ -10,7 +10,6 @@ import copy
 import json
 
 import pytest
-from test_live_end_to_end import _require_native_history
 from test_mcp_native_effect_workflow import _assert_native_effect_values, _native_writes
 from test_mcp_native_effect_workflow import effect_workflow as effect_workflow
 from test_mcp_native_mixer_workflow import _attempts
@@ -348,7 +347,6 @@ def test_all_known_unsupported_late_selections_refuse_before_first_fence(
 def test_missing_selected_approval_tampered_and_stale_plan_are_zero_fence(coordinator_workflow):
     """Each approval and exact current plan is required before durable native dispatch."""
     workflow = coordinator_workflow
-    _require_native_history(workflow.command)
     with workflow.process() as client:
         authored = author_complete_portfolio(client, workflow)
         selected = _selection(client, authored, lane=False)
@@ -375,7 +373,6 @@ def test_lost_static_mixer_reply_stops_project_then_queries_original_without_rep
 ):
     """Durable per-operation fences survive application restart, with no new journal."""
     workflow = coordinator_workflow
-    _require_native_history(workflow.command)
     with workflow.process() as client:
         authored = author_complete_portfolio(client, workflow)
         selected = _selection(client, authored, lane=False)
@@ -425,7 +422,6 @@ def test_mute_only_retirement_preserves_solo_and_declares_remaining_set_effect(
 ):
     """Mute is a scalar retirement policy; preserved Solo may still mute other Tracks."""
     workflow = coordinator_workflow
-    _require_native_history(workflow.command)
     from test_mcp_project_portfolio import author_two_parts
 
     with workflow.process() as client:
@@ -482,7 +478,6 @@ def test_existing_later_source_outside_native_display_domain_refuses_before_note
     from test_mcp_project_portfolio import author_two_parts
 
     workflow = coordinator_workflow
-    _require_native_history(workflow.command)
     with workflow.process() as client:
         author_two_parts(client)
         selections = {part: source_for(client, part) for part in (1, 2)}

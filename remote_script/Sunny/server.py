@@ -37,6 +37,7 @@ MAX_PAYLOAD = 16 * 1024 * 1024
 # progress. Waiting between frames is the normal state of the persistent link
 # (the user may pause for any length of time) and has no deadline.
 PARTIAL_FRAME_TIMEOUT_SECONDS = 30.0
+# Total time the accept thread spends on one declined client, reply and drain.
 BUSY_RESPONSE_TIMEOUT_SECONDS = 0.25
 BUSY_ERROR = "bridge_busy: Sunny accepts one active client; close the existing client and retry"
 # An idle receive wakes at this interval to re-check shutdown. Shutting the
@@ -158,12 +159,13 @@ class TcpServer:
                     if busy:
                         with client:
                             try:
+                                deadline = time.monotonic() + BUSY_RESPONSE_TIMEOUT_SECONDS
                                 client.settimeout(BUSY_RESPONSE_TIMEOUT_SECONDS)
                                 payload = json.dumps(
                                     _versioned_response({"success": False, "error": BUSY_ERROR})
                                 ).encode("utf-8")
                                 client.sendall(struct.pack(">I", len(payload)) + payload)
-                                self._drain_rejected(client)
+                                self._drain_rejected(client, deadline)
                             except OSError:
                                 pass
                         continue
@@ -220,22 +222,25 @@ class TcpServer:
             if self._client_socket and not self._request_in_progress:
                 self._close_socket(self._client_socket)
 
-    @staticmethod
-    def _drain_rejected(client: socket.socket) -> None:
+    def _drain_rejected(self, client: socket.socket, deadline: float) -> None:
         """Let a declined client read its reply before the connection closes.
 
         Closing with unread request bytes resets the connection, and Windows then
-        discards the busy frame the client has not read yet.
+        discards the busy frame the client has not read yet. A client that keeps
+        sending is dropped after one maximum frame. Shutdown ends the drain at the
+        next receive, and no later than the deadline.
         """
         client.shutdown(socket.SHUT_WR)
-        deadline = time.monotonic() + BUSY_RESPONSE_TIMEOUT_SECONDS
-        while True:
+        unread = HEADER_SIZE + MAX_PAYLOAD
+        while unread > 0 and not self._stop_requested.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
             client.settimeout(remaining)
-            if not client.recv(65536):
+            received = len(client.recv(65536))
+            if not received:
                 return
+            unread -= received
 
     @staticmethod
     def _close_socket(sock: socket.socket) -> None:

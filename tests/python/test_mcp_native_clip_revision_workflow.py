@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import json
 
-from test_live_end_to_end import _require_native_history
 from test_mcp_native_device_workflow import _source, _timbre
 from test_mcp_native_device_workflow import device_workflow as device_workflow
 from test_mcp_realization_workflow import _literal_notes, _ok, _realize, _revision
@@ -46,7 +45,6 @@ def _events(client):
 
 def _author_old_part(client, workflow):
     """Real Score2bars compiles C@0/2⁄3,E@2⁄3/1⁄3,A@4/1,end8."""
-    _require_native_history(workflow.command)
     _ok(
         client,
         "score_create",

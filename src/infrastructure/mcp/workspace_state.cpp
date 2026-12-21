@@ -27,10 +27,7 @@
 #include <type_traits>
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "../windows_file.hpp"
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -158,7 +155,7 @@ class WorkspaceWriter {
             handle = CreateFileW(lock_path.c_str(),
                                  GENERIC_READ | GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                 nullptr,
+                                 windows_file::PrivateAccess().get(),
                                  OPEN_ALWAYS,
                                  FILE_FLAG_OPEN_REPARSE_POINT,
                                  nullptr);
@@ -1098,11 +1095,6 @@ class TemporaryFile {
 std::optional<std::string>
 confirm_loaded_native_namespace(const std::filesystem::path& path,
                                 const NativeWorkspaceMetadata& expected) {
-#if defined(_WIN32) && !defined(SUNNY_WINDOWS_NTFS_HISTORY)
-    static_cast<void>(path);
-    static_cast<void>(expected);
-    return "Native namespace directory durability requires the primary POSIX Docker server";
-#else
     const auto matches = [&](const std::string& bytes) {
         try {
             const auto document = parse_bytes(bytes);
@@ -1122,11 +1114,11 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
             return false;
         }
     };
-#ifdef SUNNY_WINDOWS_NTFS_HISTORY
+#ifdef _WIN32
     if (!path.is_absolute() || path.root_name().native().size() != 2 ||
         path.native().find(L':', 2) != std::wstring::npos ||
         GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED)
-        return "Native workspace must be on a fixed local volume";
+        return "Native authoring requires a workspace on a fixed local drive";
     std::vector<std::unique_ptr<TemporaryFile>> parents;
     auto current = path.root_path();
     for (const auto& part : path.relative_path().parent_path()) {
@@ -1156,11 +1148,11 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
         !GetVolumeInformationByHandleW(
             parents.back()->handle, nullptr, 0, nullptr, nullptr, nullptr, volume, 32) ||
         std::wstring_view(volume) != L"NTFS")
-        return "Workspace history shadow requires NTFS";
+        return "Native authoring requires a workspace on an NTFS drive";
     TemporaryFile file;
     file.handle = CreateFileW(path.c_str(),
                               GENERIC_READ | GENERIC_WRITE,
-                              0,
+                              FILE_SHARE_READ,
                               nullptr,
                               OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1232,7 +1224,6 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
 #endif
     if (!namespace_matches()) return "Native workspace namespace changed during synchronization";
     return std::nullopt;
-#endif
 }
 
 FileReplacement replace_file(const std::filesystem::path& destination,
@@ -1273,7 +1264,7 @@ FileReplacement replace_file(const std::filesystem::path& destination,
             temporary.handle = CreateFileW(temporary.path.c_str(),
                                            GENERIC_WRITE,
                                            0,
-                                           nullptr,
+                                           windows_file::PrivateAccess().get(),
                                            CREATE_NEW,
                                            FILE_ATTRIBUTE_NORMAL,
                                            nullptr);

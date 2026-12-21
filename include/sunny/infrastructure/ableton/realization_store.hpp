@@ -148,10 +148,9 @@ class LegacyDispatchPermit {
 /** Caller serializes access. Holds a lifetime process lock on
  * <existing durable base_directory>/<32hex namespace>/.lock.
  * InitializeNew requires a wholly new namespace directory. OpenExisting refuses
- * absent/corrupt/conflicting history. Windows defaults to read-only inspection.
- * SUNNY_WINDOWS_NTFS_HISTORY permits writes only under fixed local NTFS leases
- * with file and directory synchronization. Namespace or lock replacement is
- * prevented by those leases or detected at the next disk boundary. */
+ * absent/corrupt/conflicting history. Windows requires a fixed local NTFS folder
+ * outside cloud synchronization and holds every path component open. Namespace or
+ * lock replacement is prevented by those handles or detected at the next disk boundary. */
 class RealizationStore {
   public:
     [[nodiscard]] static RealizationStoreResult<std::unique_ptr<RealizationStore>>
