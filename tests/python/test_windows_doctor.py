@@ -12,6 +12,34 @@ from pathlib import Path
 
 import pytest
 
+# The driver bounds every wait it makes, so the sum of its own deadlines bounds
+# its wall time. This limit is that sum plus the measured unbounded in-process
+# work, so it cannot preempt the driver's own deadline report. Update the terms
+# with doctor_test.ps1.
+# Each owned exchange (Run) waits at most its deadline plus the 5 s exit, job
+# and drain cap of its 12 s cleanup budget: 49 at 8 s, 3 failed peers at 6 s,
+# log_timeout at 4 s and log_many at 20 s; the read-only checkpoint exchange is
+# 3 s plus its 5 s cleanup budget.
+_EXCHANGES = 49 * (8 + 5) + 3 * (6 + 5) + (4 + 5) + (20 + 5) + (3 + 5)
+# Forced bounded timeout (6 s plus 1 s kill wait), suspended admission (0.1 +
+# 3 + 2 s), handle isolation (2 + 2 s), four Bootstrap probes (8 s each), the
+# exited liveness fixture (30 s), four fixture recoveries (5 s each) and the
+# delayed detail sink (0.2 s plus three 0.25 s sleeps).
+_LOCAL_WAITS = (6 + 1) + (0.1 + 3 + 2) + (2 + 2) + 4 * 8 + 30 + 4 * 5 + (0.2 + 0.75)
+# Opt-in Docker witness: each bounded CLI call adds 1 s for its kill wait.
+# Image probe 30 s; 10 s for volume create, seed, foreign run, residual run,
+# volume readback, residual rm, foreign rm and volume rm; 5 s for five ps
+# reads and the expired identity peer; the real orphan exchange is 12 s plus its
+# full 12 s cleanup budget; three recoveries at 10 s. A container cleanup makes
+# at most 10 CLI calls (two daemon identity checks of two calls, two ps, and
+# inspect and rm for at most two containers), each with its own kill wait.
+_DOCKER_WAITS = (30 + 1) + 8 * (10 + 1) + 6 * (5 + 1) + (12 + 12 + 10) + 3 * (10 + 10)
+# Unbounded in-process work (parsing, hashing, file I/O, process creation) is
+# at most a whole passing run under 20 busy processes on 16 threads: 168-181 s
+# in ten runs, 175-200 s earlier.
+_IN_PROCESS_WORK = 200
+DOCTOR_DRIVER_SECONDS = _EXCHANGES + _LOCAL_WAITS + _DOCKER_WAITS + _IN_PROCESS_WORK
+
 
 def test_windows_owned_readonly_doctor(record_testsuite_property):
     """Check literal peers, real jobs, NTFS receipts and an available local Docker fixture."""
@@ -62,7 +90,7 @@ def test_windows_owned_readonly_doctor(record_testsuite_property):
             ],
             capture_output=True,
             text=True,
-            timeout=150,
+            timeout=DOCTOR_DRIVER_SECONDS,
             check=False,
         )
     assert completed.returncode == 0, completed.stdout + completed.stderr

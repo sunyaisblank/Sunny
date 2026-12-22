@@ -29,6 +29,20 @@ function Get-SunnyOwner {
     return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
 
+# Windows can keep listing a terminated process until its teardown completes:
+# under CPU stress Get-Process returned the exact exited process, start time
+# included. Only the recorded PID with the recorded start time that has not
+# exited is running. An unreadable identity or exit state throws (fails closed).
+function Test-SunnyProcessRunning([int]$Id, [string]$Started) {
+    if ($Id -le 0 -or $Started -cnotmatch '^[0-9]{1,19}$') { throw 'The recorded process identity is unproved.' }
+    $process = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if ($null -eq $process) { return $false }
+    try {
+        if ($process.HasExited) { return $false }
+        return $process.StartTime.ToUniversalTime().Ticks.ToString() -ceq $Started
+    } finally { $process.Dispose() }
+}
+
 function Assert-SunnyLiveClosed {
     if (@(Get-Process | Where-Object { $_.ProcessName -like 'Ableton Live*' }).Count) {
         throw 'Save your Sets and quit Live before changing Sunny. Live will not be stopped automatically.'

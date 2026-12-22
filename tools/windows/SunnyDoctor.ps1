@@ -715,12 +715,10 @@ function Recover-SunnyDoctor([string]$Directory,[string]$ArtifactRoot,[string]$H
   [IO.Path]::GetFileName($full)-cne('Sunny-doctor-'+$state.owner)-or$state.parent_started-isnot[string]-or$state.parent_started-cnotmatch'^[0-9]{1,19}$'-or
   $state.manifest_sha256-isnot[string]-or$state.manifest_sha256-cne$Hash-or$state.cleanup_confirmed-isnot[bool]-or
   -not(Test-SunnyDoctorEqual $state.operator_sources $captured.identities)){throw 'Doctor recovery ownership or release identity is unproved.'}
- $parent=Get-Process -Id $state.parent_pid -ErrorAction SilentlyContinue
- if($null-ne$parent-and$parent.StartTime.ToUniversalTime().Ticks.ToString()-ceq$state.parent_started){throw 'The recorded doctor is still running; recovery is declined.'}
+ if(Test-SunnyProcessRunning $state.parent_pid $state.parent_started){throw 'The recorded doctor is still running; recovery is declined.'}
  Assert-SunnyDoctorInteger $state.child_pid 1 2147483647
  if($state.child_started-isnot[string]-or$state.child_started-cnotmatch'^[0-9]{1,19}$'){throw 'Doctor child identity is unproved.'}
- $child=Get-Process -Id $state.child_pid -ErrorAction SilentlyContinue
- if($null-ne$child-and$child.StartTime.ToUniversalTime().Ticks.ToString()-ceq$state.child_started){throw 'The recorded client is still running; recovery is declined.'}
+ if(Test-SunnyProcessRunning $state.child_pid $state.child_started){throw 'The recorded client is still running; recovery is declined.'}
  $scope=$state.client_scope
  if($null-eq$scope){throw 'Client cleanup scope was not captured; preserve the doctor record and inspect the exact recorded child manually.'}
  Assert-SunnyDoctorFields $scope @('schema_version','owner_sid','owner','context','daemon_id','parent_pid','parent_started','directory')

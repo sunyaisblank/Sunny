@@ -191,8 +191,7 @@ function Recover-SunnyClient([string]$Directory, [int]$Seconds) {
         [IO.Path]::GetFileName($full) -cne ('Sunny-client-' + $state.owner) -or $state.context -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') {
         throw 'Unsupported or foreign client recovery record.'
     }
-    $parent = Get-Process -Id $state.parent_pid -ErrorAction SilentlyContinue
-    if ($null -ne $parent -and $parent.StartTime.ToUniversalTime().Ticks.ToString() -ceq $state.parent_started) {
+    if (Test-SunnyProcessRunning $state.parent_pid $state.parent_started) {
         throw 'The recorded client process is still running; close that MCP session before recovery.'
     }
     $docker = (Get-Command docker.exe -ErrorAction Stop).Source

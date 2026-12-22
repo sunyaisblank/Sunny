@@ -63,7 +63,33 @@ try {
             Refuses { Recover-SunnyClient $session 5 } 'Unexpected session recovery content'
             Check ([IO.File]::ReadAllText((Join-Path $session 'foreign.txt')) -ceq 'Preserve this unrelated content') 'Recovery changed unregistered data'
             Remove-Item -LiteralPath (Join-Path $session 'foreign.txt')
-            $recovered = Recover-SunnyClient $session 5
+            # Windows can keep listing a terminated process, start time included.
+            # Recovery must proceed for the exact exited recorded parent even when
+            # Get-Process lists it (its real PID, start time and exit state).
+            $goneStart = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'), '/d /c exit 0')
+            $goneStart.UseShellExecute = $false
+            $gone = [Diagnostics.Process]::Start($goneStart)
+            try {
+                Check ($gone.WaitForExit(30000)) 'Listed fixture process did not exit'
+                $record.parent_pid = $gone.Id
+                $record.parent_started = $gone.StartTime.ToUniversalTime().Ticks.ToString()
+                Write-SunnyState (Join-Path $session 'session.json') $record
+                function Get-Process {
+                    [CmdletBinding()] param([int[]]$Id)
+                    if ($PSBoundParameters.ContainsKey('Id') -and $Id.Count -eq 1 -and $Id[0] -eq $gone.Id) {
+                        $listed = [pscustomobject]@{ Id = $gone.Id; HasExited = $gone.HasExited; StartTime = $gone.StartTime }
+                        $listed | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+                        return $listed
+                    }
+                    Microsoft.PowerShell.Management\Get-Process @PSBoundParameters
+                }
+                $listed = Get-Process -Id $gone.Id
+                Check ($gone.HasExited -and $listed.HasExited -and $listed.StartTime -eq $gone.StartTime) 'Exited fixture process is not listed'
+                $recovered = Recover-SunnyClient $session 5
+            } finally {
+                Remove-Item -LiteralPath Function:\Get-Process -ErrorAction SilentlyContinue
+                $gone.Dispose()
+            }
             Check ($recovered.containers_absent -and -not $recovered.project_volume_removed -and -not (Test-Path -LiteralPath $session)) 'Scoped client recovery failed'
         } finally { if (Test-Path -LiteralPath $session) { Remove-Item -LiteralPath $session -Recurse -Force } }
     } finally {

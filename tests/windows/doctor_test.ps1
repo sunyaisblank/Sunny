@@ -11,7 +11,18 @@ function Text([string]$Path,[string]$Value){[IO.File]::WriteAllText($Path,$Value
 # A terminated process can stay listed until its last handle closes; under CPU
 # stress Get-Process returned the exact exited peer (HasExited, same start).
 # Only a listed, unexited process with the recorded start time is running.
-function PeerRunning([int]$Id,[string]$Started){$p=Get-Process -Id $Id -ErrorAction SilentlyContinue;if($null-eq$p){return $false};try{if($p.HasExited){return $false};return (-not$Started-or$p.StartTime.ToUniversalTime().Ticks.ToString()-ceq$Started)}finally{$p.Dispose()}}
+# With a recorded start this is the product's Test-SunnyProcessRunning.
+function PeerRunning([int]$Id,[string]$Started){if($Started){return Test-SunnyProcessRunning $Id $Started};$p=Get-Process -Id $Id -ErrorAction SilentlyContinue;if($null-eq$p){return $false};try{return -not$p.HasExited}finally{$p.Dispose()}}
+# Reproduces that listing deterministically: within Body, Get-Process -Id lists
+# the exact exited process (its real PID, start time and exit state).
+function WithListedExited([Diagnostics.Process]$Exited,[scriptblock]$Body){
+ Check $Exited.HasExited 'Listed fixture process has not exited'
+ function Get-Process{[CmdletBinding()]param([int[]]$Id)
+  if($PSBoundParameters.ContainsKey('Id')-and$Id.Count-eq1-and$Id[0]-eq$Exited.Id){$listed=[pscustomobject]@{Id=$Exited.Id;HasExited=$Exited.HasExited;StartTime=$Exited.StartTime};$listed|Add-Member -MemberType ScriptMethod -Name Dispose -Value {};return $listed}
+  Microsoft.PowerShell.Management\Get-Process @PSBoundParameters
+ }
+ &$Body
+}
 function FixtureFailureJson($Failure,[string]$Phase,[string]$Kind){
  # PositionMessage's first line and ScriptStackTrace contain locations, not
  # invocation source/arguments. No child output or project contents are logged.
@@ -319,6 +330,23 @@ exit 0
  foreach($name in $captured.sources.Keys){[IO.File]::WriteAllBytes((Join-Path $recovery $name),$captured.sources[$name])}
  $recoverPath=Join-Path $recovery 'doctor.json';Write-SunnyDoctorState $recoverPath $state -Initial
  Fails {Recover-SunnyDoctor $recovery $artifact $hash 5} 'still running'
+ # An exited recorded doctor and client that Windows still lists do not block
+ # recovery; it proceeds to the next admission check. A live recorded client
+ # with its recorded start time is still refused.
+ $goneStart=[Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\cmd.exe'),'/d /c exit 0');$goneStart.UseShellExecute=$false
+ $gone=[Diagnostics.Process]::Start($goneStart)
+ try{
+  Check ($gone.WaitForExit(30000)) 'Listed fixture process did not exit'
+  $state.parent_pid=$gone.Id;$state.parent_started=$gone.StartTime.ToUniversalTime().Ticks.ToString()
+  $state.child_pid=$gone.Id;$state.child_started=$state.parent_started;$state.client_scope=$null;Write-SunnyDoctorState $recoverPath $state
+  WithListedExited $gone {
+   Check (-not(Test-SunnyProcessRunning $gone.Id $state.parent_started)) 'Listed exited process counted as running'
+   Fails {Recover-SunnyDoctor $recovery $artifact $hash 5} 'cleanup scope was not captured'
+   $state.child_pid=$PID;$state.child_started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString();Write-SunnyDoctorState $recoverPath $state
+   Fails {Recover-SunnyDoctor $recovery $artifact $hash 5} 'recorded client is still running'
+  }
+ }finally{$gone.Dispose()}
+ Check (Test-Path -LiteralPath $recoverPath) 'Declined recovery removed evidence'
  $state.schema_version=2;Write-SunnyDoctorState $recoverPath $state;Fails {Recover-SunnyDoctor $recovery $artifact $hash 5} 'integer'
  Check (Test-Path -LiteralPath $recoverPath) 'Future-schema recovery removed evidence'
  $passed.Add('exact_verified_release_sources_and_failclosed_recovery_admission')

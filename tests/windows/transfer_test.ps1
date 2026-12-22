@@ -30,6 +30,14 @@ function Receiver($Plan,[long]$Maximum=-1) {
     $stream=RequestStream $Plan $Maximum
     try { Invoke-SunnyTransferReceiver $stream } finally { $stream.Dispose() }
 }
+# A peer records "PID start-ticks". Windows can keep listing a terminated
+# process, start time included, so only an unexited process with that exact
+# identity counts as surviving (the product's Test-SunnyProcessRunning).
+function PeerSurvived([string]$Path) {
+    $identity=[IO.File]::ReadAllText($Path).Split(' ')
+    Check ($identity.Count -eq 2) 'Peer identity record is malformed'
+    return Test-SunnyProcessRunning ([int]$identity[0]) $identity[1]
+}
 function NewPlan([string]$Name,[string]$Operation='Transfer') {
     return New-SunnyTransferPlan $source $manifestHash (Join-Path $root $Name) $Operation
 }
@@ -299,7 +307,7 @@ try {
         $faultSource=[IO.File]::ReadAllText($transferPath)+"`n"+@'
 $script:SunnyTransferFixtureData=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__FAULT_DATA__'))|ConvertFrom-Json
 function Send-SunnyTransferAck($Value) {
- [IO.File]::WriteAllText($script:SunnyTransferFixtureData.pid_path,[string]$PID)
+ [IO.File]::WriteAllText($script:SunnyTransferFixtureData.pid_path,[string]$PID+' '+(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks)
  switch ($script:SunnyTransferFixtureData.fault) {
   'boolean-schema' { $Value.transfer_schema_version=$true }
   'unknown-field' { $Value.unexpected='reject' }
@@ -313,7 +321,7 @@ function Send-SunnyTransferAck($Value) {
 '@
         $faultSource=$faultSource.Replace('__FAULT_DATA__',$faultData)
         Fails { Invoke-SunnyTransferExchange $receiverExecutable @('-NoProfile','-NonInteractive','-EncodedCommand',(Get-SunnyTransferStarter)) $source $bad ([IO.File]::ReadAllText($installerPath)) $faultSource 30 } 'integer|unknown|uncorrelated|source mismatch|64 KiB'
-        Check ($null -eq (Get-Process -Id ([int][IO.File]::ReadAllText($pidPath)) -ErrorAction SilentlyContinue)) 'Fault peer process survived'
+        Check (-not (PeerSurvived $pidPath)) 'Fault peer process survived'
         Check ((Get-Item -LiteralPath ($bad.destination+'.sunny-stage')).PSIsContainer) 'Fault peer lost owned stage'
         Check (-not (Test-Path -LiteralPath $bad.destination)) 'Fault peer published a release'
         Check (@(Get-ChildItem -LiteralPath ($bad.destination+'.sunny-stage') -File -Recurse).Count -eq 0) 'Payload was sent after invalid acknowledgment'
@@ -328,7 +336,7 @@ function Send-SunnyTransferAck($Value) {
     $start.FileName=$receiverExecutable
     $start.Arguments=(@(@('-NoProfile','-NonInteractive','-EncodedCommand',(Get-SunnyTransferStarter)) | ForEach-Object { ConvertTo-SunnyWindowsArgument $_ }) -join ' ')
     $start.UseShellExecute=$false;$start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
-    $child=Start-SunnyUtf8PipeProcess $start;$childPID=$child.Id
+    $child=Start-SunnyUtf8PipeProcess $start;$childPID=$child.Id;$childStarted=$child.StartTime.ToUniversalTime().Ticks.ToString()
     try {
         $outTask=$child.StandardOutput.ReadToEndAsync();$errTask=$child.StandardError.ReadToEndAsync()
         $bootstrap=@{installer=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([IO.File]::ReadAllText($installerPath)));
@@ -338,7 +346,7 @@ function Send-SunnyTransferAck($Value) {
         $child.StandardInput.BaseStream.Flush()
         $hangPath=Join-Path $root 'owned-hung-child.pid'
         $data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{pid_path=$hangPath} | ConvertTo-Json -Compress)))
-        $hangCode='$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("'+$data+'"))|ConvertFrom-Json;[IO.File]::WriteAllText($d.pid_path,[string]$PID);Start-Sleep -Seconds 90'
+        $hangCode='$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("'+$data+'"))|ConvertFrom-Json;[IO.File]::WriteAllText($d.pid_path,[string]$PID+'' ''+(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks);Start-Sleep -Seconds 90'
         $hangEncoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($hangCode))
         $hangPlan=NewPlan 'sender-timeout';$elapsed=[Diagnostics.Stopwatch]::StartNew()
         Fails { Invoke-SunnyTransferExchange (Get-Process -Id $PID).Path @('-NoProfile','-NonInteractive','-EncodedCommand',$hangEncoded) $source $hangPlan ([IO.File]::ReadAllText($installerPath)) ([IO.File]::ReadAllText($transferPath)) 30 } 'deadline expired'
@@ -347,9 +355,8 @@ function Send-SunnyTransferAck($Value) {
         Check ($child.ExitCode -ne 0 -and $errTask.GetAwaiter().GetResult() -match 'Receiver transfer deadline expired') 'Receiver timeout was misreported'
         Check ($outTask.GetAwaiter().GetResult() -match '"status":"ready"') 'Receiver timed out before admitting the authenticated plan'
         Check ((Read-SunnyJson ($silent.destination+'.sunny-transfer.json')).phase -ceq 'receiving') 'Receiver timeout lost durable receiving state'
-        $hungPID=[int][IO.File]::ReadAllText($hangPath)
-        Check ($null -eq (Get-Process -Id $hungPID -ErrorAction SilentlyContinue)) 'Owned sender child survived timeout'
-        Check ($null -eq (Get-Process -Id $childPID -ErrorAction SilentlyContinue)) 'Owned receiver child survived timeout'
+        Check (-not (PeerSurvived $hangPath)) 'Owned sender child survived timeout'
+        Check (-not (Test-SunnyProcessRunning $childPID $childStarted)) 'Owned receiver child survived timeout'
         $silent.operation='Recover';Receiver $silent
         Check ((Get-FileHash -LiteralPath (Join-Path $silent.destination 'image.tar')).Hash.ToLowerInvariant() -ceq (Get-SunnyTransferHash $binary)) 'Timeout recovery failed'
     } finally {
