@@ -1214,6 +1214,10 @@ TEST_CASE("v4 ComposerProfile round-trip preserves every style and pattern-data 
     auto result = composer_profile_from_json(encoded);
     REQUIRE(result.has_value());
     CHECK(composer_profile_to_json(*result) == encoded);
+    CHECK(result->style_profile == profile.style_profile);
+    REQUIRE(result->period_profiles.size() == profile.period_profiles.size());
+    for (std::size_t index = 0; index < profile.period_profiles.size(); ++index)
+        CHECK(result->period_profiles[index].profile == profile.period_profiles[index].profile);
 
     auto& p = *result;
     CHECK(p.name == "Frederic Chopin");
@@ -1238,6 +1242,18 @@ TEST_CASE("v4 ComposerProfile round-trip preserves every style and pattern-data 
     CHECK(std::holds_alternative<std::vector<float>>(
         p.style_profile.signature_patterns[2].pattern_data));
     CHECK(std::holds_alternative<std::string>(p.style_profile.signature_patterns[3].pattern_data));
+}
+
+TEST_CASE("a v5 work without one of its confidence fields is refused",
+          "[corpus-ir][serialisation][v5][schema]") {
+    const auto encoded = ingested_work_to_json(make_work());
+    REQUIRE(ingested_work_from_json(encoded).has_value());
+    for (const auto& [field, value] : encoded["ingestion_confidence"].items()) {
+        auto incomplete = encoded;
+        incomplete["ingestion_confidence"].erase(field);
+        INFO(field);
+        CHECK_FALSE(ingested_work_from_json(incomplete).has_value());
+    }
 }
 
 TEST_CASE("v5 JSON projection names every authoritative corpus field",

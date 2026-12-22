@@ -268,7 +268,9 @@ def test_drift_time_units_decline_without_guessing_or_locale_translation(display
     assert raised.value.formatter_calls == 1 and fixture.parameter.writes == 0
 
 
-@pytest.mark.parametrize("corruption", ["voice_index", "voice_labels", "voice_missing", "role"])
+@pytest.mark.parametrize(
+    "corruption", ["voice_index", "voice_labels", "voice_missing", "voice_index_missing", "role"]
+)
 def test_drift_native_voice_identity_and_instrument_role_are_required(corruption) -> None:
     """Missing or malformed native property evidence cannot inherit a default mode."""
     fixture = _target(
@@ -283,6 +285,8 @@ def test_drift_native_voice_identity_and_instrument_role_are_required(corruption
         fixture.device.voice_count_list = ("4", "4")
     elif corruption == "voice_missing":
         del fixture.device.voice_mode_list
+    elif corruption == "voice_index_missing":
+        del fixture.device.voice_mode_index
     else:
         fixture.device.type = 2
     with pytest.raises(NativeUnitError) as raised:

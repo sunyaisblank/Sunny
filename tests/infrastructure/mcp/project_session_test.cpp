@@ -496,6 +496,26 @@ TEST_CASE("Part removal refuses retained references and history restores configu
     CHECK(fixture.session.mix->find(1)->channels[0].part_id == PartId{2});
 }
 
+TEST_CASE("Part removal refuses a retained rationale for an effect of the removed channel",
+          "[mcp][project][authoring]") {
+    ProjectFixture fixture(2);
+    auto* mix = fixture.session.mix->find(1);
+    REQUIRE(mix);
+    mix->channels[1].insert_chain.effects.emplace_back(MixEffectId{70}, MixStereoProcessor{});
+    fixture.session.mix->next_effect_id = 71;
+    ChannelIntent intent;
+    intent.processing_rationale.push_back({MixEffectId{70}, "Widen the pad"});
+    mix->channels[0].intent = intent;
+    const auto referenced = fixture.state();
+    const auto refused = fixture.call("score_remove_part", {{"score_id", 1}, {"part_id", 2}});
+    REQUIRE(refused.contains("error"));
+    INFO(refused.dump());
+    CHECK(fixture.state() == referenced);
+    fixture.session.mix->find(1)->channels[0].intent->processing_rationale.clear();
+    CHECK_FALSE(
+        fixture.call("score_remove_part", {{"score_id", 1}, {"part_id", 2}}).contains("error"));
+}
+
 TEST_CASE("Shared preset history retains other projects and refuses incoming morph references",
           "[mcp][project][authoring]") {
     ProjectFixture fixture;

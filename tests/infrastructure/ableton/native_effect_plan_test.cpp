@@ -145,6 +145,16 @@ TEST_CASE("Native effect plans decline missing earlier stages and undeclared "
     const auto gap = plan_native_effects(profile, &mix, channel, width_only);
     REQUIRE_FALSE(gap);
     CHECK(gap.error().reason == "UnrealizedEarlierStage");
+    const NativeEffectSelection trim{NativeEffectSelectionKind::MixInputTrim, channel.value};
+    const std::array trim_only{trim};
+    const auto trim_gap = plan_native_effects(profile, &mix, channel, trim_only);
+    REQUIRE_FALSE(trim_gap);
+    CHECK(trim_gap.error().reason == "UnrealizedEarlierStage");
+    const std::array without_mix_eq{
+        NativeEffectSelection{NativeEffectSelectionKind::TimbreEffect, 31}, trim, width_only[0]};
+    const auto mix_gap = plan_native_effects(profile, &mix, channel, without_mix_eq);
+    REQUIRE_FALSE(mix_gap);
+    CHECK(mix_gap.error().reason == "UnrealizedEarlierStage");
     const std::array eq_only{NativeEffectSelection{NativeEffectSelectionKind::TimbreEffect, 31}};
     std::get<EQEffect>(profile.insert_chain.effects[0].parameters).bands[0].band_type =
         EQBandType::LowCut;

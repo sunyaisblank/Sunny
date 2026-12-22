@@ -15,7 +15,12 @@ from test_mcp_native_effect_workflow import effect_workflow as effect_workflow
 from test_mcp_native_mixer_workflow import _attempts
 from test_mcp_native_mixer_workflow import mixer_workflow as mixer_workflow
 from test_mcp_native_project_portfolio import author_complete_portfolio
-from test_mcp_native_routing_workflow import _send
+from test_mcp_native_routing_workflow import (
+    _destination_id,
+    _external_baseline,
+    _routing_candidates,
+    _send,
+)
 from test_mcp_native_routing_workflow import routing_workflow as routing_workflow
 from test_mcp_project_portfolio import (
     COMBINED_NOTES,
@@ -139,6 +144,24 @@ def _snapshot(workflow):
             for track in tracks
         ],
     }
+
+
+def _phase_order(workflow, result):
+    """Writing phases in the order they ran, with repeats for further Parts removed."""
+    requests = {
+        item["intent"]["attempt_id"]: item["intent"]["prepared"]["request"]
+        for item in _attempts(workflow)
+    }
+    order = []
+    for phase in result["phases"]:
+        name = phase["tool"]
+        if "_preview_" in name:
+            continue
+        if name == "project_realization_apply_routing":
+            name = requests[phase["result"]["attempt_id"]]["args"][0]["intent"]["kind"]
+        if name not in order:
+            order.append(name)
+    return order
 
 
 def _refused(workflow, result, before, diagnostic):
@@ -517,3 +540,52 @@ def test_existing_later_source_outside_native_display_domain_refuses_before_note
             assert_notes(clips[part], INITIAL_NOTES[part])
             assert tuple(clips[part]._notes) == ids[part]
         assert cutoff.value == 0.5
+
+
+def test_phases_follow_the_documented_order_not_the_selection_order(coordinator_workflow):
+    """Return, Source and effects come first; output routing comes before the send."""
+    workflow = coordinator_workflow
+    with workflow.process() as client:
+        authored = author_complete_portfolio(client, workflow)
+        author_pan(client)
+        _ok(client, "workspace_save", path=workflow.server_workspace)
+        selection = _selection(client, authored)
+        selection["routing"].reverse()
+        planned = _plan(client, selection)
+        assert planned["success"], planned
+        initial = _succeeded(workflow, _apply(client, planned["plan"]))
+        assert _phase_order(workflow, initial) == [
+            "project_realization_create",
+            "create_return",
+            "project_realization_author_timbre",
+            "project_realization_author_effects",
+            "send_level",
+            "project_realization_adopt_static_mixer",
+            "project_realization_apply_static_mixer",
+            "project_realization_author_mix_lane",
+        ]
+
+        track = workflow.live.song.tracks[1]
+        _external_baseline(client, track)
+        main = _destination_id(_routing_candidates(client))
+        _send(client, authored["aux"], level=-36.0)
+        selection = {
+            "score_id": 1,
+            "expected_project_revision": _revision(client),
+            "parts": [{"part_id": 1}, {"part_id": 2}],
+            "routing": [
+                {
+                    "part_id": 1,
+                    "kind": "send_level",
+                    "aux_id": authored["aux"],
+                    "send_tolerance_db": 0.0,
+                },
+                {"part_id": 1, "kind": "output_type", "route_identifier": main},
+            ],
+        }
+        planned = _plan(client, selection)
+        assert planned["success"], planned
+        routed = _succeeded(workflow, _apply(client, planned["plan"]))
+        assert _phase_order(workflow, routed)[-2:] == ["output_type", "send_level"]
+        # -48 + 48 * sqrt(0.0625) = -36.
+        assert track.mixer_device.sends[1].value == 0.0625

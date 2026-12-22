@@ -65,7 +65,7 @@ class ReadbackTransport final : public LomTransport {
                                    {"original_name", "Filter Freq"},
                                    {"property", property},
                                    {"requested", *requested},
-                                   {"observed", *requested},
+                                   {"observed", *requested + parameter_observed_offset},
                                    {"minimum", minimum},
                                    {"maximum", maximum},
                                    {"is_quantized", false},
@@ -135,6 +135,7 @@ class ReadbackTransport final : public LomTransport {
     bool integral_latency_in_ms = false;
     int device_type = 1;
     std::uint32_t existing_device_count = 0;
+    double parameter_observed_offset = 0.0;
     int parameter_state = 0;
     int automation_state = 0;
     int parameter_domain_mode = 0;
@@ -479,7 +480,12 @@ TEST_CASE("effects inserted in order", "[ableton][timbre]") {
     CHECK(r->effects_requested == 2);
     CHECK(r->effects_inserted == 2);
     CHECK(r->effects_verified == 0);
-    CHECK(r->device_deployments.size() == 3);
+    REQUIRE(r->device_deployments.size() == 3);
+    CHECK(r->device_deployments[0].requested_index == 0);
+    CHECK(r->device_deployments[1].requested_name == "Reverb");
+    CHECK(r->device_deployments[1].requested_index == 1);
+    CHECK(r->device_deployments[2].requested_name == "Delay");
+    CHECK(r->device_deployments[2].requested_index == 2);
     CHECK(r->parameters_mapped == 2);
     CHECK(r->parameters_verified == 0);
     REQUIRE(r->parameter_deployments.size() == 2);
@@ -670,6 +676,18 @@ TEST_CASE("named Live targets require and expose parameter readback evidence",
     CHECK(result->parameter_deployments.front().action == AbletonParameterAction::Set);
     CHECK(result->parameter_deployments.front().parameter_state == 0);
     CHECK(result->parameter_deployments.front().automation_state == 0);
+
+    ReadbackTransport divergent;
+    divergent.target = modeled_target_profile({12, 3, 0, "12.3.0"});
+    divergent.parameter_observed_offset = 500.0;
+    const auto unverified = compile_timbre_to_ableton(profile, 0, divergent);
+    REQUIRE(unverified.has_value());
+    CHECK(unverified->parameters_mapped == 1);
+    CHECK(unverified->parameters_verified == 0);
+    REQUIRE(unverified->parameter_deployments.size() == 1);
+    CHECK(unverified->parameter_deployments.front().observed_value == 8500.0f);
+    CHECK_FALSE(unverified->parameter_deployments.front().verified);
+    CHECK_FALSE(unverified->warnings.empty());
 }
 
 TEST_CASE("DeviceParameter conditional domains are retained and fail closed",

@@ -1348,6 +1348,19 @@ TEST_CASE("schema and business failures are visible tool execution errors", "[mc
     CHECK(declined["result"]["isError"] == true);
     CHECK(declined["result"]["structuredContent"]["error"] == "business rule failed");
     CHECK(invocations == 1);
+
+    // A refusal without an error text is still an error result.
+    server.add_tool("refused", [](const json&) -> json { return {{"success", false}}; });
+    server.add_tool("accepted", [](const json&) -> json { return {{"success", true}}; });
+    for (const auto& [name, failed] : {std::pair{"refused", true}, std::pair{"accepted", false}}) {
+        const auto reply =
+            server.dispatch({{"jsonrpc", "2.0"},
+                             {"method", "tools/call"},
+                             {"params", {{"name", name}, {"arguments", json::object()}}},
+                             {"id", 24}});
+        INFO(reply.dump());
+        CHECK(reply["result"].value("isError", false) == failed);
+    }
 }
 
 TEST_CASE("tool registration rejects duplicate and malformed definitions", "[mcp][tools]") {

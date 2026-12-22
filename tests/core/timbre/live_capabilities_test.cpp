@@ -130,6 +130,12 @@ TEST_CASE("native registry is finite versioned provenance without host qualifica
                entry.device_class_name == "Drift"));
         CHECK(entry.band <= 8);
     }
+    CHECK(std::ranges::count(entries,
+                             LiveNativeParameterKind::Continuous,
+                             &LiveNativeParameterCapability::kind) == 33);
+    CHECK(std::ranges::count_if(entries, [](const auto& entry) {
+              return entry.kind != LiveNativeParameterKind::Continuous;
+          }) == 26);
     CHECK(ids.contains("utility.balance"));
     CHECK(ids.contains("eq8.band.8.type"));
     CHECK(ids.contains("drift.lp.frequency"));

@@ -118,6 +118,7 @@ TEST_CASE("C4 does not report for MusicXML", "[corpus-ir][validation]") {
     IngestedWork work;
     work.id = IngestedWorkId{1};
     work.ingestion_confidence.source_format = "musicxml";
+    work.ingestion_confidence.metre_confidence = 0.8f;
 
     auto diags = validate_ingested_work(work);
     CHECK_FALSE(has_rule(diags, "C4"));
@@ -588,6 +589,52 @@ TEST_CASE("C14 rejects contradictory root, ownership, period, and range referenc
     CHECK(std::ranges::any_of(diags, [](const Diagnostic& diagnostic) {
         return diagnostic.rule == "C14" && diagnostic.message.contains("signature pattern");
     }));
+}
+
+TEST_CASE("C14 rejects each period reference that disagrees on its own",
+          "[corpus-ir][validation][consistency]") {
+    CorpusDatabase db;
+    db.composers[1] = create_composer_profile(ComposerProfileId{1}, "Composer");
+    db.composers[1].works = {IngestedWorkId{1}};
+    PeriodProfile period;
+    period.label = "Early";
+    period.year_start = 1800;
+    period.year_end = 1810;
+    period.works = {IngestedWorkId{1}};
+    db.composers[1].period_profiles = {period};
+    WorkMetadata metadata;
+    metadata.composer = ComposerProfileId{1};
+    metadata.period = "Early";
+    metadata.source_format = "manual";
+    db.works[1] = create_ingested_work(IngestedWorkId{1}, metadata);
+    REQUIRE_FALSE(has_rule(validate_corpus(db), "C14"));
+    auto& stored = db.composers[1].period_profiles[0];
+
+    SECTION("a period names an absent work") {
+        stored.works.push_back(IngestedWorkId{404});
+    }
+    SECTION("a period names a work twice") {
+        stored.works.push_back(IngestedWorkId{1});
+    }
+    SECTION("a period ends before it starts") {
+        stored.year_end = 1790;
+    }
+    SECTION("the work names another period") {
+        db.works[1].metadata.period = "Late";
+    }
+    SECTION("the period leaves out its work") {
+        stored.works.clear();
+    }
+    SECTION("two periods overlap") {
+        auto late = period;
+        late.label = "Late";
+        late.year_start = 1810;
+        late.year_end = 1820;
+        late.works.clear();
+        db.composers[1].period_profiles.push_back(late);
+    }
+    CHECK(has_rule(validate_corpus(db), "C14"));
+    CHECK_FALSE(is_corpus_valid(db));
 }
 
 TEST_CASE("is_corpus_valid returns false with errors", "[corpus-ir][validation]") {

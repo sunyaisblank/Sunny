@@ -360,6 +360,26 @@ TEST_CASE("Native product requires durable namespace before any bridge operation
     CHECK(*after == *before);
 }
 
+TEST_CASE("A native write is refused when the last save was not confirmed durable",
+          "[mcp][realization][fence]") {
+    Directory directory;
+    LostReplyTransport transport;
+    Fixture fixture(&transport);
+    transport.session = &fixture.session;
+    REQUIRE(fixture.call("workspace_save", {{"path", (directory.path / "workspace.json").string()}})
+                .at("success") == true);
+    REQUIRE(fixture.session.realization->store);
+    fixture.session.realization->namespace_saved_durably = false;
+    const auto requests = transport.requests.size();
+    const auto declined = fixture.call("project_realization_create", fixture.revision_arguments());
+    CHECK(declined.at("success") == false);
+    CHECK(declined.at("error").get<std::string>().find(
+              "Save this workspace durably before native authoring") != std::string::npos);
+    CHECK(transport.requests.size() == requests);
+    CHECK(transport.mutations == 0);
+    CHECK(fixture.session.realization->store->attempts().empty());
+}
+
 TEST_CASE("Native creation is durably fenced and never duplicated after a lost reply",
           "[mcp][realization][fence][restart]") {
     Directory directory;

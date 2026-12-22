@@ -426,6 +426,18 @@ TEST_CASE("signature detection compares actual harmonic bigram proportions",
         CHECK(evidence.available);
         CHECK(db.composers[1].style_profile.signature_patterns.empty());
     }
+    SECTION("a contrast below 1.5 is not distinctive") {
+        // pA=4/6, pB=3/6, pooled=7/12, SE=sqrt(7/12*5/12*1/3)=0.285, z=0.59.
+        auto frequent = iv;
+        frequent.occurrences.push_back({7, Beat::zero()});
+        auto rare = vi;
+        rare.occurrences.pop_back();
+        db.works[1].analysis.harmonic_analysis.progression_inventory = {frequent, rare};
+        db.works[6].analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
+        CHECK(evidence.available);
+        CHECK(db.composers[1].style_profile.signature_patterns.empty());
+    }
     SECTION("no comparative observations means unavailable") {
         db.works[6].analysis.harmonic_analysis.progression_inventory.clear();
         REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
@@ -524,8 +536,12 @@ TEST_CASE("get_progression_examples", "[corpus-ir][workflow]") {
     db.works[1].analysis.harmonic_analysis.progression_inventory.push_back(prog);
 
     auto results = get_progression_examples(db, ComposerProfileId{1}, {"I", "V"});
-    CHECK(results.size() == 1);
+    REQUIRE(results.size() == 1);
     CHECK(results[0].relevance_score == 1.0f);
+    CHECK(results[0].work_id == IngestedWorkId{1});
+    CHECK(results[0].region_start == ScoreTime{10, Beat::zero()});
+    CHECK(get_progression_examples(db, ComposerProfileId{1}, {"V", "I"}).empty());
+    CHECK(get_progression_examples(db, ComposerProfileId{1}, {"I"}).empty());
 }
 
 // =============================================================================
@@ -601,6 +617,32 @@ TEST_CASE("context tendencies aggregate only complete matched passages",
     result = how_would_x_handle(db, ComposerProfileId{1}, "development");
     REQUIRE(result);
     CHECK(result->statistical_tendencies.empty());
+}
+
+TEST_CASE("a context query keeps only the signature examples inside its passages",
+          "[corpus-ir][workflow][evidence]") {
+    auto db = make_corpus();
+    FormalSection development;
+    development.label = "Development";
+    development.start_bar = 2;
+    development.end_bar = 4;
+    development.length_bars = 2;
+    db.works[1].analysis.formal_analysis.section_plan = {development};
+    REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}));
+    const auto pattern = [](std::uint64_t id, std::vector<std::uint32_t> bars) {
+        SignaturePattern result;
+        result.id = SignaturePatternId{id};
+        for (const auto bar : bars)
+            result.examples.push_back({IngestedWorkId{1}, ScoreTime{bar, Beat::zero()}});
+        return result;
+    };
+    db.composers[1].style_profile.signature_patterns = {pattern(1, {1, 4}), pattern(2, {1, 3})};
+    const auto result = how_would_x_handle(db, ComposerProfileId{1}, "development");
+    REQUIRE(result);
+    REQUIRE(result->signature_patterns.size() == 1);
+    CHECK(result->signature_patterns[0].id == SignaturePatternId{2});
+    REQUIRE(result->signature_patterns[0].examples.size() == 1);
+    CHECK(result->signature_patterns[0].examples[0].second == ScoreTime{3, Beat::zero()});
 }
 
 TEST_CASE("how_would_x_handle fails for missing composer", "[corpus-ir][workflow]") {

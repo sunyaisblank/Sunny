@@ -359,9 +359,15 @@ TEST_CASE("parameter resolver covers every source variant family", "[timbre-ir][
     nested.position = 0.65f;
     layer->data = nested;
     hybrid.layers.push_back(std::move(layer));
+    auto second_layer = std::make_unique<SoundSourceData>();
+    nested.position = 0.25f;
+    second_layer->data = nested;
+    hybrid.layers.push_back(std::move(second_layer));
     hybrid.routing.mix_levels = {0.9f};
     profile.source.data = std::move(hybrid);
     CHECK(*get_parameter(profile, "source.layers[0].position") == Approx(0.65f));
+    CHECK(*get_parameter(profile, "source.layers[1].position") == Approx(0.25f));
+    CHECK_FALSE(get_parameter(profile, "source.layers[2].position").has_value());
     CHECK(*get_parameter(profile, "source.routing.mix_levels[0]") == Approx(0.9f));
 }
 

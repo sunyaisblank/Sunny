@@ -171,6 +171,15 @@ TEST_CASE("project validation closes AudioFollower Part references", "[project][
     }));
 
     first.modulation.routings.front().source.sidechain_part = score.parts[1].id;
+    first.modulation.routings.front().via =
+        ModulationSource{ModulationSourceType::AudioFollower, 0, 0, PartId{998}};
+    const auto via = validate_project(ProjectView{score, profiles, mix});
+    CHECK_FALSE(is_project_compilable(ProjectView{score, profiles, mix}));
+    CHECK(std::any_of(via.begin(), via.end(), [](const auto& diagnostic) {
+        return diagnostic.rule == "P2" && diagnostic.error_code == ErrorCode::InvalidModSource;
+    }));
+
+    first.modulation.routings.front().via->sidechain_part = score.parts[1].id;
     const auto valid = validate_project(ProjectView{score, profiles, mix});
     CHECK(std::none_of(valid.begin(), valid.end(), [](const auto& diagnostic) {
         return diagnostic.rule == "P2";

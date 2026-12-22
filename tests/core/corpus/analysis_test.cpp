@@ -192,19 +192,22 @@ TEST_CASE("rhythmic duration distribution", "[corpus-ir][analysis][rhythmic]") {
     auto ra = analyze_rhythmic(score);
     REQUIRE(ra);
     // Two quarter notes inserted
-    CHECK(ra->duration_distribution.count("quarter") > 0);
-    CHECK(ra->duration_distribution["quarter"] >= 2);
+    CHECK(ra->duration_distribution["quarter"] == 2);
+    put_note(score, 0, 1, D4, Beat::zero(), Beat{1, 2});
+    ra = analyze_rhythmic(score);
+    REQUIRE(ra);
+    CHECK(ra->duration_distribution["quarter"] == 1);
+    CHECK(ra->duration_distribution["half"] == 1);
 }
 
 TEST_CASE("rhythmic onset density per bar", "[corpus-ir][analysis][rhythmic]") {
     auto score = make_basic_score();
-    put_note(score, 0, 0, C4, Beat::zero(), Beat{1, 4});
+    put_note(score, 0, 2, C4, Beat::zero(), Beat{1, 4});
 
     auto ra = analyze_rhythmic(score);
     REQUIRE(ra);
-    REQUIRE(ra->onset_density.size() == 4);
-    // Bar 1 has 1 onset, bars 2-4 have 0
-    CHECK(ra->onset_density[0] >= 1.0f);
+    // Only bar 3 has an onset.
+    CHECK(ra->onset_density == std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f});
 }
 
 TEST_CASE("tempo profile from tempo map", "[corpus-ir][analysis][rhythmic]") {
@@ -298,6 +301,47 @@ TEST_CASE("harmonic and formal tonal plans preserve key, relationship, and retur
     CHECK(formal->tonal_plan.key_sequence == harmonic->tonal_plan.key_sequence);
 }
 
+TEST_CASE("harmonic analysis counts chords, names cadences and measures harmonic rhythm",
+          "[corpus-ir][analysis][harmonic]") {
+    auto score = make_basic_score();
+    const auto annotate = [&](std::uint32_t bar,
+                              Beat beat,
+                              Beat duration,
+                              int root,
+                              std::string numeral,
+                              std::optional<CadenceType> cadence = std::nullopt) {
+        HarmonicAnnotation annotation;
+        annotation.position = {bar, beat};
+        annotation.duration = duration;
+        annotation.chord.root = PitchClass::wrapped(root);
+        annotation.chord.quality = "major";
+        for (const int interval : {0, 4, 7})
+            annotation.chord.notes.push_back(*MidiNote::from_int(root + interval));
+        annotation.key_context = score.key_map.front().key;
+        annotation.roman_numeral = std::move(numeral);
+        annotation.cadence = cadence;
+        score.harmonic_annotations.push_back(std::move(annotation));
+    };
+    annotate(1, Beat::zero(), Beat{1, 2}, 60, "I");
+    annotate(1, Beat{1, 2}, Beat{1, 2}, 65, "IV");
+    annotate(2, Beat::zero(), Beat{2, 1}, 67, "V", CadenceType::Half);
+    annotate(4, Beat::zero(), Beat{1, 1}, 60, "I", CadenceType::PAC);
+
+    const auto harmonic = analyze_harmonic(score);
+    REQUIRE(harmonic);
+    CHECK(harmonic->chord_vocabulary ==
+          decltype(harmonic->chord_vocabulary){{"I", 2}, {"IV", 1}, {"V", 1}});
+    REQUIRE(harmonic->cadence_inventory.size() == 2);
+    CHECK(harmonic->cadence_inventory[0].type == "HC");
+    CHECK(harmonic->cadence_inventory[0].position == ScoreTime{2, Beat::zero()});
+    CHECK(harmonic->cadence_inventory[1].type == "PAC");
+    CHECK(harmonic->cadence_inventory[1].position == ScoreTime{4, Beat::zero()});
+    // Changes 2, 1, 0, 1: mean 1, variance (1 + 0 + 1 + 0) / 4.
+    CHECK(harmonic->harmonic_rhythm.changes_per_bar == std::vector<float>{2.0f, 1.0f, 0.0f, 1.0f});
+    CHECK(harmonic->harmonic_rhythm.mean_rate == 1.0f);
+    CHECK(harmonic->harmonic_rhythm.variance == 0.5f);
+}
+
 TEST_CASE("ternary form ABA detected", "[corpus-ir][analysis][formal]") {
     ScoreSpec spec;
     spec.title = "ABA";
@@ -340,7 +384,9 @@ TEST_CASE("textural density for two-part score", "[corpus-ir][analysis][textural
     // Bar 1 has both parts active → density 2
     REQUIRE(ta.density_curve.size() == 4);
     CHECK(ta.density_curve[0].second == 2);
-    CHECK(ta.average_density > 0.0f);
+    for (std::size_t bar = 1; bar < 4; ++bar)
+        CHECK(ta.density_curve[bar].second == 0);
+    CHECK(ta.average_density == Catch::Approx(0.5f));
 }
 
 TEST_CASE("textural register span", "[corpus-ir][analysis][textural]") {
@@ -350,7 +396,7 @@ TEST_CASE("textural register span", "[corpus-ir][analysis][textural]") {
 
     auto ta = analyze_textural(score);
     // Span = 67 - 48 = 19 semitones in bar 1, 0 in bars 2-4
-    CHECK(ta.average_register_span > 0.0f);
+    CHECK(ta.average_register_span == Catch::Approx(19.0f / 4.0f));
 }
 
 // =============================================================================

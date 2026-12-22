@@ -138,10 +138,12 @@ class MixReadbackTransport final : public LomTransport {
         if (omit_property_evidence) return {true, std::nullopt, std::nullopt};
         const auto requested =
             std::visit([](const auto& value) { return nlohmann::json(value); }, request.args.at(0));
+        auto observed = requested;
+        if (diverge_mute && request.property_or_method == "mute") observed = !requested.get<bool>();
         return {true,
                 nlohmann::json{{"property", request.property_or_method},
                                {"requested", requested},
-                               {"observed", requested}},
+                               {"observed", observed}},
                 std::nullopt};
     }
 
@@ -168,6 +170,7 @@ class MixReadbackTransport final : public LomTransport {
     std::optional<std::uint32_t> existing_return_track_count = 0;
     std::uint32_t return_track_count_reads = 0;
     bool omit_property_evidence = false;
+    bool diverge_mute = false;
     bool omit_parameter_evidence = false;
     bool malformed_device_evidence = false;
     bool malformed_route_evidence = false;
@@ -442,6 +445,32 @@ TEST_CASE("live mixer property writes require and expose readback evidence",
         REQUIRE(deployment.observed.has_value());
         CHECK(*deployment.observed == deployment.requested);
     }
+}
+
+TEST_CASE("mixer property divergence is a warning and never counts as verified",
+          "[ableton][mix][target-profile]") {
+    auto graph = make_test_graph();
+    MixReadbackTransport transport;
+    transport.diverge_mute = true;
+
+    auto result = compile_mix_to_ableton(graph, consecutive_part_tracks(graph), transport);
+    REQUIRE(result.has_value());
+    std::uint64_t divergent = 0;
+    for (const auto& deployment : result->property_deployments)
+        if (!deployment.verified) ++divergent;
+    REQUIRE(divergent > 0);
+    CHECK(result->property_writes == 14);
+    CHECK(result->property_writes_verified == 14 - divergent);
+    CHECK(
+        static_cast<std::uint64_t>(std::ranges::count_if(result->warnings, [](const auto& warning) {
+            return warning.find("differed from the requested value") != std::string::npos;
+        })) == divergent);
+
+    CommandBuffer recording;
+    auto recorded = compile_mix_to_ableton(graph, consecutive_part_tracks(graph), recording);
+    REQUIRE(recorded.has_value());
+    CHECK(recorded->property_writes == 14);
+    CHECK(recorded->property_writes_verified == 0);
 }
 
 TEST_CASE("live mixer property writes reject empty acknowledgements",

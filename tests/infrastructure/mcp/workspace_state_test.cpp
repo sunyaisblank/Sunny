@@ -194,10 +194,8 @@ TEST_CASE(
     CHECK_FALSE(original["projects"][0].contains("undo_entries"));
     const auto saved = save_workspace(fixture.session, path);
     REQUIRE(saved.committed);
-#ifndef _WIN32
     REQUIRE(saved.success);
     CHECK(saved.durability_confirmed);
-#endif
     McpSession restarted;
     const auto* score_store = restarted.score.get();
     const auto* timbre_store = restarted.timbre.get();
@@ -996,7 +994,6 @@ TEST_CASE("Handlers registered before workspace open continue to use the replace
 TEST_CASE("Workspace namespace switch preserves unresolved Set-wide native "
           "fence atomically",
           "[mcp][workspace][native-history][song-settings]") {
-#ifndef _WIN32
     Directory directory;
     Fixture active;
     Fixture other{2};
@@ -1008,7 +1005,7 @@ TEST_CASE("Workspace namespace switch preserves unresolved Set-wide native "
     const auto ns = active.session.realization->metadata.workspace_namespace;
     auto opened = RealizationStore::open(directory.path, ns, RealizationStoreMode::InitializeNew);
     REQUIRE(opened);
-    active.session.realization->metadata.history_base_directory = directory.path;
+    active.session.realization->metadata.history_base_directory = directory.path.string();
     active.session.realization->store = std::move(*opened);
     REQUIRE(save_workspace(active.session, active_path).success);
     const std::string token(32, '1');
@@ -1086,9 +1083,6 @@ TEST_CASE("Workspace namespace switch preserves unresolved Set-wide native "
     REQUIRE(open_workspace(active.session, active_path));
     CHECK(active.session.realization->metadata.workspace_namespace == ns);
     CHECK(bytes(ledger_path) == ledger_before);
-#else
-    SUCCEED("Native-writing durable fence is unavailable on this platform");
-#endif
 }
 
 #ifdef _WIN32

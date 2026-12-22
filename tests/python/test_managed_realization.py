@@ -238,6 +238,29 @@ def test_create_ack_is_actual_readback_and_lost_reply_replays_without_duplicate(
     assert target.live.song.scenes[0].name == scene_name
 
 
+@pytest.mark.parametrize("changed", ("notes", "clip"))
+def test_create_reports_values_that_live_changed(
+    target: Any, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    """The match flags compare the values read back, not the request."""
+    native = Clip.add_new_notes
+
+    def add(clip: Any, notes: Any) -> Any:
+        added = native(clip, notes)
+        if changed == "notes":
+            next(iter(clip._notes.values())).velocity = 1.0
+        else:
+            clip.end_marker = 3.0
+        return added
+
+    monkeypatch.setattr(Clip, "add_new_notes", add)
+    acknowledgement = call(target, "sunny_managed_create_clip", intent(target))
+    assert acknowledgement["outcome"] == "acknowledged", acknowledgement
+    result = acknowledgement["result"]
+    assert result["observed_notes_match_request"] is (changed != "notes")
+    assert result["observed_clip_properties_match_request"] is (changed != "clip")
+
+
 def test_same_token_different_payload_is_rejected_without_native_mutation(target: Any) -> None:
     """Reject a changed token payload while preserving the original native notes."""
     request = intent(target)

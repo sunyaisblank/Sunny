@@ -209,6 +209,30 @@ def test_output_main_requires_native_attached_object_and_preserves_note_ids(
     assert operation["routing_progress"]["returned"] == ["output_routing_type"]
 
 
+def test_output_channel_needs_the_output_already_on_its_destination(state: Any) -> None:
+    """A channel for Main is refused while the Track still feeds a Return."""
+    state.track.output_routing_type = next(
+        item
+        for item in state.track.available_output_routing_types
+        if item.attached_object is state.song.return_tracks[0]
+    )
+    state.registry._seal(state.registry._bindings[("project_a", "part_a")])
+    channel = state.track.available_output_routing_channels[0]
+    with pytest.raises(RuntimeError, match="current actual output destination differs"):
+        state.helper.preview(
+            preview_request(
+                state,
+                {
+                    "kind": "output_channel",
+                    "destination": "main",
+                    "group_key": None,
+                    "route_identifier": str(hash(channel)),
+                },
+            )
+        )
+    assert state.calls == []
+
+
 def test_identical_master_name_with_foreign_attached_target_cannot_authorize_route(
     state: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

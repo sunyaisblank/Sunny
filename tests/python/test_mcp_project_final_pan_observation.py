@@ -126,3 +126,52 @@ def test_final_pan_samples_refuse_actual_note_drift_without_new_history_or_write
         assert completed.get("success") is not True, completed
         assert completed.get("selected_contract_completed") is not True
         assert "cohort" in completed["error"].lower() or "binding" in completed["error"].lower()
+
+
+@pytest.mark.parametrize(("offset", "accepted"), [(5.0e-7, True), (2.0e-6, False)])
+def test_final_pan_samples_must_match_the_authored_steps_within_one_millionth(
+    final_workflow, monkeypatch, offset, accepted
+):
+    """A Pan value edited in Live before the final read is reported, not certified."""
+    workflow = final_workflow
+    with workflow.process() as client:
+        _author(client, workflow)
+        sources = _source(client)
+        author_pan(client)
+        _ok(client, "workspace_save", path=workflow.server_workspace)
+        selection = {
+            "score_id": 1,
+            "expected_project_revision": _revision(client),
+            "parts": [
+                {
+                    "part_id": 1,
+                    "source_selections": sources,
+                    "pan_lane": {"lane_index": 0, "mode": "absent"},
+                }
+            ],
+            "routing": [],
+        }
+        planned = _plan(client, selection)
+        assert planned["success"], planned
+        dispatch = workflow.surface._managed_registry.dispatch
+        reads = []
+
+        def observed_dispatch(name, args):
+            if name == "sunny_managed_sample_envelope" and len(args[0]["sample_times"]) > 1:
+                reads.append(name)
+                # The writing phase reads the lane first; the edit comes before the final read.
+                if len(reads) == 2:
+                    track = workflow.live.song.tracks[1]
+                    envelope = track.clip_slots[0].clip.automation_envelope(
+                        track.mixer_device.panning
+                    )
+                    envelope.insert_step(2.0, 2.0, 0.5 + offset)
+            return dispatch(name, args)
+
+        monkeypatch.setattr(workflow.surface._managed_registry, "dispatch", observed_dispatch)
+        completed = _apply(client, planned["plan"])
+        assert len(reads) == 2
+        assert completed["success"] is accepted, completed
+        if not accepted:
+            assert completed.get("selected_contract_completed") is not True
+            assert "pan lane differs" in completed["error"]

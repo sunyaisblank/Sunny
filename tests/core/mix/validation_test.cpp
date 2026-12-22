@@ -418,6 +418,20 @@ TEST_CASE("X7 rejects invalid delay and reverb parameter domains",
     CHECK_FALSE(is_mix_valid(graph));
 }
 
+TEST_CASE("X7 limits the input trim to 24 dB either way", "[mix-ir][validation]") {
+    for (const float trim : {-24.0f, 0.0f, 24.0f}) {
+        auto graph = make_graph(1);
+        graph.channels[0].input_trim = trim;
+        CHECK_FALSE(has_rule(validate_mix(graph), "X7"));
+    }
+    for (const float trim : {-24.1f, 24.1f, std::numeric_limits<float>::quiet_NaN()}) {
+        auto graph = make_graph(1);
+        graph.channels[0].input_trim = trim;
+        CHECK(has_rule(validate_mix(graph), "X7"));
+        CHECK_FALSE(is_mix_valid(graph));
+    }
+}
+
 TEST_CASE("X7 covers every Mix effect variant's tractable numeric domain",
           "[mix-ir][validation][effects]") {
     auto graph = make_graph(1);
@@ -606,7 +620,11 @@ TEST_CASE("X8 rejects unresolved, invalid, and aliasing mappings",
         effect.parameter_map["threshold"].source_max = -60.0f;
     }
     SECTION("target-name alias") {
-        effect.parameter_map["ratio"] = valid;
+        // The ratio (4:1 by default) lies in its own source interval; only the target repeats.
+        auto alias = valid;
+        alias.source_min = 1.0f;
+        alias.source_max = 20.0f;
+        effect.parameter_map["ratio"] = alias;
     }
     graph.channels[0].insert_chain.effects.push_back(std::move(effect));
 

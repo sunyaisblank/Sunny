@@ -150,7 +150,10 @@ TEST_CASE("C major scale MIDI → key estimate C major", "[corpus-ir][ingestion]
 
     CHECK(result->ingestion_confidence.key_confidence > 0.6f);
     CHECK(result->analysis_complete);
-    CHECK(result->score.has_value());
+    REQUIRE(result->score.has_value());
+    const auto& key = result->score->key_map.front().key;
+    CHECK(pc(key.root) == pc(SpelledPitch{0, 0, 4}));
+    CHECK(key.mode.name == "major");
 }
 
 TEST_CASE("A minor MIDI → key estimate A minor", "[corpus-ir][ingestion]") {
@@ -163,6 +166,10 @@ TEST_CASE("A minor MIDI → key estimate A minor", "[corpus-ir][ingestion]") {
     auto result = ingest_midi(midi_data, IngestedWorkId{2}, opts);
     REQUIRE(result.has_value());
     CHECK(result->ingestion_confidence.key_confidence > 0.5f);
+    REQUIRE(result->score.has_value());
+    const auto& key = result->score->key_map.front().key;
+    CHECK(pc(key.root) == pc(SpelledPitch{5, 0, 4}));
+    CHECK(key.mode.name == "minor");
 }
 
 // =============================================================================
@@ -207,6 +214,27 @@ TEST_CASE("MIDI quantisation reports duration loss separately from onset loss",
         REQUIRE(compiled.has_value());
         REQUIRE(compiled->midi.notes.size() == 1);
         CHECK(compiled->midi.notes[0].tick == 0);
+        CHECK(compiled->midi.notes[0].duration_ticks == 120);
+    }
+
+    SECTION("a duration that would round to zero is raised to one grid step") {
+        MidiFile midi;
+        midi.ppq = 480;
+        midi.notes.push_back({0, 30, 0, 60, 80});
+        const auto bytes = write_midi(midi);
+        REQUIRE(bytes.has_value());
+
+        IngestionOptions options;
+        options.quantise_grid = 16;
+        const auto ingested = ingest_midi(*bytes, IngestedWorkId{226}, options);
+        REQUIRE(ingested.has_value());
+        REQUIRE(ingested->score.has_value());
+        // 30 of 1920 ticks is 1/64 of a whole note; the grid step is 4/64.
+        CHECK(ingested->ingestion_confidence.duration_quantisation_residual ==
+              Catch::Approx(3.0f / 64.0f));
+        const auto compiled = compile_to_midi(*ingested->score, 480);
+        REQUIRE(compiled.has_value());
+        REQUIRE(compiled->midi.notes.size() == 1);
         CHECK(compiled->midi.notes[0].duration_ticks == 120);
     }
 
@@ -273,6 +301,14 @@ TEST_CASE("MIDI ingestion creates every required polyphonic voice without droppi
         for (const auto& event : voice.events)
             if (const auto* group = event.as_note_group()) pitch_count += group->notes.size();
     CHECK(pitch_count == 3);
+    // The highest note takes the first voice.
+    for (const auto& [voice, pitch] : {std::pair{0U, 67}, std::pair{1U, 64}, std::pair{2U, 60}}) {
+        const auto* group = measure.voices[voice].events.front().as_note_group();
+        REQUIRE(group);
+        CHECK(midi_value(group->notes[0].pitch) == pitch);
+    }
+    // One complex onset of one: 1 - 1/1 is raised to the 0.3 floor.
+    CHECK(ingested->ingestion_confidence.voice_separation_confidence == Catch::Approx(0.3f));
     CHECK(is_compilable(*ingested->score));
 }
 
@@ -409,6 +445,16 @@ TEST_CASE("MIDI ingestion rejects a time-signature change outside Score's bar-bo
     const auto ingested = ingest_midi(*bytes, IngestedWorkId{210}, IngestionOptions{});
     REQUIRE_FALSE(ingested.has_value());
     CHECK(ingested.error() == ErrorCode::IngestionFailed);
+
+    // One beat into the second bar lies inside a bar as well.
+    midi.time_signatures.back().tick = 2400;
+    const auto later = write_midi(midi);
+    REQUIRE(later.has_value());
+    CHECK_FALSE(ingest_midi(*later, IngestedWorkId{210}, IngestionOptions{}).has_value());
+    midi.time_signatures.back().tick = 1920;
+    const auto aligned = write_midi(midi);
+    REQUIRE(aligned.has_value());
+    CHECK(ingest_midi(*aligned, IngestedWorkId{210}, IngestionOptions{}).has_value());
 }
 
 TEST_CASE("MIDI ingestion keeps metronome clicks distinct from Score grouping",
@@ -538,8 +584,15 @@ TEST_CASE("MIDI ingestion produces Score with bars and notes", "[corpus-ir][inge
     REQUIRE(result->score.has_value());
 
     const auto& score = *result->score;
-    CHECK(score.metadata.total_bars > 0);
-    CHECK_FALSE(score.parts.empty());
+    CHECK(score.metadata.total_bars == 2);
+    REQUIRE(score.parts.size() == 1);
+    std::vector<int> pitches;
+    for (const auto& measure : score.parts[0].measures)
+        for (const auto& event : measure.voices[0].events)
+            if (const auto* group = event.as_note_group())
+                for (const auto& note : group->notes)
+                    pitches.push_back(midi_value(note.pitch));
+    CHECK(pitches == std::vector<int>{60, 62, 64, 65, 67, 69, 71, 72});
     CHECK(result->metadata.source_format == "midi");
 }
 
@@ -1301,4 +1354,6 @@ TEST_CASE("MIDI ingestion spells notes at their own pitch by the selected policy
     CHECK(spelled({67, 68, 69, 67}, 0, LineOfFifths) == "G4 Ab4 A4 G4 ");
     CHECK(spelled({67, 68, 69, 67}, 0, MelodicRule) == "G4 G#4 A4 G4 ");
     CHECK(spelled({62, 61, 60}, 0, MelodicRule) == "D4 Db4 C4 ");
+    // C flat belongs to the G flat major collection.
+    CHECK(spelled({59}, -6, MelodicRule) == "Cb4 ");
 }

@@ -373,6 +373,27 @@ TEST_CASE("Saved recovery rejects malformed scope projection keys and unexplaine
         selected.part_id = PartId{10};
         CHECK_FALSE(fold_managed_device_recovery(original, selected));
     }
+    SECTION("history ceiling of another Part") {
+        auto history = original;
+        history.at(token(3)).intent.part_id = PartId{10};
+        const auto rejected = fold_managed_device_recovery(history, scope());
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().reason == "WrongScope");
+        CHECK_FALSE(rejected.error().attempt_id);
+    }
+    SECTION("authored notes that the saved cohort does not hold") {
+        auto history = original;
+        auto& intent = history.at(token(3)).intent;
+        auto& velocity = intent.desired_projection.at("notes").at(0).at("velocity");
+        velocity = velocity.get<int>() == 1 ? 2 : 1;
+        const auto identity =
+            realization_note_identity(intent.desired_note_keys, intent.desired_projection);
+        REQUIRE(identity);
+        intent.desired_note_identity = *identity;
+        const auto rejected = fold_managed_device_recovery(history, scope());
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error().reason == "InvalidMusicalSource");
+    }
     SECTION("tampered musical hash") {
         auto history = original;
         history.at(token(3)).intent.desired_note_keys[0] = "e88_n0";
