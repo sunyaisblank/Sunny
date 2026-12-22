@@ -10,7 +10,9 @@ Connect your MCP client to `sunny-mcp` without an Ableton route. In a fresh,
 empty session, make the following tool calls in order. The IDs below are the
 ones returned by that empty session; in an existing workspace use the actual
 returned IDs. Replace the save path with an absolute path in an existing
-writable directory (inside the container, normally `/data/workspace.sunny.json`).
+writable directory (the native Windows install uses
+`%LOCALAPPDATA%\Sunny\Workspaces\Default\workspace.sunny.json`; inside the Docker
+release container it is normally `/data/workspace.sunny.json`).
 
 ```json
 [
@@ -69,9 +71,10 @@ AI client ──MCP (stdio)──▶ sunny-mcp ──approved local route──�
 
 ## Supported native intent
 
-The primary operating target is Windows 11, Docker Desktop Linux/amd64 and
-native Live 12.4.5 Suite. Live 12.3 candidates and limited Live 11 operations
-have separate compatibility requirements. See the [version boundaries](qualification.md#native-capability-limits).
+The primary operating target is the native Windows 10/11 x64 server with
+Live 12.4.5 Suite; the Linux/amd64 Docker release is the Linux delivery route.
+Live 12.3 candidates and limited Live 11 operations have separate compatibility
+requirements. See the [version boundaries](qualification.md#native-capability-limits).
 An unavailable older API does not prove absent musical content.
 
 Managed realization covers MIDI note/event and Clip geometry revisions,

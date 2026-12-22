@@ -373,6 +373,87 @@ jobs:
           tests/python/test_windows_doctor.py
           -v --tb=short
 
+  # The documented native Windows build: clang-cl from Visual Studio, the full C++
+  # and Python suites against that build, then the package and its installed server.
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      SUNNY_NATIVE_BUILD_DIR: ${{ github.workspace }}\.bin\python
+      SUNNY_MCP_BINARY: ${{ github.workspace }}\.bin\sunny-mcp.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.13.17"
+
+      # The x64 developer environment of the Visual Studio that has the Clang tools;
+      # it also provides the CMake, Ninja and dumpbin the build and package use.
+      - name: Enter the Visual Studio x64 developer environment
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          if (-not $vs) { throw 'No Visual Studio with the Clang tools is installed.' }
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /d /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'vcvars64.bat failed.' }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -cne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Check the toolchain
+        run: |
+          (Get-Command clang-cl, cmake, ninja, dumpbin -ErrorAction Stop).Source
+          $version = clang-cl --version | Select-Object -First 1
+          $version
+          if ($version -notmatch 'clang version (\d+)\.' -or [int]$Matches[1] -lt 19) { throw 'clang-cl 19 or later is required.' }
+          cmake --version | Select-Object -First 1
+
+      # The project itself is built by CMake below, not by an editable install.
+      - name: Install Python dependencies
+        run: uv sync --all-extras --no-install-project --python 3.12
+
+      - name: Configure CMake
+        run: cmake --preset release "-DPython_EXECUTABLE=$env:GITHUB_WORKSPACE\.venv\Scripts\python.exe"
+
+      - name: Build C++
+        run: cmake --build --preset release --parallel 4
+
+      - name: Run C++ tests
+        run: ctest --preset release --parallel 4
+
+      - name: Verify native runtime against type stub
+        run: uv run --no-sync python tests/python/run_native_stubtest.py
+
+      # Windows PowerShell 5.1 children must not inherit PowerShell 7's module path.
+      - name: Run Python tests
+        run: |
+          Remove-Item Env:PSModulePath
+          uv run --no-sync pytest tests/python/ -v --tb=short `
+            --ignore=tests/python/test_windows_native_package.py `
+            --ignore=tests/python/test_windows_installed_server.py
+
+      - name: Build the native Windows package
+        run: |
+          cmake --build --preset release --target sunny-windows-package
+          Get-ChildItem .bin\package\sunny-*-windows-x64.zip, .bin\package\sunny-*-windows-x64.zip.sha256 -ErrorAction Stop
+
+      - name: Native package lifecycle and installed server
+        run: |
+          Remove-Item Env:PSModulePath
+          uv run --no-sync pytest -v --tb=short `
+            tests/python/test_windows_native_package.py `
+            tests/python/test_windows_installed_server.py
+
   # Python linting
   lint:
     runs-on: ubuntu-latest

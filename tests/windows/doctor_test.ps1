@@ -418,8 +418,10 @@ if($WorkspaceVolume-eq'bad_exit'){exit 9};exit 0
  }
  $unicode=Run 'log_unicode' 8 0.6 0.25;Check ($unicode.report.success-and$unicode.report.logs.records_seen-eq1) 'Valid supplementary Unicode metadata rejected'
  $passed.Add('strict_log_page_types_fields_timestamps_unicode_and_loss_algebra')
- $watch=[Diagnostics.Stopwatch]::StartNew();$withheld=Run 'log_timeout' 8 0.25
- Check (-not$withheld.report.success-and$withheld.report.logs.requests-eq1-and$withheld.report.cleanup.success-and$watch.Elapsed.TotalSeconds-lt5) 'Withheld page retried or exceeded bounded owned cleanup'
+ # A reply started inside the window is bounded by the 4 s total deadline, then
+ # by the 2 s exit wait before termination; 2 s covers launch and job teardown.
+ $watch=[Diagnostics.Stopwatch]::StartNew();$withheld=Run 'log_timeout' 4 0.25
+ Check (-not$withheld.report.success-and$withheld.report.logs.requests-eq1-and$withheld.report.cleanup.success-and$watch.Elapsed.TotalSeconds-lt8) 'Withheld page retried or exceeded bounded owned cleanup'
  $seen=[IO.File]::ReadAllLines($withheld.marker+'.logrequests');Check ($seen.Count-eq1) 'Uncertain log request overlapped/retried'
  $messages=Run 'log_messages' 8 0.6 0.25 $true
  Check ($messages.report.success-and$messages.report.logs.include_messages-and$messages.report.logs.project_content_possible-and$messages.report.logs.records[0].Contains('message')) 'Explicit message retention unavailable'

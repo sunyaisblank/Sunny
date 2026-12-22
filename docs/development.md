@@ -56,14 +56,22 @@ cmake --build --preset release
 ctest --preset release          # C++ tests
 ```
 
-On Windows, use an x64 Visual Studio developer shell (`vcvars64.bat`) with the
-Visual Studio Clang tools, Ninja and Python 3.10+. The build selects `clang-cl`
-instead of `cl`: MSVC rejects the `consteval` MIDI types in the tests and needs
-over 17 GB for one optimized source. `cl` remains the compiler for the separate
-Max package. The Windows tests create symbolic links, which needs Developer Mode
-or the symbolic-link privilege. `cmake --build --preset release --target
+Windows is a native build, not a Docker one. Use an x64 Visual Studio 2022 (or later)
+developer shell (`vcvars64.bat`) with the "C++ Clang tools for Windows" component,
+which also supplies CMake and Ninja, and Python 3.10+. The build selects
+`clang-cl` instead of `cl`: MSVC rejects the `consteval` MIDI types in the tests
+and needs over 17 GB for one optimized source. `cl` remains the compiler for the
+separate Max package. A `clang-cl` process can use about 2 GB, so on a machine
+with little memory limit the build with `cmake --build --preset release --parallel 4`.
+The Windows tests create symbolic links, which needs Developer Mode or the
+symbolic-link privilege. `cmake --build --preset release --target
 sunny-windows-package` then writes the installable native package to `.bin/package/`
 ([installation](operations.md#native-windows-installation)).
+
+The Windows server always keeps native realization history with its NTFS writer;
+there is no build option to turn it off. Workspaces with native history, and the
+temporary folders the tests use, must be on a fixed local NTFS drive outside
+OneDrive and other cloud-synchronized folders, network and removable drives.
 
 `cmake --preset debug` builds into `.bin-debug/`. To install the server, libraries, headers and
 CMake package files, run `cmake --install .bin --prefix /your/prefix`.
@@ -134,16 +142,23 @@ SUNNY_MCP_BINARY=/tmp/sunny-build/sunny-mcp \
 uv run pytest tests/python/
 ```
 
-In PowerShell, the same checks without Make are:
+On Windows, configure the build for the environment's interpreter so that the
+extension matches it, and install only the test dependencies: the CMake build
+provides the extension, and an editable install of the project would compile it
+again. In PowerShell, from the same developer shell:
 
 ```powershell
-$env:SUNNY_NATIVE_BUILD_DIR = "$PWD/.bin/python"
-$env:SUNNY_MCP_BINARY = "$PWD/.bin/sunny-mcp.exe"
-uv run ruff format --check .
-uv run ruff check .
-uv run mypy python/sunny --ignore-missing-imports
-uv run python tests/python/run_native_stubtest.py
-uv run pytest tests/python/
+uv sync --all-extras --no-install-project
+cmake --preset release "-DPython_EXECUTABLE=$PWD\.venv\Scripts\python.exe"
+cmake --build --preset release
+$env:SUNNY_NATIVE_BUILD_DIR = "$PWD\.bin\python"
+$env:SUNNY_MCP_BINARY = "$PWD\.bin\sunny-mcp.exe"
+uv run --no-sync ruff format --check .
+uv run --no-sync ruff check .
+uv run --no-sync mypy python/sunny --ignore-missing-imports
+uv run --no-sync python tests/python/run_native_stubtest.py
+$env:PSModulePath = $null  # Windows PowerShell 5.1 test children need their own module path
+uv run --no-sync pytest tests/python/
 ```
 
 On Windows, `test_windows_history_crash.py` attaches a debugger to the built server
@@ -172,7 +187,8 @@ Others check lossless round trips, preserved state or relationships between
 transformed inputs and outputs. These properties support different claims:
 round-trip equality alone does not establish musical correctness.
 
-CI defines Linux/macOS engine and end-to-end checks, a locked release producer →
+CI defines Linux/macOS engine and end-to-end checks, a native Windows job that builds the
+`release` preset with `clang-cl`, runs both suites and installs the package it builds, a locked release producer →
 archive verifier → same-image full-release ZIP gate, named-volume crash/restore checks, actual
 Windows installer/transfer/doctor fixtures, and Max builds on macOS/Windows. These workflow
 definitions are not a claim that the current changes have run successfully in CI. Local source/model

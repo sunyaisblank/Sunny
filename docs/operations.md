@@ -75,8 +75,9 @@ size and SHA256 of every other file. It holds `bin\sunny-mcp.exe` with the Visua
 DLLs it imports (the packaging step reads the server's imports and fails if any DLL is neither
 bundled nor part of Windows), the paired Remote Script in `remote_script\Sunny` (the same bridge
 hash as the server), the operators in `installer\windows` and these guides in `operator`. A
-`-modified` identity means tracked files differed from the recorded revision. Retain the archive
-checksum separately when you copy the package to another machine.
+`-modified` identity means tracked files differed from the recorded revision. The packaging step
+refuses to replace an existing archive of the same identity; move or delete it first. Retain the
+archive checksum separately when you copy the package to another machine.
 
 The lifecycle runs in PowerShell 7 (`pwsh`) as the current user, without administrator rights.
 Use the checkout's `tools\windows\Sunny.ps1` for a local build, or the `installer\windows\Sunny.ps1`
@@ -597,6 +598,8 @@ Container removal, installer uninstall and scoped recovery never delete the proj
 
 ## Read-only Windows diagnosis
 
+This section covers a Windows client of the Docker release; the native package's doctor is
+under [native installation](#native-windows-installation), and both accept the polling options below.
 Use the exact release's `installer/windows/SunnyDoctor.ps1`, trusted manifest checksum, image,
 external configuration and volume. The release must actually contain this doctor and its Sunny,
 SunnyRemote and SunnyClient helpers with the recorded hashes. The doctor captures verified bytes,
@@ -623,7 +626,8 @@ session; authoring still requires its own fresh doctor admission.
 
 `-PollSeconds 0` leaves `logs:null`. For a finite stream observation add `-PollSeconds 15
 -PollInterval 0.25`. Duration is at most 60 seconds within the existing total maximum of 120 seconds;
-cleanup has its own 5..30-second budget. Only `get_ableton_remote_log` runs in the same owned session.
+no request starts after the duration, and one started within it has until the total timeout to
+answer. Cleanup has its own 5..30-second budget. Only `get_ableton_remote_log` runs in the same owned session.
 Pages require fresh typed epochs, contiguous entries and consistent reset/gap/watermark flags.
 Empty pages back off to five seconds; pagination advances immediately. At most 1,000 requests,
 1,000 entries/page, 1,000 retained rows and 384 KiB of row JSON are admitted. The last valid cursor

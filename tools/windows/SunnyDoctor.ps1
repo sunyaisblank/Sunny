@@ -332,7 +332,13 @@ function Assert-SunnyDoctorLogPage($Page,[long]$Sequence,[string]$Stream,[double
   ($Page.entries.Count-eq0-and$Page.has_more)){throw 'Log cursor progress contradicts its page.'}
 }
 function Invoke-SunnyDoctorPolling($Call,$Pump,[Diagnostics.Stopwatch]$Watch,[double]$Deadline,
- [double]$Interval,[bool]$Messages) {
+ [double]$Interval,[bool]$Messages,[double]$ResponseDeadline=[double]::NaN) {
+ # $Deadline ends the observation window: no request starts at or after it. A
+ # request started inside the window has until $ResponseDeadline (the total
+ # diagnostic budget) for its reply, validation and detail; otherwise a backoff
+ # wake just before the window end would start a request that cannot finish,
+ # and its late reply would also corrupt the protocol close.
+ if([double]::IsNaN($ResponseDeadline)){$ResponseDeadline=$Deadline}
  $summary=[ordered]@{requested=$true;stale=$true;incomplete=$false;resets=0;gaps=0;requests=0;records_seen=0;omitted_records=0;records=@();cursor=$null;last_received_at=$null;last_observed_at=$null;include_messages=$Messages;project_content_possible=$Messages;failures=@()}
  $retained=[Collections.Generic.Queue[object]]::new();[long]$retainedBytes=0;[long]$sequence=0;$stream=$null;$delay=$Interval;$more=$false
  while($Watch.Elapsed.TotalSeconds-lt$Deadline-and$summary.requests-lt1000){
@@ -341,14 +347,14 @@ function Invoke-SunnyDoctorPolling($Call,$Pump,[Diagnostics.Stopwatch]$Watch,[do
   try{
    $page=&$Call $arguments
    if(-not$page.success){throw 'Native log unavailable.'}
-   Assert-SunnyDoctorLogPage $page $sequence $stream $requestedAt $Watch $Deadline
+   Assert-SunnyDoctorLogPage $page $sequence $stream $requestedAt $Watch $ResponseDeadline
    $summary.stale=$false;$summary.last_received_at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0;$summary.last_observed_at=$page.observed_at
    if($page.reset){$summary.resets++;$summary.incomplete=$true};if($page.truncated){$summary.gaps++;$summary.incomplete=$true}
    # Retain the fully validated cursor even if detail retention later fails.
    $sequence=$page.next_sequence;$stream=$page.stream_id;$summary.cursor=@{after_sequence=$sequence;stream_id=$stream};$more=$page.has_more
    $summary.records_seen+=$page.entries.Count
    foreach($entry in $page.entries){
-    if($Watch.Elapsed.TotalSeconds-ge$Deadline){throw 'Log detail budget expired.'}
+    if($Watch.Elapsed.TotalSeconds-ge$ResponseDeadline){throw 'Log detail budget expired.'}
     $row=[ordered]@{stream_id=$page.stream_id;sequence=$entry.sequence;time=$entry.time;level=$entry.level;source=$entry.source}
     if($Messages){$row.message=$entry.message};$row=Protect-SunnyDoctorValues $row
     $summary.project_content_possible=$true
@@ -466,12 +472,12 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
   }
   $report.doctor=$doctor;$report.success=$doctor.success;$report.read_only_ready=$doctor.read_only_ready;$protocolComplete=$true
   if($Polling-gt0){
-   $phase='native_logs';$io.deadline=[Math]::Min([double]$Seconds,$watch.Elapsed.TotalSeconds+$Polling)
+   $phase='native_logs';$window=[Math]::Min($io.deadline,$watch.Elapsed.TotalSeconds+$Polling)
    $logCall={param($Cursor)
     $toolResult=&$request 'tools/call' @{name='get_ableton_remote_log';arguments=$Cursor}
     return ConvertFrom-SunnyDoctorLogResult $toolResult $watch $io.deadline
    }
-   $report.logs=Invoke-SunnyDoctorPolling $logCall $pump $watch $io.deadline $Interval $Messages
+   $report.logs=Invoke-SunnyDoctorPolling $logCall $pump $watch $window $Interval $Messages $io.deadline
    if($report.logs.stale-or$report.logs.incomplete){$report.success=$false;$report.read_only_ready=$false;$report.checks+=@{layer='native_logs';status='fail';code='log_poll_incomplete';message='The requested finite log observation has stale, missing, lost or omitted evidence.';next_step='Inspect the retained cursor and loss facts; repeat only read-only diagnosis.'}}
   }
  }catch{

@@ -20,6 +20,7 @@ ENV/
 # Git
 .git/
 .gitignore
+.gitattributes
 
 # Ship the operator guides; formal source specifications stay in the checkout.
 docs/*
