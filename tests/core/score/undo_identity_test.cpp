@@ -159,6 +159,39 @@ TEST_CASE("set_time_signature undo restores the exact document", "[score-ir][und
     CHECK(canonical(score) == before);
 }
 
+TEST_CASE("undo and redo replace the complete document and keep every retired identity",
+          "[score-ir][undo][identity]") {
+    auto score = make_valid_score(2);
+    UndoStack stack;
+    const json before = canonical(score);
+    REQUIRE(insert_note(score, PartId{100}, 1, 0, Beat::zero(), make_c4(), Beat{1, 1}, &stack));
+
+    // A live document that shares no map, Part or title shows any field that is not replaced.
+    score.metadata.title = "Other";
+    score.metadata.total_bars = 1;
+    score.tempo_map[0].bpm = make_bpm(60);
+    score.key_map[0].key.accidentals = 3;
+    score.time_map[0].time_signature = make_time_signature(3, 4).value();
+    score.parts.clear();
+    score.identity_reservations.events.insert(EventId{501});
+    const json live = canonical(score);
+    const auto retired = [&] {
+        const auto& events = score.identity_reservations.events;
+        return events.contains(EventId{1}) && events.contains(EventId{501});
+    };
+
+    REQUIRE(undo(score, stack));
+    CHECK(canonical(score) == before);
+    CHECK(retired());
+    score.identity_reservations.events.insert(EventId{502});
+    REQUIRE(redo(score, stack));
+    CHECK(canonical(score) == live);
+    CHECK(retired());
+    CHECK(score.identity_reservations.events.contains(EventId{502}));
+    REQUIRE(undo(score, stack));
+    CHECK(canonical(score) == before);
+}
+
 // =============================================================================
 // Grouped mutations undo as one unit
 // =============================================================================

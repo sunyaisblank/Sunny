@@ -17,17 +17,50 @@ from types import ModuleType
 import pytest
 
 
-def _validator_module() -> ModuleType:
-    path = Path(__file__).parents[1] / "max_sdk_headers" / "validate_staged_package.py"
-    specification = importlib.util.spec_from_file_location("sunny_staged_max_validator", path)
+def _validator_module(name: str) -> ModuleType:
+    path = Path(__file__).parents[1] / "max_sdk_headers" / f"{name}.py"
+    specification = importlib.util.spec_from_file_location(f"sunny_max_{name}", path)
     assert specification is not None and specification.loader is not None
     module = importlib.util.module_from_spec(specification)
     specification.loader.exec_module(module)
     return module
 
 
-VALIDATOR = _validator_module()
+VALIDATOR = _validator_module("validate_staged_package")
+METADATA = _validator_module("validate_metadata")
 OBJECTS: tuple[str, ...] = VALIDATOR.OBJECTS
+
+
+@pytest.mark.parametrize(
+    ("relative", "original", "changed", "reason"),
+    [
+        (
+            "source/sunny.lfo_tilde/sunny.lfo_tilde.cpp",
+            '"phase", A_FLOAT',
+            '"phase", A_LONG',
+            "phase",
+        ),
+        ("source/sunny.lfo_tilde/sunny.lfo_tilde.cpp", "t_atom_long seed", "long seed", "seed"),
+        ("source/sunny.clock_tilde/sunny.clock_tilde.cpp", '"pause", 0', '"halt", 0', "metadata"),
+        ("docs/sunny.hold~.maxref.xml", 'type="float"', 'type="int"', "metadata mismatch"),
+        ("help/sunny.adsr~.maxhelp", '"trigger"', '"bang"', "omits methods"),
+        ("help/sunny.events.maxhelp", "zl nth 3", "zl nth 2", "xnoteout example"),
+    ],
+)
+def test_max_metadata_describes_the_registered_methods(
+    tmp_path: Path, relative: str, original: str, changed: str, reason: str
+) -> None:
+    """Accept the authored package and reject one drifted schema, handler or example."""
+    package = tmp_path / "max-package"
+    shutil.copytree(Path(__file__).parents[2] / "max-package", package)
+    METADATA.validate_metadata(package)
+
+    path = package / relative
+    text = path.read_text(encoding="utf-8")
+    assert original in text
+    path.write_text(text.replace(original, changed), encoding="utf-8")
+    with pytest.raises(ValueError, match=reason):
+        METADATA.validate_metadata(package)
 
 
 def _stage_authored_package(source: Path, staged: Path, platform: str) -> None:

@@ -29,8 +29,8 @@ namespace sunny::core {
 /**
  * @brief Collapse all parts into a two-staff piano reduction
  *
- * Treble staff receives notes above middle C (MIDI 60);
- * bass staff receives notes at or below.
+ * The treble staff receives notes at or above middle C (MIDI 60);
+ * the bass staff receives the rest.
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score

@@ -13,6 +13,7 @@
 #include <sunny/core/score/score_document.hpp>
 #include <sunny/core/score/workflows.hpp>
 #include <thread>
+#include <type_traits>
 
 using namespace std::chrono_literals;
 using namespace sunny::core;
@@ -51,6 +52,10 @@ TEST_CASE("ScoreDocument rejects an invalid initial value", "[score-ir][concurre
 }
 
 TEST_CASE("ScoreDocument publishes immutable versioned snapshots", "[score-ir][concurrency]") {
+    // No holder of a snapshot can write through it.
+    STATIC_REQUIRE(std::is_const_v<
+                   std::remove_reference_t<decltype(*std::declval<ScoreDocument>().snapshot())>>);
+
     ScoreDocument document = make_document("Before");
     ScoreDocument second_handle = document;
     const auto before = document.snapshot();
@@ -120,6 +125,7 @@ TEST_CASE("ScoreDocument readers retain the old version during candidate work",
 
     std::thread writer([&] {
         writer_result = document.transact([&](Score& candidate) -> Result<void> {
+            candidate.metadata.title = "Half done";
             writer_entered.count_down();
             release_writer.wait();
             candidate.metadata.title = "New commit";
@@ -128,14 +134,20 @@ TEST_CASE("ScoreDocument readers retain the old version during candidate work",
     });
 
     writer_entered.wait();
-    auto reader = std::async(std::launch::async, [&] { return document.snapshot(); });
+    auto reader = std::async(std::launch::async, [&] {
+        auto snapshot = document.snapshot();
+        return std::pair{snapshot, snapshot->metadata.title};
+    });
     const auto reader_status = reader.wait_for(250ms);
     release_writer.count_down();
     writer.join();
 
     REQUIRE(reader_status == std::future_status::ready);
-    const auto during = reader.get();
+    // The reader saw one complete version while the edit was half done, and still holds it.
+    const auto [during, title_when_read] = reader.get();
+    CHECK(title_when_read == "Committed");
     CHECK(during->metadata.title == "Committed");
+    CHECK(during->version == 1);
     REQUIRE(writer_result.has_value());
     REQUIRE(writer_result->has_value());
     CHECK(document.snapshot()->metadata.title == "New commit");

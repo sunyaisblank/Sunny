@@ -117,9 +117,11 @@ target_sources(
         render/max_clock_adapter_test.cpp
         render/max_itm_event_adapter_test.cpp
         render/max_modulation_adapter_test.cpp
+        render/max_wrapper_test.cpp
         render/modulation_test.cpp
         render/transport_test.cpp
 )
+target_include_directories(sunny_render_tests PRIVATE render/max_host_double)
 sunny_enable_warnings(sunny_render_tests)
 sunny_use_utf8_code_page(sunny_render_tests)
 catch_discover_tests(sunny_render_tests TEST_PREFIX "render." ${_sunny_test_properties})

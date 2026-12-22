@@ -12,6 +12,7 @@
  *           query_find_motif
  */
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <sunny/core/form/motif.hpp>
@@ -1223,6 +1224,196 @@ TEST_CASE("piano_reduction fallback without orchestration retains all notes",
     }
     CHECK(found_c4);
     CHECK(found_e5);
+}
+
+namespace {
+
+struct Chord {
+    Beat offset;
+    Beat duration;
+    std::vector<SpelledPitch> pitches;
+};
+
+/// One 4/4 bar with a Part for each list of chords.
+Score make_reduction_source(const std::vector<std::vector<Chord>>& parts) {
+    auto score = make_valid_score(1);
+    const Part model = score.parts[0];
+    score.parts.clear();
+    std::uint64_t event_id = 0;
+    for (const auto& chords : parts) {
+        Part part = model;
+        part.id = PartId{score.parts.size() + 1};
+        auto& events = part.measures[0].voices[0].events;
+        events.clear();
+        for (const auto& chord : chords) {
+            NoteGroup group;
+            group.duration = chord.duration;
+            for (const auto& pitch : chord.pitches)
+                group.notes.push_back(Note{pitch, VelocityValue{{}, 80}});
+            events.push_back(Event{EventId{++event_id}, chord.offset, group});
+        }
+        score.parts.push_back(std::move(part));
+    }
+    return score;
+}
+
+void give_role(
+    Score& score, std::uint64_t part, TexturalRole role, ScoreTime start, ScoreTime end) {
+    OrchestrationAnnotation annotation{};
+    annotation.part_id = PartId{part};
+    annotation.start = start;
+    annotation.end = end;
+    annotation.role = role;
+    score.orchestration_annotations.push_back(annotation);
+}
+
+using StaffNote = std::pair<Beat, int>;
+
+/// Onset and MIDI pitch of every note on one staff of the first bar, in order.
+std::vector<StaffNote> staff_notes(const Score& score, std::uint8_t staff) {
+    std::vector<StaffNote> result;
+    for (const auto& voice : score.parts.at(0).measures.at(0).voices) {
+        if (voice.staff_index != staff) continue;
+        for (const auto& event : voice.events)
+            if (const auto* group = event.as_note_group())
+                for (const auto& note : group->notes)
+                    result.emplace_back(event.offset, midi_value(note.pitch));
+    }
+    std::ranges::sort(result);
+    return result;
+}
+
+constexpr SpelledPitch C(std::int8_t octave) {
+    return {0, 0, octave};
+}
+constexpr SpelledPitch D(std::int8_t octave) {
+    return {1, 0, octave};
+}
+constexpr SpelledPitch E(std::int8_t octave) {
+    return {2, 0, octave};
+}
+constexpr SpelledPitch F(std::int8_t octave) {
+    return {3, 0, octave};
+}
+constexpr SpelledPitch G(std::int8_t octave) {
+    return {4, 0, octave};
+}
+constexpr SpelledPitch A(std::int8_t octave) {
+    return {5, 0, octave};
+}
+constexpr SpelledPitch B(std::int8_t octave) {
+    return {6, 0, octave};
+}
+
+} // namespace
+
+TEST_CASE("piano_reduction prefers the leading Part's note of a pitch class, then the outermost",
+          "[score-ir][view][reduction]") {
+    constexpr Beat half{1, 2};
+    // Part 1 has the melody, Part 2 fills and Part 3 has the bass line.
+    auto score = make_reduction_source({
+        {{Beat::zero(), half, {C(5)}}, {half, half, {G(5)}}},
+        {{Beat::zero(), half, {C(6), E(5), G(2)}}, {half, half, {C(5), C(6), E(2), E(3)}}},
+        {{Beat::zero(), half, {E(2), G(3)}}, {half, half, {A(2)}}},
+    });
+    give_role(score, 1, TexturalRole::Melody, SCORE_START, ScoreTime{2, Beat::zero()});
+    give_role(score, 3, TexturalRole::BassLine, SCORE_START, ScoreTime{2, Beat::zero()});
+    REQUIRE(is_compilable(score));
+
+    // The melody's C5 displaces the filler's higher C6, and the bass line's G3 the filler's
+    // lower G2. At the half bar neither leading Part has a C or an E, so the outermost stay.
+    const auto reduced = require_reduction(piano_reduction(score, ScoreId{2}));
+    CHECK(staff_notes(reduced, 0) ==
+          std::vector<StaffNote>{{Beat::zero(), 72}, {Beat::zero(), 76}, {half, 79}, {half, 84}});
+    CHECK(staff_notes(reduced, 1) ==
+          std::vector<StaffNote>{{Beat::zero(), 40}, {Beat::zero(), 55}, {half, 40}, {half, 45}});
+
+    // A role that ends at the half bar gives no preference after it.
+    auto brief = make_reduction_source({
+        {{Beat::zero(), half, {C(5)}}, {half, half, {C(5)}}},
+        {{Beat::zero(), half, {C(6)}}, {half, half, {C(6)}}},
+    });
+    give_role(brief, 1, TexturalRole::Melody, SCORE_START, ScoreTime{1, half});
+    CHECK(staff_notes(require_reduction(piano_reduction(brief, ScoreId{2})), 0) ==
+          std::vector<StaffNote>{{Beat::zero(), 72}, {half, 84}});
+}
+
+TEST_CASE("piano_reduction keeps the leading note and the outermost three on each staff",
+          "[score-ir][view][reduction]") {
+    constexpr Beat whole{1, 1};
+    auto score = make_reduction_source({
+        {{Beat::zero(), whole, {C(5)}}},
+        {{Beat::zero(), whole, {D(5), E(5), F(5), G(5), A(5), C(3), D(3), E(3), F(3), G(3)}}},
+        {{Beat::zero(), whole, {B(3)}}},
+    });
+    give_role(score, 1, TexturalRole::Melody, SCORE_START, ScoreTime{2, Beat::zero()});
+    give_role(score, 3, TexturalRole::BassLine, SCORE_START, ScoreTime{2, Beat::zero()});
+
+    const auto reduced = require_reduction(piano_reduction(score, ScoreId{2}));
+    CHECK(staff_notes(reduced, 0) ==
+          std::vector<StaffNote>{
+              {Beat::zero(), 72}, {Beat::zero(), 77}, {Beat::zero(), 79}, {Beat::zero(), 81}});
+    CHECK(staff_notes(reduced, 1) ==
+          std::vector<StaffNote>{
+              {Beat::zero(), 48}, {Beat::zero(), 50}, {Beat::zero(), 52}, {Beat::zero(), 59}});
+
+    // Without annotations every note stays, on a two-staff piano Part divided at middle C.
+    score.orchestration_annotations.clear();
+    const auto full = require_reduction(piano_reduction(score, ScoreId{2}));
+    CHECK(staff_notes(full, 0).size() == 6);
+    CHECK(staff_notes(full, 1).size() == 6);
+    REQUIRE(full.parts.size() == 1);
+    CHECK(full.parts[0].definition.instrument_type == InstrumentType::Piano);
+    CHECK(full.parts[0].definition.staff_count == 2);
+    CHECK(full.parts[0].definition.staff_clefs == std::vector<Clef>{Clef::Treble, Clef::Bass});
+}
+
+TEST_CASE("piano_reduction assigns middle C to the treble staff and keeps octave doublings",
+          "[score-ir][view][reduction]") {
+    constexpr Beat whole{1, 1};
+    const auto score = make_reduction_source({{{Beat::zero(), whole, {C(4), C(5), B(3), B(2)}}}});
+    const auto reduced = require_reduction(piano_reduction(score, ScoreId{2}));
+    CHECK(staff_notes(reduced, 0) ==
+          std::vector<StaffNote>{{Beat::zero(), 60}, {Beat::zero(), 72}});
+    CHECK(staff_notes(reduced, 1) ==
+          std::vector<StaffNote>{{Beat::zero(), 47}, {Beat::zero(), 59}});
+}
+
+TEST_CASE("piano_reduction divides at each change, ties the pieces and marks only the attack",
+          "[score-ir][view][reduction]") {
+    constexpr Beat half{1, 2};
+    auto score = make_reduction_source({
+        {{Beat::zero(), Beat{1, 1}, {C(5)}}},
+        {{Beat::zero(), half, {E(5)}}, {half, half, {G(5)}}},
+    });
+    auto& held = std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload);
+    held.notes[0].articulation = ArticulationType::Accent;
+    held.notes[0].dynamic = DynamicLevel::f;
+    held.notes[0].ornament = Ornament{};
+    held.notes[0].technical = {TechnicalDirection{}};
+    held.notes[0].lyrics = {LyricSyllable{"la", 1, LyricSyllabic::Single, false}};
+    auto& moving = score.parts[1].measures[0].voices[0].events;
+    std::get<NoteGroup>(moving[0].payload).notes[0].articulation = ArticulationType::GlissandoStart;
+    std::get<NoteGroup>(moving[1].payload).notes[0].articulation = ArticulationType::GlissandoEnd;
+
+    const auto reduced = require_reduction(piano_reduction(score, ScoreId{2}));
+    CHECK(staff_notes(reduced, 0) ==
+          std::vector<StaffNote>{{Beat::zero(), 72}, {Beat::zero(), 76}, {half, 72}, {half, 79}});
+    for (const auto& event : reduced.parts[0].measures[0].voices[0].events) {
+        const auto* group = event.as_note_group();
+        REQUIRE(group != nullptr);
+        CHECK(group->duration == half);
+        for (const auto& note : group->notes) {
+            CAPTURE(event.offset.to_float(), midi_value(note.pitch));
+            const bool attack = note.pitch == C(5) && event.offset == Beat::zero();
+            CHECK(note.tie_forward == attack);
+            CHECK(note.articulation.has_value() == attack);
+            CHECK(note.dynamic.has_value() == attack);
+            CHECK(note.ornament.has_value() == attack);
+            CHECK(note.technical.empty() != attack);
+            CHECK(note.lyrics.empty());
+        }
+    }
 }
 
 // =============================================================================

@@ -271,8 +271,7 @@ struct CollectedNote {
     Note note;
     Beat offset;
     Beat duration;
-    bool is_melody = false;
-    bool is_bass = false;
+    bool is_lead = false; ///< Its Part has the role that its staff prefers
     PartId source_part{};
     std::uint8_t source_voice = 0;
 };
@@ -292,7 +291,6 @@ std::vector<CollectedNote> collect_notes_from_measure(const Measure& measure, Pa
                 notes.push_back({std::move(note),
                                  event.offset,
                                  ng->duration,
-                                 false,
                                  false,
                                  part_id,
                                  voice.voice_index});
@@ -486,125 +484,36 @@ bool part_has_notes(const Part& part) {
     return false;
 }
 
-/// Remove octave doublings within a staff at each offset.
-/// For treble: keep melody-tagged note, else the highest octave per PC.
-/// For bass: keep bass-tagged note, else the lowest octave per PC.
-void dedup_octaves(std::vector<CollectedNote>& notes, bool is_treble) {
-    if (notes.empty()) return;
-
-    // Group by offset, then by pitch class
-    std::sort(notes.begin(), notes.end(), [](const CollectedNote& a, const CollectedNote& b) {
+/// Keep one note of each pitch class, and at most four notes, at each onset of a
+/// staff. The leading Part's notes come first, then the outermost.
+void thin_staff(std::vector<CollectedNote>& notes, bool is_treble) {
+    constexpr std::size_t MAX_NOTES_PER_ONSET = 4;
+    std::ranges::stable_sort(notes, [&](const CollectedNote& a, const CollectedNote& b) {
         if (a.offset != b.offset) return a.offset < b.offset;
-        return midi_value(a.note.pitch) < midi_value(b.note.pitch);
+        if (a.is_lead != b.is_lead) return a.is_lead;
+        const int a_pitch = midi_value(a.note.pitch);
+        const int b_pitch = midi_value(b.note.pitch);
+        return is_treble ? a_pitch > b_pitch : a_pitch < b_pitch;
     });
 
     std::vector<CollectedNote> result;
-    std::size_t i = 0;
-    while (i < notes.size()) {
-        Beat current_offset = notes[i].offset;
-        // Collect all notes at this offset
-        std::size_t j = i;
-        while (j < notes.size() && notes[j].offset == current_offset)
-            ++j;
-
-        // Group by pitch class (mod 12)
-        std::map<uint8_t, std::vector<std::size_t>> pc_groups;
-        for (std::size_t k = i; k < j; ++k) {
-            uint8_t note_pc = pc(notes[k].note.pitch);
-            pc_groups[note_pc].push_back(k);
-        }
-
-        for (auto& [pc, indices] : pc_groups) {
-            // Prefer melody/bass tagged note
-            std::size_t best = indices[0];
-            bool found_tagged = false;
-            for (auto idx : indices) {
-                if (is_treble && notes[idx].is_melody) {
-                    best = idx;
-                    found_tagged = true;
-                    break;
-                }
-                if (!is_treble && notes[idx].is_bass) {
-                    best = idx;
-                    found_tagged = true;
-                    break;
-                }
-            }
-            if (!found_tagged) {
-                // Treble: keep highest octave; bass: keep lowest
-                for (auto idx : indices) {
-                    int mv_best = midi_value(notes[best].note.pitch);
-                    int mv_cur = midi_value(notes[idx].note.pitch);
-                    if (is_treble ? (mv_cur > mv_best) : (mv_cur < mv_best)) best = idx;
-                }
-            }
-            result.push_back(notes[best]);
-        }
-
-        i = j;
+    std::set<PitchClass> kept;
+    for (auto& note : notes) {
+        if (!result.empty() && result.back().offset != note.offset) kept.clear();
+        if (kept.size() == MAX_NOTES_PER_ONSET || !kept.insert(pc(note.note.pitch)).second)
+            continue;
+        result.push_back(std::move(note));
     }
     notes = std::move(result);
 }
 
-/// Limit to at most max_voices simultaneous notes per offset.
-/// Preserves melody-tagged (treble) or bass-tagged (bass) notes.
-void limit_voices(std::vector<CollectedNote>& notes, bool is_treble, std::uint8_t max_voices = 4) {
-    if (notes.empty()) return;
-
-    std::sort(notes.begin(), notes.end(), [](const CollectedNote& a, const CollectedNote& b) {
-        if (a.offset != b.offset) return a.offset < b.offset;
-        return midi_value(a.note.pitch) > midi_value(b.note.pitch); // descending
-    });
-
-    std::vector<CollectedNote> result;
-    std::size_t i = 0;
-    while (i < notes.size()) {
-        Beat current_offset = notes[i].offset;
-        std::size_t j = i;
-        while (j < notes.size() && notes[j].offset == current_offset)
-            ++j;
-
-        std::size_t count = j - i;
-        if (count <= max_voices) {
-            for (std::size_t k = i; k < j; ++k)
-                result.push_back(notes[k]);
-        } else {
-            // Separate tagged note from the rest
-            std::vector<std::size_t> tagged;
-            std::vector<std::size_t> others;
-            for (std::size_t k = i; k < j; ++k) {
-                bool keep = is_treble ? notes[k].is_melody : notes[k].is_bass;
-                if (keep)
-                    tagged.push_back(k);
-                else
-                    others.push_back(k);
-            }
-            // Sort others by MIDI: treble prefers highest, bass prefers lowest
-            if (is_treble) {
-                std::sort(others.begin(), others.end(), [&](std::size_t a, std::size_t b) {
-                    return midi_value(notes[a].note.pitch) > midi_value(notes[b].note.pitch);
-                });
-            } else {
-                std::sort(others.begin(), others.end(), [&](std::size_t a, std::size_t b) {
-                    return midi_value(notes[a].note.pitch) < midi_value(notes[b].note.pitch);
-                });
-            }
-            // Take tagged + fill from others up to max_voices
-            std::size_t slots = max_voices;
-            for (auto idx : tagged) {
-                if (slots == 0) break;
-                result.push_back(notes[idx]);
-                --slots;
-            }
-            for (auto idx : others) {
-                if (slots == 0) break;
-                result.push_back(notes[idx]);
-                --slots;
-            }
-        }
-        i = j;
-    }
-    notes = std::move(result);
+/// Whether a Part carries a textural role at a score position.
+bool has_role_at(const Score& score, PartId part_id, TexturalRole role, ScoreTime position) {
+    return std::ranges::any_of(
+        score.orchestration_annotations, [&](const OrchestrationAnnotation& annotation) {
+            return annotation.part_id == part_id && annotation.role == role &&
+                   annotation.start <= position && position < annotation.end;
+        });
 }
 
 /// Mark inner voices with cue-sized noteheads in a collected note vector.
@@ -674,58 +583,11 @@ Result<Score> piano_reduction(const Score& score, ScoreId result_id) {
             piano.definition.range.absolute_high = source.definition.range.absolute_high;
     }
 
-    // Determine whether orchestration annotations exist for melody/bass tagging
-    bool has_orchestration = !score.orchestration_annotations.empty();
+    const bool has_orchestration = !score.orchestration_annotations.empty();
 
     for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
         const auto* ts_entry = find_time_sig(score.time_map, bar);
         Beat measure_dur = ts_entry ? ts_entry->time_signature.measure_duration() : Beat{1, 1};
-
-        // Identify melody and bass parts for this bar via orchestration layer
-        ScoreRegion bar_region;
-        bar_region.start = ScoreTime{bar, Beat::zero()};
-        bar_region.end = ScoreTime{bar + 1, Beat::zero()};
-
-        std::set<std::uint64_t> melody_part_ids;
-        std::set<std::uint64_t> bass_part_ids;
-        if (has_orchestration) {
-            auto melody_ids = query_parts_with_role(score, TexturalRole::Melody, bar_region);
-            for (const auto& pid : melody_ids)
-                melody_part_ids.insert(pid.value);
-            auto bass_ids = query_parts_with_role(score, TexturalRole::BassLine, bar_region);
-            for (const auto& pid : bass_ids)
-                bass_part_ids.insert(pid.value);
-        }
-
-        // Collect melody MIDI values from melody parts for tagging
-        std::set<int> melody_midi_at_bar;
-        std::set<int> bass_midi_at_bar;
-        if (has_orchestration) {
-            for (const auto& pid_val : melody_part_ids) {
-                auto mel = query_melody_for(score, PartId{pid_val}, bar_region);
-                for (const auto& mn : mel)
-                    melody_midi_at_bar.insert(midi_value(mn.pitch));
-            }
-            for (const auto& pid_val : bass_part_ids) {
-                // Bass line: take the lowest note from voice 0
-                for (const auto& part : score.parts) {
-                    if (part.id.value != pid_val) continue;
-                    if (bar - 1 >= part.measures.size()) continue;
-                    if (part.measures[bar - 1].voices.empty()) continue;
-                    const auto& v = part.measures[bar - 1].voices[0];
-                    for (const auto& ev : v.events) {
-                        const auto* ng = ev.as_note_group();
-                        if (!ng) continue;
-                        int lowest = 128;
-                        for (const auto& n : ng->notes) {
-                            int mv = midi_value(n.pitch);
-                            if (mv < lowest) lowest = mv;
-                        }
-                        if (lowest < 128) bass_midi_at_bar.insert(lowest);
-                    }
-                }
-            }
-        }
 
         // Collect notes from all parts at this bar
         std::vector<CollectedNote> treble_notes;
@@ -735,26 +597,18 @@ Result<Score> piano_reduction(const Score& score, ScoreId result_id) {
             if (bar - 1 >= part.measures.size()) continue;
             auto collected = collect_notes_from_measure(part.measures[bar - 1], part.id);
             for (auto& cn : collected) {
-                int mv = midi_value(cn.note.pitch);
-                // Tag melody and bass notes
-                if (has_orchestration) {
-                    if (melody_midi_at_bar.contains(mv)) cn.is_melody = true;
-                    if (bass_midi_at_bar.contains(mv)) cn.is_bass = true;
-                }
-                if (mv >= 60) {
-                    treble_notes.push_back(cn);
-                } else {
-                    bass_notes.push_back(cn);
-                }
+                const bool is_treble = midi_value(cn.note.pitch) >= 60;
+                cn.is_lead = has_role_at(score,
+                                         part.id,
+                                         is_treble ? TexturalRole::Melody : TexturalRole::BassLine,
+                                         ScoreTime{bar, cn.offset});
+                (is_treble ? treble_notes : bass_notes).push_back(std::move(cn));
             }
         }
 
-        // Post-processing: octave deduplication and voice limiting
         if (has_orchestration) {
-            dedup_octaves(treble_notes, true);
-            dedup_octaves(bass_notes, false);
-            limit_voices(treble_notes, true, 4);
-            limit_voices(bass_notes, false, 4);
+            thin_staff(treble_notes, true);
+            thin_staff(bass_notes, false);
         }
 
         auto voices = build_staff_voices(treble_notes, measure_dur, 0, 0, *lane_plan, event_ids);

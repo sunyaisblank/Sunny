@@ -112,6 +112,32 @@ TEST_CASE("undo history keeps only the newest capacity snapshots", "[score-ir][u
     CHECK_FALSE(undo(score, stack).has_value());
 }
 
+TEST_CASE("undo history holds 64 snapshots by default and none at capacity zero",
+          "[score-ir][undo]") {
+    auto score = make_valid_score(1);
+    UndoStack stack;
+    const auto edit = [&](int step) {
+        const auto instrument = step % 2 == 0 ? InstrumentType::Violin : InstrumentType::Viola;
+        REQUIRE(assign_instrument(score, PartId{100}, instrument, &stack));
+    };
+    for (int step = 0; step < 65; ++step)
+        edit(step);
+    CHECK(stack.undo_entries.size() == 64);
+
+    // With recording disabled a new mutation still clears the redo history.
+    REQUIRE(undo(score, stack));
+    REQUIRE(stack.can_redo());
+    stack.capacity = 0;
+    edit(0);
+    CHECK_FALSE(stack.can_redo());
+    CHECK(stack.undo_entries.size() == 63);
+
+    UndoStack disabled;
+    disabled.capacity = 0;
+    REQUIRE(assign_instrument(score, PartId{100}, InstrumentType::Cello, &disabled));
+    CHECK_FALSE(disabled.can_undo());
+}
+
 TEST_CASE("undo on empty stack fails", "[score-ir][undo]") {
     auto score = make_valid_score(1);
     UndoStack stack;
@@ -338,8 +364,16 @@ TEST_CASE("version increases through undo and redo", "[score-ir][undo]") {
 
     auto ur = undo(score, stack);
     REQUIRE(ur.has_value());
-    // Version should increase monotonically (never reused), even on undo
-    CHECK(score.version >= 3);
+    // Undo and redo are state transitions of their own, so each adds exactly one.
+    CHECK(score.version == 3);
+
+    REQUIRE(redo(score, stack));
+    CHECK(score.version == 4);
+
+    // An edit after an undo must not take the version of the edit that was undone.
+    REQUIRE(undo(score, stack));
+    REQUIRE(modify_duration(score, target, Beat{1, 4}, &stack));
+    CHECK(score.version == 6);
 }
 
 // =============================================================================

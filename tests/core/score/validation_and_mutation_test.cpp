@@ -239,6 +239,14 @@ TEST_CASE("S4 — missing tempo at bar 1", "[score-ir][validation]") {
         }
     }
     CHECK(found_s4);
+
+    // An entry that begins later leaves the start of the score without one.
+    for (const auto late : {ScoreTime{1, Beat{1, 4}}, ScoreTime{2, Beat::zero()}}) {
+        score = make_valid_score();
+        score.tempo_map[0].position = late;
+        CHECK(std::ranges::count(validate_structural(score), "S4", &Diagnostic::rule) == 1);
+        CHECK_FALSE(is_compilable(score));
+    }
 }
 
 TEST_CASE("S5 — missing time sig at bar 1", "[score-ir][validation]") {
@@ -254,6 +262,12 @@ TEST_CASE("S5 — missing time sig at bar 1", "[score-ir][validation]") {
         }
     }
     CHECK(found_s5);
+
+    // An entry that begins later leaves the start of the score without one.
+    score = make_valid_score();
+    score.time_map[0].bar = 2;
+    CHECK(std::ranges::count(validate_structural(score), "S5", &Diagnostic::rule) == 1);
+    CHECK_FALSE(is_compilable(score));
 }
 
 TEST_CASE("S6 — missing key sig at bar 1", "[score-ir][validation]") {
@@ -269,21 +283,38 @@ TEST_CASE("S6 — missing key sig at bar 1", "[score-ir][validation]") {
         }
     }
     CHECK(found_s6);
+
+    // An entry that begins later leaves the start of the score without one.
+    for (const auto late : {ScoreTime{1, Beat{1, 4}}, ScoreTime{2, Beat::zero()}}) {
+        score = make_valid_score();
+        score.key_map[0].position = late;
+        CHECK(std::ranges::count(validate_structural(score), "S6", &Diagnostic::rule) == 1);
+        CHECK_FALSE(is_compilable(score));
+    }
 }
 
 TEST_CASE("S0b — empty voices", "[score-ir][validation]") {
-    auto score = make_valid_score(1);
-    score.parts[0].measures[0].voices.clear();
-
-    auto diags = validate_structural(score);
-    bool found_s0b = false;
-    for (const auto& d : diags) {
-        if (d.rule == "S0b") {
-            found_s0b = true;
-            break;
+    // Every measure of every Part is checked, so empty each in turn.
+    auto valid = make_valid_score(2);
+    auto second = valid.parts[0];
+    second.id = PartId{second.id.value + 1};
+    for (auto& measure : second.measures)
+        for (auto& event : measure.voices[0].events)
+            event.id = EventId{event.id.value + 500};
+    valid.parts.push_back(second);
+    REQUIRE(is_compilable(valid));
+    for (std::size_t part = 0; part < 2; ++part)
+        for (std::size_t measure = 0; measure < 2; ++measure) {
+            CAPTURE(part, measure);
+            auto score = valid;
+            score.parts[part].measures[measure].voices.clear();
+            const auto diags = validate_structural(score);
+            CHECK(std::ranges::any_of(diags, [&](const Diagnostic& d) {
+                return d.rule == "S0b" && d.severity == ValidationSeverity::Error &&
+                       d.part == score.parts[part].id && d.location->bar == measure + 1;
+            }));
+            CHECK_FALSE(is_compilable(score));
         }
-    }
-    CHECK(found_s0b);
 }
 
 // =============================================================================
