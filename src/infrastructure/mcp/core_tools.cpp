@@ -195,7 +195,7 @@ json ableton_doctor(BridgeDispatcher& dispatcher, const json& parameters) {
                      "Audio driver, audible playback and interactive-session readiness",
                      "Musical mutations and saved Set persistence",
                      "Independent native host-log access when the bridge is unavailable",
-                     "Container image digest and deployment lifecycle"}}};
+                     "Package or container image digest and deployment lifecycle"}}};
     auto check = [&](const char* layer,
                      const char* status,
                      const char* code,
@@ -254,8 +254,8 @@ json ableton_doctor(BridgeDispatcher& dispatcher, const json& parameters) {
               "fail",
               "bridge_mismatch",
               "The native bridge differs from this server.",
-              "Install the bridge exported from this exact image/release, then reload its control "
-              "surface.");
+              "Install the bridge from this server's own release or package, then reload its "
+              "control surface.");
         return report;
     }
     const auto profile = target_profile_from_json(raw);

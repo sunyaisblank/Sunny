@@ -244,6 +244,7 @@ enum class ErrorCode : int {
     ProjectPlanDiverged = 9004,
     TargetSnapshotUnavailable = 9005,
     ProjectPlanConsumed = 9006,
+    ProjectTargetSceneInUse = 9007,
 };
 
 /**

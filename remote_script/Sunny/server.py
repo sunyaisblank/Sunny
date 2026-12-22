@@ -15,6 +15,7 @@ incomplete is subject to a timeout.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -44,6 +45,13 @@ BUSY_ERROR = "bridge_busy: Sunny accepts one active client; close the existing c
 # socket down from another thread wakes it at once where the platform allows;
 # the interval bounds the wait where it does not.
 IDLE_WAKE_SECONDS = 1.0
+# On Windows SO_REUSEADDR would let a second process take an address that is in
+# use. Elsewhere it only allows a restart to rebind past closing connections.
+SINGLE_LISTENER_OPTION = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+# Windows answers EACCES for an address another socket shares or it reserves.
+ADDRESS_TAKEN = {errno.EADDRINUSE} | (
+    {errno.EACCES} if hasattr(socket, "SO_EXCLUSIVEADDRUSE") else set()
+)
 # With no idle deadline, TCP keepalive is what eventually releases a client
 # that vanished without closing (a half-open connection), so that the
 # single-client server can accept its replacement.
@@ -120,10 +128,14 @@ class TcpServer:
             self._started = True
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
-                server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server_socket.setsockopt(socket.SOL_SOCKET, SINGLE_LISTENER_OPTION, 1)
                 server_socket.settimeout(1.0)  # Allow periodic shutdown checks
-                server_socket.bind((self._host, self._port))
-                server_socket.listen(1)
+                try:
+                    server_socket.bind((self._host, self._port))
+                    server_socket.listen(1)
+                except OSError as error:
+                    self._log_refused_listener(error)
+                    return
                 with self._lock:
                     if self._stop_requested.is_set():
                         return
@@ -189,6 +201,19 @@ class TcpServer:
             # shutdown. Idle/partial receives are interrupted by shutdown().
             if worker is not None:
                 worker.join()
+
+    def _log_refused_listener(self, error: OSError) -> None:
+        """Say in Live's log why this Sunny accepts no connections."""
+        if error.errno in ADDRESS_TAKEN:
+            advice = (
+                "Another program or a second Sunny Remote Script uses or reserves this address. "
+                "Close it, or configure another port, then reload this Remote Script"
+            )
+        else:
+            advice = "Correct the configured bridge address, then reload this Remote Script"
+        logger.error(
+            "Sunny is NOT listening on %s:%d: %s. %s", self._host, self._port, error, advice
+        )
 
     def _serve_client(self, client: socket.socket, addr: tuple) -> None:
         """Own the only request worker while the listener rejects other clients."""

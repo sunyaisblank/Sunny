@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import errno
+import importlib.util
 import json
+import logging
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 from Sunny.native_control import PeerControl
@@ -63,6 +68,108 @@ def released(server, admitted=None):
     while (held := server._client_socket) is not None and (admitted is None or held is admitted):
         assert time.monotonic() < deadline, "Dead client retained native admission"
         time.sleep(0.005)
+
+
+def answer(request):
+    """Echo the request so the serving listener is known."""
+    return {"success": True, "value": request["value"]}
+
+
+def test_second_listener_is_refused_with_a_diagnostic_and_the_first_keeps_serving(caplog):
+    """An address in use has one Sunny listener; the other says so and serves nothing."""
+    with running(answer) as first:
+        port = first.bound_port
+        second = TcpServer(host="127.0.0.1", port=port, handler=lambda _: pytest.fail("Served"))
+        thread = threading.Thread(target=second.serve_forever)
+        with caplog.at_level(logging.ERROR, logger="sunny.remote_script.server"):
+            thread.start()
+            thread.join(1)
+        listening = second.is_running
+        second.shutdown()
+        thread.join(2)
+        assert not thread.is_alive() and not listening
+        (record,) = [entry for entry in caplog.records if entry.levelno == logging.ERROR]
+        message = record.getMessage()
+        assert f"NOT listening on 127.0.0.1:{port}" in message
+        assert "second Sunny Remote Script" in message and "configure another port" in message
+        for value in range(3):
+            with socket.create_connection(("127.0.0.1", port), 1) as client:
+                client.settimeout(1)
+                send(client, {"value": value})
+                assert receive(client)["value"] == value
+            released(first)
+
+
+@pytest.mark.parametrize("closes_first", ["client", "server"])
+def test_restart_rebinds_the_same_address_at_once_after_a_client_connection(closes_first):
+    """Reloading the Remote Script does not wait for closed connections to expire."""
+    first = TcpServer(host="127.0.0.1", port=0, handler=answer)
+    thread = threading.Thread(target=first.serve_forever)
+    thread.start()
+    assert first._ready.wait(1)
+    port = first.bound_port
+    client = socket.create_connection(("127.0.0.1", port), 1)
+    client.settimeout(1)
+    send(client, {"value": 1})
+    assert receive(client)["value"] == 1
+    if closes_first == "client":
+        client.close()
+        released(first)
+    first.shutdown()
+    second = TcpServer(host="127.0.0.1", port=port, handler=answer)
+    replacement = threading.Thread(target=second.serve_forever)
+    replacement.start()
+    try:
+        assert second._ready.wait(1), "Restart did not rebind"
+        with socket.create_connection(("127.0.0.1", port), 1) as again:
+            again.settimeout(1)
+            send(again, {"value": 2})
+            assert receive(again)["value"] == 2
+    finally:
+        client.close()
+        second.shutdown()
+        replacement.join(2)
+        thread.join(2)
+        assert not replacement.is_alive() and not thread.is_alive()
+
+
+def test_host_probe_refuses_an_address_in_use_and_rebinds_after_it_stops(monkeypatch):
+    """The diagnostic surface has one listener for each address as well."""
+
+    class ControlSurface:
+        def __init__(self, messages):
+            self.messages = messages
+
+        def log_message(self, message):
+            self.messages.append(message)
+
+        def disconnect(self):
+            pass
+
+    controls = ModuleType("_Framework.ControlSurface")
+    controls.ControlSurface = ControlSurface
+    monkeypatch.setitem(sys.modules, "_Framework", ModuleType("_Framework"))
+    monkeypatch.setitem(sys.modules, "_Framework.ControlSurface", controls)
+    monkeypatch.setitem(sys.modules, "Live", ModuleType("Live"))
+    source = Path(__file__).resolve().parents[2] / "tools/live_qualification/SunnyHostProbe"
+    spec = importlib.util.spec_from_file_location("probe_listener_witness", source / "probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    with socket.socket() as chosen:
+        chosen.bind(("127.0.0.1", 0))
+        port = chosen.getsockname()[1]
+    monkeypatch.setenv("SUNNY_PROBE_PORT", str(port))
+    first, refused = probe.HostProbe([]), []
+    try:
+        with pytest.raises(OSError):
+            probe.HostProbe(refused)
+        assert len(refused) == 1 and f"NOT listening on 127.0.0.1:{port}" in refused[0]
+    finally:
+        first.disconnect()
+    if os.name != "nt":
+        first._worker.join(3)  # A POSIX accept holds the closed listener for its one-second poll.
+    replacement = probe.HostProbe([])
+    replacement.disconnect()
 
 
 @pytest.mark.parametrize("in_progress", [False, True])

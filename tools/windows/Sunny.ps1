@@ -1197,9 +1197,9 @@ function Get-SunnyNativeStatus($Paths, $State) {
 }
 
 function Invoke-SunnyNative([string]$Operation, [string]$Root, [string]$Package, [string]$Hash, [string]$Library,
-    [string]$Workspace, [string]$ClientConfig, [string]$LiveHost, [int]$LivePort, [bool]$RemoveWorkspace) {
+    [string]$Workspace, [string]$ClientConfig, [string]$LiveHost, [int]$LivePort, [bool]$RemoveWorkspace,
+    [string]$HealthReport) {
     if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'The native Windows lifecycle requires PowerShell 7 (pwsh.exe).' }
-    if ($Operation -ceq 'Confirm') { throw 'Confirm applies to a release-mode User Library; run it without -Native.' }
     $paths = Get-SunnyNativePaths $Root
     if ($Library) { $Library = (Get-SunnyPaths $Library).library }
     $incoming = if ($Operation -in @('Plan', 'Install', 'Update')) { Read-SunnyPackage $Package $Hash } else { $null }
@@ -1223,6 +1223,12 @@ function Invoke-SunnyNative([string]$Operation, [string]$Root, [string]$Package,
             $removeRoot = $true
             return [ordered]@{ operation = 'uninstall'; install_root = $paths.root; retained = @($retained)
                 workspace_removed = $RemoveWorkspace; next_step = 'Remove Sunny from its Control Surface slot in Live if it was selected.' }
+        }
+        if ($Operation -ceq 'Confirm') {
+            if ($null -ne $state.pending) { throw 'An interrupted change is recorded; run -Action Recover before Confirm.' }
+            if (-not $state.user_library) { throw 'No User Library is paired with this installation, so there is no Remote Script to confirm.' }
+            if ($Library -and $state.user_library -ine $Library) { throw 'This installation is paired with another User Library.' }
+            return Invoke-SunnyLifecycle 'Confirm' $state.user_library '' '' $HealthReport
         }
         $state = Recover-SunnyNative $paths $state
         if ($Library -and $state.user_library -and $state.user_library -ine $Library) { throw 'This installation is paired with another User Library.' }
@@ -1265,7 +1271,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $nativeArguments = @{
                 Operation = $Action; Root = $InstallRoot; Package = $Package; Hash = $ExpectedPackageSHA256
                 Library = $UserLibraryPath; Workspace = $WorkspaceDirectory; ClientConfig = $ClientConfigPath
-                LiveHost = $LiveHost; LivePort = $LivePort; RemoveWorkspace = [bool]$RemoveWorkspace
+                LiveHost = $LiveHost; LivePort = $LivePort; RemoveWorkspace = [bool]$RemoveWorkspace; HealthReport = $DoctorReport
             }
             Invoke-SunnyNative @nativeArguments | ConvertTo-Json -Depth 30
             exit 0

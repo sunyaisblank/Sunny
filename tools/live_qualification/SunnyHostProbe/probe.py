@@ -102,9 +102,19 @@ class HostProbe(ControlSurface):
         self._socket_errors = []
         self._socket_errors_lock = threading.Lock()
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server.bind(bind)
-        self._server.listen(1)
+        # On Windows SO_REUSEADDR would let another process take this same address.
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+        self._server.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        try:
+            self._server.bind(bind)
+            self._server.listen(1)
+        except OSError as error:
+            self._server.close()
+            self.log_message(
+                f"SunnyHostProbe is NOT listening on {bind[0]}:{bind[1]}: {error}. Close the other "
+                "listener or set another SUNNY_PROBE_PORT, then reload this diagnostic surface"
+            )
+            raise
         self._server.settimeout(1)
         self._worker = threading.Thread(
             target=self._serve, name="SunnyHostProbeSocket", daemon=True
@@ -127,7 +137,7 @@ class HostProbe(ControlSurface):
         while not self._stop.is_set():
             try:
                 connection, _ = self._server.accept()
-            except TimeoutError:
+            except socket.timeout:  # noqa: UP041 - not a TimeoutError in Live 11's Python 3.7
                 continue
             except OSError:
                 return

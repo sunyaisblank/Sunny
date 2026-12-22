@@ -121,6 +121,20 @@ def test_create_undo_redo_retains_identity_and_looping(target):
     assert len(slot.clip.get_all_notes_extended()) == 1
 
 
+@pytest.mark.parametrize("version", [(12, 4, 99), (12, 5, 0), (13, 0, 0)])
+def test_unreviewed_live_version_declines_before_any_native_call(target, version):
+    """Methods that a later Live still offers do not make its behaviour reviewed."""
+    target.live.application._version = version
+    outcome = execute(target, intent(target))
+    occupied = target.live.song.tracks[0].clip_slots[0].has_clip
+    if version[:2] == (12, 4):
+        assert outcome["outcome"] == "acknowledged" and occupied
+        return
+    assert outcome["outcome"] == "declined" and "reviewed" in outcome["error"]
+    assert outcome["native_mutation_started"] is False and outcome["started_calls"] == 0
+    assert not occupied
+
+
 def test_queued_execution_after_set_replacement_does_not_mutate(target):
     """Refuse stale originating Set authority before any replacement setter."""
     request = intent(target)

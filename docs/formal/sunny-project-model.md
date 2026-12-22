@@ -165,7 +165,9 @@ projects return error 9000 (`ProjectValidationFailed`). Error 9001
 successful preflight; stable MCP session ownership makes that case unreachable during a normal
 synchronous request. Plan/apply errors are 9002 (`ProjectPlanProjectChanged`), 9003
 (`ProjectPlanTargetChanged`), 9004 (`ProjectPlanDiverged`), 9005
-(`TargetSnapshotUnavailable`), and 9006 (`ProjectPlanConsumed`).
+(`TargetSnapshotUnavailable`), 9006 (`ProjectPlanConsumed`), and 9007
+(`ProjectTargetSceneInUse`): Scene 0 has a name other than the Score title, or an enabled tempo or
+meter override, which deployment would overwrite.
 
 ## 5. Guarded plan/apply compilation
 

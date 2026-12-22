@@ -928,7 +928,12 @@ nlohmann::json McpServer::process_request(const nlohmann::json& message) {
     if (method == "server/discover") return handle_discover(id);
     if (method == "initialize") return handle_initialize(id, params);
     if (method == "ping") return make_response(id, nlohmann::json::object());
-    if (method == "tools/list") return handle_tools_list(id, modern);
+    if (method == "tools/list") {
+        // The list is complete in one page, so this server never issues a cursor.
+        if (params.contains("cursor") && !params["cursor"].is_null())
+            return make_error(id, -32602, "Invalid cursor: tools/list returns one complete page");
+        return handle_tools_list(id, modern);
+    }
     if (method == "tools/call") {
         auto result = handle_tools_call(id, params, modern);
         if (control && control->cancelled.load(std::memory_order_acquire)) return nullptr;

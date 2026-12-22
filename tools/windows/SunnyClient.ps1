@@ -344,11 +344,11 @@ function Invoke-SunnyClient([string]$Operation, [string]$ConnectionPath, [string
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        if ($Action -eq 'Recover') { Recover-SunnyClient $SessionDirectory $CleanupSeconds | ConvertTo-Json -Depth 8; exit 0 }
         if ($Native) {
             if ($Action -ne 'Run') { throw 'The native launcher supports -Action Run; use Sunny.ps1 -Native for lifecycle actions.' }
             exit (Invoke-SunnyNativeClient $InstallRoot $ConfigurationFile)
         }
+        if ($Action -eq 'Recover') { Recover-SunnyClient $SessionDirectory $CleanupSeconds | ConvertTo-Json -Depth 8; exit 0 }
         $result = Invoke-SunnyClient $Action $ConnectionFile $ReleaseDirectory $ExpectedManifestSHA256 $ImageId $ConfigurationFile $WorkspaceVolume $DockerContext $StartupSeconds $CleanupSeconds
         if ($Action -eq 'Plan') { $result | ConvertTo-Json -Depth 12; exit 0 }
         exit $result

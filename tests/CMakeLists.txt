@@ -3,8 +3,8 @@ if(WIN32)
     configure_file("${PROJECT_SOURCE_DIR}/cmake/CatchDiscovery.cmake.in" CatchDiscovery.cmake @ONLY)
     set(_CATCH_DISCOVER_TESTS_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/CatchDiscovery.cmake")
 endif()
-# Catch2 returns 4 when every selected test was skipped.
-set(_sunny_test_properties PROPERTIES SKIP_RETURN_CODE 4)
+# Catch2's exit code cannot tell a skipped test from four failed assertions, so read its summary.
+set(_sunny_test_properties PROPERTIES SKIP_REGULAR_EXPRESSION "test cases: .* 1 skipped")
 
 add_test(
     NAME architecture.layer-policy-rejections

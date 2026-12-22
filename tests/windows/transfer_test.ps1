@@ -328,6 +328,15 @@ function Send-SunnyTransferAck($Value) {
     }
     $passed.Add('actual_invalid_acknowledgments_and_output_bounds_reap_owned_peer')
 
+    # A peer in place of ssh.exe reports what OpenSSH prints; no connection is made.
+    foreach ($refusal in @(@('Host key verification failed.','host identity rejected'),@('fixture@localhost: Permission denied (publickey).','authentication denied'))) {
+        $refused=NewPlan ('refused-'+$refusal[1].Replace(' ','-'))
+        $peerText=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("[Console]::Error.WriteLine('$($refusal[0])');exit 255"))
+        Fails { Invoke-SunnyTransferExchange $receiverExecutable @('-NoProfile','-NonInteractive','-EncodedCommand',$peerText) $source $refused ([IO.File]::ReadAllText($installerPath)) ([IO.File]::ReadAllText($transferPath)) 30 } $refusal[1]
+        Check (-not (Test-Path -LiteralPath $refused.destination) -and -not (Test-Path -LiteralPath ($refused.destination+'.sunny-stage'))) 'Refused transfer wrote to the destination'
+    }
+    $passed.Add('changed_host_identity_and_denied_authentication_refused')
+
     # Run both independent timeout witnesses concurrently: the receiver's own
     # deadline bounds an open, silent input pipe, and the sender reaps exactly its
     # launched child when no readiness acknowledgment arrives. No SSH is used.

@@ -1048,6 +1048,20 @@ TEST_CASE("tools/list with no tools", "[mcp][tools]") {
     CHECK(tools.size() == 0);
 }
 
+TEST_CASE("tools/list refuses a cursor that it did not issue", "[mcp][tools]") {
+    McpServer server;
+    json request = {{"jsonrpc", "2.0"}, {"method", "tools/list"}, {"id", 4}};
+    for (const auto& cursor : {json("opaque"), json(""), json(7)}) {
+        request["params"] = {{"cursor", cursor}};
+        const auto refused = server.process_request(request);
+        CHECK(refused["id"] == 4);
+        CHECK(refused["error"]["code"] == -32602);
+        CHECK_FALSE(refused.contains("result"));
+    }
+    request["params"] = {{"cursor", nullptr}};
+    CHECK(server.process_request(request).contains("result"));
+}
+
 TEST_CASE("tools/list with registered tools", "[mcp][tools]") {
     TestMcpServer server;
 

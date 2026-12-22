@@ -9,6 +9,7 @@ import threading
 import time
 from contextlib import contextmanager
 
+import pytest
 from test_live_end_to_end import _sunny_mcp_binary
 
 
@@ -88,3 +89,17 @@ def test_idle_input_eof_releases_the_owned_session_promptly():
         diagnostics = process.stderr.read()
         assert b"running offline" in diagnostics
         assert b"fatal" not in diagnostics
+
+
+def test_every_advertised_input_schema_is_valid_json_schema():
+    """MCP clients compile each schema with an ordinary JSON Schema 2020-12 validator."""
+    validator = pytest.importorskip("jsonschema").Draft202012Validator
+    with running() as process:
+        send(process, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = json.loads(process.stdout.readline())["result"]["tools"]
+    assert len(tools) > 100 and len({tool["name"] for tool in tools}) == len(tools)
+    for tool in tools:
+        schema = tool["inputSchema"]
+        validator.check_schema(schema)
+        assert schema["type"] == "object", tool["name"]
+        assert set(schema.get("required", ())) <= set(schema.get("properties", {})), tool["name"]

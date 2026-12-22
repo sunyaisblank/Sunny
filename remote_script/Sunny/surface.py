@@ -103,7 +103,7 @@ class SunnyControlSurface(ControlSurface):
         self._start_server()
         contract = "versioned_json" if "SUNNY_CONFIG_PATH" in os.environ else "legacy_environment"
         self.log_message(f"Sunny configuration contract: {contract}")
-        self.log_message(f"Sunny Remote Script started on {host}:{port}")
+        self.log_message(f"Sunny Remote Script loaded for {host}:{port}")
 
     def _initialise_request_lifecycle(self) -> None:
         self._request_lock = threading.Lock()

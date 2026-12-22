@@ -138,7 +138,14 @@ workspace. To update, run `-Action Update` with the newer package and its checks
 replaces becomes the previous one; Sunny keeps only the current and previous versions.
 `-Action Rollback` swaps them, with the paired Remote Script; it does not downgrade workspace data
 (see [schema migration](#schema-migration-and-rollback)). With a paired library, an update that
-would retire an earlier bridge first needs that library's `Confirm` as described below.
+would retire an earlier bridge first needs `Confirm`: export a doctor report with Live running, then
+within five minutes run
+
+```powershell
+pwsh -File $sunny -Native -Action Confirm `
+  -DoctorReport 'D:\Sunny Diagnostics\report.json'
+```
+
 `-Action Uninstall` removes the versions, launcher, configuration and state it created, the MCP
 entry if unchanged, and a paired Remote Script; it keeps the workspace unless you add
 `-RemoveWorkspace`, and reports anything else it kept. Remove Sunny from its Live Control Surface
@@ -232,7 +239,9 @@ Production configuration is separate UTF-8 JSON, selected by `SUNNY_CONFIG_PATH`
 small `client` and `native` role sections. Both consumers reject duplicate or unknown fields,
 future schemas, invalid endpoints and mixed legacy variables before workspace, logger or socket
 effects. Configuration is bounded to 64 KiB/depth 8; ports are integers 1..65535. The native server
-uses AF_INET and permits only an explicit numeric IPv4 loopback bind in production.
+uses AF_INET and permits only an explicit numeric IPv4 loopback bind in production. One Sunny owns
+that address: a second Remote Script on the same port does not listen, and Live's log says that Sunny
+is `NOT listening` there and why.
 
 For offline authoring, create an external file such as `C:\Sunny Configuration\offline.json`:
 

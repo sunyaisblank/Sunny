@@ -204,7 +204,7 @@ and Windows fixture results remain distinct from final released-image and native
 | `remote_script/Sunny/` | The native Live Remote Script, configuration consumer and shared bridge contract |
 | `release/`, `tools/release.py`, `Dockerfile` | Locked paired image/native/operator release producer and verifier |
 | `tools/windows/` | Native Windows package lifecycle, stdio launcher and doctor; Docker-release installation, transfer and scoped recovery |
-| `tools/live_qualification/` | Developer POSIX final-host kit and all 23 original obligations |
+| `tools/live_qualification/` | Final-host kit for the Docker and native Windows routes, and all 23 original obligations |
 | `python/sunny/` | Python package |
 | `max-package/` | Max externals, help patchers and reference pages |
 | `tests/` | C++ and Python tests, mirroring the source layout |

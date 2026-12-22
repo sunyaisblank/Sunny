@@ -41,6 +41,13 @@ struct ResolvedProject {
     [[nodiscard]] ProjectView view() const { return {*score, profiles, *mix}; }
 };
 
+std::string planning_failure(ErrorCode error) {
+    if (error == ErrorCode::ProjectTargetSceneInUse)
+        return "The first Scene in this Live Set already has its own name, tempo or meter, which "
+               "deployment would replace. Insert an empty Scene above it, then plan again";
+    return "Ableton project planning failed";
+}
+
 json error_response(const std::string& message) {
     return {{"error", message}};
 }
@@ -1668,7 +1675,7 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 return json{{"success", false},
                             {"connected", transport->is_connected()},
                             {"error_code", static_cast<int>(plan.error())},
-                            {"error", "Ableton project planning failed"}};
+                            {"error", planning_failure(plan.error())}};
             const auto plan_id = allocation->first;
             StoredProjectDeploymentPlan stored;
             stored.score_id = project->score_id;
@@ -1785,7 +1792,7 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 return json{{"success", false},
                             {"connected", transport->is_connected()},
                             {"error_code", static_cast<int>(plan.error())},
-                            {"error", "Ableton project planning failed"}};
+                            {"error", planning_failure(plan.error())}};
             }
             auto attempt = formats::apply_project_ableton_plan(*plan, project->view(), *transport);
             json output =

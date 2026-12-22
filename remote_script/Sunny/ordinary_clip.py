@@ -280,6 +280,14 @@ class OrdinaryClips:
         self.owner._operations[operation_id] = record
         try:
             payload = request["payload"]
+            handler = self.owner._handler
+            application = handler._get_application()
+            handler.require_reviewed_live(
+                tuple(
+                    handler._lom_integer(getattr(application, name)(), "Application version")
+                    for name in ("get_major_version", "get_minor_version")
+                )
+            )
             if action == "create":
                 song = self.owner._ensure_document()
                 track = song.tracks[payload["track_index"]]

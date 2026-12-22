@@ -1988,6 +1988,17 @@ Result<AbletonTargetSnapshot> inspect_target(LomTransport& transport) {
     return std::move(**snapshot);
 }
 
+/// Deployment names Scene 0 after the Score and clears its launch overrides, so a
+/// Scene that already carries somebody else's name or overrides must not be used.
+bool first_scene_is_in_use(const AbletonTargetSnapshot& target, const std::string& title) {
+    const auto scenes = target.song_state.find("scenes");
+    if (scenes == target.song_state.end() || !scenes->is_array() || scenes->empty()) return false;
+    const auto& scene = scenes->front();
+    const auto name = scene.value("name", std::string{});
+    return (!name.empty() && name != title) || scene.value("tempo_enabled", false) ||
+           scene.value("time_signature_enabled", false);
+}
+
 } // namespace
 
 bool AbletonProjectDeploymentAttempt::target_may_be_partially_modified() const {
@@ -2011,6 +2022,8 @@ plan_project_to_ableton(const ProjectView& project,
     if (!authority) return std::unexpected(authority.error());
     auto target = inspect_target(transport);
     if (!target) return std::unexpected(target.error());
+    if (first_scene_is_in_use(*target, project.score.metadata.title))
+        return std::unexpected(ErrorCode::ProjectTargetSceneInUse);
 
     CommandBuffer simulation;
     simulation.set_target_snapshot(*target);

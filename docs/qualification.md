@@ -6,7 +6,8 @@ This is the final stage after independent software work. The kit preserves every
 
 ## Native capability limits
 
-Managed authoring admits Live 12.3/12.4 only; later versions need review before writes. The bridge
+Managed authoring admits Live 12.3/12.4 only. On a later version the bridge can inspect the Set but
+declines every native write until that version has been reviewed. The bridge
 retains Python 3.7 syntax compatibility and limited Live 11 behaviour inside Live's own Python.
 Operation choices follow the official [Live Object Model reference](https://docs.cycling74.com/apiref/lom/):
 
@@ -16,6 +17,7 @@ Operation choices follow the official [Live Object Model reference](https://docs
 | 11.0.x | Insert notes; read starts in `[0, generated clip end)` | Unavailable |
 | 11.1–12.2 | Complete Clip note population | Unavailable |
 | 12.3.x / 12.4.x | Complete Clip note population | Reviewed candidates, exact host still pending |
+| After 12.4 | Declined; not reviewed | Declined; not reviewed |
 
 The [Clip API](https://docs.cycling74.com/apiref/lom/clip/) distinguishes ranged access (11.0) from
 complete-population access (11.1). Live 11.0 reports `observed_time_span` and

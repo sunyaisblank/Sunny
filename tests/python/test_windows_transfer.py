@@ -95,5 +95,6 @@ def test_windows_release_transfer_foundation():
         "real_windows_binary_pipe_bootstrap_and_zero_payload_repeat",
         "powershell5_binary_receiver_rejected_before_staging",
         "actual_invalid_acknowledgments_and_output_bounds_reap_owned_peer",
+        "changed_host_identity_and_denied_authentication_refused",
         "actual_sender_receiver_deadlines_pid_absence_and_recovery",
     ]

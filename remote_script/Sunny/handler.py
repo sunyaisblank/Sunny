@@ -43,6 +43,8 @@ def _load_bridge_contract() -> tuple[int, int]:
 
 
 BRIDGE_PROTOCOL_VERSION, TARGET_SNAPSHOT_SCHEMA_VERSION = _load_bridge_contract()
+# Later versions can still be inspected; writes wait for a review of their API.
+NEWEST_REVIEWED_LIVE = (12, 4)
 
 _SONG_GETS = frozenset(
     {
@@ -987,6 +989,15 @@ class LomHandler:
         import Live
 
         return Live
+
+    @staticmethod
+    def require_reviewed_live(version: Any) -> None:
+        """Refuse native writes in a Live version newer than Sunny has been reviewed for."""
+        if tuple(version[:2]) > NEWEST_REVIEWED_LIVE:
+            raise RuntimeError(
+                "Sunny is reviewed for native writes up to Live {}.{}.x and this is Live {}.{}; "
+                "use a reviewed version".format(*NEWEST_REVIEWED_LIVE, *version[:2])
+            )
 
     @classmethod
     def _get_application(cls) -> Any:

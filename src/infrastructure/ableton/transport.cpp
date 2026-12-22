@@ -113,7 +113,7 @@ nlohmann::json modeled_return_track(const std::string& name, std::uint32_t devic
 nlohmann::json modeled_scenes(std::uint32_t count) {
     auto scenes = nlohmann::json::array();
     for (std::uint32_t index = 0; index < count; ++index) {
-        scenes.push_back({{"name", "modeled-scene-" + std::to_string(index)},
+        scenes.push_back({{"name", ""}, // Live leaves a new Scene unnamed
                           {"is_triggered", false},
                           {"tempo_enabled", false},
                           {"tempo", -1.0},
@@ -979,9 +979,10 @@ bool TcpTransport::verify_bridge_identity() {
         if (last_connect_failure_ == ConnectFailure::Busy || request_revoked(true))
             bridge_identity_error_ = std::move(reason);
         else
-            bridge_identity_error_ = std::move(reason) +
-                                     "; install the Sunny Remote Script folder exported from the "
-                                     "same server image, then reload the control surface";
+            bridge_identity_error_ =
+                std::move(reason) +
+                "; install the Sunny Remote Script folder from the "
+                "same Sunny release or package, then reload the control surface";
         return false;
     };
     if (!response.success || !response.value)

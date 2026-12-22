@@ -9,6 +9,7 @@ after the launcher is killed, managed realization and the native doctor.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -76,6 +77,39 @@ def _servers(root: Path) -> list[str]:
     return completed.stdout.split()
 
 
+def _loaded_modules(process: str) -> list[Path]:
+    """Ask Windows which files the running process has mapped as modules."""
+    completed = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command"]
+        + [f"(Get-Process -Id {process}).Modules | ForEach-Object {{ $_.FileName }}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return [Path(line) for line in completed.stdout.split("\n") if line]
+
+
+def _doctor(operators: Operators, *arguments: str) -> subprocess.CompletedProcess:
+    """Run the installed version's own native doctor."""
+    version = operators.root / "versions" / operators.state()["current"]["id"]
+    return subprocess.run(
+        operators.command(
+            version / "installer" / "windows" / "SunnyDoctor.ps1",
+            "-Native",
+            "-InstallRoot",
+            str(operators.root),
+            "-TimeoutSeconds",
+            "30",
+            *arguments,
+        ),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env=operators.environment,
+    )
+
+
 def test_installed_server_authors_reopens_recovers_and_realizes(installed):
     """Author, save, reopen, survive a killed launcher and realize against modelled Live."""
     workflow, operators = installed
@@ -86,6 +120,18 @@ def test_installed_server_authors_reopens_recovers_and_realizes(installed):
         clip = workflow.live.song.tracks[1].clip_slots[0].clip
         assert _literal_notes(clip) == [(1, 60, 0.0, 1.0, 80.0), (2, 67, 2.0, 0.5, 72.0)]
         _ok(client, "workspace_save", path=workflow.server_workspace)
+        # The Visual C++ runtime comes from the package, not from a redistributable
+        # that another machine may lack; everything else belongs to Windows.
+        (process,) = _servers(operators.root)
+        own = operators.root / "versions" / operators.state()["current"]["id"] / "bin"
+        modules = _loaded_modules(process)
+        assert {path.name.lower() for path in modules if path.parent == own} == {
+            path.name.lower() for path in own.iterdir()
+        }
+        windows = Path(os.environ["SystemRoot"])
+        assert not [
+            path for path in modules if path.parent != own and not path.is_relative_to(windows)
+        ]
     with server(operators) as reopened:
         saved_revision = _ok(reopened, "get_project_json", score_id=1)["project"]["revision"]
         durable = _ok(reopened, "project_realization_inspect", attempt_id=created["attempt_id"])
@@ -119,21 +165,7 @@ def test_installed_server_authors_reopens_recovers_and_realizes(installed):
         assert workflow.managed_calls.count("sunny_managed_create_clip") == 1
         assert workflow.managed_calls.count("sunny_managed_update_notes") == 1
     assert len(workflow.live.song.tracks) == 2
-    version = operators.root / "versions" / operators.state()["current"]["id"]
-    doctor = subprocess.run(
-        operators.command(
-            version / "installer" / "windows" / "SunnyDoctor.ps1",
-            "-Native",
-            "-InstallRoot",
-            str(operators.root),
-            "-TimeoutSeconds",
-            "30",
-        ),
-        capture_output=True,
-        text=True,
-        timeout=90,
-        env=operators.environment,
-    )
+    doctor = _doctor(operators)
     report = json.loads(doctor.stdout)
     assert doctor.returncode == 0 and report["read_only_ready"], doctor.stdout + doctor.stderr
     assert report["launcher"] == "windows_native_server" and report["cleanup"]["owned_job_absent"]
@@ -141,3 +173,55 @@ def test_installed_server_authors_reopens_recovers_and_realizes(installed):
         report["doctor"]["observed_bridge"]["source_sha256"]
         == (operators.state()["current"]["bridge_source_sha256"])
     )
+
+
+def test_native_confirm_accepts_the_doctor_report_and_releases_the_next_update(
+    tmp_path, monkeypatch
+):
+    """A paired library keeps its earlier bridge until the active one is confirmed."""
+    workflow = NativeWorkflow(tmp_path / "live", monkeypatch)
+    try:
+        monkeypatch.delenv("SUNNY_WORKSPACE_PATH", raising=False)
+        operators = Operators(tmp_path / "user")
+        library = tmp_path / "User Library"
+        library.mkdir()
+        first, second, third = (make_package(tmp_path / "packages", label) for label in "abc")
+        operators.install(first, "-UserLibraryPath", str(library))
+        operators.configure(
+            "-LiveHost", "127.0.0.1", "-LivePort", str(workflow.surface._server.bound_port)
+        )
+        library_state = library / "Remote Scripts" / ".sunny-managed" / "state.json"
+
+        def library_health():
+            return json.loads(library_state.read_text(encoding="utf-8-sig"))["native_health"]
+
+        early, fresh = tmp_path / "early.json", tmp_path / "fresh.json"
+        assert _doctor(operators, "-ExportPath", str(early)).returncode == 0
+        operators.install(second, action="Update")
+
+        def refused(action, *arguments):
+            before = operators.state()
+            if action == "Update":
+                code, _, error = operators.install(third, action=action, check=False)
+            else:
+                code, _, error = operators.run(action, *arguments, check=False)
+            assert code == 1 and operators.state() == before
+            assert library_health() != "paired_read_only_ready"
+            return error
+
+        assert "Confirm the active release" in refused("Update")
+        assert "doctor export" in refused("Confirm")
+        assert "predates activation" in refused("Confirm", "-DoctorReport", str(early))
+        assert _doctor(operators, "-ExportPath", str(fresh)).returncode == 0
+        _, confirmed, _ = operators.run("Confirm", "-DoctorReport", str(fresh))
+        assert confirmed["native_health"] == library_health() == "paired_read_only_ready"
+        assert confirmed["active"]["manifest_sha256"] == second[1]
+        _, updated, _ = operators.install(third, action="Update")
+        assert updated["current"]["package_sha256"] == third[1]
+        assert updated["previous"]["package_sha256"] == second[1]
+        assert library_health() != "paired_read_only_ready"
+        operators.run("Uninstall", "-RemoveWorkspace")
+        code, _, error = operators.run("Confirm", "-DoctorReport", str(fresh), check=False)
+        assert code == 1 and "not installed" in error
+    finally:
+        workflow.close()

@@ -169,6 +169,24 @@ try {
     Check ((Get-Content -LiteralPath (Join-Path $paths.active '__init__.py') -Raw) -ceq '# original') 'Copy failure damaged active'
     $passed.Add('partial_copy_recovery')
 
+    # Windows itself refuses to move the active folder; nothing is replaced.
+    $self = '*' + (Get-SunnyOwner)
+    $scripts = Split-Path $paths.active
+    $null = & icacls.exe $scripts /deny ($self + ':(DC)'); Check ($LASTEXITCODE -eq 0) 'Could not deny deletion in the owned fixture'
+    $null = & icacls.exe $paths.active /deny ($self + ':(DE)'); Check ($LASTEXITCODE -eq 0) 'Could not deny moving the owned fixture'
+    try { Fails { Invoke-SunnyLifecycle 'Install' $library $b.root $b.hash } 'denied' }
+    finally {
+        $null = & icacls.exe $paths.active /remove:d $self
+        $null = & icacls.exe $scripts /remove:d $self
+    }
+    Check ((Read-SunnyState $paths).pending.phase -ceq 'prepared') 'Denied move was not journalled'
+    Check ((Get-Content -LiteralPath (Join-Path $paths.active '__init__.py') -Raw) -ceq '# original') 'Denied move damaged active'
+    $null = Invoke-SunnyLifecycle 'Recover' $library $null $null
+    $status = Invoke-SunnyLifecycle 'Status' $library $null $null
+    Check ($status.active_files_valid -and $status.active.manifest_sha256 -ceq $a.hash -and $null -eq $status.pending) 'Denied move did not recover'
+    Check (-not (Test-Path -LiteralPath $paths.stage)) 'Denied move left its stage'
+    $passed.Add('actual_denied_move_keeps_active_and_recovers')
+
     # Same native bytes but a different release manifest: recovery must not delete the old active folder.
     $originalMove = ${function:Move-SunnyDirectory}
     function Move-SunnyDirectory([string]$From, [string]$To) { throw 'injected before rename' }
@@ -354,6 +372,9 @@ try {
     $partialCodepoint = Invoke-SunnyHost 'Log' $log 1024 $true $request
     Check ($partialCodepoint.log.incomplete -and $partialCodepoint.log.messages.Count -eq 1 -and $partialCodepoint.log.messages[0] -ceq 'Sunny complete evidence') 'Partial UTF-8 codepoint discarded complete preceding evidence'
     Check ($partialCodepoint.log.range_end -eq $completeBytes.Length -and $partialCodepoint.log.read_bytes -eq $completeBytes.Length + 2) 'Partial UTF-8 bytes were reported as complete evidence'
+    $null = & icacls.exe $log /deny ($self + ':(RD)'); Check ($LASTEXITCODE -eq 0) 'Could not deny reading the owned log'
+    try { Fails { Invoke-SunnyHost 'Log' $log 1024 $false $request } 'Log\.txt.*denied' }
+    finally { $null = & icacls.exe $log /remove:d $self }
     Fails { Invoke-SunnyHost 'Log' $log 65537 $false $request } 'byte limit'
     Fails { Invoke-SunnyHost 'Log' $log 1024 $false 'invalid' } 'RequestId'
     Fails { Invoke-SunnyHost 'Log' (Join-Path $logDirectory 'other.txt') 1024 $false $request } 'other filenames'
@@ -377,6 +398,24 @@ try {
     $trustHash = (Get-FileHash -LiteralPath $knownHosts -Algorithm SHA256).Hash
     $plan = Invoke-SunnyRemote 'Plan' $connectionFile $a.root $a.hash $null $null $null $null $false 5 $request
     Check (-not $plan.remote_action_executed -and -not $plan.security_settings_changed -and $plan.host -ceq 'localhost') 'Remote plan performed an action or changed endpoint'
+    # A peer in place of ssh.exe reports what OpenSSH prints; no connection is made.
+    $boundedProcess = ${function:Invoke-SunnyBoundedProcess}
+    foreach ($refusal in @(
+        @('WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!', 'host identity was rejected'),
+        @('Host key verification failed.', 'host identity was rejected'),
+        @('fixture@localhost: Permission denied (publickey).', 'authentication was refused')
+    )) {
+        $script:sshArguments = $null
+        $peerText = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("[Console]::Error.WriteLine('$($refusal[0])'); exit 255"))
+        function Invoke-SunnyBoundedProcess([string]$Executable, [string[]]$Arguments, [string]$InputText, [double]$Seconds) {
+            $script:sshArguments = $Arguments
+            & $boundedProcess (Get-Command powershell.exe).Source @('-NoProfile', '-NonInteractive', '-EncodedCommand', $peerText) '' $Seconds
+        }
+        try { Fails { Invoke-SunnyRemote 'Status' $connectionFile $a.root $a.hash $library $null $null $null $false 20 $request } $refusal[1] }
+        finally { Set-Item Function:\Invoke-SunnyBoundedProcess $boundedProcess }
+        Check ($script:sshArguments -ccontains 'StrictHostKeyChecking=yes' -and $script:sshArguments -ccontains 'BatchMode=yes') 'Remote command could accept a changed host or prompt'
+    }
+    $passed.Add('changed_host_identity_and_denied_authentication_refused')
     foreach ($key in @('host', 'h\u006fst')) {
         WriteText $connectionFile ('{"' + $key + '":"localhost",' + $connectionText.Substring(1))
         Fails { Read-SunnyConnection $connectionFile } 'duplicate'

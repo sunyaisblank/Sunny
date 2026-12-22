@@ -555,6 +555,64 @@ def test_project_plan_applies_against_live_11_with_unobserved_take_lanes(bridge)
     assert _clip_notes(lead.clip_slots[0].clip) == [(60, 0.0, 1.0, 80.0, False, 64.0)]
 
 
+@pytest.mark.parametrize("in_use", ["name", "tempo", "meter"])
+def test_project_deployment_refuses_to_take_over_a_user_scene(bridge, in_use):
+    """Clips would go to the first Scene, whose name and overrides belong to the user."""
+    live, client = bridge
+    scene = live.song.scenes[0]
+    if in_use == "name":
+        scene.name = "User verse"
+    elif in_use == "tempo":
+        scene.tempo_enabled = True
+    else:
+        scene.time_signature_enabled = True
+    before = (scene.name, scene.tempo_enabled, scene.time_signature_enabled)
+    score = client.call(
+        "score_create", title="Mine", total_bars=1, parts=[{"name": "Lead", "instrument_type": 0}]
+    )
+    (part_id,) = score["part_ids"]
+    profile = client.call("create_timbre_profile", part_id=part_id, name="Lead")
+    mix = client.call("create_mix_graph", part_ids=[part_id])
+    documents = {
+        "score_id": score["score_id"],
+        "timbre_profile_ids": [profile["profile_id"]],
+        "mix_graph_id": mix["graph_id"],
+    }
+    for tool in ("project_plan_to_ableton", "project_compile_to_ableton"):
+        refused = client.call(tool, **documents)
+        assert refused.get("success") is False and refused["error_code"] == 9007, refused
+        assert "first Scene" in refused["error"], refused
+    assert (scene.name, scene.tempo_enabled, scene.time_signature_enabled) == before
+    assert not live.song.tracks
+
+    scene.name, scene.tempo_enabled, scene.time_signature_enabled = "", False, False
+    assert client.call("project_plan_to_ableton", **documents)["success"] is True
+
+
+@pytest.mark.parametrize("bridge", [(12, 5, 0), (13, 0, 0)], indirect=True)
+def test_project_apply_declines_on_an_unreviewed_live_version(bridge):
+    """A Set in a later Live can be read and planned against, but not changed."""
+    live, client = bridge
+    live.song.create_midi_track(-1).name = "User Track"
+    score = client.call(
+        "score_create", title="Later", total_bars=1, parts=[{"name": "Lead", "instrument_type": 0}]
+    )
+    (part_id,) = score["part_ids"]
+    profile = client.call("create_timbre_profile", part_id=part_id, name="Lead")
+    mix = client.call("create_mix_graph", part_ids=[part_id])
+    plan = client.call(
+        "project_plan_to_ableton",
+        score_id=score["score_id"],
+        timbre_profile_ids=[profile["profile_id"]],
+        mix_graph_id=mix["graph_id"],
+    )
+    assert plan.get("success") is True, plan
+    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"])
+    assert applied.get("success") is not True, applied
+    assert "reviewed for native writes up to Live 12.4.x" in json.dumps(applied), applied
+    assert [track.name for track in live.song.tracks] == ["User Track"]
+
+
 def test_remote_log_reports_what_happened_inside_live(bridge):
     """A client on another machine can read the Remote Script's own records over MCP."""
     live, client = bridge

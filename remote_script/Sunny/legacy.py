@@ -953,6 +953,7 @@ class LegacyAuthority:
             if previous is not None and previous["journal"]["outcome"] != "acknowledged":
                 raise RuntimeError("Previous native workflow operation is not acknowledged")
             graph = scope["graph"]
+            self.owner._handler.require_reviewed_live(graph.live_version)
             target = graph.node(request["command"]["path"])
             record.update(scope=scope, target=target, peer=peer, extra={})
             self._prepare(record)

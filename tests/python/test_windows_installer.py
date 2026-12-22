@@ -78,6 +78,7 @@ def test_windows_managed_installer_lifecycle():
         "verified_plan_fresh_repeat",
         "interrupted_transfer_checksum",
         "partial_copy_recovery",
+        "actual_denied_move_keeps_active_and_recovers",
         "identical_bridge_pre_activation_recovery",
         "rename_gap_recovery",
         "activated_uncommitted_recovery",
@@ -92,5 +93,6 @@ def test_windows_managed_installer_lifecycle():
         "owner_mismatch_refused",
         "unregistered_initial_content_preserved",
         "independent_bounded_read_only_host_log",
+        "changed_host_identity_and_denied_authentication_refused",
         "strict_remote_plan_and_literal_local_payload",
     ]

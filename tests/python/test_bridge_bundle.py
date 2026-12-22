@@ -71,7 +71,7 @@ def test_modified_added_and_missing_sources_change_identity(
     assert added != edited
     assert added == _independent_identity(source)
     (source / "handler.py").unlink()
-    with pytest.raises(RuntimeError, match="missing.*handler.py.*matching server image"):
+    with pytest.raises(RuntimeError, match="missing.*handler.py.*server's own release or package"):
         identity_module.compute_source_identity(source)
 
 
@@ -216,5 +216,5 @@ def test_identity_rejects_missing_managed_dependencies(
     """A matching digest cannot qualify a bundle missing an essential imported helper."""
     source = _copy_sources(tmp_path)
     (source / missing).unlink()
-    with pytest.raises(RuntimeError, match=f"missing.*{missing}.*matching server image"):
+    with pytest.raises(RuntimeError, match=f"missing.*{missing}.*server's own release or package"):
         identity_module.compute_source_identity(source)

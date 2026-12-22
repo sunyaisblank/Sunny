@@ -708,7 +708,7 @@ TEST_CASE(
         CHECK_FALSE(mutation.success);
         CHECK(mutation.delivery == LomDeliveryState::NotSent);
         REQUIRE(mutation.error);
-        CHECK(mutation.error->find("same server image") != std::string::npos);
+        CHECK(mutation.error->find("same Sunny release or package") != std::string::npos);
         if (std::string_view(problem) == "different") {
             CHECK(mutation.error->find(SUNNY_BRIDGE_SOURCE_SHA256) != std::string::npos);
             CHECK(mutation.error->find(std::string(64, '0')) != std::string::npos);

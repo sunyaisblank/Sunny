@@ -41,7 +41,7 @@ def compute_source_identity(source_root: Path) -> str:
         if not (source_root / name).is_file():
             raise RuntimeError(
                 "Sunny Remote Script is incomplete: missing {}. "
-                "Install the Sunny folder exported from the matching server image.".format(
+                "Install the Sunny folder from the server's own release or package.".format(
                     source_root / name
                 )
             )
@@ -59,7 +59,7 @@ def compute_source_identity(source_root: Path) -> str:
         except OSError as error:
             raise RuntimeError(
                 "Cannot read Sunny Remote Script source {}: {}. "
-                "Install the complete matching server image bundle.".format(
+                "Install the complete Sunny folder from the server's own release or package.".format(
                     source_root / name, error
                 )
             ) from error

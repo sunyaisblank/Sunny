@@ -1,8 +1,9 @@
-"""Kill the real Windows server at every durable step and reopen in another process."""
+"""Kill the real Windows server at durable steps, fill its disk and change its volume."""
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import os
 import re
@@ -17,8 +18,9 @@ if os.name != "nt":
 
 from test_live_end_to_end import _McpClient, _sunny_mcp_binary
 from test_mcp_realization_workflow import NativeWorkflow, _author, _ok, _realize, _revision
-from windows_boundaries import Boundaries
+from windows_boundaries import Boundaries, Substitutions
 
+PIANO = {"name": "Piano", "instrument_type": 47}
 CREATE = "sunny_managed_create_clip"
 LEDGER_COMMIT = [
     ("discard", "temporary"),
@@ -257,3 +259,105 @@ def test_a_second_process_cannot_write_history_shared_by_a_copied_workspace(tmp_
         for client in (owner, other):
             with contextlib.suppress(OSError):
                 client.close()
+
+
+@contextmanager
+def substituted(workflow: NativeWorkflow):
+    """Run the unmodified server with Win32 answers that the test can replace."""
+    with workflow.process() as client:
+        answers = Substitutions(client._process.pid, workflow.directory)
+        try:
+            yield client, answers
+        finally:
+            with contextlib.suppress(OSError):
+                client._process.stdin.close()
+            answers.join()
+
+
+def _contents(directory: Path) -> dict[Path, bytes | None]:
+    """Read every file; the server holds its writer locks, so only their names count."""
+    return {
+        path: None if path.name.endswith(".lock") else path.read_bytes()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def _raise_pitch(client) -> None:
+    _ok(
+        client,
+        "score_transpose",
+        score_id=1,
+        region={"start_bar": 1, "end_bar": 1},
+        interval={"chromatic": 2, "diatonic": 1},
+    )
+
+
+@pytest.mark.parametrize(
+    "refused_call",
+    [("write", ".ledger-tmp-"), ("flush", ".ledger-tmp-"), ("write", ".workspace.json.sunny-tmp-")]
+    + [("write", ".workspace.json.bak.sunny-tmp-"), ("flush", ".workspace.json.sunny-tmp-")],
+    ids=" ".join,
+)
+def test_full_disk_keeps_the_saved_state_and_dispatches_nothing(tmp_path, refused_call):
+    """ERROR_DISK_FULL refuses the change, names the cause and leaves no partial file."""
+    action, name = refused_call
+    reason = ctypes.FormatError(112).strip().rstrip(".")
+    with session(tmp_path / "full") as owned:
+        workflow = owned.workflow
+        with substituted(workflow) as (client, answers):
+            author_realize_and_save(client, owned)
+            _raise_pitch(client)
+            ledger, saved = workflow.history_ledger(), workflow.workspace
+            before = _contents(saved.parent)
+            calls = list(workflow.managed_calls)
+            answers.full = lambda observed, path: observed == action and name in path
+            if name == ".ledger-tmp-":
+                refused = _realize(client, "project_realization_update")
+            else:
+                refused = client.call("workspace_save", path=workflow.server_workspace)
+                assert refused["committed"] is False, refused
+            answers.full = None
+            assert answers.refused and answers.refused[0][0] == action
+            assert refused["success"] is False and reason in refused["error"], refused
+            changes = [call for call in workflow.managed_calls[len(calls) :] if "update" in call]
+            assert changes == [], changes
+            after = _contents(saved.parent)
+            assert after == before and ledger in after
+            # Space returns: the authored change is still in this session.
+            _ok(client, "workspace_save", path=workflow.server_workspace)
+        with workflow.process() as client:
+            updated = _realize(client, "project_realization_update")
+            assert updated["success"] and updated["history_saved"], updated
+        assert workflow.managed_calls.count("sunny_managed_update_notes") == 1
+
+
+@pytest.mark.parametrize(
+    ("drive_type", "file_system", "reason"),
+    [
+        (2, None, "fixed local drive"),  # DRIVE_REMOVABLE
+        (4, None, "fixed local drive"),  # DRIVE_REMOTE, a mapped network letter
+        (3, "ReFS", "NTFS drive"),
+        (3, "exFAT", "NTFS drive"),
+        (3, "FAT32", "NTFS drive"),
+    ],
+)
+def test_unsupported_volume_keeps_authored_work_but_refuses_native_history(
+    tmp_path, drive_type, file_system, reason
+):
+    """The save is visible and stated as unconfirmed; no history and no dispatch exist."""
+    with session(tmp_path / "volume") as owned:
+        workflow = owned.workflow
+        with substituted(workflow) as (client, answers):
+            answers.drive_type, answers.file_system = drive_type, file_system
+            _ok(client, "score_create", title="Kept", total_bars=1, parts=[PIANO])
+            _ok(client, "create_project", score_id=1)
+            saved = client.call("workspace_save", path=workflow.server_workspace)
+            assert saved["committed"] and saved["durability_confirmed"] is False, saved
+            assert saved["native_history_available"] is False
+            assert reason in saved["native_history_error"], saved
+            refused = _realize(client, "project_realization_create")
+            assert refused["success"] is False and reason in refused["error"], refused
+        assert [path.name for path in workflow.workspace.parent.iterdir() if path.is_dir()] == []
+        assert b"Kept" in workflow.workspace.read_bytes()
+        assert owned.creations() == 0
