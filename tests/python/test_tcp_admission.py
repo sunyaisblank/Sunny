@@ -53,10 +53,14 @@ def running(handler, timeout=0.15):
             assert not server._client_thread.is_alive()
 
 
-def released(server):
-    """Wait finitely for the actual receiver to release its client slot."""
+def released(server, admitted=None):
+    """Wait finitely for the actual receiver to release its client slot.
+
+    With ``admitted``, wait only for that admission to end: clients that keep
+    connecting are legitimately admitted as soon as the owner leaves.
+    """
     deadline = time.monotonic() + 1
-    while server._client_socket is not None:
+    while (held := server._client_socket) is not None and (admitted is None or held is admitted):
         assert time.monotonic() < deadline, "Dead client retained native admission"
         time.sleep(0.005)
 
@@ -203,6 +207,8 @@ def test_hostile_declined_clients_cannot_starve_the_owner_admission_or_shutdown(
                 owner.settimeout(1)
                 send(owner, 0)
                 assert receive(owner)["value"] == 0
+                admitted = server._client_socket
+                assert admitted is not None
                 for client in clients:
                     client.start()
                 slowest, finish, count = 0.0, time.monotonic() + 1.5, 0
@@ -214,7 +220,8 @@ def test_hostile_declined_clients_cannot_starve_the_owner_admission_or_shutdown(
                     slowest = max(slowest, time.monotonic() - started)
                 # One drain lasts 0.25 s. The owner never waits for even one.
                 assert slowest < 0.25
-            released(server)
+            # The extras still connect, so one may hold the slot already.
+            released(server, admitted)
             started = time.monotonic()
             server.shutdown()
             assert time.monotonic() - started < 0.1

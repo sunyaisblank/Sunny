@@ -1909,11 +1909,14 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                             for (std::size_t ni = 0; ni < ng->notes.size(); ++ni) {
                                 const auto& source_note = ng->notes[ni];
                                 bool is_first_in_chord = (ni == 0);
+                                // Not std::find: clang-cl with MSVC STL 14.51-14.52
+                                // rejects it for the 3-byte SpelledPitch
+                                // (microsoft/STL#6294).
                                 const bool tie_stop =
                                     !first_piece ||
-                                    std::find(voice_incoming_ties.begin(),
-                                              voice_incoming_ties.end(),
-                                              source_note.pitch) != voice_incoming_ties.end();
+                                    std::ranges::any_of(voice_incoming_ties, [&](const auto& tied) {
+                                        return tied == source_note.pitch;
+                                    });
                                 // Marks belong to the attack; later pieces carry
                                 // only the tie that continues the sound.
                                 sunny::core::Note note = source_note;
