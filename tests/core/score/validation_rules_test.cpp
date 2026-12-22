@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <limits>
+#include <set>
 #include <string>
 #include <sunny/core/harmony/roman_numeral.hpp>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
@@ -1454,6 +1456,96 @@ TEST_CASE("S23 — chained slur and balanced Staff spans are coherent",
         return diagnostic.rule == "S23";
     }));
     CHECK(is_compilable(score));
+}
+
+TEST_CASE("S23 — a slur joins a grace NoteGroup to its principal",
+          "[score-ir][validation][grace][span-endpoint]") {
+    const auto note = [](std::uint8_t letter, std::optional<GraceType> grace) {
+        Note result;
+        result.pitch = SpelledPitch{letter, 0, 4};
+        result.velocity = VelocityValue{std::nullopt, 80};
+        result.grace = grace;
+        return result;
+    };
+    const auto broken_rules = [](const Score& score) {
+        std::set<std::string> rules;
+        for (const auto& diagnostic : validate_structural(score))
+            if (diagnostic.severity == ValidationSeverity::Error) rules.insert(diagnostic.rule);
+        return rules;
+    };
+    const auto type = GENERATE(GraceType::Acciaccatura, GraceType::Appoggiatura);
+    auto score = make_valid_score(2);
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    NoteGroup grace{{note(1, type)}, Beat{1, 16}};
+    NoteGroup principal{{note(0, std::nullopt)}, Beat{15, 16}};
+    grace.slur_start = principal.slur_end = true;
+
+    SECTION("a single grace") {
+        events = {Event{EventId{8401}, Beat::zero(), grace},
+                  Event{EventId{8402}, Beat{1, 16}, principal}};
+        CHECK(broken_rules(score).empty());
+    }
+
+    SECTION("a run of graces under one slur") {
+        NoteGroup inner = grace;
+        inner.slur_start = false;
+        principal.duration = Beat{7, 8};
+        events = {Event{EventId{8401}, Beat::zero(), grace},
+                  Event{EventId{8402}, Beat{1, 16}, inner},
+                  Event{EventId{8403}, Beat{1, 8}, principal}};
+        CHECK(broken_rules(score).empty());
+    }
+
+    SECTION("a grace at the end of the bar before its principal") {
+        principal.duration = Beat{1, 1};
+        events = {Event{EventId{8401}, Beat::zero(), RestEvent{Beat{15, 16}, true}},
+                  Event{EventId{8402}, Beat{15, 16}, grace}};
+        score.parts[0].measures[1].voices[0].events = {
+            Event{EventId{8403}, Beat::zero(), principal}};
+        CHECK(broken_rules(score).empty());
+    }
+
+    SECTION("a slur that starts and stops on the grace itself") {
+        grace.slur_end = true;
+        principal.slur_end = false;
+        events = {Event{EventId{8401}, Beat::zero(), grace},
+                  Event{EventId{8402}, Beat{1, 16}, principal}};
+        CHECK(broken_rules(score) == std::set<std::string>{"S23"});
+    }
+
+    SECTION("a grace with no allocation of its own") {
+        grace.duration = Beat::zero();
+        principal.duration = Beat{1, 1};
+        events = {Event{EventId{8401}, Beat::zero(), grace},
+                  Event{EventId{8402}, Beat::zero(), principal}};
+        CHECK(broken_rules(score).contains("S2"));
+    }
+}
+
+TEST_CASE("S23 — a glissando joins a grace NoteGroup to its principal",
+          "[score-ir][validation][grace][glissando][span-endpoint]") {
+    const auto note = [](std::uint8_t letter, std::optional<GraceType> grace) {
+        Note result;
+        result.pitch = SpelledPitch{letter, 0, 4};
+        result.velocity = VelocityValue{std::nullopt, 80};
+        result.grace = grace;
+        return result;
+    };
+    auto grace = note(1, GENERATE(GraceType::Acciaccatura, GraceType::Appoggiatura));
+    auto principal = note(0, std::nullopt);
+    grace.articulation = ArticulationType::GlissandoStart;
+    const bool stopped = GENERATE(true, false);
+    if (stopped) principal.articulation = ArticulationType::GlissandoEnd;
+    auto score = make_valid_score(1);
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8411}, Beat::zero(), NoteGroup{{grace}, Beat{1, 16}}},
+        Event{EventId{8412}, Beat{1, 16}, NoteGroup{{principal}, Beat{15, 16}}}};
+
+    CHECK(is_compilable(score) == stopped);
+    const auto diagnostics = validate_structural(score);
+    CHECK(std::ranges::any_of(diagnostics, [](const Diagnostic& diagnostic) {
+              return diagnostic.rule == "S23";
+          }) == !stopped);
 }
 
 TEST_CASE("S23 — dual sustaining-pedal representations must agree",

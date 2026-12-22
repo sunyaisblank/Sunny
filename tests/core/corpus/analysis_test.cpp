@@ -309,6 +309,7 @@ TEST_CASE("harmonic analysis counts chords, names cadences and measures harmonic
                               Beat duration,
                               int root,
                               std::string numeral,
+                              ScoreHarmonicFunction function,
                               std::optional<CadenceType> cadence = std::nullopt) {
         HarmonicAnnotation annotation;
         annotation.position = {bar, beat};
@@ -319,13 +320,15 @@ TEST_CASE("harmonic analysis counts chords, names cadences and measures harmonic
             annotation.chord.notes.push_back(*MidiNote::from_int(root + interval));
         annotation.key_context = score.key_map.front().key;
         annotation.roman_numeral = std::move(numeral);
+        annotation.function = function;
         annotation.cadence = cadence;
         score.harmonic_annotations.push_back(std::move(annotation));
     };
-    annotate(1, Beat::zero(), Beat{1, 2}, 60, "I");
-    annotate(1, Beat{1, 2}, Beat{1, 2}, 65, "IV");
-    annotate(2, Beat::zero(), Beat{2, 1}, 67, "V", CadenceType::Half);
-    annotate(4, Beat::zero(), Beat{1, 1}, 60, "I", CadenceType::PAC);
+    annotate(1, Beat::zero(), Beat{1, 2}, 60, "I", ScoreHarmonicFunction::Tonic);
+    annotate(1, Beat{1, 2}, Beat{1, 2}, 65, "IV", ScoreHarmonicFunction::Predominant);
+    annotate(
+        2, Beat::zero(), Beat{2, 1}, 67, "V", ScoreHarmonicFunction::Dominant, CadenceType::Half);
+    annotate(4, Beat::zero(), Beat{1, 1}, 60, "I", ScoreHarmonicFunction::Tonic, CadenceType::PAC);
 
     const auto harmonic = analyze_harmonic(score);
     REQUIRE(harmonic);

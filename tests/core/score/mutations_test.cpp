@@ -490,6 +490,53 @@ TEST_CASE("remove_voice fails on last voice", "[score-ir][mutation]") {
     CHECK_FALSE(result.has_value());
 }
 
+TEST_CASE("a grace slur survives storage and loses both ends with either NoteGroup",
+          "[score-ir][mutation][grace][span-endpoint]") {
+    auto score = make_valid_score(1);
+    Note ornamental{SpelledPitch{1, 0, 4}, VelocityValue{{}, 80}};
+    ornamental.grace = GraceType::Appoggiatura;
+    NoteGroup grace{{ornamental}, Beat{1, 16}};
+    NoteGroup principal{{Note{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}}}, Beat{15, 16}};
+    grace.slur_start = principal.slur_end = true;
+    score.parts[0].measures[0].voices[0].events = {Event{EventId{9101}, Beat::zero(), grace},
+                                                   Event{EventId{9102}, Beat{1, 16}, principal}};
+    REQUIRE(is_compilable(score));
+
+    const auto group = [](const Score& s, std::size_t index) {
+        return s.parts[0].measures[0].voices[0].events[index].as_note_group();
+    };
+
+    SECTION("serialisation") {
+        const auto restored = score_from_json(score_to_json(score));
+        REQUIRE(restored);
+        CHECK(group(*restored, 0)->slur_start);
+        CHECK(group(*restored, 0)->notes[0].grace == GraceType::Appoggiatura);
+        CHECK(group(*restored, 1)->slur_end);
+    }
+
+    SECTION("deleting the grace") {
+        REQUIRE(delete_event(score, EventId{9101}));
+        CHECK_FALSE(group(score, 1)->slur_end);
+        CHECK(is_compilable(score));
+    }
+
+    SECTION("deleting the principal") {
+        REQUIRE(delete_event(score, EventId{9102}));
+        CHECK_FALSE(group(score, 0)->slur_start);
+        CHECK(is_compilable(score));
+    }
+
+    SECTION("a harmonic skeleton, which has no graces") {
+        const auto skeleton = harmonic_skeleton(score, ScoreId{2});
+        CHECK(std::ranges::none_of(skeleton.parts[0].measures[0].voices[0].events,
+                                   [](const Event& event) {
+                                       const auto* kept = event.as_note_group();
+                                       return kept && (kept->slur_start || kept->slur_end);
+                                   }));
+        CHECK(is_compilable(skeleton));
+    }
+}
+
 TEST_CASE("remove_voice repairs a notation span ending in another measure",
           "[score-ir][mutation][span-endpoint]") {
     auto score = make_valid_score(2);

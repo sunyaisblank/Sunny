@@ -191,6 +191,7 @@ exit 0
  $passed.Add('fresh_closed_readonly_protocol_and_exact_owned_cleanup')
  foreach($mode in @('wrong_source','wrong_expected','stale','session_array','boolean_int','success_array','nonce','future','unknown','unknown_tool_envelope','protocol','missing_tools','wrong_id','duplicate','truncated','noise','bad_utf8')){
   $run=Run $mode;Check (-not$run.report.success-and-not$run.report.read_only_ready) ('Malformed evidence accepted: '+$mode)
+  Check ($run.report.checks[-1].code-ceq'diagnosis_incomplete') ('Malformed evidence reported as '+$run.report.checks[-1].code+': '+$mode)
  }
  $passed.Add('typed_pairing_session_freshness_and_correlated_closed_protocol_refusals')
  $offline=Run 'offline';Check (-not$offline.report.success-and$null-ne$offline.report.doctor-and$offline.report.doctor.connection_failure-ceq'not_connected'-and$offline.report.cleanup.success) 'Honest incomplete native evidence was lost or reported ready'
@@ -203,7 +204,10 @@ exit 0
  # deadline plus the 5 s close/terminate/drain cap and 4 s of launch and job
  # teardown margin bounds the whole failed exchange.
  $peerDeadline=6
- foreach($mode in @('timeout','overflow_err','overflow_out')){$watch=[Diagnostics.Stopwatch]::StartNew();$run=Run $mode $peerDeadline;Check (-not$run.report.success-and$watch.Elapsed.TotalSeconds-lt($peerDeadline+9)) ('Unbounded failed peer: '+$mode)}
+ # The overflow peers end at the output bound, long before their 20 s deadline.
+ foreach($mode in @('timeout','overflow_err','overflow_out')){$seconds=if($mode-ceq'timeout'){$peerDeadline}else{20};$watch=[Diagnostics.Stopwatch]::StartNew();$run=Run $mode $seconds;Check (-not$run.report.success-and$watch.Elapsed.TotalSeconds-lt($seconds+9)) ('Unbounded failed peer: '+$mode)
+  $expected=if($mode-ceq'timeout'){'diagnosis_deadline_expired'}else{'diagnosis_incomplete'}
+  Check ($run.report.checks[-1].layer-ceq'stdio'-and$run.report.checks[-1].code-ceq$expected) ('Failed peer reported as '+$run.report.checks[-1].code+': '+$mode)}
  # Exercise the exact diagnostic writer with a real owned helper timeout. Keep
  # its stderr private to this control; the successful fixture emits only JSON.
  $fixturePhase='forced_owned_process_timeout';$forcedFailure=$null
@@ -300,6 +304,11 @@ exit 0
  Check (-not(Test-Path -LiteralPath (Join-Path $root 'oversized.json'))) 'Oversized export created file'
  $passed.Add('optin_exclusive_bounded_valid_json_export_and_value_redaction')
  Fails {ConvertFrom-SunnyDoctorJson ([Text.Encoding]::UTF8.GetBytes('{"x":1,"\u0078":2}'))} 'Duplicate'
+ foreach($case in @(@('{"\n":1,"\u000A":2}','Duplicate'),@('{"\/":1,"/":2}','Duplicate'),@('{"x":1,"X":2}','Duplicate'),@('["a":1]','field'),@('{"a":"\q"}','string'),@(("{`"a`":`"x`ty`"}"),'string'),@('[1]]','nesting'),@((('['*33)+(']'*33)),'depth 32'))){
+  Fails {ConvertFrom-SunnyDoctorJson ([Text.Encoding]::UTF8.GetBytes($case[0]))} $case[1]
+ }
+ $distinct=ConvertFrom-SunnyDoctorJson ([Text.Encoding]::UTF8.GetBytes('{"b":1,"\b":[{"b":2},{"b":3}],"t":"b"}'))
+ Check ($distinct.Count-eq3-and$distinct['b']-eq1-and$distinct[[string][char]8][1].b-eq3) 'Distinct escaped or nested keys were refused or merged'
  $physical=Join-Path $root 'physical.json';Text $physical '{}'
  $hard=Join-Path $root 'linked.json';$null=New-Item -ItemType HardLink -Path $hard -Target $physical
  Fails {Read-SunnyDoctorFile $physical 100} 'Linked'
@@ -430,8 +439,8 @@ if($WorkspaceVolume-eq'bad_exit'){exit 9};exit 0
   foreach($field in @('requests','resets','gaps','records_seen','omitted_records')){$facts[$field]=if($hasEmptyLogs-and$emptyLogs.Contains($field)-and($emptyLogs[$field]-is[int]-or$emptyLogs[$field]-is[long])){$emptyLogs[$field]}else{$null}}
   $facts.cleanup_success=if($empty.report.cleanup.success-is[bool]){$empty.report.cleanup.success}else{$null}
   $facts.owned_job_absent=if($empty.report.cleanup.owned_job_absent-is[bool]){$empty.report.cleanup.owned_job_absent}else{$null}
-  $facts.check_codes=@(foreach($check in $empty.report.checks){if($check.code-in@('owned_process_spawned','protocol_exchange_passed','diagnostic_tools_available','log_poll_incomplete','diagnosis_incomplete','protocol_close_incomplete','owned_cleanup_unconfirmed','recovery_checkpoint_failed')){$check.code}else{'unclassified_code'}})
-  $facts.log_failure_codes=if($hasEmptyLogs){@(foreach($failure in $emptyLogs.failures){if($failure.code-ceq'log_observation_unavailable'){$failure.code}else{'unclassified_code'}})}else{@()}
+  $facts.check_codes=@(foreach($check in $empty.report.checks){if($check.code-in@('owned_process_spawned','protocol_exchange_passed','diagnostic_tools_available','log_poll_incomplete','diagnosis_incomplete','diagnosis_deadline_expired','protocol_close_incomplete','owned_cleanup_unconfirmed','recovery_checkpoint_failed')){$check.code}else{'unclassified_code'}})
+  $facts.log_failure_codes=if($hasEmptyLogs){@(foreach($failure in $emptyLogs.failures){if($failure.code-cin@('log_observation_unavailable','log_observation_deadline_expired')){$failure.code}else{'unclassified_code'}})}else{@()}
   [Console]::Error.WriteLine('SUNNY_DOCTOR_EMPTY_POLL_FAILURE '+($facts|ConvertTo-Json -Depth 3 -Compress))
  }
  Check $healthyEmpty 'Finite valid-empty backoff failed'
@@ -460,6 +469,7 @@ if($WorkspaceVolume-eq'bad_exit'){exit 9};exit 0
  # by the 2 s exit wait before termination; 2 s covers launch and job teardown.
  $watch=[Diagnostics.Stopwatch]::StartNew();$withheld=Run 'log_timeout' 4 0.25
  Check (-not$withheld.report.success-and$withheld.report.logs.requests-eq1-and$withheld.report.cleanup.success-and$watch.Elapsed.TotalSeconds-lt8) 'Withheld page retried or exceeded bounded owned cleanup'
+ Check ($withheld.report.logs.failures[0].code-ceq'log_observation_deadline_expired') 'Withheld page was not reported as an expired deadline'
  $seen=[IO.File]::ReadAllLines($withheld.marker+'.logrequests');Check ($seen.Count-eq1) 'Uncertain log request overlapped/retried'
  $messages=Run 'log_messages' 8 0.6 0.25 $true
  Check ($messages.report.success-and$messages.report.logs.include_messages-and$messages.report.logs.project_content_possible-and$messages.report.logs.records[0].Contains('message')) 'Explicit message retention unavailable'
@@ -487,6 +497,7 @@ if($WorkspaceVolume-eq'bad_exit'){exit 9};exit 0
   }
   $detail=Invoke-SunnyDoctorPolling $detailCall {} ([Diagnostics.Stopwatch]::StartNew()) 0.2 0.05 $false
   Check ($detail.requests-eq1-and$detail.incomplete-and$detail.cursor.after_sequence-eq3-and$detail.records_seen-eq3-and$detail.omitted_records-gt0) 'Detail deadline lost the independently validated cursor or omitted loss facts'
+  Check ($detail.failures[0].code-ceq'log_observation_deadline_expired') 'Detail deadline was reported as invalid evidence'
  }finally{Set-Item Function:Protect-SunnyDoctorValues $protect}
  $passed.Add('deterministic_continuous_producer_cannot_escape_the_finite_request_cap')
 

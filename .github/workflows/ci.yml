@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |
@@ -20,9 +20,10 @@ jobs:
           sudo apt-get install -y cmake ninja-build python3-dev
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
+          enable-cache: false
 
       # Formatting differs between clang-format releases, so the version is exact.
       - name: Check C++ formatting
@@ -59,7 +60,7 @@ jobs:
       security-events: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |
@@ -68,7 +69,7 @@ jobs:
 
       - name: Initialize CodeQL
         id: codeql-init
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: cpp
           queries: ./.analysis/codeql
@@ -79,7 +80,7 @@ jobs:
           cmake --build --preset release
 
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
 
       - name: Test custom CodeQL type models
         run: >-
@@ -94,17 +95,18 @@ jobs:
         python-version: ['3.10', '3.11', '3.12']
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --all-extras
@@ -155,7 +157,7 @@ jobs:
       daemon_id: ${{ steps.release.outputs.daemon_id }}
       runner_name: ${{ runner.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -199,7 +201,7 @@ jobs:
             | docker run -i --rm sunny-mcp:ci \
             | python3 -c "import json,sys; r=[json.loads(l) for l in sys.stdin]; assert r[0]['result']['serverInfo']['name']=='sunny-mcp'; names={t['name'] for t in r[1]['result']['tools']}; assert {'score_create','get_timbre_json','replace_timbre_effect','remove_timbre_automation','get_mix_json','replace_mix_effect','remove_mix_effect','reorder_mix_effects','query_how_would_x_handle','project_plan_to_ableton','project_realization_plan','project_realization_apply'} <= names"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -259,7 +261,7 @@ jobs:
           python -m pytest tests/python/test_mcp_workspace_workflow.py tests/python/test_mcp_native_timbre_plan.py -v --tb=short
 
       - name: Retain the verified release for independent import
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sunny-ci-release
           path: ${{ runner.temp }}/sunny-ci-release
@@ -273,7 +275,7 @@ jobs:
     needs: docker-image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: sunny-ci-release
           path: ${{ runner.temp }}/sunny-ci-release
@@ -358,8 +360,8 @@ jobs:
   windows-lifecycle:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Install test driver
@@ -382,16 +384,17 @@ jobs:
       SUNNY_NATIVE_BUILD_DIR: ${{ github.workspace }}\.bin\python
       SUNNY_MCP_BINARY: ${{ github.workspace }}\.bin\sunny-mcp.exe
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.17"
+          enable-cache: false
 
       # The x64 developer environment of the Visual Studio that has the Clang tools;
       # it also provides the CMake, Ninja and dumpbin the build and package use.
@@ -470,17 +473,18 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --all-extras
@@ -498,17 +502,18 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --all-extras
@@ -524,7 +529,7 @@ jobs:
   cpp-build-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: brew install cmake ninja
@@ -551,7 +556,7 @@ jobs:
           --archive "$(find .bin-max -maxdepth 1 -name 'Sunny-*.zip' -print -quit)"
           --platform macos
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: sunny-max-macos
           include-hidden-files: true
@@ -564,9 +569,9 @@ jobs:
   max-package-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -585,7 +590,7 @@ jobs:
           --archive .bin-max/Sunny-0.4.0-windows-x86_64.zip
           --platform windows
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: sunny-max-windows
           include-hidden-files: true

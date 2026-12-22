@@ -17,10 +17,10 @@ import pytest
 # work, so it cannot preempt the driver's own deadline report. Update the terms
 # with doctor_test.ps1.
 # Each owned exchange (Run) waits at most its deadline plus the 5 s exit, job
-# and drain cap of its 12 s cleanup budget: 49 at 8 s, 3 failed peers at 6 s,
-# log_timeout at 4 s and log_many at 20 s; the read-only checkpoint exchange is
-# 3 s plus its 5 s cleanup budget.
-_EXCHANGES = 49 * (8 + 5) + 3 * (6 + 5) + (4 + 5) + (20 + 5) + (3 + 5)
+# and drain cap of its 12 s cleanup budget: 49 at 8 s, the timeout peer at 6 s,
+# log_timeout at 4 s, and two overflow peers and log_many at 20 s; the read-only
+# checkpoint exchange is 3 s plus its 5 s cleanup budget.
+_EXCHANGES = 49 * (8 + 5) + (6 + 5) + (4 + 5) + 3 * (20 + 5) + (3 + 5)
 # Forced bounded timeout (6 s plus 1 s kill wait), suspended admission (0.1 +
 # 3 + 2 s), handle isolation (2 + 2 s), four Bootstrap probes (8 s each), the
 # exited liveness fixture (30 s), four fixture recoveries (5 s each) and the
@@ -128,3 +128,38 @@ def test_windows_owned_readonly_doctor(record_testsuite_property):
             else "docker_orphan_fixture_not_run_without_preloaded_busybox"
         ),
     ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 7 with its antimalware scan")
+def test_doctor_reads_a_full_tool_inventory_well_within_its_deadline():
+    """PowerShell 7 scans every string method argument, so the parser must not pass the text often.
+
+    One call per JSON string took over 20 s for an inventory of this size on an idle
+    machine and about half a second without it.
+    """
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        pytest.skip("PowerShell 7 (pwsh) is required for the native doctor")
+    schema = {f"field_{index}": {"type": "string"} for index in range(10)}
+    tools = [
+        {"name": f"tool_{index}", "description": "x" * 250, "inputSchema": schema}
+        for index in range(200)
+    ]
+    doctor = Path(__file__).resolve().parents[2] / "tools/windows/SunnyDoctor.ps1"
+    with tempfile.TemporaryDirectory(prefix="Sunny-doctor-inventory-") as directory:
+        inventory = Path(directory) / "inventory.json"
+        inventory.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+        assert inventory.stat().st_size > 110_000
+        script = (
+            f". '{doctor}'; $watch=[Diagnostics.Stopwatch]::StartNew();"
+            f"(ConvertFrom-SunnyDoctorJson ([IO.File]::ReadAllBytes('{inventory}')) $watch 10)"
+            ".tools.Count"
+        )
+        completed = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    assert completed.stdout.strip() == "200", completed.stdout + completed.stderr

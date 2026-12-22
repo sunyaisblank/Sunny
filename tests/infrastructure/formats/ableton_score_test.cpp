@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <map>
 #include <sunny/infrastructure/ableton/transport.hpp>
 #include <sunny/infrastructure/formats/ableton_score.hpp>
@@ -705,22 +706,29 @@ TEST_CASE("grace timing reaches Live as finite non-negative clip-note coordinate
     Note grace;
     grace.pitch = SpelledPitch{0, 0, 4};
     grace.grace = GraceType::Acciaccatura;
-    events.push_back(Event{EventId{9101}, Beat::zero(), NoteGroup{{grace}, Beat{1, 16}}});
-    events.push_back(Event{EventId{9102}, Beat{1, 16}, RestEvent{Beat{15, 16}, true}});
+    Note main;
+    main.pitch = SpelledPitch{2, 0, 4};
+    NoteGroup grace_group{{grace}, Beat{1, 16}};
+    NoteGroup main_group{{main}, Beat{15, 16}};
+    grace_group.slur_start = main_group.slur_end = GENERATE(false, true);
+    events.push_back(Event{EventId{9101}, Beat::zero(), grace_group});
+    events.push_back(Event{EventId{9102}, Beat{1, 16}, main_group});
 
     CommandBuffer buffer;
     const auto result = compile_to_ableton(score, buffer, 480);
     REQUIRE(result);
-    CHECK(result->notes_written == 1);
+    CHECK(result->notes_written == 2);
 
     const auto note_call =
         std::find_if(buffer.entries().begin(), buffer.entries().end(), [](const auto& entry) {
             return entry.request.property_or_method == "add_new_notes";
         });
     REQUIRE(note_call != buffer.entries().end());
-    REQUIRE(note_call->notes.size() == 1);
+    REQUIRE(note_call->notes.size() == 2);
     CHECK(note_call->notes[0].start_time == Catch::Approx(0.125));
     CHECK(note_call->notes[0].duration == Catch::Approx(0.125));
+    CHECK(note_call->notes[1].start_time == Catch::Approx(0.25));
+    CHECK(note_call->notes[1].duration == Catch::Approx(3.75));
 }
 
 TEST_CASE("clip length covers articulation-extended sounding notes",

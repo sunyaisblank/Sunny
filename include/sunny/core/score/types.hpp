@@ -149,7 +149,7 @@ class PositiveRational {
  * Beat(0,1) = downbeat of the bar.
  */
 struct ScoreTime {
-    std::uint32_t bar;
+    std::uint32_t bar = 0;
     Beat beat;
 
     constexpr bool operator==(const ScoreTime&) const noexcept = default;
@@ -473,18 +473,19 @@ struct VelocityValue {
 struct TempoEvent {
     ScoreTime position;
     PositiveRational bpm;
-    BeatUnit beat_unit;
-    TempoTransitionType transition_type; ///< How the previous tempo reaches this event
-    Beat linear_duration;                ///< Previous-position-to-this-position span for Linear
-    BeatUnit old_unit;                   ///< Previous subdivision for MetricModulation
-    BeatUnit new_unit;                   ///< This event's beat unit for MetricModulation
+    BeatUnit beat_unit = BeatUnit::Quarter;
+    TempoTransitionType transition_type =
+        TempoTransitionType::Immediate;    ///< How the previous tempo reaches this event
+    Beat linear_duration;                  ///< Previous-position-to-this-position span for Linear
+    BeatUnit old_unit = BeatUnit::Quarter; ///< Previous subdivision for MetricModulation
+    BeatUnit new_unit = BeatUnit::Quarter; ///< This event's beat unit for MetricModulation
 };
 
 /// Hairpin — gradual dynamic change (§4.5.5)
 struct Hairpin {
     ScoreTime start;
     ScoreTime end;
-    HairpinType type;
+    HairpinType type = HairpinType::Crescendo;
     std::optional<DynamicLevel> target;
 };
 
@@ -492,27 +493,27 @@ struct Hairpin {
 struct PartDirective {
     ScoreTime start;
     ScoreTime end;
-    DirectiveType directive;
-    std::uint8_t divisi_count; ///< Only used when directive == Divisi
+    DirectiveType directive = DirectiveType::Mute;
+    std::uint8_t divisi_count = 0; ///< Only used when directive == Divisi
 };
 
 /// Ornament (§4.5.7)
 struct Ornament {
-    OrnamentType type;
-    Interval trill_interval;               ///< For Trill
-    std::optional<std::int8_t> accidental; ///< For Trill accidental
-    ArpeggioDirection arpeggio_direction;  ///< For Arpeggio
+    OrnamentType type = OrnamentType::Trill;
+    Interval trill_interval = 0;                                    ///< For Trill
+    std::optional<std::int8_t> accidental;                          ///< For Trill accidental
+    ArpeggioDirection arpeggio_direction = ArpeggioDirection::None; ///< For Arpeggio
 };
 
 /// Validation diagnostic (§10)
 struct Diagnostic {
-    ValidationSeverity severity;
+    ValidationSeverity severity = ValidationSeverity::Error;
     std::string rule; ///< Rule code e.g. "S1", "M3", "R2"
     std::string message;
     std::optional<ScoreTime> location;
     std::optional<PartId> part;
-    ErrorCode
-        error_code; ///< Domain-ranged: 5xxx Score, 6xxx Timbre, 7xxx Mix, 8xxx Corpus, 9xxx project
+    ErrorCode error_code = ErrorCode::Ok; ///< Domain-ranged: 5xxx Score, 6xxx Timbre, 7xxx Mix,
+                                          ///< 8xxx Corpus, 9xxx project
 };
 
 /// Technical direction (§4.12)
@@ -530,13 +531,13 @@ struct TechnicalDirection {
         Vibrato,
         Caesura
     };
-    Type type;
-    std::vector<std::uint8_t> fingering; ///< For Fingering
-    std::uint8_t number;                 ///< For StringNumber, Position
-    std::string pattern;                 ///< For BowingPattern
-    SlideDirection slide_direction;      ///< For Slide
-    std::int16_t bend_cents;             ///< For Bend
-    VibratoSpeed vibrato_speed;          ///< For Vibrato
+    Type type = Type::Fingering;
+    std::vector<std::uint8_t> fingering;                   ///< For Fingering
+    std::uint8_t number = 0;                               ///< For StringNumber, Position
+    std::string pattern;                                   ///< For BowingPattern
+    SlideDirection slide_direction = SlideDirection::Into; ///< For Slide
+    std::int16_t bend_cents = 0;                           ///< For Bend
+    VibratoSpeed vibrato_speed = VibratoSpeed::Normal;     ///< For Vibrato
 };
 
 // =============================================================================

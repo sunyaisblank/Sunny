@@ -64,7 +64,7 @@ struct MutationResult {
  * and the snapshot immutable once captured.
  */
 struct UndoEntry {
-    std::uint64_t version;              ///< Version of the snapshot state
+    std::uint64_t version = 0;          ///< Version of the snapshot state
     std::shared_ptr<const Score> state; ///< Document before the mutation
     std::string description;            ///< Human-readable mutation name
 };

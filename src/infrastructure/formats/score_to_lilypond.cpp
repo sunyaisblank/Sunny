@@ -796,8 +796,10 @@ void emit_note_group(std::ostringstream& out,
     if (!ng.notes.empty() && ng.notes.front().grace) {
         const auto written_duration = checked_mul(ng.duration, context_ratio).value();
         const std::string dur_str = exact_duration(written_duration);
-        out << (*ng.notes.front().grace == GraceType::Acciaccatura ? "\\acciaccatura { "
-                                                                   : "\\appoggiatura { ")
+        // \acciaccatura and \appoggiatura differ from these only in drawing a slur
+        // of their own; the Score stores every slur it has.
+        out << (*ng.notes.front().grace == GraceType::Acciaccatura ? "\\slashedGrace { "
+                                                                   : "\\grace { ")
             << note_group_piece_text(ng, dur_str, {}, report, position, part_id, beam_boundary)
             << " } ";
         // Sunny's grace duration is an explicit structural allocation. LilyPond grace

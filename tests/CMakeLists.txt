@@ -92,6 +92,7 @@ target_sources(
         core/tuning/equal_temperament_test.cpp
         core/tuning/historical_temperament_test.cpp
         core/tuning/just_intonation_test.cpp
+        core/types/default_initialisation_test.cpp
         core/types/music_types_test.cpp
         core/types/validated_pitch_test.cpp
         core/voice_leading/constraints_test.cpp

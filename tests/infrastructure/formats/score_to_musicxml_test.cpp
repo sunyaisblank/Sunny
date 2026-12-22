@@ -882,6 +882,72 @@ TEST_CASE("grace allocation advances the MusicXML cursor without adding note dur
     CHECK(compiled->xml.find("<duration>1</duration>") != std::string::npos);
 }
 
+TEST_CASE("a slur from a grace starts on the grace Note and stops on its principal",
+          "[musicxml][format][grace][span-endpoint]") {
+    auto score = make_test_score(1);
+    auto& voice = score.parts[0].measures[0].voices[0];
+    Note ornamental;
+    ornamental.pitch = SpelledPitch{1, 0, 4};
+    ornamental.velocity = {};
+    ornamental.grace = GraceType::Acciaccatura;
+    Note main;
+    main.pitch = SpelledPitch{0, 0, 4};
+    main.velocity = {};
+    NoteGroup grace{{ornamental}, Beat{1, 16}};
+    grace.slur_start = true;
+    NoteGroup principal{{main}, Beat{1, 8}};
+    principal.slur_end = true;
+    voice.events = {Event{EventId{9000121}, Beat::zero(), grace},
+                    Event{EventId{9000122}, Beat{1, 16}, principal},
+                    Event{EventId{9000123}, Beat{3, 16}, RestEvent{Beat{13, 16}, true}}};
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(count_occurrences(xml, "<slur ") == 2);
+    const auto grace_note = xml.find("<grace slash=\"yes\"");
+    const auto start = xml.find("<slur type=\"start\"");
+    const auto forward = xml.find("<forward>");
+    const auto principal_step = xml.find("<step>C</step>");
+    const auto stop = xml.find("<slur type=\"stop\"");
+    REQUIRE(stop != std::string::npos);
+    CHECK(grace_note < start);
+    CHECK(start < forward);
+    CHECK(forward < principal_step);
+    CHECK(principal_step < stop);
+}
+
+TEST_CASE("a glissando from a grace starts on the grace Note and stops on its principal",
+          "[musicxml][format][grace][glissando]") {
+    auto score = make_test_score(1);
+    Note ornamental;
+    ornamental.pitch = SpelledPitch{1, 0, 4};
+    ornamental.velocity = {};
+    ornamental.grace = GraceType::Acciaccatura;
+    ornamental.articulation = ArticulationType::GlissandoStart;
+    Note main;
+    main.pitch = SpelledPitch{0, 0, 4};
+    main.velocity = {};
+    main.articulation = ArticulationType::GlissandoEnd;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{9000131}, Beat::zero(), NoteGroup{{ornamental}, Beat{1, 16}}},
+        Event{EventId{9000132}, Beat{1, 16}, NoteGroup{{main}, Beat{1, 8}}},
+        Event{EventId{9000133}, Beat{3, 16}, RestEvent{Beat{13, 16}, true}}};
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(count_occurrences(xml, "<glissando ") == 2);
+    const auto grace_note = xml.find("<grace slash=\"yes\"");
+    const auto start = xml.find("<glissando type=\"start\"");
+    const auto principal_step = xml.find("<step>C</step>");
+    const auto stop = xml.find("<glissando type=\"stop\"");
+    REQUIRE(stop != std::string::npos);
+    CHECK(grace_note < start);
+    CHECK(start < principal_step);
+    CHECK(principal_step < stop);
+}
+
 TEST_CASE("OttavaStart translates semitone intent to MusicXML octave-shift size and direction",
           "[musicxml][format][direction]") {
     struct Case {

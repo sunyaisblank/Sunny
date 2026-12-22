@@ -388,12 +388,12 @@ struct RenderingConfig {
  * @brief Instrument specification and rendering configuration
  */
 struct PartDefinition {
-    std::string name;               ///< Display name (e.g. "Violin I")
-    std::string abbreviation;       ///< Short name (e.g. "Vln. I")
-    InstrumentType instrument_type; ///< Specific instrument
-    Interval transposition = 0;     ///< Written-to-sounding interval
-    Clef clef = Clef::Treble;       ///< Default clef
-    PitchRange range{};             ///< Playable and comfortable range
+    std::string name;                                        ///< Display name (e.g. "Violin I")
+    std::string abbreviation;                                ///< Short name (e.g. "Vln. I")
+    InstrumentType instrument_type = InstrumentType::Custom; ///< Specific instrument
+    Interval transposition = 0;                              ///< Written-to-sounding interval
+    Clef clef = Clef::Treble;                                ///< Default clef
+    PitchRange range{};                                      ///< Playable and comfortable range
     std::vector<ArticulationType> articulation_vocabulary;
     std::uint8_t staff_count = 1;                 ///< Staves (2 for piano/organ)
     std::vector<Clef> staff_clefs;                ///< Per-staff initial clefs; empty = clef for all
@@ -684,7 +684,7 @@ struct BeamGroup {
  * Events are ordered by offset; no overlapping note events.
  */
 struct Voice {
-    std::uint8_t voice_index;           ///< 0-indexed within measure
+    std::uint8_t voice_index = 0;       ///< 0-indexed within measure
     std::vector<Event> events;          ///< Ordered by offset
     std::vector<BeamGroup> beam_groups; ///< Beam groupings for this voice
     std::uint8_t staff_index = 0;       ///< 0-indexed owning staff within the Part
@@ -697,7 +697,7 @@ struct Voice {
  * duration derived from the applicable TimeSignature.
  */
 struct Measure {
-    std::uint32_t bar_number;                ///< 1-indexed
+    std::uint32_t bar_number = 0;            ///< 1-indexed
     std::vector<Voice> voices;               ///< Non-empty
     std::optional<KeySignature> local_key;   ///< Local key override
     std::optional<TimeSignature> local_time; ///< Local time sig override
@@ -735,7 +735,7 @@ struct KeySignatureEntry {
 
 /// Entry in TimeSignatureMap (§2.5)
 struct TimeSignatureEntry {
-    std::uint32_t bar; ///< Bar where this takes effect
+    std::uint32_t bar = 0; ///< Bar where this takes effect
     TimeSignature time_signature;
 };
 
@@ -760,8 +760,8 @@ using SectionMap = std::vector<ScoreSection>;
  */
 struct NonChordToneAnnotation {
     EventId event_id;
-    std::uint8_t note_index; ///< Which note within NoteGroup
-    NonChordToneType type;
+    std::uint8_t note_index = 0; ///< Which note within NoteGroup
+    NonChordToneType type = NonChordToneType::PassingTone;
 };
 
 /**
@@ -773,7 +773,7 @@ struct HarmonicAnnotation {
     ChordVoicing chord;       ///< The chord (Theory Spec type)
     KeySignature key_context; ///< Local key for Roman numeral
     std::string roman_numeral;
-    ScoreHarmonicFunction function;
+    ScoreHarmonicFunction function = ScoreHarmonicFunction::Ambiguous;
     std::optional<std::string> secondary_function; ///< e.g. "V/V"
     std::vector<NonChordToneAnnotation> non_chord_tones;
     std::optional<CadenceType> cadence;
@@ -790,7 +790,7 @@ struct OrchestrationAnnotation {
     PartId part_id;
     ScoreTime start;
     ScoreTime end;
-    TexturalRole role;
+    TexturalRole role = TexturalRole::Melody;
     std::optional<TextureType> texture;
     std::optional<DynamicBalance> dynamic_balance;
     std::optional<PartId> doubled_part;      ///< For Doubling role

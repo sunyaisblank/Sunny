@@ -7,6 +7,7 @@
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <regex>
 #include <set>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
@@ -917,7 +918,69 @@ TEST_CASE("grace chords retain grace type and structural allocation",
 
     auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
-    CHECK(result->ly.find("\\acciaccatura { <c' e'>4 } s4") != std::string::npos);
+    CHECK(result->ly.find("\\slashedGrace { <c' e'>4 } s4") != std::string::npos);
+}
+
+TEST_CASE("LilyPond draws only the slurs a grace NoteGroup stores",
+          "[lilypond][compiler][grace][span-endpoint]") {
+    const auto [type, command] = GENERATE(table<GraceType, std::string>({
+        {GraceType::Acciaccatura, "\\slashedGrace"},
+        {GraceType::Appoggiatura, "\\grace"},
+    }));
+    struct Slurs {
+        std::string before, grace, principal;
+    };
+    const auto slurs = GENERATE(Slurs{"", "", ""},   // no slur at all
+                                Slurs{"", "(", ")"}, // from the grace to its principal
+                                Slurs{"(", "", ")"}, // over the grace
+                                Slurs{"(", ")", ""}  // ending on the grace
+    );
+    const auto group = [](std::uint8_t letter, Beat duration, const std::string& marks) {
+        Note note;
+        note.pitch = SpelledPitch{letter, 0, 4};
+        note.velocity = {};
+        NoteGroup result{{note}, duration};
+        result.slur_start = marks == "(";
+        result.slur_end = marks == ")";
+        return result;
+    };
+    auto score = make_test_score(1);
+    auto grace = group(1, Beat{1, 16}, slurs.grace);
+    grace.notes[0].grace = type;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8200011}, Beat::zero(), group(2, Beat{1, 4}, slurs.before)},
+        Event{EventId{8200012}, Beat{1, 4}, grace},
+        Event{EventId{8200013}, Beat{5, 16}, group(0, Beat{1, 8}, slurs.principal)},
+        Event{EventId{8200014}, Beat{7, 16}, RestEvent{Beat{9, 16}, true}}};
+
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result.has_value());
+    INFO(result->ly);
+    CHECK(result->ly.find("e'4" + slurs.before + " " + command + " { d'16" + slurs.grace +
+                          " } s16  c'8" + slurs.principal + " ") != std::string::npos);
+}
+
+TEST_CASE("a glissando from a grace reaches its principal in LilyPond",
+          "[lilypond][compiler][grace][glissando]") {
+    auto score = make_test_score(1);
+    Note ornamental;
+    ornamental.pitch = SpelledPitch{1, 0, 4};
+    ornamental.velocity = {};
+    ornamental.grace = GraceType::Acciaccatura;
+    ornamental.articulation = ArticulationType::GlissandoStart;
+    Note main;
+    main.pitch = SpelledPitch{0, 0, 4};
+    main.velocity = {};
+    main.articulation = ArticulationType::GlissandoEnd;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8200021}, Beat::zero(), NoteGroup{{ornamental}, Beat{1, 16}}},
+        Event{EventId{8200022}, Beat{1, 16}, NoteGroup{{main}, Beat{1, 8}}},
+        Event{EventId{8200023}, Beat{3, 16}, RestEvent{Beat{13, 16}, true}}};
+
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result.has_value());
+    INFO(result->ly);
+    CHECK(result->ly.find("\\slashedGrace { d'16\\glissando } s16  c'8 ") != std::string::npos);
 }
 
 TEST_CASE("ornament technical lyric and cue metadata reach LilyPond",

@@ -84,11 +84,11 @@ struct CompilationReport {
 // =============================================================================
 
 struct MidiNoteData {
-    std::int64_t tick;
-    std::int64_t duration_ticks;
-    std::uint8_t channel;               ///< From Part::definition.rendering.midi_channel
-    std::uint8_t note;                  ///< MIDI note number [0, 127]
-    std::uint8_t velocity;              ///< Resolved velocity [1, 127]
+    std::int64_t tick = 0;
+    std::int64_t duration_ticks = 0;
+    std::uint8_t channel = 0;           ///< From Part::definition.rendering.midi_channel
+    std::uint8_t note = 0;              ///< MIDI note number [0, 127]
+    std::uint8_t velocity = 0;          ///< Resolved velocity [1, 127]
     PartId part_id{};                   ///< Source part, retained for per-track deployment
     std::uint8_t release_velocity = 64; ///< Score-owned Note Off intensity [0, 127]
     EventId attack_event_id{};          ///< The attacking event; tied continuations share it
@@ -96,40 +96,40 @@ struct MidiNoteData {
 };
 
 struct MidiKeyswitchData {
-    std::int64_t tick;
-    std::int64_t duration_ticks;
-    std::uint8_t channel;  ///< Human-facing MIDI channel [1, 16]
-    std::uint8_t note;     ///< Keyswitch MIDI note [0, 127]
-    std::uint8_t velocity; ///< Keyswitch attack velocity [1, 127]
+    std::int64_t tick = 0;
+    std::int64_t duration_ticks = 0;
+    std::uint8_t channel = 0;  ///< Human-facing MIDI channel [1, 16]
+    std::uint8_t note = 0;     ///< Keyswitch MIDI note [0, 127]
+    std::uint8_t velocity = 0; ///< Keyswitch attack velocity [1, 127]
     PartId part_id{};
 };
 
 struct MidiControlChangeData {
-    std::int64_t tick;
-    std::uint8_t channel;    ///< Human-facing MIDI channel [1, 16]
-    std::uint8_t controller; ///< MIDI controller [0, 127]
-    std::uint8_t value;      ///< MIDI controller value [0, 127]
+    std::int64_t tick = 0;
+    std::uint8_t channel = 0;    ///< Human-facing MIDI channel [1, 16]
+    std::uint8_t controller = 0; ///< MIDI controller [0, 127]
+    std::uint8_t value = 0;      ///< MIDI controller value [0, 127]
     PartId part_id{};
 };
 
 struct MidiProgramChangeData {
-    std::int64_t tick;
-    std::uint8_t channel; ///< Human-facing MIDI channel [1, 16]
-    std::uint8_t program; ///< MIDI program [0, 127]
+    std::int64_t tick = 0;
+    std::uint8_t channel = 0; ///< Human-facing MIDI channel [1, 16]
+    std::uint8_t program = 0; ///< MIDI program [0, 127]
     PartId part_id{};
 };
 
 struct MidiTempoData {
-    std::int64_t tick;
-    std::uint32_t microseconds_per_beat; ///< SMF microseconds per quarter note, 1..0xFFFFFF
+    std::int64_t tick = 0;
+    std::uint32_t microseconds_per_beat = 0; ///< SMF microseconds per quarter note, 1..0xFFFFFF
 };
 
 struct MidiTimeSigData {
-    std::int64_t tick;
-    std::uint8_t numerator;
-    std::uint8_t denominator;                ///< Actual denominator (for example, 4 for 4/4)
-    std::uint8_t clocks_per_metronome_click; ///< SMF `cc`; 24 clocks equal one MIDI quarter
-    std::uint8_t notated_32nds_per_quarter;  ///< SMF `bb`: normally 8
+    std::int64_t tick = 0;
+    std::uint8_t numerator = 0;
+    std::uint8_t denominator = 0;                ///< Actual denominator (for example, 4 for 4/4)
+    std::uint8_t clocks_per_metronome_click = 0; ///< SMF `cc`; 24 clocks equal one MIDI quarter
+    std::uint8_t notated_32nds_per_quarter = 0;  ///< SMF `bb`: normally 8
 };
 
 /**
@@ -149,9 +149,9 @@ struct SmfTimeSignatureProjection {
 project_smf_time_signature(const TimeSignature& signature) noexcept;
 
 struct MidiKeySigData {
-    std::int64_t tick;
-    std::int8_t accidentals; ///< SMF signed fifths count in [-7, 7]
-    bool minor;              ///< SMF mode bit: false = major, true = minor
+    std::int64_t tick = 0;
+    std::int8_t accidentals = 0; ///< SMF signed fifths count in [-7, 7]
+    bool minor = false;          ///< SMF mode bit: false = major, true = minor
 };
 
 struct CompiledMidi {

@@ -28,7 +28,7 @@ namespace sunny::core {
 struct LocatedEvent {
     ScoreTime position;
     PartId part_id;
-    const Event* event;
+    const Event* event = nullptr;
 };
 
 [[nodiscard]] std::vector<LocatedEvent> query_notes_in_range(const Score& score,
@@ -188,7 +188,7 @@ struct FormSummaryEntry {
     ScoreTime start;
     ScoreTime end;
     KeySignature key;
-    double tempo_bpm;
+    double tempo_bpm = 0.0;
 };
 
 /**

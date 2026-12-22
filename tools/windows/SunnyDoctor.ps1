@@ -22,11 +22,13 @@ function Initialize-SunnyDoctorTypes {
  if ('SunnyDoctorProcess' -as [type]) { return }
  Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 public sealed class SunnyDoctorProcess : IDisposable {
  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct Startup {
@@ -119,6 +121,46 @@ public sealed class SunnyDoctorProcess : IDisposable {
   }
   if(high)throw new IOException("Unpaired diagnostic JSON surrogate.");
  }
+ // Refuse malformed strings, duplicate fields, unpaired surrogates and excess
+ // depth, which ConvertFrom-Json accepts or hides. False means the deadline expired.
+ public static bool ScanJson(string text,Stopwatch watch,double seconds) {
+  var stack=new Stack<HashSet<string>>();
+  var strings=new Regex("\\G\"(?:[^\"\\\\\\x00-\\x1f]|\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4}))*\"",RegexOptions.None,TimeSpan.FromSeconds(1));
+  int steps=0;
+  for(int i=0;i<text.Length;i++) {
+   if(watch!=null&&(steps++%4096)==0&&watch.Elapsed.TotalSeconds>=seconds)return false;
+   char c=text[i];
+   if(c=='"') {
+    Match m=strings.Match(text,i);if(!m.Success)throw new IOException("Malformed diagnostic JSON string.");
+    // Windows ConvertFrom-Json may replace an escaped unpaired surrogate.
+    // Reject it before that conversion can erase the original wire evidence.
+    RequireJsonScalars(m.Value);
+    int end=i+m.Length,j=end;while(j<text.Length&&Char.IsWhiteSpace(text[j]))j++;
+    if(j<text.Length&&text[j]==':') {
+     if(stack.Count==0||stack.Peek()==null)throw new IOException("Malformed diagnostic JSON field.");
+     if(!stack.Peek().Add(DecodeJsonString(m.Value)))throw new IOException("Duplicate diagnostic JSON field.");
+    }
+    i=end-1;
+   } else if(c=='{'||c=='[') {
+    if(stack.Count>=32)throw new IOException("Diagnostic JSON exceeds depth 32.");
+    stack.Push(c=='{'?new HashSet<string>(StringComparer.OrdinalIgnoreCase):null);
+   } else if(c=='}'||c==']') { if(stack.Count==0)throw new IOException("Malformed diagnostic JSON nesting.");stack.Pop(); }
+  }
+  return true;
+ }
+ static string DecodeJsonString(string token) {
+  var value=new StringBuilder();
+  for(int i=1;i<token.Length-1;i++) {
+   char c=token[i];
+   if(c=='\\') {
+    c=token[++i];
+    if(c=='u'){c=(char)Convert.ToInt32(token.Substring(i+1,4),16);i+=4;}
+    else { int escape="bfnrt".IndexOf(c);if(escape>=0)c="\b\f\n\r\t"[escape]; }
+   }
+   value.Append(c);
+  }
+  return value.ToString();
+ }
  public void Dispose() {
   if(job!=null)job.Dispose();
   if(suspendedThread!=IntPtr.Zero){CloseHandle(suspendedThread);suspendedThread=IntPtr.Zero;}
@@ -132,29 +174,12 @@ function ConvertFrom-SunnyDoctorJson([byte[]]$Bytes,[Diagnostics.Stopwatch]$Watc
  Initialize-SunnyDoctorTypes
  if($Bytes.Length -gt 16777216){throw 'Diagnostic JSON exceeds 16 MiB.'}
  $text=[Text.UTF8Encoding]::new($false,$true).GetString($Bytes)
- $stack=[Collections.Generic.Stack[object]]::new()
- $strings=[regex]::new('"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"',[Text.RegularExpressions.RegexOptions]::None,[TimeSpan]::FromSeconds(1))
- for($i=0;$i-lt$text.Length;$i++){
-  if($null-ne$Watch-and($i%4096)-eq0-and$Watch.Elapsed.TotalSeconds-ge$Seconds){throw 'Diagnostic JSON deadline expired.'}
-  $c=$text[$i]
-  if($c-eq'"'){
-   $m=$strings.Match($text,$i);if(-not$m.Success-or$m.Index-ne$i){throw 'Malformed diagnostic JSON string.'}
-   # Windows ConvertFrom-Json may replace an escaped unpaired surrogate.
-   # Reject it before that conversion can erase the original wire evidence.
-   [SunnyDoctorProcess]::RequireJsonScalars($m.Value)
-   $end=$i+$m.Length;$j=$end;while($j-lt$text.Length-and[char]::IsWhiteSpace($text[$j])){$j++}
-   if($j-lt$text.Length-and$text[$j]-eq':'){
-    if($stack.Count-eq0-or$null-eq$stack.Peek()){throw 'Malformed diagnostic JSON field.'}
-    $key=(' {"key":'+$m.Value+'}'|ConvertFrom-Json).key
-    if(-not$stack.Peek().Add($key)){throw 'Duplicate diagnostic JSON field.'}
-   };$i=$end-1
-  }elseif($c-eq'{'-or$c-eq'['){
-   if($stack.Count-ge32){throw 'Diagnostic JSON exceeds depth 32.'}
-   if($c-eq'{'){$stack.Push([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase))}else{$stack.Push($null)}
-  }elseif($c-eq'}'-or$c-eq']'){if($stack.Count-eq0){throw 'Malformed diagnostic JSON nesting.'};$null=$stack.Pop()}
- }
+ # Compiled, because PowerShell 7 submits every string method argument to the
+ # antimalware scan: matching each JSON string from a script passed the whole
+ # text thousands of times and took most of the diagnosis deadline.
+ if(-not[SunnyDoctorProcess]::ScanJson($text,$Watch,$Seconds)){throw [TimeoutException]::new('Diagnostic JSON deadline expired.')}
  $value=ConvertTo-SunnyDoctorMap ($text|ConvertFrom-Json)
- if($null-ne$Watch-and$Watch.Elapsed.TotalSeconds-ge$Seconds){throw 'Diagnostic JSON deadline expired.'};return $value
+ if($null-ne$Watch-and$Watch.Elapsed.TotalSeconds-ge$Seconds){throw [TimeoutException]::new('Diagnostic JSON deadline expired.')};return $value
 }
 function ConvertTo-SunnyDoctorMap($Value) {
  if($Value-is[Management.Automation.PSCustomObject]){
@@ -318,7 +343,7 @@ function Assert-SunnyDoctorLogPage($Page,[long]$Sequence,[string]$Stream,[double
   $Page.truncated-ne($Page.oldest_sequence-gt($after+1))){throw 'Contradictory log reset or history gap.'}
  [long]$expected=[Math]::Max($after+1,$Page.oldest_sequence)
  foreach($entry in $Page.entries){
-  if($Watch.Elapsed.TotalSeconds-ge$Deadline){throw 'Log page validation deadline expired.'}
+  if($Watch.Elapsed.TotalSeconds-ge$Deadline){throw [TimeoutException]::new('Log page validation deadline expired.')}
   Assert-SunnyDoctorFields $entry @('sequence','time','level','source','message');Assert-SunnyDoctorInteger $entry.sequence 1 2147483647
   if($entry.sequence-ne$expected-or$expected-gt$Page.latest_sequence){throw 'Unordered or skipped log entry.'}
   $time=$entry.time
@@ -354,7 +379,7 @@ function Invoke-SunnyDoctorPolling($Call,$Pump,[Diagnostics.Stopwatch]$Watch,[do
    $sequence=$page.next_sequence;$stream=$page.stream_id;$summary.cursor=@{after_sequence=$sequence;stream_id=$stream};$more=$page.has_more
    $summary.records_seen+=$page.entries.Count
    foreach($entry in $page.entries){
-    if($Watch.Elapsed.TotalSeconds-ge$ResponseDeadline){throw 'Log detail budget expired.'}
+    if($Watch.Elapsed.TotalSeconds-ge$ResponseDeadline){throw [TimeoutException]::new('Log detail budget expired.')}
     $row=[ordered]@{stream_id=$page.stream_id;sequence=$entry.sequence;time=$entry.time;level=$entry.level;source=$entry.source}
     if($Messages){$row.message=$entry.message};$row=Protect-SunnyDoctorValues $row
     $summary.project_content_possible=$true
@@ -368,7 +393,8 @@ function Invoke-SunnyDoctorPolling($Call,$Pump,[Diagnostics.Stopwatch]$Watch,[do
    while($Watch.Elapsed.TotalSeconds-lt$wake){&$Pump -Waiting;Start-Sleep -Milliseconds 10}
   }catch{
    $summary.stale=$true;$summary.incomplete=$true
-   $summary.failures+=@{layer='native_logs';status='fail';code='log_observation_unavailable';message='A current correlated closed log page was unavailable or invalid.';next_step='Inspect the retained cursor and scoped host status; repeat only read-only diagnosis.'}
+   if($_.Exception-is[TimeoutException]){$summary.failures+=@{layer='native_logs';status='fail';code='log_observation_deadline_expired';message='The total diagnosis deadline expired before the log page was complete.';next_step='Check machine load and Live responsiveness; repeat only read-only diagnosis with a longer -TimeoutSeconds.'}}
+   else{$summary.failures+=@{layer='native_logs';status='fail';code='log_observation_unavailable';message='A current correlated closed log page was unavailable or invalid.';next_step='Inspect the retained cursor and scoped host status; repeat only read-only diagnosis.'}}
    break
   }
  }
@@ -386,7 +412,7 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
  $started=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()/1000.0
  $owned=$null;$watch=[Diagnostics.Stopwatch]::StartNew()
  $phase='client_launch';$jobAbsent=$false;$protocolComplete=$false
- $io=@{deadline=[double]$Seconds;buffer=[IO.MemoryStream]::new();stderr=[Text.StringBuilder]::new();decoder=[Text.UTF8Encoding]::new($false,$true).GetDecoder();chars=[char[]]::new(4096);outBytes=0;errBytes=0;scope=$null;out=[byte[]]::new(4096);err=[byte[]]::new(4096);outTask=$null;errTask=$null;next=0}
+ $io=@{deadline=[double]$Seconds;buffer=[IO.MemoryStream]::new();stderr=[Text.StringBuilder]::new();decoder=[Text.UTF8Encoding]::new($false,$true).GetDecoder();chars=[char[]]::new(4096);outBytes=0;errBytes=0;scope=$null;out=[byte[]]::new(4096);err=[byte[]]::new(4096);outTask=$null;errTask=$null;next=0;line=$false}
  try {
   $command=(@(@($Executable)+$Arguments|ForEach-Object{ConvertTo-SunnyWindowsArgument $_})-join' ')
   $owned=[SunnyDoctorProcess]::new($Executable,$command,$WorkingDirectory,$false)
@@ -396,13 +422,14 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
   $io.outTask=$owned.Output.ReadAsync($io.out,0,4096);$io.errTask=$owned.Error.ReadAsync($io.err,0,4096)
   $pump={param([switch]$Closing,[switch]$Waiting)
    if($Waiting-and$watch.Elapsed.TotalSeconds-ge$io.deadline){return}
-   if(-not$Closing-and$watch.Elapsed.TotalSeconds-ge$io.deadline){throw 'Diagnostic deadline expired; native outcome remains unqualified.'}
+   if(-not$Closing-and$watch.Elapsed.TotalSeconds-ge$io.deadline){throw [TimeoutException]::new('Diagnostic deadline expired; native outcome remains unqualified.')}
    if($Closing-and$cleanupWatch.Elapsed.TotalSeconds-ge$CleanupBudget){throw 'Diagnostic cleanup deadline expired.'}
    foreach($channel in @('out','err')){
     $task=$io[$channel+'Task'];if($null-eq$task-or-not$task.IsCompleted){continue};$count=$task.GetAwaiter().GetResult()
     if($channel-eq'out'){
      $io.outBytes+=$count;if($io.outBytes-gt33554432-or$io.buffer.Length+$count-gt16777216){throw 'Diagnostic stdout exceeds its bound.'}
      $io.buffer.Position=$io.buffer.Length;$io.buffer.Write($io.out,0,$count)
+     if([Array]::IndexOf($io.out,[byte]10,0,$count)-ge0){$io.line=$true}
     }else{
      $io.errBytes+=$count;if($io.errBytes-gt65536){throw 'Diagnostic stderr exceeds 64 KiB.'}
      # Decode incrementally without manufacturing replacement text in split UTF8.
@@ -423,8 +450,9 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
   $request={param([string]$Method,$Parameters)
    $io.next++;$id=$io.next;&$write @{jsonrpc='2.0';id=$id;method=$Method;params=$Parameters}
    while($true){
-    &$pump;$bytes=$io.buffer.ToArray();$end=[Array]::IndexOf($bytes,[byte]10)
-    if($end-ge0){
+    &$pump
+    if($io.line){
+     $bytes=$io.buffer.ToArray();$end=[Array]::IndexOf($bytes,[byte]10);$io.line=[Array]::IndexOf($bytes,[byte]10,$end+1)-ge0
      $line=[byte[]]::new($end);[Array]::Copy($bytes,0,$line,0,$end)
      $io.buffer.SetLength(0);if($bytes.Length-gt$end+1){$io.buffer.Write($bytes,$end+1,$bytes.Length-$end-1)}
      $value=ConvertFrom-SunnyDoctorJson $line $watch $io.deadline;Assert-SunnyDoctorFields $value @('jsonrpc','id','result');Assert-SunnyDoctorInteger $value.id $id $id
@@ -432,7 +460,9 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
      return $value.result
     }
     if($null-eq$io.outTask){throw 'Diagnostic stdout ended without a complete response.'}
-    Start-Sleep -Milliseconds 5
+    # A long reply arrives in many reads. Waiting on the read itself returns as
+    # soon as it completes; a fixed sleep cost a timer tick for every 4 KiB.
+    $null=$io.outTask.Wait(5)
    }
   }
   $report.checks+=@{layer='client_launch';status='pass';code='owned_process_spawned';message='Verified launcher resumed only after private job admission.';next_step=''}
@@ -482,7 +512,10 @@ function Invoke-SunnyDoctorExchange([string]$Executable,[string[]]$Arguments,[st
   }
  }catch{
   $report.success=$false;$report.read_only_ready=$false
-  $report.checks+=@{layer=$phase;status='fail';code='diagnosis_incomplete';message='The '+$phase+' phase did not provide complete fresh typed evidence.';next_step='Inspect scoped client/host status; repeat only this read-only diagnosis.'}
+  # Only this script's own deadline checks throw TimeoutException. The exception
+  # text is never reported.
+  if($_.Exception-is[TimeoutException]){$report.checks+=@{layer=$phase;status='fail';code='diagnosis_deadline_expired';message='The total diagnosis deadline expired during the '+$phase+' phase.';next_step='Check machine load and Live responsiveness; repeat only this read-only diagnosis with a longer -TimeoutSeconds.'}}
+  else{$report.checks+=@{layer=$phase;status='fail';code='diagnosis_incomplete';message='The '+$phase+' phase did not provide complete fresh typed evidence.';next_step='Inspect scoped client/host status; repeat only this read-only diagnosis.'}}
  }finally{
   $cleanupWatch=[Diagnostics.Stopwatch]::StartNew();$clean=$false;$closureInvalid=$false
   try{

@@ -25,7 +25,7 @@ struct NoteEvent {
     MidiNote pitch;
     Beat start_time;
     Beat duration;
-    Velocity velocity;
+    Velocity velocity = 0;
     bool muted = false;
     std::uint8_t release_velocity = 64; ///< Note Off intensity [0, 127]
 

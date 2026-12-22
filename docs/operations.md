@@ -626,6 +626,10 @@ $doctor = Join-Path $ReleaseDirectory 'installer\windows\SunnyDoctor.ps1'
 # Add -ExportPath 'D:\Sunny Diagnostics\new-report.json' only for deliberate retention.
 ```
 
+A failed check names its phase. `diagnosis_deadline_expired` (or `log_observation_deadline_expired`
+for a log page) means that `-TimeoutSeconds` ran out, which says nothing about the evidence;
+`diagnosis_incomplete` (`log_observation_unavailable`) means evidence was missing or invalid.
+
 The default makes initialize, ping, tool discovery and one fresh correlated `doctor_ableton` call.
 It observes paired source/protocol, stable bridge/Set identity and typed playing/recording flags;
 it takes no full Set snapshot, calls no musical tool and does not probe port 9002. Readiness also

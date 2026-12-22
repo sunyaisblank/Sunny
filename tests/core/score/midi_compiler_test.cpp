@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <limits>
 #include <sunny/core/score/midi_compiler.hpp>
@@ -1021,6 +1022,8 @@ TEST_CASE("compile_to_midi: acciaccatura is short and right-aligned in its alloc
     Note main;
     main.pitch = E4;
     NoteGroup main_group{{main}, Beat{15, 16}};
+    // A slur is notation: it changes neither the grace timing nor either gate.
+    grace_group.slur_start = main_group.slur_end = GENERATE(false, true);
     events.push_back(Event{EventId{9001}, Beat::zero(), grace_group});
     events.push_back(Event{EventId{9002}, Beat{1, 16}, main_group});
 

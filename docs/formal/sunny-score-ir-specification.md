@@ -623,6 +623,11 @@ NoteGroup to stop an incoming slur and then start an outgoing slur; incoming-sto
 normative. Overlapping/nested slurs need explicit identifiers that this profile does not store and
 are rejected by S23 rather than assigned target numbers heuristically.
 
+A slur from a grace NoteGroup to its principal, or to any later NoteGroup of the Voice, is an
+ordinary slur. The grace allocation is positive (§4.5.6), so the principal starts strictly after
+the grace group and S23 needs no separate case for it; two NoteGroups of one Voice at the same
+ScoreTime already violate S2. A slur cannot start and stop on the same NoteGroup.
+
 ### 4.5 Note
 
 **Definition 4.5.1**. A *Note* is a single pitched event with full performance metadata.
@@ -1897,7 +1902,7 @@ Voice `ChordSymbol` events remain distinct from the global harmonic-analysis lay
 | Hierarchical SectionMap and document analysis layers | Location-aware compilation residuals; no partial engraving flattening is claimed |
 | Per-note chord tie/articulation/fingering/string/notehead | Attachment inside the `< … >` chord construct |
 | Dynamic / sforzando / forzando-piano | Chord-level dynamic post-event; conflicting per-note ownership is diagnosed; a Hairpin target is emitted at its exact endpoint |
-| Grace NoteGroup | Whole note or chord in `\acciaccatura` / `\appoggiatura`, followed by an exact spacer for Sunny's structural allocation |
+| Grace NoteGroup | Whole note or chord in `\slashedGrace` (`Acciaccatura`) or `\grace` (`Appoggiatura`), followed by an exact spacer for Sunny's structural allocation. `\acciaccatura` and `\appoggiatura` are not used, because they draw a slur of their own whether or not the Score stores one |
 | Native NoteHead | Per-note `\tweak style`; `Cue` is a sounding `font-size #-2` note |
 | Square NoteHead | Ordinary sounding head plus visible `square notehead` marker and diagnostic because 2.24 has no standard square style |
 | Ornament | Native trill/mordent/turn/reverse-turn/shake/arpeggio where the model is sufficient |
@@ -1983,7 +1988,7 @@ Validation produces a list of diagnostics, each classified by severity:
 | S20 | Error/Warning | Hairpin and PartDirective spans are non-empty and within their Part; hairpins do not overlap; enum payloads are in range; Divisi requires a count of at least two and irrelevant counts are advisory |
 | S21 | Error | Every scale payload has a canonical ordered pitch-class profile; any registry-resolving name exactly matches its registered definition; standard major/minor/church-mode keys—including HarmonicAnnotation key contexts—have coherent tonic/mode/fifths identity, while other scales retain their independent stored count |
 | S22 | Error | `staff_count` is positive; per-staff clefs are empty or complete and in-domain; every Voice staff assignment is within its owning Part |
-| S23 | Error | Slur/glissando endpoints form one non-overlapping paired span per Voice; ottava points form coherent Staff state; pedal points form coherent Part state and agree with any duplicate SustainingPedal directive; ottavas close and a terminal open pedal explicitly continues through the final bar line |
+| S23 | Error | Slur/glissando endpoints form one non-overlapping paired span per Voice, whose start is strictly before its stop; ottava points form coherent Staff state; pedal points form coherent Part state and agree with any duplicate SustainingPedal directive; ottavas close and a terminal open pedal explicitly continues through the final bar line |
 | S24 | Error | `PositiveRational` rate validity is a type/parser invariant; tempo enum payloads are valid; the first transition is Immediate; Linear duration equals its complete preceding interval; MetricModulation beat units and exact derived effective-quarter rate agree |
 | S25 | Error | Part instrument types, NoteGroup, Note, ChordSymbol, Ornament, TechnicalDirection, and their nested enum/pitch/velocity payloads are in their closed structural domains; a structured chord numeral's explicit key/degree/alteration must derive the exact same root letter and accidental as the stored ChordSymbol root |
 | S26 | Error | Lyrics are first-note onset metadata with canonical unique verses; every verse lane has closed word chains and each melisma spans a later ordinary NoteGroup |
