@@ -80,6 +80,26 @@ const std::unordered_map<std::string_view, std::vector<Interval>> QUALITY_INTERV
     {"dom7b13", {0, 4, 7, 10, 20}},
     {"7alt", {0, 4, 10, 13, 15, 18, 20}},
     {"alt", {0, 4, 10, 13, 15, 18, 20}},
+    // The remaining symbols of Appendix B
+    {"M", {0, 4, 7}},
+    {"maj", {0, 4, 7}},
+    {"m", {0, 3, 7}},
+    {"min", {0, 3, 7}},
+    {"\u00B0", {0, 3, 6}},
+    {"+", {0, 4, 8}},
+    {"M7", {0, 4, 7, 11}},
+    {"\u03947", {0, 4, 7, 11}},
+    {"-7", {0, 3, 7, 10}},
+    {"\u00F87", {0, 3, 6, 10}},
+    {"m7\u266D5", {0, 3, 6, 10}},
+    {"\u00B07", {0, 3, 6, 9}},
+    {"m(maj7)", {0, 3, 7, 11}},
+    {"m\u03947", {0, 3, 7, 11}},
+    {"+\u03947", {0, 4, 8, 11}},
+    {"7\u266D9", {0, 4, 7, 10, 13}},
+    {"7\u266F9", {0, 4, 7, 10, 15}},
+    {"7\u266F11", {0, 4, 7, 10, 18}},
+    {"7\u266D13", {0, 4, 7, 10, 20}},
 };
 
 // Parse Roman numeral base — only consumes [IiVv] characters
@@ -98,6 +118,11 @@ bool parse_numeral_base(std::string_view s, int& degree, bool& is_upper) {
         } else {
             break;
         }
+    }
+
+    // One numeral has one case; "Iv" is neither a major nor a minor chord.
+    for (std::size_t i = 0; i < lower.size(); ++i) {
+        if ((std::isupper(static_cast<unsigned char>(s[i])) != 0) != is_upper) return false;
     }
 
     if (lower == "i")
@@ -415,6 +440,17 @@ Result<ChordVoicing> generate_chord_from_numeral(std::string_view numeral,
     bool is_aug = (qm == "+");
     bool is_half_dim = (qm == "ø");
 
+    // Only registered qualities are realised. A diminished chord takes at most a diminished
+    // seventh and an augmented chord a seventh; an altered dominant, or an extension above a
+    // major seventh, has a major third and so an uppercase numeral.
+    const bool has_ninth_or_above =
+        has_alt || has_b9 || has_s9 || has_s11 || has_b13 || has_13 || has_11 || has_9;
+    const bool is_altered = has_alt || has_b9 || has_s9 || has_s11 || has_b13;
+    if ((!qm.empty() && has_ninth_or_above) || ((is_dim || is_half_dim) && has_maj) ||
+        (!is_upper && (is_altered || (has_ninth_or_above && has_maj)))) {
+        return std::unexpected(ErrorCode::InvalidRomanNumeral);
+    }
+
     if (has_alt) {
         quality = "alt";
     } else if (has_b9) {
@@ -436,7 +472,7 @@ Result<ChordVoicing> generate_chord_from_numeral(std::string_view numeral,
     } else if (is_dim) {
         quality = has_7 ? "dim7" : "diminished";
     } else if (is_aug) {
-        quality = has_7 ? "aug7" : "augmented";
+        quality = has_maj ? "augmaj7" : (has_7 ? "aug7" : "augmented");
     } else if (is_upper) {
         if (has_maj)
             quality = "maj7";
@@ -506,6 +542,10 @@ Result<std::vector<Interval>> chord_quality_intervals(std::string_view quality) 
         return it->second;
     }
 
+    // Case matters after a capital M: M9 is not m9
+    if (quality.size() > 1 && quality[0] == 'M' && quality[1] >= '0' && quality[1] <= '9')
+        return std::unexpected(ErrorCode::UnknownChordQuality);
+
     // Try lowercase
     std::string lower;
     for (char c : quality) {
@@ -532,45 +572,24 @@ struct QualityEntry {
     std::vector<Interval> intervals; // sorted, mod 12
 };
 
-// Build the match table from QUALITY_INTERVALS (deduplicated by interval set)
+// Build the match table from the registry under canonical names. "6", "m6" and "maj13" are
+// absent because their pitch classes are those of an m7, an m7b5 and an m11 on another root.
 std::vector<QualityEntry> build_match_table() {
-    // Use canonical names only (avoid aliases)
-    static const std::pair<std::string_view, std::vector<Interval>> CANONICAL[] = {
-        {"major", {0, 4, 7}},
-        {"minor", {0, 3, 7}},
-        {"diminished", {0, 3, 6}},
-        {"augmented", {0, 4, 8}},
-        {"sus2", {0, 2, 7}},
-        {"sus4", {0, 5, 7}},
-        {"5", {0, 7}},
-        {"7", {0, 4, 7, 10}},
-        {"maj7", {0, 4, 7, 11}},
-        {"m7", {0, 3, 7, 10}},
-        {"dim7", {0, 3, 6, 9}},
-        {"m7b5", {0, 3, 6, 10}},
-        {"mM7", {0, 3, 7, 11}},
-        {"aug7", {0, 4, 8, 10}},
-        {"augmaj7", {0, 4, 8, 11}},
-        // "6" and "m6" excluded: same PCS as m7/mM7 of different root
-        {"9", {0, 2, 4, 7, 10}},
-        {"maj9", {0, 2, 4, 7, 11}},
-        {"m9", {0, 2, 3, 7, 10}},
+    static constexpr std::string_view CANONICAL[] = {
+        "major", "minor", "diminished", "augmented", "sus2", "sus4", "5",       "7",
+        "maj7",  "m7",    "dim7",       "m7b5",      "mM7",  "aug7", "augmaj7", "add9",
+        "add11", "69",    "9",          "maj9",      "m9",   "11",   "maj11",   "m11",
+        "13",    "m13",   "7b9",        "7#9",       "7#11", "7b13", "7alt",
     };
 
     std::vector<QualityEntry> table;
-    for (const auto& [name, ivs] : CANONICAL) {
-        QualityEntry entry;
-        entry.name = name;
-        entry.intervals = ivs;
+    for (const auto name : CANONICAL) {
+        QualityEntry entry{name, QUALITY_INTERVALS.at(name)};
+        for (auto& interval : entry.intervals)
+            interval = static_cast<Interval>(interval % 12);
         std::sort(entry.intervals.begin(), entry.intervals.end());
-        table.push_back(entry);
+        table.push_back(std::move(entry));
     }
-
-    // Sort by descending interval count (prefer more specific matches)
-    std::sort(table.begin(), table.end(), [](const QualityEntry& a, const QualityEntry& b) {
-        return a.intervals.size() > b.intervals.size();
-    });
-
     return table;
 }
 
@@ -625,18 +644,14 @@ Result<std::string> chord_to_numeral(PitchClass chord_root,
     const int degree = spelled->degree;
     const int accidental = spelled->accidental;
 
-    // Determine case from quality: uppercase for major-type, lowercase for
-    // minor-type. In a minor key the same rule applies — the chord's own
-    // quality governs casing (e.g. V is uppercase because the chord is
-    // major, i is lowercase because the chord is minor).
-    bool is_major_quality =
-        (quality == "major" || quality == "maj7" || quality == "7" || quality == "augmented" ||
-         quality == "aug7" || quality == "augmaj7" || quality == "9" || quality == "maj9" ||
-         quality == "6" || quality == "5");
-
-    // Casing follows the chord's own quality in either mode: a major chord
-    // on degree 4 of a minor key is V, a minor chord on degree 0 is i. The
-    // mode informs degree spelling above (the minor leading tone).
+    // The third decides the case in either mode: a major chord on the fifth degree of a minor key
+    // is V, a minor tonic is i. A chord with no third is written in uppercase.
+    const auto intervals = chord_quality_intervals(quality);
+    if (!intervals) return std::unexpected(intervals.error());
+    const auto has = [&](int interval) {
+        return std::find(intervals->begin(), intervals->end(), interval) != intervals->end();
+    };
+    const bool is_upper = has(4) || !has(3);
 
     // Build numeral string
     std::string result;
@@ -652,27 +667,44 @@ Result<std::string> chord_to_numeral(PitchClass chord_root,
         "I", "II", "III", "IV", "V", "VI", "VII"};
     static constexpr std::array<std::string_view, 7> LOWER = {
         "i", "ii", "iii", "iv", "v", "vi", "vii"};
-    result += is_major_quality ? UPPER[degree] : LOWER[degree];
+    result += is_upper ? UPPER[degree] : LOWER[degree];
 
-    // Quality suffix
-    if (quality == "diminished")
-        result += "\xC2\xB0"; // °
-    else if (quality == "augmented")
-        result += "+";
-    else if (quality == "dim7")
-        result += "\xC2\xB0"
-                  "7"; // °7
-    else if (quality == "m7b5")
-        result += "\xC3\xB8"
-                  "7"; // ø7
-    else if (quality == "7" || quality == "m7")
-        result += "7";
-    else if (quality == "maj7" || quality == "mM7")
-        result += "maj7";
-    else if (quality == "aug7") {
-        result += "+7";
-    } else if (quality == "augmaj7") {
-        result += "+maj7";
+    // Quality suffix, for the qualities the §6.2 grammar can write
+    static const std::pair<std::string_view, std::string_view> SUFFIXES[] = {
+        {"diminished", "\xC2\xB0"}, // °
+        {"dim7",
+         "\xC2\xB0"
+         "7"}, // °7
+        {"m7b5",
+         "\xC3\xB8"
+         "7"}, // ø7
+        {"augmented", "+"},
+        {"aug7", "+7"},
+        {"augmaj7", "+maj7"},
+        {"7", "7"},
+        {"m7", "7"},
+        {"maj7", "maj7"},
+        {"mM7", "maj7"},
+        {"9", "9"},
+        {"m9", "9"},
+        {"maj9", "maj9"},
+        {"11", "11"},
+        {"m11", "11"},
+        {"maj11", "maj11"},
+        {"13", "13"},
+        {"m13", "13"},
+        {"maj13", "maj13"},
+        {"7b9", "7b9"},
+        {"7#9", "7#9"},
+        {"7#11", "7#11"},
+        {"7b13", "7b13"},
+        {"7alt", "7alt"},
+    };
+    for (const auto& [name, suffix] : SUFFIXES) {
+        if (QUALITY_INTERVALS.at(name) == *intervals) {
+            result += suffix;
+            break;
+        }
     }
 
     return result;

@@ -113,33 +113,10 @@ bool knet_isographic(const KNet& a, const KNet& b) {
 }
 
 bool knet_strongly_isographic(const KNet& a, const KNet& b) {
-    if (!knet_isographic(a, b)) return false;
-    if (a.edges.empty()) return true;
-
-    // All T-edge index differences must be the same constant.
-    // All I-edge index differences must be the same constant.
-    bool seen_t = false, seen_i = false;
-    int t_diff = 0, i_diff = 0;
-
-    for (std::size_t i = 0; i < a.edges.size(); ++i) {
-        int diff = ((b.edges[i].label.index - a.edges[i].label.index) % 12 + 12) % 12;
-        if (a.edges[i].label.kind == TILabel::Kind::T) {
-            if (!seen_t) {
-                t_diff = diff;
-                seen_t = true;
-            } else if (diff != t_diff) {
-                return false;
-            }
-        } else {
-            if (!seen_i) {
-                i_diff = diff;
-                seen_i = true;
-            } else if (diff != i_diff) {
-                return false;
-            }
-        }
-    }
-    return true;
+    return knet_isographic(a, b) &&
+           std::ranges::equal(a.edges, b.edges, [](const KNetEdge& left, const KNetEdge& right) {
+               return left.label.index == right.label.index;
+           });
 }
 
 Result<KNet> knet_from_nodes(std::span<const PitchClass> nodes,

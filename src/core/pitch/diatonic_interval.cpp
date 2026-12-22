@@ -4,6 +4,7 @@
  *
  */
 
+#include <limits>
 #include <sunny/core/pitch/diatonic_interval.hpp>
 
 namespace sunny::core {
@@ -88,7 +89,11 @@ Result<DiatonicInterval> from_quality_and_number(std::string_view s) {
     bool has_digit = false;
     while (pos < s.size()) {
         if (s[pos] >= '0' && s[pos] <= '9') {
-            number = number * 10 + (s[pos] - '0');
+            const int digit = s[pos] - '0';
+            if (number > (std::numeric_limits<int>::max() / 12 - digit) / 10) {
+                return std::unexpected(ErrorCode::InvalidIntervalQuality);
+            }
+            number = number * 10 + digit;
             has_digit = true;
             ++pos;
         } else {

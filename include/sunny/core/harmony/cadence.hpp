@@ -7,12 +7,12 @@
  * harmonic function of consecutive chord pairs.
  *
  * Invariants:
- * - PAC: V→I, root position, soprano on tonic
+ * - PAC: V→I, both in root position, soprano on tonic
  * - IAC: V→I, but not satisfying PAC conditions
  * - Half: *→V
  * - Plagal: IV→I
  * - Deceptive: V→vi
- * - Phrygian half: iv6→V in minor
+ * - Phrygian half: iv6→V in minor, V in root position
  */
 
 #pragma once

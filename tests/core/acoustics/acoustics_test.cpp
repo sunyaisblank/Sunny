@@ -347,3 +347,10 @@ TEST_CASE("virtual pitch reports support for its returned candidate",
     CHECK(estimate->frequency == 1700.0);
     CHECK(estimate->confidence == 0.5);
 }
+
+TEST_CASE("critical_bandwidth follows the Bark approximation", "[acoustics][core]") {
+    // 25 + 75 (1 + 1.4 (f/1000)^2)^0.69 by hand at 500 Hz, 1 kHz and 2 kHz
+    CHECK_THAT(critical_bandwidth(500.0).value(), WithinAbs(117.26, 0.05));
+    CHECK_THAT(critical_bandwidth(1000.0).value(), WithinAbs(162.22, 0.05));
+    CHECK_THAT(critical_bandwidth(2000.0).value(), WithinAbs(300.77, 0.05));
+}

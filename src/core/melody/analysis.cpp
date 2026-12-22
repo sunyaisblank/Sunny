@@ -107,7 +107,7 @@ Result<bool> is_predominantly_conjunct(std::span<const MidiNote> notes, double t
     }
 
     double ratio = static_cast<double>(conjunct) / static_cast<double>(motion->size());
-    return ratio >= threshold;
+    return ratio > threshold;
 }
 
 Result<MelodyStatistics> compute_melody_statistics(std::span<const MidiNote> notes) {
@@ -175,8 +175,17 @@ std::vector<TendencyTone> standard_tendency_tones(std::span<const Interval> inte
         tones.push_back({6, ContourDirection::Ascending, 0});
     }
 
-    // Subdominant (degree 3) -> mediant (degree 2)
-    tones.push_back({3, ContourDirection::Descending, 2});
+    // The fourth degree falls to the third; raised (Lydian), it rises to the fifth.
+    if (intervals[3] == 6) {
+        tones.push_back({3, ContourDirection::Ascending, 4});
+    } else {
+        tones.push_back({3, ContourDirection::Descending, 2});
+    }
+
+    // The minor sixth degree falls to the fifth
+    if (intervals[5] == 8) {
+        tones.push_back({5, ContourDirection::Descending, 4});
+    }
 
     return tones;
 }

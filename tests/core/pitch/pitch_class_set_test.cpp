@@ -410,49 +410,46 @@ TEST_CASE("Similarity R0 (§12.6)", "[pcs][core]") {
 }
 
 TEST_CASE("Similarity R1 (§12.6)", "[pcs][core]") {
-    SECTION("Exactly one ICV entry differs by 1") {
+    SECTION("Trichords 3-2 and 3-7") {
         // 3-2 {0,1,3} ICV=[1,1,1,0,0,0]
         // 3-7 {0,2,5} ICV=[0,1,1,0,1,0]
         PitchClassSet a = {0, 1, 3};
         PitchClassSet b = {0, 2, 5};
 
-        // ICVs: [1,1,1,0,0,0] vs [0,1,1,0,1,0]
-        // Diffs: ic1: 1, ic4: 1 — that's two entries differing, so NOT R1
-        REQUIRE_FALSE(similarity_R1(a, b));
+        // ICVs: [1,1,1,0,0,0] vs [0,1,1,0,1,0]: ic1 and ic5 are interchanged
+        REQUIRE(similarity_R1(a, b));
     }
 
-    SECTION("R1 pair example") {
-        // Need to find a pair that differs in exactly one ICV entry by 1.
-        // 3-6 {0,2,4} ICV=[0,2,0,1,0,0]
-        // 3-7 {0,2,5} ICV=[0,1,1,0,1,0]
-        // Diffs: ic2: 1, ic3: 1, ic4: 1, ic5: 1 — too many
-        // 3-2 {0,1,3} ICV=[1,1,1,0,0,0]
-        // 3-3 {0,1,4} ICV=[1,0,1,1,0,0]
-        // Diffs: ic2: 1, ic4: 1 — two entries
-        // 3-4 {0,1,5} ICV=[1,0,0,1,1,0]
-        // 3-5 {0,1,6} ICV=[1,0,0,0,1,1]
-        // Diffs: ic4: 1, ic6: 1 — two entries
-        // For trichords, R1 pairs are rare. Test the function with known input:
-        // Fabricate two sets with ICVs differing in exactly one slot by 1.
-        // 4-11 {0,1,3,5} ICV=[1,2,1,1,1,0]
-        // 4-10 {0,2,3,5} ICV=[1,2,1,1,1,0]  — same ICV! (TI-equivalent)
-        // Need actual R1 pair.
-        // Just test the algorithm returns false for non-R1 pairs.
-        PitchClassSet a = {0, 1, 2}; // ICV=[2,1,0,0,0,0]
-        PitchClassSet b = {0, 1, 3}; // ICV=[1,1,1,0,0,0]
-        // Diffs: ic1: 1, ic3: 1 — two entries differ
-        REQUIRE_FALSE(similarity_R1(a, b));
+    SECTION("Four entries agree and the other two are interchanged") {
+        // Forte 4-2 <2,2,1,1,0,0> and 4-3 <2,1,2,1,0,0>
+        const PitchClassSet a = {0, 1, 2, 4};
+        const PitchClassSet b = {0, 1, 3, 4};
+        REQUIRE(similarity_R1(a, b));
+        REQUIRE(similarity_R1(b, a));
+        REQUIRE_FALSE(similarity_R2(a, b));
+    }
+
+    SECTION("Equal vectors are not R1") {
+        REQUIRE_FALSE(similarity_R1(PitchClassSet{0, 1, 4, 6}, PitchClassSet{0, 1, 3, 7}));
     }
 }
 
 TEST_CASE("Similarity R2 (§12.6)", "[pcs][core]") {
-    SECTION("Exactly one ICV entry differs") {
+    SECTION("Three differing entries are not R2") {
         // 3-1 {0,1,2} ICV=[2,1,0,0,0,0]
-        // 3-6 {0,2,4} ICV=[0,2,0,1,0,0]
-        // Diffs: ic1: 2, ic4: 1 — two entries differ → not R2
+        // 3-6 {0,2,4} ICV=[0,2,0,1,0,0]: ic1, ic2 and ic4 differ
         PitchClassSet a = {0, 1, 2};
         PitchClassSet b = {0, 2, 4};
         REQUIRE_FALSE(similarity_R2(a, b));
+    }
+
+    SECTION("Four entries agree without interchange") {
+        // Forte 5-10 <2,2,3,1,1,1> and 5-Z12 <2,2,2,1,2,1>
+        const PitchClassSet a = {0, 1, 3, 4, 6};
+        const PitchClassSet b = {0, 1, 3, 5, 6};
+        REQUIRE(similarity_R2(a, b));
+        REQUIRE(similarity_R2(b, a));
+        REQUIRE_FALSE(similarity_R1(a, b));
     }
 }
 

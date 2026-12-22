@@ -1991,7 +1991,7 @@ TEST_CASE("get_scale_notes returns exactly the scale's notes for every built-in 
     CHECK(major["notes"] == json::array({60, 62, 64, 65, 67, 69, 71}));
 
     const auto names = sunny::core::list_scale_names();
-    REQUIRE(names.size() == 37);
+    REQUIRE(names.size() == 38);
     int id = 61;
     for (const auto name : names) {
         CAPTURE(name);

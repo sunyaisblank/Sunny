@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
 #include <sunny/core/score/mutations.hpp>
 #include <sunny/core/score/workflows.hpp>
@@ -1627,4 +1628,80 @@ TEST_CASE("a duration with no written form is reported rather than mislabelled",
     CHECK(std::ranges::any_of(compiled->report.diagnostics, [](const auto& diagnostic) {
         return diagnostic.message.find("written") != std::string::npos;
     }));
+}
+
+TEST_CASE("MusicXML harmony in a transposing part is at written pitch",
+          "[musicxml][compiler][transposition][regression]") {
+    // A B-flat clarinet reads concert B-flat 7/F as C7/G, and a numeral whose
+    // key has two flats as one with none.
+    auto score = make_test_score(1);
+    score.parts[0].definition.transposition = -2;
+    ChordSymbolEvent symbol;
+    symbol.root = SpelledPitch{6, -1, 4};
+    symbol.quality = "7";
+    symbol.bass = SpelledPitch{3, 0, 4};
+    auto numeral = symbol;
+    numeral.numeral = ChordNumeral{1, 0, ChordNumeralKey{-2, ChordNumeralMode::Major}};
+    numeral.bass.reset();
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.insert(events.begin(),
+                  {Event{EventId{9300001}, Beat::zero(), symbol},
+                   Event{EventId{9300002}, Beat::zero(), numeral}});
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled);
+    CHECK(count_occurrences(compiled->xml, "<root-step>C</root-step>") == 1);
+    CHECK(count_occurrences(compiled->xml, "<root-alter>") == 0);
+    CHECK(count_occurrences(compiled->xml, "<bass-step>G</bass-step>") == 1);
+    CHECK(count_occurrences(compiled->xml, "<numeral-fifths>0</numeral-fifths>") == 1);
+}
+
+TEST_CASE("Adjoining MusicXML wedges alternate start and stop whatever their stored order",
+          "[musicxml][compiler][regression]") {
+    auto score = make_test_score(2);
+    const ScoreTime meeting{1, Beat{1, 2}};
+    score.parts[0].hairpins = {
+        Hairpin{meeting, ScoreTime{2, Beat::zero()}, HairpinType::Diminuendo, std::nullopt},
+        Hairpin{SCORE_START, meeting, HairpinType::Crescendo, std::nullopt}};
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled);
+    std::vector<std::string> types;
+    const std::regex wedge{"<wedge type=\"([a-z]*)\""};
+    for (std::sregex_iterator it{compiled->xml.begin(), compiled->xml.end(), wedge}, end; it != end;
+         ++it)
+        types.push_back((*it)[1]);
+    CHECK(types == std::vector<std::string>{"crescendo", "stop", "diminuendo", "stop"});
+}
+
+TEST_CASE("An explicit spelling overrides every spelling policy through edits and export",
+          "[musicxml][format][spelling]") {
+    // E sharp in C major sounds as F, and both policies spell MIDI 65 as F natural there.
+    REQUIRE(spell_midi(65, 0).value() == SpelledPitch{3, 0, 4});
+    REQUIRE(spell_midi(65, SpellingContext{0, 0, 64}, SpellingPolicy::MelodicRule).value() ==
+            SpelledPitch{3, 0, 4});
+
+    auto score = make_test_score(1);
+    const auto part = score.parts[0].id;
+    Note note;
+    note.pitch = SpelledPitch{2, 1, 4}; // E#4
+    REQUIRE(insert_note(score, part, 1, 0, Beat::zero(), note, Beat{1, 2}));
+    note.pitch = SpelledPitch{4, 0, 4}; // G4, respelled below
+    REQUIRE(insert_note(score, part, 1, 0, Beat{1, 2}, note, Beat{1, 2}));
+    const auto second = score.parts[0].measures[0].voices[0].events[1].id;
+    REQUIRE(modify_pitch(score, second, 0, SpelledPitch{5, -2, 4})); // Abb4
+    // A later change of key moves the spelling context, not the notes: F major.
+    auto key = score.key_map[0].key;
+    key.root = SpelledPitch{3, 0, 4};
+    key.accidentals = -1;
+    REQUIRE(set_key_signature(score, SCORE_START, key));
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    std::string written;
+    const std::regex pitch{R"(<step>(\w)</step>\s*<alter>(-?\d+)</alter>\s*<octave>(\d)</octave>)"};
+    for (std::sregex_iterator it{compiled->xml.begin(), compiled->xml.end(), pitch}, end; it != end;
+         ++it)
+        written += (*it)[1].str() + (*it)[2].str() + "/" + (*it)[3].str() + " ";
+    CHECK(written == "E1/4 A-2/4 ");
 }

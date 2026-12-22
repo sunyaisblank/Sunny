@@ -99,7 +99,8 @@ json ornament_to_json(const Ornament& o) {
 Ornament ornament_from_json(const json& j) {
     Ornament o;
     o.type = check_enum_range(j.at("type"), OrnamentType::Arpeggio, "OrnamentType", j);
-    o.trill_interval = j.value("trill_interval", static_cast<Interval>(0));
+    o.trill_interval =
+        detail::checked_integer_or<Interval>(j, "trill_interval", 0, "trill interval");
     if (j.contains("accidental"))
         o.accidental =
             detail::checked_integer<std::int8_t>(j.at("accidental"), "ornament accidental");
@@ -520,6 +521,13 @@ KeySignature key_signature_from_json(const json& j, int schema_version) {
     return ks;
 }
 
+std::vector<int> time_signature_groups_from_json(const json& values) {
+    std::vector<int> groups;
+    for (const auto& value : values)
+        groups.push_back(detail::checked_integer<int>(value, "time-signature group"));
+    return groups;
+}
+
 json measure_to_json(const Measure& measure) {
     json j;
     j["bar_number"] = measure.bar_number;
@@ -550,7 +558,7 @@ Measure measure_from_json(const json& j, int schema_version) {
     if (j.contains("local_time")) {
         const auto& encoded = j.at("local_time");
         auto time_signature = TimeSignature::from_groups(
-            encoded.at("groups").get<std::vector<int>>(),
+            time_signature_groups_from_json(encoded.at("groups")),
             detail::checked_integer<int>(encoded.at("denominator"), "time-signature denominator"));
         if (!time_signature)
             throw json::other_error::create(604, "Invalid local time signature", &encoded);
@@ -693,7 +701,8 @@ PartDefinition part_definition_from_json(const json& j) {
     def.abbreviation = j.at("abbreviation").get<std::string>();
     def.instrument_type =
         check_enum_range(j.at("instrument_type"), InstrumentType::Custom, "InstrumentType", j);
-    def.transposition = j.value("transposition", static_cast<Interval>(0));
+    def.transposition =
+        detail::checked_integer_or<Interval>(j, "transposition", 0, "part transposition");
     def.clef =
         j.contains("clef") ? check_enum_range(j.at("clef"), Clef::Tab, "Clef", j) : Clef::Treble;
     def.staff_count = detail::checked_integer_or<std::uint8_t>(j, "staff_count", 1, "staff count");
@@ -1015,7 +1024,9 @@ json tone_row_to_json(const ToneRow& tr) {
 
 ToneRow tone_row_from_json(const json& arr) {
     ToneRow tr;
-    for (std::size_t i = 0; i < 12 && i < arr.size(); ++i) {
+    if (!arr.is_array() || arr.size() != tr.elements.size())
+        throw json::other_error::create(604, "tone_row requires exactly 12 pitch classes", &arr);
+    for (std::size_t i = 0; i < tr.elements.size(); ++i) {
         auto pc =
             PitchClass::from_int(detail::checked_integer<int>(arr[i], "tone-row pitch class"));
         if (!pc) throw json::other_error::create(604, "PitchClass out of range [0,11]", &arr);
@@ -1121,7 +1132,7 @@ TimeSignatureMap time_map_from_json(const json& arr) {
     TimeSignatureMap tm;
     for (const auto& j : arr) {
         auto time_signature = TimeSignature::from_groups(
-            j.at("groups").get<std::vector<int>>(),
+            time_signature_groups_from_json(j.at("groups")),
             detail::checked_integer<int>(j.at("denominator"), "time-signature denominator"));
         if (!time_signature)
             throw json::other_error::create(604, "Invalid global time signature", &j);

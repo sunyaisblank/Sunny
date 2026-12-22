@@ -189,7 +189,7 @@ The octave convention follows scientific pitch notation: C4 = MIDI 60, so *octav
 
 The mapping from pitch class integer to common name is *not* a function; it is a relation (one-to-many). Disambiguation requires the *spelled pitch* representation (§2.5).
 
-**Status**: Implemented as integer representation. The common name table is available; context-sensitive disambiguation is not.
+**Status**: Implemented as integer representation. A pitch class alone does not determine a spelling; §2.5 supplies one.
 
 ### 2.5 Spelled Pitch Space
 
@@ -213,13 +213,14 @@ The *absolute pitch realisation* (MIDI number) is:
 
 **Enharmonic equivalence**: Spelled pitches (*l*₁, *a*₁, *o*₁) and (*l*₂, *a*₂, *o*₂) are enharmonically equivalent iff *midi*(*l*₁, *a*₁, *o*₁) = *midi*(*l*₂, *a*₂, *o*₂).
 
-**Pitch spelling problem** [H]: Given a pitch class *p* ∈ **Z/12Z** and a harmonic or melodic context, determine the most appropriate spelled pitch. This is a heuristic problem; multiple algorithms exist (Meredith's PS13, the line-of-fifths model, context-dependent rules). The specification requires:
+**Pitch spelling problem** [H]: Given a pitch class *p* ∈ **Z/12Z** and a harmonic or melodic context, determine the most appropriate spelled pitch. This is a heuristic problem; multiple algorithms exist (Meredith's PS13, the line-of-fifths model, context-dependent rules). Every algorithm here takes a MIDI number and returns a spelled pitch with *midi*(*l*, *a*, *o*) equal to it, so the letter may lie in the next octave: 59 in G♭ major is C♭4 and 60 in C♯ major is B♯3. A result whose accidental or octave does not fit its signed 8-bit field is refused with `InvalidSpelledPitch`.
 
-- A default spelling that prefers sharps in sharp keys and flats in flat keys.
-- An override mechanism for explicit enharmonic selection.
-- A context-sensitive algorithm selectable by policy (PS13, line-of-fifths, or rule-based).
+- **Default** (`LineOfFifths`): the position *q* with the required pitch class nearest to the tonic's position *k*, that is, the one in [*k* − 5, *k* + 6]. Of two positions six fifths away the sharp one is taken. The neighbouring notes have no influence.
+- **Context-sensitive** (`MelodicRule`, rule-based): with a signature of *s* fifths, a pitch class of the diatonic collection [*s* − 1, *s* + 5] keeps its diatonic spelling. A chromatic note followed in its own melodic line by the note a semitone higher is a raised degree, from [*s* + 6, *s* + 10]; followed by the note a semitone lower, it is a lowered degree, from [*s* − 6, *s* − 2]. Any other chromatic note takes the default. This gives the usual written chromatic scale, sharps rising and flats falling.
+- **Selection**: the policy is an argument of `spell_midi` and a field of the MIDI ingestion options (`IngestionOptions::spelling`). These two are the only policies; PS13 is not provided.
+- **Override**: a Score note stores its spelled pitch, and every authoring operation takes one. An explicit spelling is kept as given and is not respelled by a later analysis or export.
 
-**Status**: Implemented. `pitch/spelled_pitch`: SpelledPitch (letter, accidental, octave), SPN parsing, line-of-fifths mapping, enharmonic equivalence.
+**Status**: Implemented. `pitch/spelled_pitch`: SpelledPitch (letter, accidental, octave), SPN parsing, line-of-fifths mapping, enharmonic equivalence, `spell_midi` with `SpellingPolicy`.
 
 ### 2.6 The Line of Fifths
 
@@ -229,7 +230,7 @@ The *absolute pitch realisation* (MIDI number) is:
 
 Each position on the line is indexed by an integer *q* ∈ **Z**, with C at position 0. The mapping from line-of-fifths position to spelled pitch class is:
 
-- *letter*(*q*) = the letter name at position *q* mod 7 in the cycle F–C–G–D–A–E–B
+- *letter*(*q*) = the letter name at index (*q* + 1) mod 7, counted from 0, in the cycle F–C–G–D–A–E–B
 - *accidental*(*q*) = ⌊(*q* + 1) / 7⌋
 
 The line of fifths provides a one-dimensional representation of spelled pitch class space in which:
@@ -246,9 +247,9 @@ The line of fifths provides a one-dimensional representation of spelled pitch cl
 
 SPN(*l*, *a*, *o*) = *letter*(*l*) ‖ *accidental_str*(*a*) ‖ *str*(*o*)
 
-where *accidental_str*(0) = "", *accidental_str*(1) = "♯", *accidental_str*(−1) = "♭", *accidental_str*(2) = "𝄪", *accidental_str*(−2) = "𝄫", and so forth.
+where *accidental_str*(*a*) is `#` repeated *a* times for *a* > 0, `b` repeated |*a*| times for *a* < 0, and empty for *a* = 0. This ASCII form is canonical: `F#4`, `Bb3`, `F##5`.
 
-Parsing is the inverse: given a valid SPN string, extract (*l*, *a*, *o*).
+Parsing is the inverse on canonical strings. The parser also accepts a lowercase letter name and `x` for a double sharp; those inputs are written back in canonical form.
 
 **Status**: Implemented. `pitch/spelled_pitch`: `from_spn()` and `to_spn()` provide first-class invertible SPN ↔ SpelledPitch conversion.
 
@@ -302,7 +303,9 @@ Simple intervals have |*d*| ≤ 6; compound intervals have |*d*| ≥ 7.
 | 5 | 9 | Major |
 | 6 | 11 | Major |
 
-For compound intervals: δ(*d*) = 12 · ⌊*d* / 7⌋ + δ(*d* mod 7).
+For compound intervals (*d* ≥ 7): δ(*d*) = 12 · ⌊*d* / 7⌋ + δ(*d* mod 7).
+
+For descending intervals (*d* < 0): δ(*d*) = −δ(−*d*), and the deviation is measured in the direction of the interval, so that (*c*, *d*) and (−*c*, −*d*) have the same quality. A minor third is a minor third whether it rises (3, 2) or falls (−3, −2).
 
 Intervals at generic positions 0, 3, 4 (unison, fourth, fifth) are in the *perfect* family. Intervals at generic positions 1, 2, 5, 6 (second, third, sixth, seventh) are in the *major/minor* family.
 
@@ -358,20 +361,10 @@ The result (*c*, *d*) is a fully qualified diatonic interval.
 **Definition 3.4.4** [C]. *Applying an interval to a spelled pitch*: Given spelled pitch *p* = (*l*, *a*, *o*) and interval (*c*, *d*):
 
 - *l*′ = (*l* + *d*) mod 7
-- The octave adjustment accounts for letter wraparound: *o*′ = *o* + ⌊(*l* + *d*) / 7⌋ (adjusting for the fact that the diatonic scale wraps between B and C)
-- *a*′ = (*nat*(*l*) + *a* + *c*) − *nat*(*l*′) − 12 · (*o*′ − *o* − ...) — the accidental is whatever is needed to make the chromatic component exact.
+- *o*′ = *o* + ⌊(*l* + *d*) / 7⌋, counting the crossings of the B–C boundary
+- *a*′ = *midi*(*p*) + *c* − 12 · (*o*′ + 1) − *nat*(*l*′)
 
-More precisely: *a*′ = *c* − (δ(*d*) − δ(0)) + *a* ... this requires care. Let us define it constructively:
-
-*midi*(*p*′) = *midi*(*p*) + *c*
-
-*l*′ = (*l* + *d*) mod 7
-
-*o*′ = *o* + ⌊(*l* + *d* + (*o* + 1) · 7 − (*o* + 1) · 7) / 7⌋ — simplifying: the octave increments are determined by how many times the letter index crosses the B→C boundary.
-
-*a*′ = *midi*(*p*′) − 12 · (*o*′ + 1) − *nat*(*l*′)
-
-This formulation is constructive and exact. Implementation should compute *midi*(*p*′) first, then recover (*l*′, *a*′, *o*′) from the known diatonic target and the required MIDI pitch.
+The letter and octave follow from *d* alone, and the accidental is whatever makes *midi*(*p*′) = *midi*(*p*) + *c*. The operation is exact; a component outside the stored range is an error.
 
 **Status**: Implemented. `pitch/diatonic_interval`: interval quality derivation, interval inversion, and interval application on SpelledPitch.
 
@@ -454,9 +447,9 @@ The classical melodic minor uses the ascending form going up and the natural min
 
 **Property**: Symmetric scales have fewer distinct transpositions than their cardinality would suggest, because they map to themselves under certain transpositions. The whole-tone scale has only 2 distinct transpositions; the octatonic scale has 3; the augmented scale has 4.
 
-**Theorem 4.2.2**: A scale type *s* maps to itself under transposition *T*ₖ iff *k* divides 12 and the interval pattern has period 12/*k*. The number of distinct transpositions is 12 / gcd(12, period).
+**Theorem 4.2.2**: Let *m* be the least number of leading steps of the interval pattern whose repetition gives the whole pattern, and *k* the sum of those steps. The scale maps to itself under *T*ⱼ iff *k* divides *j*, and it has exactly *k* distinct transpositions: 2 for the whole-tone scale, 3 for the octatonic, 4 for the augmented, 12 for the diatonic.
 
-**Status**: Implemented (scales present; the theorem on transposition equivalence is not codified as a queryable property).
+**Status**: Implemented (scales present; the number of distinct transpositions is not offered as a query).
 
 #### 4.2.5 Pentatonic Scales
 
@@ -526,7 +519,7 @@ For scales of other cardinalities, degrees are numbered ordinally (1 through *k*
 
 - *Relative*: if they share the same pitch class set (same unordered collection, different root). E.g., C major and A natural minor.
 - *Parallel*: if they share the same root but have different pitch class sets. E.g., C major and C minor.
-- *Enharmonic*: if they are identical in pitch class content but differently spelled. E.g., F♯ major and G♭ major.
+- *Enharmonic*: if they are identical in root and pitch class content but differently spelled. E.g., F♯ major and G♭ major. The relation is defined on spelled roots; a classifier given pitch-class roots cannot distinguish the two and reports no relation.
 
 **Definition 4.4.2** [C]. The *common tone count* between two scale instances is the cardinality of the intersection of their pitch class sets.
 
@@ -538,7 +531,7 @@ For scales of other cardinalities, degrees are numbered ordinally (1 through *k*
 
 The identification of modal interchange is heuristic because it requires contextual analysis to determine whether a non-diatonic chord functions as a borrowing or as a chromatic alteration, secondary function, or other device.
 
-**Status**: Implemented. `scale/relationships`: `find_borrowed_chords()`. `harmony/chord_scale`: `is_modal_interchange()`, `TransitionType::ModalInterchange`.
+**Status**: Implemented. `scale/relationships`: `find_borrowed_chords()`. `harmony/progression`: `TransitionType::ModalInterchange`, for a chord whose every tone belongs to the parallel major or natural minor.
 
 ### 4.6 Generated Scales
 
@@ -550,7 +543,7 @@ then sorting the result in ascending pitch class order.
 
 The diatonic scale is generated by *g* = 7 (perfect fifth) with *k* = 7. The pentatonic scale is the same generator with *k* = 5. The whole-tone scale is generated by *g* = 2 with *k* = 6.
 
-**Theorem 4.6.1**: A generated scale with generator *g* and cardinality *k* has the *deep scale property* (each interval class appears a distinct number of times in the ICV) iff gcd(*g*, 12) = 1 and *k* ≤ 12 / gcd(*g*, 12). The diatonic collection satisfies this.
+**Theorem 4.6.1**: A generated scale with generator *g* and cardinality *k* has the *deep scale property* (each interval class appears a distinct number of times in the ICV) iff gcd(*g*, 12) = 1 and *k* ∈ {6, 7}. With fewer notes two interval classes are both absent; with more, two occur equally often. The diatonic collection satisfies this, with ICV ⟨2, 5, 4, 3, 6, 1⟩; the pentatonic, ⟨0, 3, 2, 1, 4, 0⟩, does not.
 
 **Status**: Implemented. `scale/relationships`: `generate_scale_from_generator()`, `has_deep_scale_property()`.
 
@@ -582,7 +575,7 @@ The fundamental tertian chord types, specified as interval sets above root:
 | Major 7th | R, M3, P5, M7 | {0, 4, 7, 11} |
 | Minor 7th | R, m3, P5, m7 | {0, 3, 7, 10} |
 | Half-diminished 7th | R, m3, d5, m7 | {0, 3, 6, 10} |
-| Diminished 7th | R, m3, d5, dd7 | {0, 3, 6, 9} |
+| Diminished 7th | R, m3, d5, d7 | {0, 3, 6, 9} |
 | Minor-major 7th | R, m3, P5, M7 | {0, 3, 7, 11} |
 | Augmented major 7th | R, M3, A5, M7 | {0, 4, 8, 11} |
 
@@ -598,9 +591,11 @@ The fundamental tertian chord types, specified as interval sets above root:
 | Major 9th | + M9 | {0, 4, 7, 11, 14→2} |
 | Minor 9th | + M9 | {0, 3, 7, 10, 14→2} |
 | Dominant 11th | + M9, P11 | {0, 4, 7, 10, 2, 5} |
-| Dominant 13th | + M9, P11, M13 | {0, 4, 7, 10, 2, 5, 9} |
+| Dominant 13th | + M9, M13 | {0, 4, 7, 10, 2, 9} |
 
-**Note on pitch class reduction**: In extended chords, intervals beyond the octave are reduced modulo 12 for pitch class representation, but the *register* of the extension matters for voicing (§8). The 9th is not the same as the 2nd in chord theory, even though they share a pitch class.
+The 13th chords omit the 11th, which lies a minor 9th above the major 3rd.
+
+**Note on pitch class reduction**: In extended chords, intervals beyond the octave are reduced modulo 12 for pitch class representation, but the *register* of the extension matters for voicing (§7.5). The 9th is not the same as the 2nd in chord theory, even though they share a pitch class.
 
 **Definition 5.3.2** [C]. *Altered extensions*: Any extension may be chromatically altered:
 
@@ -609,7 +604,7 @@ The fundamental tertian chord types, specified as interval sets above root:
 - ♯11 = augmented 11th (6 semitones above octave, pc = (root + 6) mod 12)
 - ♭13 = minor 13th (8 semitones above octave, pc = (root + 8) mod 12)
 
-**Definition 5.3.3** [C]. The *altered dominant* chord (dom7♭9♯9♯11♭13) contains all four altered extensions. Its pitch class content is identical to the Super Locrian (altered) scale built on the root.
+**Definition 5.3.3** [C]. The *altered dominant* chord (dom7♭9♯9♯11♭13) contains all four altered extensions and omits the perfect 5th. Its pitch class content is identical to the Super Locrian (altered) scale built on the root.
 
 **Status**: Implemented. `harmony/roman_numeral`: all 34 Appendix B chord qualities including 11ths, 13ths, and altered extensions.
 
@@ -643,7 +638,7 @@ The fundamental tertian chord types, specified as interval sets above root:
 | m6 | R, m3, P5, M6 | {0, 3, 7, 9} |
 | Power (5th) | R, P5 | {0, 7} |
 
-**Status**: Implemented (sus2, sus4, add9, 6, m6, power).
+**Status**: Implemented (sus2, sus4, add9, add11, 6, m6, power).
 
 ### 5.6 Chord-Scale Theory
 
@@ -729,12 +724,11 @@ In a minor key (natural minor):
 | V | V | Major | Dominant (D) — borrowed from harmonic minor |
 | vii° | vii° | Diminished | Dominant (D) — borrowed from harmonic minor |
 
-**Function assignment rules**:
-- T: Contains the tonic note and provides stability.
-- D: Contains the leading tone (semitone below tonic) and tends toward T.
-- PD: Prepares the dominant; neither tonic nor dominant.
+The tables are normative. Tonic chords provide stability, dominant chords tend towards the tonic, and predominant chords prepare the dominant; these are typical traits, not tests, since iii lacks the tonic note and the subtonic VII lacks the leading tone.
 
-**Status**: Implemented for major and minor.
+A chord on a chromatic root takes the function of the degree on which §6.2 spells it. A lowered degree of a major key is borrowed from the parallel minor and takes its function there, so ♭VI is predominant and ♭III tonic.
+
+**Status**: Implemented for major and minor. `harmony/harmonic_function`: `harmonic_function_of_root()` is the one authority; its predominant value is named `Subdominant`.
 
 ### 6.2 Roman Numeral Analysis
 
@@ -754,9 +748,14 @@ degree ::= "I" | "II" | "III" | "IV" | "V" | "VI" | "VII"
          | "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii"
          | "♭" degree | "♯" degree | "N" (Neapolitan)
 quality_modifier ::= "°" | "+" | "ø"
-extension ::= "7" | "9" | "11" | "13" | "maj7" | "maj9"
+extension ::= "7" | "9" | "11" | "13" | "maj7" | "maj9" | "maj11" | "maj13" | altered
+altered ::= ["7"] ("b9" | "#9" | "#11" | "b13" | "alt")
 inversion ::= "6" | "64" | "65" | "43" | "42"
 ```
+
+A degree carries at most one accidental, written `b`/`#` or `♭`/`♯`, and all its letters share one case. A combination that names no quality of Appendix B is refused: °, ø or + with an extension above the 7th, ° or ø with a major 7th, and a lowercase numeral with an altered extension or a maj9, maj11 or maj13.
+
+The canonical numeral of a chord takes its case from the 3rd, uppercase if there is none, and the suffix of its quality. The grammar has no suffix for suspended, added-tone, sixth and power chords; their label is the degree alone, and does not recover the quality.
 
 **Parsing**: Given a Roman numeral string and a key context (*scale type*, *root*), the parser yields a chord instance (pitch class set with root).
 
@@ -771,7 +770,7 @@ inversion ::= "6" | "64" | "65" | "43" | "42"
 
 **Definition 6.3.2** [C]. A *secondary leading-tone chord* vii°/*X* is the diminished triad (or half-diminished or fully-diminished 7th) built on the note a semitone below *X*.
 
-**Constraint**: Secondary dominants are meaningful only when *X* is a major or minor triad (not diminished). In a major key, V/vii° is rarely used because vii° is diminished. The set of standard secondary dominants in a major key is: V/ii, V/iii, V/IV, V/V, V/vi.
+**Constraint**: Secondary dominants are meaningful only when *X* is a major or minor triad (not diminished). The set of standard secondary dominants in a major key is: V/ii, V/iii, V/IV, V/V, V/vi. In natural minor it is: V/III, V/iv, V/v, V/VI, V/VII; ii° is excluded.
 
 **Status**: Implemented. `harmony/applied_chords`: secondary dominant generation, applied chord parsing, and target validation.
 
@@ -779,7 +778,7 @@ inversion ::= "6" | "64" | "65" | "43" | "42"
 
 #### 6.4.1 Neapolitan Sixth
 
-**Definition 6.4.1** [C]. The *Neapolitan sixth* (N6 or ♭II6) is a major triad built on the lowered second scale degree, typically in first inversion. In C minor/major: D♭ major chord (D♭, F, A♭) in first inversion (bass F).
+**Definition 6.4.1** [C]. The *Neapolitan sixth* (N6 or ♭II6) is a major triad built on the lowered second scale degree, in first inversion. In C minor/major: D♭ major chord (D♭, F, A♭) in first inversion (bass F). If the raised root would exceed MIDI 127 the chord is refused.
 
 Function: Predominant, substituting for ii° or iv.
 
@@ -797,9 +796,9 @@ The German augmented sixth is enharmonically equivalent to a dominant 7th chord 
 
 #### 6.4.3 Common-Tone Diminished Chords
 
-**Definition 6.4.3** [C]. A *common-tone diminished seventh* chord shares one pitch class with the chord it embellishes (typically I or V). It is a fully diminished seventh chord whose root is a semitone above the root of the embellished chord.
+**Definition 6.4.3** [C]. A *common-tone diminished seventh* chord shares one pitch class with the chord it embellishes (typically I or V). It is a fully diminished seventh chord that contains the root of the embellished chord, built on the raised second degree above that root.
 
-Example: In C major, the common-tone diminished over I is C♯°7 = {C♯, E, G, B♭}, sharing C♯→none, but sharing the common tone... more precisely: the ct°7 of C major has members {1, 4, 7, 10} (C♯, E, G, B♭), sharing pitch classes E and G with C major {0, 4, 7}.
+Example: the common-tone diminished seventh of C major is D♯°7 = {D♯, F♯, A, C}. C is held while D♯ and F♯ rise to E and G.
 
 #### 6.4.4 Tritone Substitution
 
@@ -835,15 +834,15 @@ The 3rd of the original becomes the 7th of the substitution, and vice versa.
 
 | Type | Progression | Effect |
 |------|------------|--------|
-| Perfect authentic (PAC) | V(7) → I, root position, soprano on 1̂ | Strong closure |
-| Imperfect authentic (IAC) | V(7) → I, inverted or soprano not on 1̂ | Weak closure |
+| Perfect authentic (PAC) | V(7) → I, both in root position, soprano on 1̂ | Strong closure |
+| Imperfect authentic (IAC) | V(7) → I, either chord inverted or soprano not on 1̂ | Weak closure |
 | Half (HC) | * → V | Suspension, openness |
 | Plagal | IV → I | Supplementary closure |
 | Deceptive | V → vi (or other non-tonic) | Thwarted expectation |
-| Phrygian half | iv6 → V (in minor) | Characteristic of minor |
+| Phrygian half | iv6 → V (in minor), bass ♭6̂ → 5̂ | Characteristic of minor |
 
 **Cadence detection** [H]: Identifying cadences in a chord sequence requires:
-1. Pattern matching the terminal chord pair against the templates above.
+1. Pattern matching the terminal chord pair against the templates above. The detector names only V → vi (VI in minor) as deceptive.
 2. Confirming that the cadence occurs at a phrase boundary (this requires metric and formal context, making it heuristic).
 
 ### 6.7 Negative Harmony
@@ -879,7 +878,7 @@ When the chords have unequal cardinality, voice leading is a partial function or
 
 **Definition 7.2.2** [C]. The *nearest-tone search*: among voicings that assign each voice in *A* a distinct pitch class of *B* in any octave within MIDI 0–127, keep the voices in strictly ascending order from the bass, optionally give the bass the first target pitch class, and form no disallowed parallel fifths or octaves (compound intervals included), choose one of least total voice-leading distance. The search is exact. It places voices from the bass upwards and prunes by branch-and-bound, using a Hungarian minimum-cost assignment over the unplaced voices as the lower bound; its worst case is exponential in *k*.
 
-**Status**: Implemented. `voice_leading/voice_leading`: exact nearest-tone search (`voice_lead_nearest_tone`), capped at `MAX_VOICE_LEADING_VOICES` = 12 voices (a larger input returns `VoiceLeadingFailed`), and the unconstrained O(k³) Hungarian assignment (`voice_lead_optimal`).
+**Status**: Implemented. `voice_leading/voice_leading`: exact nearest-tone search (`voice_lead_nearest_tone`), capped at `MAX_VOICE_LEADING_VOICES` = 12 voices (a larger input returns `VoiceLeadingFailed`), and the O(k³) Hungarian assignment (`voice_lead_optimal`), which moves each voice to the nearest tone of its assigned class, keeps the voices uncrossed (unisons allowed) and reports parallels without avoiding them. With the bass locked to the first target class, no other voice goes below it.
 
 ### 7.3 Motion Classification
 
@@ -902,12 +901,12 @@ When the chords have unequal cardinality, voice leading is a partial function or
 |------|------------|----------|
 | No parallel 5ths | Parallel motion into a perfect 5th | Error |
 | No parallel 8ves | Parallel motion into a perfect octave/unison | Error |
-| No direct 5ths/8ves | Similar motion into P5/P8 in outer voices | Warning |
-| Leading tone resolves up | Scale degree 7̂ → 1̂ when in V → I | Warning |
+| No direct 5ths/8ves | Similar motion into P5/P8 in outer voices, unless the soprano moves by step | Warning |
+| Leading tone resolves up | Scale degree 7̂ rises a semitone to 1̂ in V → I | Warning |
 | Chordal 7th resolves down | The 7th of a chord resolves down by step | Warning |
 | No voice crossing | Voice *i* should not move above voice *i*+1 (or below *i*−1) | Warning |
 | No large leaps | Avoid leaps > P8 (or > P5 in inner voices) | Preference |
-| Stepwise resolution preferred | After a leap, prefer stepwise motion in the opposite direction | Preference |
+| Stepwise resolution preferred | After a leap, prefer stepwise motion in the opposite direction; a check of two chords marks each leap that needs one | Preference |
 | Complete chords | Root, 3rd, 5th present; 5th may be omitted for 7th chords | Preference |
 | Double the root | In root position, prefer doubling the root | Preference |
 | Do not double the leading tone | Scale degree 7̂ should not be doubled | Error |
@@ -922,12 +921,14 @@ When the chords have unequal cardinality, voice leading is a partial function or
 
 | Voicing | Algorithm |
 |---------|-----------|
-| Close position | All tones within one octave, ascending from bass |
+| Close position | Each tone the next of its pitch class above the last, ascending from bass; a chord of up to four tones spans less than an octave |
 | Open position | Tones span more than one octave |
 | Drop 2 | Close position with 2nd-from-top voice dropped an octave |
 | Drop 3 | Close position with 3rd-from-top voice dropped an octave |
 | Drop 2+4 | Drop both 2nd and 4th voices |
 | Spread | Bass note separated by ≥ octave from upper structure |
+
+A voicing with a tone outside MIDI 0–127 is refused, not altered.
 
 **Status**: Implemented. All six voicing types (Close, Open, Drop 2, Drop 3, Drop 2+4, Spread) are available.
 
@@ -941,22 +942,22 @@ Constraints:
 - Begin and end on a perfect consonance (P1, P5, P8).
 - All intervals between the two voices must be consonant (P1, m3, M3, P5, m6, M6, P8).
 - No parallel P5s or P8s.
-- No direct (hidden) P5s or P8s.
+- No direct (hidden) P5s or P8s, unless the counterpoint moves by step.
 - Contrary and oblique motion preferred.
 - No voice crossing.
 - Approach the final note by step (leading tone from below, or step from above).
 
 **Second species** (two notes against one): Two counterpoint notes per cantus firmus note. The first note (strong beat) follows first-species consonance rules. The second note (weak beat) may be consonant; if dissonant, it must be a passing tone, approached and left by step in the same direction. A neighbour tone is not admitted, and a dissonance on the final weak beat is rejected because it has no following note to pass into.
 
-**Third species** (four notes against one): Four counterpoint notes per cantus firmus note. Consonance required on the strong beat; passing tones and neighbour tones permitted on weak beats.
+**Third species** (four notes against one): Four counterpoint notes per cantus firmus note. Consonance required on the strong beat; passing tones and neighbour tones permitted on weak beats. A dissonance on the last weak beat is rejected because no note follows it.
 
 **Fourth species** (syncopation): The counterpoint is displaced by a half-note, creating suspensions. A dissonant suspension on the strong beat must resolve down by step to a consonance.
 
-**Fifth species** (florid): Combines elements of all four preceding species.
+**Fifth species** (florid): Combines elements of all four preceding species, with one to four notes per cantus firmus note. A downbeat is consonant, or a suspension held from a consonance and resolved down by step to a consonance in the same measure. Other dissonances are approached and left by step, and successive downbeats form no parallel P5s or P8s.
 
 The specification provides these as constraint sets; an implementation may solve them as constraint satisfaction problems or use them to validate existing counterpoint.
 
-**Status**: Implemented. `voice_leading/counterpoint`: validation for all five species (`check_first_species` through `check_fifth_species`, `check_species` dispatcher) plus first-species backtracking solver (`solve_first_species`).
+**Status**: Implemented. `voice_leading/counterpoint`: validation for all five species (`check_first_species` through `check_fifth_species`, `check_species` dispatcher for the first four, since the fifth needs the note count of each measure) plus first-species backtracking solver (`solve_first_species`).
 
 ### 7.7 Figured Bass Realisation
 
@@ -1010,9 +1011,9 @@ A melody is *predominantly conjunct* if the proportion of conjunct intervals exc
 **Definition 8.3.1** [C]. For a pitch sequence (*p*₁, ..., *p*ₙ):
 
 - *Range*: max(*pᵢ*) − min(*pᵢ*)
-- *Tessitura*: The pitch interval containing the central mass of the melody (e.g., the interval from the 10th to the 90th percentile of pitch values)
+- *Tessitura*: The pitch interval containing the central mass of the melody (the interval between the sorted pitches at 0-based indices ⌊0.1 · *n*⌋ and ⌊0.9 · *n*⌋)
 - *Mean pitch*: (1/*n*) · ∑ᵢ *pᵢ*
-- *Interval histogram*: Frequency distribution of directed intervals between successive notes
+- *Interval histogram*: Frequency distribution of directed intervals between successive notes; intervals beyond an octave count as an octave in their direction
 - *Pitch class histogram*: Frequency distribution of pitch classes
 
 ### 8.4 Melodic Tendency Tones
@@ -1097,17 +1098,23 @@ validation or grouping-preservation operation.
 **Definition 9.3.1** [C]. A *metrical hierarchy* assigns a weight (accent level) to each metrical position. For a measure of *N* pulses, the hierarchy is defined recursively:
 
 - The downbeat (position 0) has the highest weight.
-- In simple metre, positions at powers of 2 subdivisions have weight proportional to the subdivision level.
-- In compound metre, the ternary beat grouping adds an additional level.
+- The measure divides into its stored groups: by the prime factors of their number, twos first, if they are equal, and in a single level if they are not.
+- Each group divides into its pulses by the prime factors of its size, twos first.
 
-Formally, for a measure with *N* pulses, the *metrical weight* of position *k* is:
+Let *L* be the number of levels below the measure and *depth*(*k*) the first level at which position *k* is a boundary, with *depth*(0) = 0. The *metrical weight* of position *k* is:
 
-*w*(*k*, *N*) = max{*j* ∈ **Z≥0** : *k* mod (*N* / 2ʲ) = 0}  (for simple binary metres)
+*w*(*k*) = *L* − *depth*(*k*)
 
-For ternary subdivisions, the recursion branches by 3 instead of 2 at the appropriate level.
+| Metre | Weights |
+|-------|---------|
+| 3/4 | 1 0 0 |
+| 4/4 | 2 0 1 0 |
+| 6/8 | 2 0 0 1 0 0 |
+| 12/8 | 3 0 0 1 0 0 2 0 0 1 0 0 |
+| (3+2)/8 | 2 0 0 1 0 |
 
 **Definition 9.3.2** [C]. *Syncopation* is rhythmic emphasis that contradicts the prevailing metrical hierarchy. A note onset at metrical position *k* is syncopated if:
-- *w*(*k*) < *w*(*k* + *d*), where *d* is the duration of the note, meaning the note sustains through a metrically stronger position than its onset.
+- *w*(*k*) < *w*(*j*) for some pulse *j* with *k* < *j* < *k* + *d*, where *d* is the duration of the note: the note sustains through a metrically stronger position than its onset. A note that ends on the stronger pulse is not syncopated.
 
 ### 9.4 Tuplets
 
@@ -1122,7 +1129,7 @@ For ternary subdivisions, the recursion branches by 3 instead of 2 at the approp
 
 The duration of each note in an *m*:*n* tuplet is (*n*/*m*) times the normal duration of that note value.
 
-Since durations are represented as exact rationals (§9.1), tuplet durations are exactly representable: a triplet eighth note has duration (2/3) · (1/2 beat) = 1/3 beat.
+Since durations are represented as exact rationals (§9.1), tuplet durations are exactly representable: a triplet eighth note has duration (2/3) · (1/8) = 1/12 of a whole note, the unit of `Beat`.
 
 **Nested tuplets**: A tuplet within a tuplet produces a compound ratio. A triplet of quintuplets: each sub-note has duration (2/3) · (4/5) · *d* = (8/15) · *d*, where *d* is the base note duration. Exact rational arithmetic handles this without approximation.
 
@@ -1141,9 +1148,9 @@ The LCM alignment point for metres of length *a* beats and *b* beats is lcm(*a*,
 **Definition 9.6.1** [C]. An *Euclidean rhythm* E(*k*, *n*) distributes *k* onsets as evenly as possible among *n* time slots, computed by Bjorklund's algorithm (equivalent to the Bresenham line-drawing algorithm).
 
 **Properties**:
-- E(*k*, *n*) maximises the sum of inter-onset intervals' minimum values.
-- E(*k*, *n*) is a rotation of E(*n* − *k*, *n*) (the complement).
-- E(*k*, *n*) with rotation *r* is denoted E(*k*, *n*)*r*, where onset positions are cyclically shifted by *r* slots.
+- Every inter-onset interval of E(*k*, *n*) is ⌊*n*/*k*⌋ or ⌈*n*/*k*⌉ slots.
+- The slots without an onset in E(*k*, *n*) form a rotation of E(*n* − *k*, *n*).
+- E(*k*, *n*) with rotation *r* is denoted E(*k*, *n*)*r*, where the pattern begins at slot *r*: an onset at slot *s* moves to slot (*s* − *r*) mod *n*.
 
 **Status**: Implemented with presets (Tresillo, Cinquillo, Son clave, Rumba clave, Bossa nova, Gahu).
 
@@ -1166,7 +1173,7 @@ If the old tempo is *T*₁ BPM with beat unit *b*₁, and a *p*:*q* tuplet in th
 
 *T*₂ = *T*₁ · (*p*/*q*) · (*b*₁ / *b*₂)
 
-where *b*₂ is the new beat unit. Since all values are rational, the tempo ratio is exact.
+where *b*₂ is the written value, in the old tempo, of the note that becomes the new beat; the triplet quaver of a crotchet beat has *p*:*q* = 3:2, *b*₁ = 1/4 and *b*₂ = 1/8, so *T*₂ = 3 · *T*₁. Since all values are rational, the tempo ratio is exact.
 
 ### 9.9 Swing and Shuffle
 
@@ -1350,7 +1357,7 @@ The second condition makes the action of IVLS on *S* *simply transitive* (free a
 
 K-nets are used to express structural relationships between pitch collections that are not related by simple transposition or inversion.
 
-The identification and comparison of K-nets involves the notion of *isography* (same graph structure, possibly different labels) and *strong isography* (same graph with labels related by a uniform transformation), which are heuristic analytical judgements.
+The identification and comparison of K-nets involves the notion of *isography* (same graph structure, possibly different labels) and *strong isography* (same graph with the same transformation on every corresponding edge). Transposing every node by *k* keeps each *T*-label and adds 2*k* to each *I*-label. The result is positively isographic to the original (Lewin's ⟨*T*₂ₖ⟩), and strongly so only when there is no *I*-label or 2*k* ≡ 0 (mod 12). Which graph to draw on a passage is an analytical judgement.
 
 ---
 
@@ -1387,22 +1394,24 @@ The identification and comparison of K-nets involves the notion of *isography* (
 
 **Definition 12.4.1** [C]. The *Forte number* is a standard label for each set class (TI-equivalence class), written as *c*-*n* where *c* is the cardinality and *n* is the ordinal position in Forte's catalogue.
 
-The complete catalogue contains 220 distinct set classes (including the empty set, singletons, and the aggregate). The specification includes the full catalogue as a lookup table mapping prime form → Forte number.
+The complete catalogue contains 224 distinct set classes: 1, 1, 6, 12, 29, 38, 50, 38, 29, 12, 6, 1 and 1 of cardinality 0 to 12, from the empty set to the aggregate. The specification includes the full catalogue as a lookup table mapping prime form → Forte number.
 
 ### 12.5 Z-Relation
 
 **Definition 12.5.1** [C]. Two pcsets are *Z-related* if they share the same interval class vector but are not related by transposition or inversion (i.e., they have different prime forms).
 
-There are 19 Z-related pairs in the 12-TET system.
+There are 23 Z-related pairs in the 12-TET system: one of tetrachords, three of pentachords, fifteen of hexachords, and the complements of the first four.
 
 ### 12.6 Similarity Relations
 
 **Definition 12.6.1** [C]. Several similarity measures between pcsets:
 
 - **R₀**: *A* and *B* have the same cardinality, and their ICVs differ in every entry (maximum dissimilarity).
-- **R₁**: *A* and *B* have the same cardinality, and their ICVs differ in exactly one entry, by exactly 1.
-- **R₂**: *A* and *B* have the same cardinality, and their ICVs differ in exactly one entry (by any amount).
-- **Rₚ**: *A* and *B* have the same cardinality, and one can be embedded in the other after at most one transposition (the "inclusion" relation).
+- **R₁**: *A* and *B* have the same cardinality, their ICVs agree in exactly four entries, and the other two entries are interchanged. E.g., 4-2 ⟨2, 2, 1, 1, 0, 0⟩ and 4-3 ⟨2, 1, 2, 1, 0, 0⟩.
+- **R₂**: *A* and *B* have the same cardinality, their ICVs agree in exactly four entries, and the other two entries are not interchanged. E.g., 5-10 ⟨2, 2, 3, 1, 1, 1⟩ and 5-Z12 ⟨2, 2, 2, 1, 2, 1⟩.
+- **Rₚ**: *A* and *B* have the same cardinality *c* ≥ 2, and some transposition of *B* shares at least *c* − 1 pitch classes with *A*.
+
+These are Forte's relations. The entries of an ICV sum to *c*(*c* − 1)/2, so two sets of equal cardinality never differ in exactly one entry.
 
 ### 12.7 Twelve-Tone Serialism
 
@@ -1437,8 +1446,8 @@ These are computed for all *n* ∈ {0, 1, ..., 11}, yielding (at most) 48 distin
 Types of combinatoriality:
 - *P-combinatorial*: A transposition of the hexachord yields its complement.
 - *I-combinatorial*: An inversion yields the complement.
-- *R-combinatorial*: The retrograde yields the complement (trivially true for all hexachords).
-- *RI-combinatorial*: A retrograde-inversion yields the complement.
+- *R-combinatorial*: The retrograde of the row begins with the complement (true of every row).
+- *RI-combinatorial*: A retrograde-inversion of the row begins with the complement: an inversion maps the second hexachord onto itself.
 - *All-combinatorial*: Satisfies all four types (there are exactly 6 all-combinatorial hexachords).
 
 ---
@@ -1505,10 +1514,10 @@ The pitch class group generalises to **Z**/*n***Z** for *n*-EDO. All operations 
 | Pythagorean | All fifths are pure (3/2) except one "wolf fifth" |
 | Quarter-comma meantone | Fifths tempered narrow by 1/4 syntonic comma; pure major thirds |
 | Third-comma meantone | Fifths tempered narrow by 1/3 syntonic comma; pure minor thirds |
-| Werckmeister III | 4 fifths tempered by 1/4 Pythagorean comma; rest pure |
-| Kirnberger III | Progressive tempering from C around the circle of fifths |
-| Vallotti | 6 fifths tempered by 1/6 Pythagorean comma |
-| Young #2 | Similar to Vallotti with different starting point |
+| Werckmeister III | C–G–D–A and B–F♯ narrowed by 1/4 Pythagorean comma each; rest pure |
+| Kirnberger III | C–G–D–A–E narrowed by 1/4 syntonic comma each, F♯–C♯ by the schisma; rest pure |
+| Vallotti | F–C–G–D–A–E–B narrowed by 1/6 Pythagorean comma each; rest pure |
+| Young #2 | C–G–D–A–E–B–F♯ narrowed by 1/6 Pythagorean comma each; rest pure |
 | 12-TET | All fifths equally tempered by 1/12 Pythagorean comma |
 
 Each temperament is specified as a table of 12 pitch deviations from 12-TET, measured in cents. This table is the *tuning table*.
@@ -1671,9 +1680,10 @@ The following types form the core data model. Each is specified with its fields,
 
 #### 15.1.5 NoteEvent
 
-**Fields**: `pitch : Z (MIDI)`, `start : Beat`, `duration : Beat`, `velocity : Z ∈ [0, 127]`, `muted : bool`
+**Fields**: `pitch : Z (MIDI)`, `start : Beat`, `duration : Beat`, `velocity : Z ∈ [0, 127]`, `muted : bool`, `release_velocity : Z ∈ [0, 127]`
 
-**Extended**: `spelled_pitch : SpelledPitch` (optional; present when spelling context is available).
+A NoteEvent carries no spelling: the Score IR Note holds the spelled pitch, and §2.5 defines how a
+MIDI pitch is spelled when only the sounding pitch is known.
 
 #### 15.1.6 ChordVoicing
 
@@ -1696,15 +1706,18 @@ analytical uses of `ChordVoicing` remain subject to their owning API's stated pr
 
 #### 15.1.7 ScaleDefinition
 
-**Fields**: `name : String`, `intervals : [bool; 12]`, `note_count : Z`, `description : String`
+**Fields**: `name : String`, `intervals : [Z; 12]` (ascending semitones above the tonic, of which the
+first `note_count` are in use), `note_count : Z`, `description : String`
 
-**Extended**: `interval_pattern : Vec<Z>` (successive step sizes), `generator : Option<(Z, Z)>` (generator interval and cardinality, if applicable).
+**Derived**: `step_pattern() : Vec<Z>` (successive step sizes, whose sum is 12). The binary vector of
+§4.1 is the characteristic function of `intervals`. Whether a scale is generated (§4.6) is computed
+from its pitch classes and is not a stored field.
 
 #### 15.1.8 TimeSignature
 
 **Fields**: `groups : Vec<Z+>`, `denominator : Z+`
 
-**Derived**: `numerator() = sum(groups)`, `metre_type() : {Simple, Compound, Asymmetric}`
+**Derived**: `numerator() = sum(groups)`, `metre_type() : {Simple, Compound, Asymmetric, Complex}`
 
 **Invariant**: `groups` is non-empty, its sum is representable and positive, and `denominator` is
 a power of two. Components are construction-safe and read-only; dynamic input uses a checked
@@ -1724,7 +1737,10 @@ factory.
 
 #### 15.1.11 HarmonicState
 
-**Fields**: `key : (ScaleDefinition, PitchClass)`, `chord : ChordVoicing`, `function : HarmonicFunction`, `history : Vec<HarmonicState>`
+**Fields**: `key : HarmonicKey` (root pitch class and mode), `chord_root : PitchClass`, `chord_quality : String`, `function : HarmonicFunction`
+
+The history *H* of §6.5.1 is the sequence of states that the caller keeps. No transition or
+classification reads it, so a single state does not store it.
 
 ### 15.2 External Representation Formats
 
@@ -1807,7 +1823,9 @@ The compact ABC reader implements a fail-closed, single-tune, monophonic subset 
 requires one positive `X:` reference and one terminating `K:` field; accepts descriptive header
 fields, simple or free `M:`, positive rational `L:`, one positive-integer `Q:` rate with an exact
 single beat unit, letter notes, `z` rests, exact integer/slash length multipliers, default
-pitch-wide bar accidental propagation, plain bar lines, and comments. An absent `M:` remains free
+pitch-wide bar accidental propagation, plain bar lines, and comments. An empty line ends the tune;
+only comments may follow it. The metre keeps its written numerator and denominator, and a bare `Q:`
+counts unit note lengths whatever the order of the fields. An absent `M:` remains free
 metre rather than becoming 4/4. An absent `L:` follows ABC's meter-derived rule: 1/16 below 3/4,
 otherwise 1/8, with free/common/cut time using 1/8. Note timing uses checked rational
 multiplication and accumulation; pitch outside MIDI 0…127 is rejected rather than clamped.
@@ -1869,7 +1887,8 @@ the same on both sides of the reference. Expansion fails if any resulting Score 
 non-finite or non-positive.
 
 The low-level LilyPond helper profile is also loss-accountable. Pitch, key, time-signature, note,
-rest, chord, and fragment construction return `Result` and reject invalid source state. Every
+rest, chord, and fragment construction return `Result` and reject invalid source state, including
+accidentals wider than LilyPond's double sharp and double flat. Every
 positive rational duration is preserved: conventional values use LilyPond's power-of-two,
 long-value, and augmentation-dot tokens, while all other values use exact `1*N/D` duration
 multipliers. A flat `NoteEvent` fragment must be temporally ordered and non-overlapping; explicit
@@ -1936,10 +1955,10 @@ The following table maps specification sections to their implementation status a
 |---------|--------|--------|----------|-----------|
 | §2.5 | Spelled Pitch | Complete | — | `pitch/spelled_pitch`: SpelledPitch, SPN parsing, line-of-fifths |
 | §3.2–3.4 | Diatonic Intervals | Complete | — | `pitch/diatonic_interval`: DiatonicInterval (Z×Z), apply, round-trip |
-| §5.3 | Extended Chords | Complete | — | `harmony/chromatic`: All 34 Appendix B chord qualities |
+| §5.3 | Extended Chords | Complete | — | `harmony/roman_numeral`: All 34 Appendix B chord qualities |
 | §6.3 | Secondary Dominants | Complete | — | `harmony/applied_chords`: V/x, viio/x detection and generation |
 | §6.4 | Chromatic Harmony | Complete | — | `harmony/chromatic`: Neapolitan, augmented sixths, tritone sub |
-| §6.6 | Cadences | Complete | — | `harmony/harmonic_function`: PAC, IAC, HC, DC, PC templates |
+| §6.6 | Cadences | Complete | — | `harmony/cadence`: PAC, IAC, HC, DC, PC and Phrygian templates |
 | §7.4 | Voice-Leading Constraints | Complete | — | `voice_leading/constraints`: All 11 rules with configurable severity |
 | §9.2–9.3 | Time Signature / Metre | Complete | — | `rhythm/meter`: TimeSignature, metrical hierarchy |
 | §9.4 | Tuplets | Complete | — | `rhythm/tuplet`: Tuplet with exact rational arithmetic |
@@ -1979,6 +1998,8 @@ The following table maps specification sections to their implementation status a
 ## Appendix B: Named Chord Quality Registry
 
 Complete registry of chord qualities with their interval sets, to be used by the chord construction and recognition subsystems.
+Letter case is ignored except where it carries meaning: a leading capital M is major, so M7 is not
+m7, and a capital-M symbol absent from the table is unknown. ♭ and ♯ may also be written b and #.
 
 | Name | Symbol(s) | Intervals (semitones above root) |
 |------|-----------|--------------------------------|
@@ -2004,6 +2025,7 @@ Complete registry of chord qualities with their interval sets, to be used by the
 | Dominant 7(♯9) | 7♯9 | {0, 4, 7, 10, 3} |
 | Dominant 11th | 11 | {0, 4, 7, 10, 2, 5} |
 | Minor 11th | m11 | {0, 3, 7, 10, 2, 5} |
+| Major 11th | maj11 | {0, 4, 7, 11, 2, 5} |
 | Dominant 7(♯11) | 7♯11 | {0, 4, 7, 10, 6} |
 | Dominant 13th | 13 | {0, 4, 7, 10, 2, 9} |
 | Major 13th | maj13 | {0, 4, 7, 11, 2, 9} |

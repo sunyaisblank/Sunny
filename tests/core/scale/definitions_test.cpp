@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_vector.hpp>
+#include <sunny/core/pitch/pitch_class_set.hpp>
 #include <sunny/core/scale/definitions.hpp>
 
 using namespace sunny::core;
@@ -367,5 +368,83 @@ TEST_CASE("step_pattern round-trip (§16.1.4)", "[scale][core]") {
                 sum += s;
             REQUIRE(sum == 12);
         }
+    }
+}
+
+TEST_CASE("every catalogued scale has the interval pattern of its table row", "[scale][core]") {
+    const std::vector<std::pair<std::string_view, std::vector<int>>> rows{
+        {"ionian", {2, 2, 1, 2, 2, 2, 1}},
+        {"major", {2, 2, 1, 2, 2, 2, 1}},
+        {"dorian", {2, 1, 2, 2, 2, 1, 2}},
+        {"phrygian", {1, 2, 2, 2, 1, 2, 2}},
+        {"lydian", {2, 2, 2, 1, 2, 2, 1}},
+        {"mixolydian", {2, 2, 1, 2, 2, 1, 2}},
+        {"aeolian", {2, 1, 2, 2, 1, 2, 2}},
+        {"minor", {2, 1, 2, 2, 1, 2, 2}},
+        {"locrian", {1, 2, 2, 1, 2, 2, 2}},
+        {"harmonic_minor", {2, 1, 2, 2, 1, 3, 1}},
+        {"melodic_minor", {2, 1, 2, 2, 2, 2, 1}},
+        {"dorian_b2", {1, 2, 2, 2, 2, 1, 2}},
+        {"lydian_augmented", {2, 2, 2, 2, 1, 2, 1}},
+        {"lydian_dominant", {2, 2, 2, 1, 2, 1, 2}},
+        {"mixolydian_b6", {2, 2, 1, 2, 1, 2, 2}},
+        {"locrian_natural2", {2, 1, 2, 1, 2, 2, 2}},
+        {"super_locrian", {1, 2, 1, 2, 2, 2, 2}},
+        {"whole_tone", {2, 2, 2, 2, 2, 2}},
+        {"diminished_hw", {1, 2, 1, 2, 1, 2, 1, 2}},
+        {"diminished_wh", {2, 1, 2, 1, 2, 1, 2, 1}},
+        {"augmented", {3, 1, 3, 1, 3, 1}},
+        {"chromatic", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+        {"tritone", {6, 6}},
+        {"pentatonic_major", {2, 2, 3, 2, 3}},
+        {"pentatonic_minor", {3, 2, 2, 3, 2}},
+        {"blues", {3, 2, 1, 1, 3, 2}},
+        {"bebop_dominant", {2, 2, 1, 2, 2, 1, 1, 1}},
+        {"bebop_major", {2, 2, 1, 2, 1, 1, 2, 1}},
+        {"bebop_minor", {2, 1, 1, 1, 2, 2, 1, 2}},
+        {"hungarian_minor", {2, 1, 3, 1, 1, 3, 1}},
+        {"double_harmonic", {1, 3, 1, 2, 1, 3, 1}},
+        {"hirajoshi", {2, 1, 4, 1, 4}},
+        {"in_sen", {1, 4, 2, 3, 2}},
+        {"kumoi", {2, 1, 4, 2, 3}},
+        {"pelog", {1, 2, 4, 1, 4}},
+        {"iwato", {1, 4, 1, 4, 2}},
+        {"prometheus", {2, 2, 2, 3, 1, 2}},
+    };
+    for (const auto& [name, pattern] : rows) {
+        CAPTURE(name);
+        const auto scale = find_scale(name);
+        REQUIRE(scale.has_value());
+        std::vector<int> found;
+        const auto intervals = scale->get_intervals();
+        for (std::size_t i = 0; i < intervals.size(); ++i)
+            found.push_back((i + 1 < intervals.size() ? intervals[i + 1] : 12) - intervals[i]);
+        CHECK(found == pattern);
+    }
+}
+
+TEST_CASE("modes share one interval vector and symmetric scales repeat at their period",
+          "[scale][core]") {
+    const auto classes = [](std::string_view name) {
+        PitchClassSet set;
+        for (const auto interval : find_scale(name).value().get_intervals())
+            set.insert(PitchClass::wrapped(interval));
+        return set;
+    };
+    for (const auto mode :
+         {"ionian", "dorian", "phrygian", "lydian", "mixolydian", "aeolian", "locrian"}) {
+        CAPTURE(mode);
+        CHECK(pcs_interval_vector(classes(mode)) == std::array<int, 6>{2, 5, 4, 3, 6, 1});
+        CHECK(pcs_t_equivalent(classes(mode), classes("ionian")));
+    }
+    for (const auto& [name, period] : {std::pair{"whole_tone", 2},
+                                       std::pair{"diminished_hw", 3},
+                                       std::pair{"augmented", 4},
+                                       std::pair{"tritone", 6},
+                                       std::pair{"ionian", 12}}) {
+        CAPTURE(name);
+        const auto scale = classes(name);
+        for (int shift = 1; shift <= 12; ++shift)
+            CHECK((pcs_transpose(scale, shift) == scale) == (shift % period == 0));
     }
 }

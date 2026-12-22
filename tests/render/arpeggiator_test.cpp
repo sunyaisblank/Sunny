@@ -239,3 +239,40 @@ TEST_CASE("Arpeggio event timing is exact or declined", "[arpeggio][render]") {
     REQUIRE_FALSE(generate_arpeggio(voicing, ArpDirection::Up, Beat{0, 1}, 0.5, 1));
     REQUIRE_FALSE(generate_arpeggio({}, ArpDirection::Up, Beat{1, 4}, 0.5, 1));
 }
+
+TEST_CASE("Arpeggio gate below the rational approximation is declined", "[arpeggio][render]") {
+    // The nearest fraction to 1/100000 with a denominator up to 10000 is zero.
+    ChordVoicing voicing;
+    voicing.notes = {60};
+    const auto silent = generate_arpeggio(voicing, ArpDirection::Up, Beat{1, 4}, 1.0e-5, 1);
+    REQUIRE_FALSE(silent);
+    CHECK(silent.error() == ErrorCode::RenderUnrepresentableTiming);
+    const auto shortest = generate_arpeggio(voicing, ArpDirection::Up, Beat{1, 4}, 1.0e-4, 1);
+    REQUIRE(shortest);
+    CHECK((*shortest)[0].duration == Beat{1, 40000});
+}
+
+TEST_CASE("Arpeggiator accepts its whole parameter domain and nothing beyond it",
+          "[arpeggio][render]") {
+    Arpeggiator arpeggiator;
+    CHECK(arpeggiator.set_octave_range(1));
+    CHECK(arpeggiator.set_octave_range(11));
+    CHECK_FALSE(arpeggiator.set_octave_range(0));
+    CHECK_FALSE(arpeggiator.set_octave_range(12));
+    CHECK(arpeggiator.octave_range() == 11);
+    CHECK(arpeggiator.set_gate(1.0));
+    CHECK_FALSE(arpeggiator.set_gate(1.0001));
+    CHECK_FALSE(arpeggiator.set_gate(0.0));
+    CHECK(arpeggiator.gate() == 1.0);
+
+    sunny::core::ChordVoicing voicing;
+    voicing.notes = {60, 64};
+    const auto events =
+        generate_arpeggio(voicing, ArpDirection::Up, sunny::core::Beat{1, 8}, 1.0, 1);
+    REQUIRE(events.has_value());
+    REQUIRE(events->size() == 2);
+    for (const auto& event : *events) {
+        CHECK(event.velocity == 100);
+        CHECK(event.duration == sunny::core::Beat{1, 8});
+    }
+}

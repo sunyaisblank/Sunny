@@ -727,3 +727,56 @@ TEST_CASE("Envelope retrigger restarts the attack from the current level", "[mod
     CHECK_THAT(values[0], WithinAbs(0.25 + 0.75 / 480.0, 1e-12));
     CHECK(values.back() == 1.0);
 }
+
+TEST_CASE("LFO phase stays inside one cycle when the sum rounds up", "[modulation][render]") {
+    // (1 - 2^-53) + 1 rounds to 2, which is phase zero of the next cycle.
+    Lfo lfo;
+    REQUIRE(lfo.set_waveform(LfoWaveform::Saw));
+    REQUIRE(lfo.set_frequency(48000.0));
+    REQUIRE(lfo.set_phase(std::nextafter(1.0, 0.0)));
+    REQUIRE(lfo.process(48000.0));
+    for (int sample = 0; sample < 3; ++sample)
+        CHECK(lfo.process(48000.0).value() == -1.0);
+}
+
+TEST_CASE("LFO triangle and square take their stated value at every eighth of a cycle",
+          "[modulation][render]") {
+    const auto cycle = [](LfoWaveform waveform) {
+        Lfo lfo;
+        REQUIRE(lfo.set_waveform(waveform));
+        REQUIRE(lfo.set_frequency(1.0));
+        std::vector<double> values;
+        for (int i = 0; i < 8; ++i)
+            values.push_back(lfo.process(8.0).value());
+        return values;
+    };
+    CHECK(cycle(LfoWaveform::Triangle) ==
+          std::vector<double>{0.0, 0.5, 1.0, 0.5, 0.0, -0.5, -1.0, -0.5});
+    CHECK(cycle(LfoWaveform::Square) ==
+          std::vector<double>{1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0});
+}
+
+TEST_CASE("Envelope follows straight lines through every stage", "[modulation][render]") {
+    Envelope envelope;
+    REQUIRE(envelope.set_attack(0.002));
+    REQUIRE(envelope.set_decay(0.002));
+    REQUIRE(envelope.set_sustain(0.8));
+    REQUIRE(envelope.set_release(0.004));
+    envelope.trigger();
+    const auto expect = [&](std::initializer_list<double> values) {
+        for (const double value : values)
+            CHECK_THAT(envelope.process(1000.0).value(), Catch::Matchers::WithinAbs(value, 1e-12));
+    };
+    expect({0.5, 1.0, 0.9, 0.8, 0.8});
+    envelope.release();
+    expect({0.6, 0.4, 0.2, 0.0});
+    CHECK(envelope.state() == EnvelopeState::Idle);
+
+    // 0.07 s at 100 Hz is seven samples, although the product rounds just above seven.
+    Envelope rounded;
+    REQUIRE(rounded.set_attack(0.07));
+    rounded.trigger();
+    for (int i = 0; i < 7; ++i)
+        REQUIRE(rounded.process(100.0));
+    CHECK(rounded.value() == 1.0);
+}

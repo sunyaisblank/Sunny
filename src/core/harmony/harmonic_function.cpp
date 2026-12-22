@@ -72,6 +72,20 @@ std::string determine_quality(const std::vector<int>& intervals) {
 
 } // namespace
 
+HarmonicFunction
+harmonic_function_of_root(PitchClass chord_root, PitchClass key_root, bool is_minor) {
+    const std::span<const Interval> scale =
+        is_minor ? std::span<const Interval>(SCALE_MINOR) : std::span<const Interval>(SCALE_MAJOR);
+    const auto spelled =
+        spell_scale_degree(chord_root - key_root, scale, is_minor).value_or(SpelledDegree{0, 0});
+    // A lowered degree in major is borrowed from the parallel minor and takes
+    // its function there (bVI is predominant, bIII tonic); other degrees take
+    // the function of their own mode.
+    const auto& functions =
+        (is_minor || spelled.accidental < 0) ? MINOR_FUNCTIONS : MAJOR_FUNCTIONS;
+    return functions[static_cast<std::size_t>(spelled.degree)];
+}
+
 ChordAnalysis
 analyze_chord_function(const PitchClassSet& chord_pcs, PitchClass key_root, bool is_minor) {
     ChordAnalysis result{};
@@ -133,12 +147,7 @@ analyze_chord_function(const PitchClassSet& chord_pcs, PitchClass key_root, bool
     const int accidental = spelled ? spelled->accidental : 0;
     result.degree = degree + 1; // 1-indexed
     result.accidental = accidental;
-
-    // A lowered degree in major is borrowed from the parallel minor and takes
-    // its function there (bVI is predominant, bIII tonic); other degrees take
-    // the function of their own mode.
-    const auto& functions = (is_minor || accidental < 0) ? MINOR_FUNCTIONS : MAJOR_FUNCTIONS;
-    result.function = functions[degree];
+    result.function = harmonic_function_of_root(chord_root, key_root, is_minor);
 
     // Generate Roman numeral
     bool is_major_chord = (result.quality == "major" || result.quality == "major7" ||

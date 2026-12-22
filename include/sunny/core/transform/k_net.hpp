@@ -164,10 +164,10 @@ struct KNet {
 /**
  * @brief Check if two K-nets are strongly isographic
  *
- * Strongly isographic: isographic, and all corresponding T-labels
- * differ by the same constant, and all corresponding I-labels differ
- * by the same constant. Equivalently: one K-net can be obtained from
- * the other by applying a uniform <T_n> or <I_n> to all nodes.
+ * Strongly isographic: isographic, and corresponding edges carry the same
+ * transformation. Transposing every node by k leaves T-labels alone and adds
+ * 2k to every I-label, so it preserves strong isography only if the network
+ * has no I-label or 2k = 0 (mod 12).
  */
 [[nodiscard]] bool knet_strongly_isographic(const KNet& a, const KNet& b);
 

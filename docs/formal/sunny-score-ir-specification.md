@@ -27,7 +27,7 @@ The Score IR is designed to satisfy five constraints simultaneously:
 
 4. **Incremental mutability**: An agent must be able to modify the document at any granularity — insert a note, reorchestrate a passage, restructure a section — while the IR maintains its internal consistency invariants automatically or reports violations explicitly.
 
-5. **Deterministic compilation**: The mapping from Score IR to each rendering target is reproducible. File targets are total for valid input. A stateful DAW target additionally returns capability diagnostics when its public API cannot represent an IR feature; it must never guess a substitute operation.
+5. **Deterministic compilation**: The mapping from Score IR to each rendering target is reproducible. A file target returns one output for valid input, or a typed refusal when a value has no form in the target. A stateful DAW target additionally returns capability diagnostics when its public API cannot represent an IR feature; it must never guess a substitute operation.
 
 ### 0.3 Notation Conventions
 
@@ -1087,9 +1087,9 @@ The layer is *derived* (computable from the note content plus the key signature 
 
 | Value | Abbreviation | Description |
 |-------|-------------|-------------|
-| `Tonic` | T | Stability and rest; includes I, vi, iii |
-| `Predominant` | PD | Departure from tonic, preparation for dominant; includes IV, ii, vi (contextual) |
-| `Dominant` | D | Tension seeking resolution to tonic; includes V, vii° |
+| `Tonic` | T | Stability and rest; includes I, iii, vi in major and i, III in minor |
+| `Predominant` | PD | Departure from tonic, preparation for dominant; includes ii, IV in major and ii°, iv, VI in minor |
+| `Dominant` | D | Tension seeking resolution to tonic; includes V, vii° in major and v, V, VII, vii° in minor |
 | `Ambiguous` | — | Function cannot be determined with confidence (e.g., chromatic or non-functional harmony) |
 
 The `Ambiguous` value is used when the harmonic context is insufficient to assign a clear function — common in chromatic passages, modal interchange, and non-functional harmony. The `confidence` field provides a continuous measure alongside this discrete classification.
@@ -1146,7 +1146,7 @@ From the Theory Spec (§6.6): `PerfectAuthentic`, `ImperfectAuthentic`, `Half`, 
 
 **Invariant**: The harmonic annotation layer is *consistent* with the note content if, for each annotation entry, the pitch classes present in all parts at that time position are explainable as chord tones or classified non-chord tones. When note content is edited, the annotation layer is marked *stale* for the affected region. Re-analysis of stale regions is an explicit operation (not automatic), preserving agent control over interpretation.
 
-**Stale region tracking**: The Score IR maintains a set of *stale intervals* — a list of non-overlapping `(ScoreTime, ScoreTime)` pairs representing regions where the harmonic annotation may no longer match the note content. When a mutation affects notes in a region [*a*, *b*), the interval [*a*, *b*) is added to the stale set (merging with any overlapping existing intervals). When the agent explicitly re-analyses a region, the corresponding interval is removed from the stale set. The same mechanism applies to the OrchestrationLayer. The stale set is persisted in serialisation and survives round-trip save/load.
+**Stale region tracking**: The Score IR maintains a set of *stale intervals* — a list of non-overlapping `(ScoreTime, ScoreTime)` pairs representing regions where the harmonic annotation may no longer match the note content. When a mutation affects notes in a region [*a*, *b*), the interval [*a*, *b*) is added to the stale set (merging with any overlapping existing intervals). When the agent explicitly re-analyses a region, the corresponding interval is removed from the stale set. Overlapping and adjoining intervals merge only when they select the same Parts. The OrchestrationLayer has its own stale set, extended by Reorchestrate, DoubleAtInterval, SetTextureRole, and ApplyVoiceLeading over their region and by instrument reassignment over the whole Part; no automatic operation clears it. The stale set is persisted in serialisation and survives round-trip save/load.
 
 ---
 
@@ -1210,30 +1210,29 @@ Views serve two functions: they provide an agent with simplified representations
 **Definition 8.2.1**. A *PianoReduction* collapses all parts into two staves (treble and bass), preserving harmonic content while simplifying texture.
 
 **Algorithm** [H]:
-1. For each harmonic region (from the HarmonicAnnotationLayer), collect all sounding pitch classes across all parts.
-2. Distribute pitches to treble and bass staves based on register (above/below middle C as default split point, adjustable).
-3. Reduce to a maximum of 4 voices per staff.
-4. Preserve the melody voice (identified from the OrchestrationLayer) as the top voice of the treble staff.
-5. Preserve the bass line as the bottom voice of the bass staff.
-6. Eliminate octave doublings.
+1. Collect every note of every part, bar by bar.
+2. Assign notes at or above middle C to the treble staff and the rest to the bass staff.
+3. When an orchestration annotation exists, keep one note of each pitch class per onset and staff,
+   preferring the Melody part's note in the treble and the BassLine part's note in the bass, then
+   the outermost note; and keep at most four notes per onset and staff in the same preference.
+4. Without orchestration annotations, keep every note, because no role distinguishes them.
+5. Divide each voice at every change of its sounding notes and tie the pieces. Articulations,
+   dynamics, ornaments, and technical marks stay on the attack. Lyrics and glissandi are omitted,
+   since a merged voice has no lyric lane or glissando partner.
 
-**Output**: A two-part Score IR with staves labelled "Treble" and "Bass" and a piano instrument assignment.
+A source whose Parts have bars of unequal length has no common vertical alignment and is refused.
+
+**Output**: A Score with one two-staff Piano Part.
 
 #### 8.2.2 ShortScore
 
-**Definition 8.2.2**. A *ShortScore* collapses parts by instrument family, producing a condensed score with one staff per family (or two for families spanning treble and bass range).
+**Definition 8.2.2**. A *ShortScore* collapses parts by instrument family (strings, woodwinds,
+brass, percussion, keyboard, voices, electronic) into one two-staff Part per family that has notes.
+Middle C and above goes to the treble staff.
 
-| Staff | Source Parts |
-|-------|-------------|
-| Woodwinds (treble) | Flutes, oboes, clarinets (upper register) |
-| Woodwinds (bass) | Bassoons, bass clarinet |
-| Brass (treble) | Horns, trumpets |
-| Brass (bass) | Trombones, tuba |
-| Percussion | All percussion |
-| Strings (treble) | Violins, violas |
-| Strings (bass) | Cellos, double basses |
-
-The collapsing algorithm preserves the highest and lowest sounding pitch in each family at each time point and marks omitted inner voices with cue-sized noteheads or an ellipsis annotation.
+Every sounding note is retained. At an onset with more than two notes on a staff, those between the
+highest and the lowest take cue-sized noteheads. Division, ties, omitted lyrics and glissandi, and
+the refusal of unequal bars follow the PianoReduction. A score without notes yields one empty Part.
 
 #### 8.2.3 PartExtract
 
@@ -1241,16 +1240,20 @@ The collapsing algorithm preserves the highest and lowest sounding pitch in each
 - All events from the selected part.
 - Key and time signatures from the global maps.
 - Rehearsal marks and section labels.
-- Cue notes from other parts at significant entries (configurable: after rests of *n* or more bars).
-- Transposition applied if the part is a transposing instrument.
+- One cue note at the start of the last bar of each rest of *n* or more bars (default 4; zero disables cues), taken from the Melody part or else from the highest note at that bar's start. It lasts one beat of the metre, or the opening rest if that is shorter; a bar opening with a tuplet rest or having no other sounding part receives none.
+- The part's transposition, so that notation exports show written pitch.
+- Its orchestration annotations, except those that name another part.
 
 This is the standard format for producing individual performer parts.
 
 #### 8.2.4 HarmonicSkeleton
 
-**Definition 8.2.4**. A *HarmonicSkeleton* reduces the score to its chord progression, stripping all melodic and rhythmic detail.
-
-**Output**: A sequence of (ScoreTime, duration, ChordSymbol) entries, equivalent to a lead sheet without melody. This is the most compressed view and is useful for harmonic analysis, reharmonisation, and formal structure review.
+**Definition 8.2.4**. A *HarmonicSkeleton* reduces the score to its chord tones. It removes grace
+notes, ornaments, and every note classified as a non-chord tone in the harmonic layer, and keeps the
+rhythm of what remains; an event left without notes becomes a rest of equal duration. Parts, staves,
+and the harmonic layer are retained. A slur or glissando losing an endpoint is removed, as is a tie
+losing its continuation, and a lyric word is closed around its remaining syllables. The chord
+progression itself is available from `GetChordProgression` (§12.1).
 
 #### 8.2.5 RegionView
 
@@ -1263,6 +1266,14 @@ the new tempo is Immediate and the retained destination's Linear duration is sho
 remaining interval. Later source changes retain their relative positions. This history
 normalisation guarantees that a valid source produces S4/S5/S6/S24-coherent global maps instead of
 an orphaned incoming transition.
+
+All layers are moved to the new origin: harmonic and orchestration annotations, sections, rehearsal
+marks, hairpins, directives, and stale regions are clipped to the retained bars. An annotation in
+force at the first bar begins there. When Parts are selected, annotations that name an omitted Part
+or note are dropped. A tie, slur, glissando, or ottava that crosses a boundary is removed; a
+sustain pedal held across the start is taken again at the first bar, and one held across the end
+stays down to the end. A lyric word that is cut is closed around the syllables present. A linear
+tempo transition whose destination lies outside the region is not represented.
 
 This is useful for focused work on a single section, and for comparing parallel passages (e.g., the exposition and recapitulation of a sonata).
 
@@ -1508,7 +1519,7 @@ The implemented Score-to-MIDI behaviours are:
    later attacks. Point events do not interrupt S7 measured-event adjacency. A target-domain drop
    counts the physical chain once rather than exposing its continuations as independent notes.
 
-5. **Tempo rendering**: TempoMap entries compile to tick-positioned Set Tempo data. The compiler does not invent intermediate approximation events.
+5. **Tempo rendering**: TempoMap entries compile to tick-positioned Set Tempo data. A Linear transition is sampled as §9.3 specifies.
 
 6. **Time and key signatures**: The corresponding maps compile to tick-positioned metadata records.
    Standard MIDI key-signature metadata retains the exact signed fifths count only in its
@@ -1517,7 +1528,7 @@ The implemented Score-to-MIDI behaviours are:
    deterministic third-degree proxy and produce a compilation diagnostic rather than claiming
    that the analytical mode survived.
 
-6. **Pedals, Part directives, and markers**: Paired PedalDown/PedalUp Directions and
+7. **Pedals, Part directives, and markers**: Paired PedalDown/PedalUp Directions and
    SustainingPedal PartDirectives compile to the same exact CC64 switch ranges; duplicate exact
    representations are deduplicated, while S23 blocks disagreement. A terminal PedalDown is closed
    with CC64 off at the score endpoint so state cannot leak beyond playback. UnaCorda compiles to
@@ -1690,11 +1701,12 @@ signed 64-bit `Beat` domain and never uses an approximate rational conversion.
 
 **Order of operations**: Steps 1–4 are applied sequentially in the order listed. This ordering is significant: the hairpin interpolates over the *base* velocity (not the articulation-adjusted velocity), and the dynamic balance scales the *final* velocity (including articulation). The rationale is that articulation accents are compositional intent (written in the score) while dynamic balance is an orchestration concern (adjustable without altering the composition).
 
-**Formal expression**: Let *v*₀ be the base velocity from step 1. Let *h*(*t*) be the hairpin interpolation factor at time *t* (a value in [0, 1] representing position within the hairpin). Let *a* be the articulation adjustment (additive). Let *b* be the dynamic balance factor (multiplicative). Then:
+**Formal expression**: Outside a hairpin let *v*ₛ be the base velocity from step 1. Inside one let
+*v*ₛ = *v*₀ + *h*(*t*) · (*v*₁ − *v*₀), where *v*₀ and *v*₁ are the velocities of the hairpin's
+starting and ending dynamics and *h*(*t*) ∈ [0, 1] is the position within it. Let *a* be the
+articulation adjustment (additive) and *b* the dynamic balance factor (multiplicative). Then:
 
-*v* = clamp((*v*₀ + *h*(*t*) · (*v*_target − *v*₀) + *a*) · *b*, 1, 127)
-
-where *v*_target is the velocity at the hairpin's end dynamic.
+*v* = clamp((*v*ₛ + *a*) · *b*, 1, 127)
 
 ### 9.6 MusicXmlCompiler
 
@@ -1764,10 +1776,6 @@ are rejected rather than flattened.
 | Clef | `<clef>` within `<attributes>` |
 | Part staff topology | `<staves>` plus numbered initial `<clef>` elements; 0-based Sunny staff order becomes MusicXML's 1-based top-to-bottom numbering |
 | Voice staff ownership | `<staff>` on notes, rests, forwards, harmonies, and Voice-scoped directions in multi-staff Parts |
-
-For a chained slur on one NoteGroup, MusicXML's required musical-score order is emitted as
-`type="stop"` followed by `type="start"`. S23 makes the omitted `number` safe by proving that no
-concurrent slur/glissando/ottava identity needs disambiguation.
 | TempoMap entry | Structured `<metronome>` preserving stored beat unit/rational rate plus point-valued effective-quarter `<sound tempo="...">` |
 | Linear tempo transition | Explicit words at the previous event (the transition start), structured endpoint metronome mark, and a diagnostic that standard MusicXML sound tempo does not encode the continuous curve |
 | MetricModulation | Exact old/new `<beat-unit>` relationship with `<metronome-relation>equals</metronome-relation>` plus the structured target rate |
@@ -1775,6 +1783,14 @@ concurrent slur/glissando/ottava identity needs disambiguation.
 | PartDirective | Exact start text and explicit `end …` text within `<direction>` |
 | Hierarchical SectionMap | Location-aware residual; no partial bookmark/rehearsal flattening is claimed |
 | Transposition | `<transpose>` in `<attributes>` with both `<diatonic>` and `<chromatic>` written-to-sounding components |
+
+For a chained slur on one NoteGroup, MusicXML's required musical-score order is emitted as
+`type="stop"` followed by `type="start"`. S23 makes the omitted `number` safe by proving that no
+concurrent slur/glissando/ottava identity needs disambiguation.
+
+Hairpin wedges are emitted in time order, each stop before a start at the same position. In a
+transposing Part the root and bass of a `<harmony>` and its `<numeral-fifths>` are at written pitch,
+like the notes beneath them.
 
 When both `Articulation.Trill` and the richer `Ornament.Trill` occur on one Note, only the Ornament
 is emitted. Its half-step, whole-step, or unison interval is encoded as MusicXML `trill-step`, and
@@ -1890,10 +1906,11 @@ Voice `ChordSymbol` events remain distinct from the global harmonic-analysis lay
 | BeamGroup | Exact explicit primary `[` / `]` manual beam; S14 rejects secondary-break state that would require per-stem left/right beam counts |
 | Nested TupletContext | Nested `\tuplet actual/normal { ... }` blocks; notes, rests and spacers use their sounding allocation multiplied by every enclosing `actual/normal` ratio |
 | PartDirective | Exact-time italic start text and explicit `end …` text in the Part's annotation layer |
-| ChordSymbol | Exact-time bold display text retaining root, quality, bass, Roman text, and extensions; structured numeral/key/inversion/degree state remains source-owned and produces a chordmode-semantic residual |
+| ChordSymbol | Exact-time bold display text at the Part's written pitch retaining root, quality, bass, Roman text, and extensions; structured numeral/key/inversion/degree state remains source-owned and produces a chordmode-semantic residual |
 | TempoMap | Exact stored beat unit and rational rate; a Linear label is placed at the previous event and its exact target mark at the destination; metric units remain visible; target curve limits are diagnosed |
-| KeySignature | Native major/minor and seven church-mode commands; other scales set the exact stored traditional signature through `Staff.keyAlterations` and diagnose the target-external analytical tonic/scale |
+| KeySignature | Native major/minor and seven church-mode commands; other scales set the exact traditional signature, at the Part's written pitch, through `Staff.keyAlterations` and diagnose the target-external analytical tonic/scale |
 | Unequal TimeSignature groups | `\compoundMeter` with the stored group sequence |
+| `Measure.local_time` | `\time` in the owning Staff; the layout then moves `Timing_translator` from Score to Staff, so each Staff keeps its own bar lines |
 | Part staff topology | One `PianoStaff` containing ordered `Staff` contexts with their effective initial clefs |
 | Transposition | `\transpose` whose pitch is spelled from the diatonic written-to-sounding interval |
 | Voice staff ownership | Voice music and point annotations are emitted only in the owning `Staff`; a staff with no Voice receives an exact spacer timeline |
@@ -1907,6 +1924,10 @@ spacers. This preserves a direction inside a sustained note/rest instead of movi
 span's end. The separator would create new voices with forced stems and break ties at the
 barline, so only genuine polyphony uses it. Global tempo/rehearsal events appear only on the first Staff; Part hairpins and
 voice-owned point events appear once in their owning Staff.
+
+LilyPond's note names end at double sharps and double flats. A note or key tonic with a wider
+accidental returns `TargetValueUnrepresentable`. A key or time signature is stated once, at the
+position where it takes effect.
 
 LilyPond permits partial chord ties and per-note articulations inside a chord but requires dynamics
 and hairpins at chord/voice scope. The compiler follows that ownership rule. All programmed
@@ -1955,7 +1976,7 @@ Validation produces a list of diagnostics, each classified by severity:
 | S13 | Error | Root Score identity is assigned (nonzero), and Event, Part, and Section identifiers are unique in their document scope. Authoring operations choose the lowest unused positive component value in the candidate document; imported high values do not force wrap or collision. |
 | S14 | Error/Warning | BeamGroup IDs, membership, order, contiguity, written-duration eligibility, and NoteGroup back-references satisfy the explicit-primary-beam profile; Tuplet references are valid; stale NonChordTone analysis references are advisory |
 | S15 | Error | Harmonic annotations are ordered and non-overlapping; every entry has a positive exact span wholly inside the score and a closed, complete, ascending, inversion-coherent chord-analysis payload (§6.2) |
-| S16 | Error | Orchestration annotations have existing Part ownership, valid non-overlapping in-score spans per Part, closed role values, and exactly the required valid role-specific references/payloads |
+| S16 | Error/Warning | Orchestration annotations have existing Part ownership, valid non-overlapping in-score spans per Part, closed role values, and every reference/payload its role requires; a populated field that the role does not use is advisory |
 | S17 | Error | A NoteGroup does not mix ordinary/grace notes or grace types, and a grace note has no duration tie |
 | S18 | Error | Measures use canonical 1-based vector-order bar numbers and Voices have unique strictly increasing indices |
 | S19 | Error/Warning | Direction variants contain their required payload (`text`, `new_clef`, or a supported ottava shift); irrelevant populated payload fields are advisory |
@@ -1975,14 +1996,14 @@ Validation produces a list of diagnostics, each classified by severity:
 |------|----------|-------------|
 | M1 | Warning | Note outside instrument's comfortable range |
 | M2 | Error | Note outside instrument's absolute range |
-| M3 | Warning | Parallel fifths or octaves between outer voices (configurable) |
-| M4 | Warning | Voice crossing between adjacent voices |
-| M5 | Warning | Leap larger than an octave without stepwise resolution |
-| M6 | Info | Unresolved leading tone in V → I progression |
-| M7 | Info | Unresolved chordal seventh |
-| M8 | Warning | Harmonic annotation layer is stale (inconsistent with note content) |
-| M9 | Info | Missing orchestration annotation for a non-tacet region |
-| M10 | Warning | Dynamic marking absent for more than 16 bars in a non-tacet part |
+| M3 | Warning | Parallel perfect fifths or octaves between two notes of successive equal-sized chords of one Voice, or between the top line of the first Voice and the bottom line of the last Voice of a Part where both attack together twice in succession |
+| M4 | Warning | Simultaneous notes of two Voices on one staff in which the lower Voice exceeds the higher. Voices are numbered from the top of the staff |
+| M5 | Warning | Leap larger than an octave not followed by a step in the opposite direction |
+| M6 | Info | Leading tone sounding under a V annotation that does not rise to the tonic under the following I |
+| M7 | Info | Seventh of an annotated seventh chord that does not fall by step |
+| M8 | Warning | A stale harmonic region, a ChordSymbol whose root or quality differs from the annotation in force, or note content without any harmonic annotation |
+| M9 | Info | More than 8 consecutive bars, at least one of them with notes, without orchestration annotation in a Part that has one elsewhere |
+| M10 | Warning | More than 16 consecutive bars without a dynamic or hairpin in a Part that has notes |
 
 ### 10.4 Rendering Validation Rules
 
@@ -1992,7 +2013,7 @@ Validation produces a list of diagnostics, each classified by severity:
 | R2 | Warning | Articulation used but not present in part's articulation_vocabulary |
 | R3 | Warning | Articulation used but no ArticulationMapping defined for it |
 | R4 | Info | Grace note duration exceeds half the following note's duration |
-| R5 | Warning | TickTime rounding error exceeds 0.5 ticks for a bar |
+| R5 | Warning | A bar line does not fall on an integer tick; each time is rounded to the nearest tick, within 0.5 tick |
 | R6 | Error | Rendering channel, expression CC, pan, or articulation mapping is outside its domain |
 | R7 | Error | Explicit numeric attack or release velocity exceeds 127, or `Note.dynamic` conflicts with `VelocityValue.written` |
 
@@ -2049,7 +2070,7 @@ transition; only an available traversal then applies the exhaustion check.
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
 | `InsertNote` | part, bar, voice, offset, note, duration | Replaces exact rest coverage, or merges an exact coincident ordinary chord; partial musical overlap is rejected and an intersected BeamGroup is removed with `MUT1`. A unit tuplet duration `1/(2^a m)` with odd `m > 1` that lands in plain untupleted silence first divides its aligned tuplet span (`m` units, within the bar) into unit rests under a fresh `m : n` TupletContext, `n` the largest power of two below `m`; the note then replaces its unit, so three successive 1/12 notes form a complete 3:2 tuplet of eighths |
-| `DeleteEvent` | event_id | Replaces measured content with an equal rest or removes a point; paired notation endpoints cascade |
+| `DeleteEvent` | event_id | Replaces measured content with an equal rest or removes a point; paired notation endpoints cascade, a tie into the event is cleared, non-chord-tone references to it are dropped, and a BeamGroup containing it is removed with `MUT1` |
 | `ModifyPitch` | event_id, note_index, new_pitch | Changes the pitch of a note within a NoteGroup |
 | `ModifyDuration` | event_id, new_duration | Changes a fixed-onset measured duration; growth consumes only rests, shrinkage creates rests, and collisions reject atomically |
 | `ModifyVelocity` | event_id, note_index, new_velocity | Changes the velocity |
@@ -2065,11 +2086,11 @@ transition; only an available traversal then applies the exhaustion check.
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
 | `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans and recomputes exact incoming ramp durations |
-| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints, and materialises exact splice state for global maps |
+| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo |
 | `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; clipping musical/point content rejects atomically |
 | `SetKeySignature` | position, key_signature | Updates an in-score/in-meter key point and rejects an invalid resulting key identity |
 | `AddVoice` | part, bar | Adds a new voice to a measure |
-| `RemoveVoice` | part, bar, voice_index | Removes a non-final Voice and repairs any notation span crossing its boundary |
+| `RemoveVoice` | part, bar, voice_index | Removes a non-final Voice and repairs any notation span or tie crossing its boundary |
 
 ### 11.4 Part-Level Mutations
 
@@ -2085,14 +2106,14 @@ transition; only an available traversal then applies the exhaustion check.
 
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
-| `TransposeRegion` | region, interval | Transposes all notes in the region by a diatonic interval |
-| `CopyRegion` | source_region, target_position | Copies NoteGroups into exact rest coverage; complete slur/glissando pairs survive, boundary-crossing endpoints are stripped, and source-local BeamGroup references are removed with `MUT1` |
-| `MoveRegion` | source_region, target_position | Moves note content (copy + delete source), removing source/destination beam identity with `MUT1` |
-| `DeleteRegion` | region | Replaces all content in the region with rests |
+| `TransposeRegion` | region, interval | Transposes all notes in the region by a diatonic interval; one note outside the SpelledPitch or MIDI domain rejects the whole operation |
+| `CopyRegion` | source_region, target_position | Copies NoteGroups into exact rest coverage, keeping every onset's exact distance from the region start across barlines and metre changes; an event that would cross a barline rejects the operation. Ties leading out of the region are cleared; complete slur/glissando pairs survive, boundary-crossing endpoints are stripped, and source-local BeamGroup references are removed with `MUT1` |
+| `MoveRegion` | source_region, target_position | Moves the NoteGroups by the same rule after removing them from the source, so that the destination may overlap it; rests, directions, and chord symbols stay. Source and destination become stale, removing source/destination beam identity with `MUT1` |
+| `DeleteRegion` | region | Replaces all content in the region with rests, with the same repairs as DeleteEvent |
 | `SetDynamicRegion` | region, dynamic_level | Applies a dynamic to all parts in the region |
-| `ScaleVelocityRegion` | region, factor | Multiplies all velocities in the region by a factor |
+| `ScaleVelocityRegion` | region, factor | Multiplies each explicit velocity in the region by a non-negative finite factor, rounds to the nearest integer, and clamps to 1–127; the unresolved value zero is unchanged |
 | `RetrogradeRegion` | region | Reverses measured payloads within each affected measure, repacks unequal durations, keeps point times, and removes touched slur/glissando spans and BeamGroups with `MUT1` |
-| `InvertRegion` | region, axis_pitch | Inverts all pitches about a given axis |
+| `InvertRegion` | region, axis_pitch | Reflects staff position and pitch about the axis: a note *s* steps and *c* semitones above it becomes *s* steps and *c* semitones below it, so a second inversion about the same axis restores the region. A result outside the SpelledPitch or MIDI domain rejects the operation |
 | `AugmentRegion` | region, factor | Multiplies fixed-onset non-tuplet NoteGroup durations; rest coverage is reconstructed, musical collisions reject atomically, and touched BeamGroups are removed for re-beaming with `MUT1` |
 | `DiminuteRegion` | region, factor | Divides fixed-onset non-tuplet NoteGroup durations, materialises the resulting rest coverage, and removes touched BeamGroups for re-beaming with `MUT1` |
 
@@ -2103,7 +2124,7 @@ transition; only an available traversal then applies the exhaustion check.
 | `Reorchestrate` | source_part, target_part, region | Copies melodic content to the target Part; Voice-scoped spans and BeamGroup references are stripped with `MUT1` because their identity is not cross-Part |
 | `DoubleAtInterval` | source_part, target_part, region, diatonic interval | Copies the melody to the target Part, spelling each copy by applying the diatonic interval (D4 up a perfect fifth is A4); a result outside the SpelledPitch domain rejects the mutation. Each source tuplet's member layout is first laid as rests under a fresh tuplet identity over the target's silence, so tuplet passages double; nested tuplets are refused. The same `MUT1` notation-identity rule applies |
 | `SetTextureRole` | part_id, region, role | Updates the orchestration annotation for a part in a region |
-| `ApplyVoiceLeading` | region, constraints | Runs the Theory Spec's voice-leading algorithm on the harmonic content in the region and distributes voices to parts according to their roles |
+| `ApplyVoiceLeading` | region, style | For each pitched Voice in the region, replaces the notes at every change of harmonic annotation by tones of the new chord, chosen for least total motion from the preceding voicing under the named voice-leading style and spelled in the annotation's key. Note counts, rhythm, and tied continuations are kept. A chord that cannot be reached rejects the whole operation with `VoiceLeadingFailed`. Both analysis layers become stale |
 
 ### 11.7 Undo/Redo
 
@@ -2134,7 +2155,7 @@ The Score IR exposes a query interface for agents to read the document without m
 | `GetHarmonyAt` | position | HarmonicAnnotation at that time |
 | `GetHarmonyRange` | start, end | Sequence of HarmonicAnnotations |
 | `GetMelodyFor` | part_id, region | Sequence of (pitch, duration, offset) tuples |
-| `GetChordProgression` | region | Sequence of ChordSymbols with timing |
+| `GetChordProgression` | region | Sequence of HarmonicAnnotations beginning in the region |
 | `GetOrchestration` | region | Map from part_id to TexturalRole |
 | `GetPartsWithRole` | role, region | List of part_ids carrying that role |
 | `GetActiveParts` | position | List of part_ids that are not tacet |
@@ -2147,7 +2168,7 @@ The Score IR exposes a query interface for agents to read the document without m
 | `GetSectionAt` | position | Section label and formal function |
 | `GetSections` | — | Full section hierarchy |
 | `GetFormSummary` | — | Sequence of (section_label, start, end, key, tempo) |
-| `FindMotif` | pitch_pattern, region | List of occurrences |
+| `FindMotif` | pitch_class_pattern, region | Occurrences as successive attacks of one Voice, across barlines and with tied continuations counted once |
 | `GetReduction` | view_type, region | Reduced view of the specified type |
 | `Validate` | region (optional) | List of diagnostics |
 
@@ -2312,7 +2333,7 @@ The following are reference workflow patterns for different compositional tasks.
 
 The implemented Score IR format is a single versioned JSON document for human readability and tool interoperability.
 
-**JSON schema**: Follows the type definitions in this specification directly. Field names are snake_case. Enumerations use their checked integer representation. Beat values are serialised as `{"n": numerator, "d": denominator}`. SpelledPitch is serialised as `{"letter": 0, "accidental": 0, "octave": 4}`, where `letter` is in `[0, 6]`. Typed IDs are unsigned JSON integers.
+**JSON schema**: Follows the type definitions in this specification directly. Field names are snake_case. Enumerations use their checked integer representation. Beat values are serialised as `{"num": numerator, "den": denominator}`. An integer field accepts only a JSON integer in its range, and a tone row has exactly twelve entries. SpelledPitch is serialised as `{"letter": 0, "accidental": 0, "octave": 4}`, where `letter` is in `[0, 6]`. Typed IDs are unsigned JSON integers.
 
 **Reserved binary format**: A canonical compact encoding may be added for very large scores, but no `SNSC`/TLV binary codec is implemented or advertised by the current runtime. Clients must use JSON.
 
@@ -2416,9 +2437,9 @@ The implementation uses copy-on-write plus two distinct synchronization roles: a
 serialises all candidate work, while a shared snapshot lock protects only pointer acquisition and
 the final pointer replacement. Consequently no two transactions overlap, a reader sees either
 (S_v) or (S_{v+1}), no partial candidate state is observable, and slow candidate validation does
-not prevent readers from retaining the last committed version. Process-global ID allocators used
-by raw mutation helpers are atomic so transactions on independent documents do not race; this does
-not make concurrent raw mutation of the same `Score` valid.
+not prevent readers from retaining the last committed version. Typed-ID allocation is
+local to each document (§11.1), so transactions on independent documents share no state; concurrent
+raw mutation of the same `Score` remains invalid.
 
 ### 14.3 Error Codes
 
@@ -2526,7 +2547,7 @@ This section states the full normative document ideal. The current validator enf
 17. ScoreTime → AbsoluteBeat is monotonically increasing.
 18. AbsoluteBeat → TickTime is monotonically increasing.
 19. TickTime rounding error does not exceed 0.5 ticks per bar.
-20. For every valid Score IR, each compiler produces exactly one output.
+20. For every valid Score IR, each compiler deterministically produces one output or one typed refusal.
 21. Concert pitch storage: all Note pitches are sounding pitch, never written pitch.
 
 ### 16.3 Annotation Layer Invariants

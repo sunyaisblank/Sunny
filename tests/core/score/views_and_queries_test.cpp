@@ -687,6 +687,7 @@ TEST_CASE("query_time_signature_at returns active time signature", "[score-ir][q
     // Bar 2 should still be 4/4
     auto ts2 = query_time_signature_at(score, 2);
     CHECK(ts2.denominator() == 4);
+    CHECK(ts2.numerator() == 4);
 
     // Bar 3 should now be 3/4
     auto ts3 = query_time_signature_at(score, 3);
@@ -1512,6 +1513,33 @@ TEST_CASE("query_find_motif locates pitch class pattern", "[score-ir][query]") {
     CHECK(none.empty());
 }
 
+TEST_CASE("query_find_motif follows one Voice across barlines and ties", "[score-ir][query]") {
+    auto score = make_valid_score(2);
+    const auto whole = [](std::uint64_t id, SpelledPitch pitch, bool tie = false) {
+        NoteGroup group;
+        group.notes.push_back(Note{pitch, VelocityValue{{}, 80}});
+        group.notes.back().tie_forward = tie;
+        group.duration = Beat{1, 1};
+        return Event{EventId{id}, Beat::zero(), group};
+    };
+    const SpelledPitch c4{0, 0, 4};
+    const SpelledPitch e4{2, 0, 4};
+    const SpelledPitch g3{4, 0, 3};
+    auto& measures = score.parts[0].measures;
+    measures[0].voices = {Voice{0, {whole(1, c4)}, {}}, Voice{1, {whole(2, g3)}, {}}};
+    measures[1].voices = {Voice{0, {whole(3, e4)}, {}}, Voice{1, {whole(4, g3)}, {}}};
+    const ScoreRegion all{SCORE_START, ScoreTime{3, Beat::zero()}, {}};
+
+    REQUIRE(query_find_motif(score, {0, 4}, all).size() == 1);
+    CHECK(query_find_motif(score, {0, 4}, all)[0].position == SCORE_START);
+    CHECK(query_find_motif(score, {0, 7}, all).empty()); // C and G are in different Voices
+    CHECK(query_find_motif(score, {7, 7}, all).size() == 1);
+
+    measures[0].voices[1].events = {whole(5, g3, true)};
+    CHECK(query_find_motif(score, {7, 7}, all).empty()); // one tied attack
+    CHECK(query_find_motif(score, {7}, all).size() == 1);
+}
+
 TEST_CASE("exact projection separates held notes, releases and attacks", "[score-ir][projection]") {
     auto score = make_valid_score(1);
     auto& measure = score.parts[0].measures[0];
@@ -1879,4 +1907,122 @@ TEST_CASE("S7 consumes tie continuations and checks exact adjacency",
                        d.severity == ValidationSeverity::Error;
             }) == 1);
     REQUIRE_FALSE(project_symbolic_notes(score).has_value());
+}
+
+TEST_CASE("note queries respect the bounds of time, Part and Voice they are given",
+          "[score-ir][query]") {
+    // Bar 1: piano C4 for half a bar, then D4; violin E5 for the whole bar. Bars 2 to 4 are silent.
+    auto score = make_two_part_score();
+    const PartId piano = score.parts[0].id;
+    const PartId violin = score.parts[1].id;
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    std::get<NoteGroup>(events[0].payload).duration = Beat{1, 2};
+    events.push_back(events[0]);
+    events[1].id = EventId{8101};
+    events[1].offset = Beat{1, 2};
+    std::get<NoteGroup>(events[1].payload).notes[0].pitch = SpelledPitch{1, 0, 4};
+    REQUIRE(is_compilable(score));
+
+    // A Part plays until its last note ends, that instant excluded.
+    CHECK(query_parts_playing_at(score, {1, Beat{15, 16}}) == std::vector<PartId>{piano, violin});
+    CHECK(query_parts_playing_at(score, {2, Beat::zero()}).empty());
+
+    const ScoreRegion second_half{{1, Beat{1, 2}}, {2, Beat::zero()}, {}};
+    CHECK(query_pitch_content(score, second_half) == std::vector<PitchClass>{2});
+    const ScoreRegion piano_bar{SCORE_START, {2, Beat::zero()}, {piano}};
+    CHECK(query_pitch_content(score, piano_bar) == std::vector<PitchClass>{0, 2});
+
+    // The range keeps the extremes wherever they stand: here the highest note comes first.
+    std::get<NoteGroup>(events[0].payload).notes[0].pitch = SpelledPitch{4, 0, 5};
+    const auto range = query_pitch_range(score, piano, piano_bar);
+    REQUIRE(range.has_value());
+    CHECK(range->first == SpelledPitch{1, 0, 4});
+    CHECK(range->second == SpelledPitch{4, 0, 5});
+}
+
+TEST_CASE("orchestration queries keep to the Parts and time of their region", "[score-ir][query]") {
+    auto score = make_two_part_score();
+    const PartId piano = score.parts[0].id;
+    const PartId violin = score.parts[1].id;
+    const auto annotate = [&](PartId part, std::uint32_t from, std::uint32_t to) {
+        OrchestrationAnnotation annotation{};
+        annotation.part_id = part;
+        annotation.start = {from, Beat::zero()};
+        annotation.end = {to, Beat::zero()};
+        annotation.role = TexturalRole::Melody;
+        score.orchestration_annotations.push_back(annotation);
+    };
+    annotate(piano, 1, 2);
+    annotate(violin, 1, 3);
+    annotate(piano, 3, 4);
+
+    using Roles = std::vector<std::pair<PartId, TexturalRole>>;
+    const ScoreRegion second_bar{{2, Beat::zero()}, {3, Beat::zero()}, {}};
+    CHECK(query_orchestration(score, second_bar) == Roles{{violin, TexturalRole::Melody}});
+    CHECK(query_parts_with_role(score, TexturalRole::Melody, second_bar) ==
+          std::vector<PartId>{violin});
+
+    const ScoreRegion of_piano{SCORE_START, {5, Beat::zero()}, {piano}};
+    CHECK(query_orchestration(score, of_piano) ==
+          Roles{{piano, TexturalRole::Melody}, {piano, TexturalRole::Melody}});
+    CHECK(query_parts_with_role(score, TexturalRole::Melody, of_piano) ==
+          std::vector<PartId>{piano});
+    CHECK(query_parts_with_role(score, TexturalRole::BassLine, of_piano).empty());
+}
+
+TEST_CASE("section queries report the innermost section and the key in force at its start",
+          "[score-ir][query]") {
+    auto score = make_valid_score(8);
+    ScoreSection inner;
+    inner.id = SectionId{2};
+    inner.label = "Second group";
+    inner.start = {3, Beat::zero()};
+    inner.end = {5, Beat::zero()};
+    ScoreSection outer;
+    outer.id = SectionId{1};
+    outer.label = "Exposition";
+    outer.start = SCORE_START;
+    outer.end = {5, Beat::zero()};
+    outer.children = {inner};
+    ScoreSection next;
+    next.id = SectionId{3};
+    next.label = "Development";
+    next.start = {5, Beat::zero()};
+    next.end = {9, Beat::zero()};
+    score.section_map = {outer, next};
+    auto dominant = score.key_map[0];
+    dominant.position = {4, Beat::zero()};
+    dominant.key.root = SpelledPitch{4, 0, 4};
+    dominant.key.accidentals = 1;
+    score.key_map.push_back(dominant);
+
+    CHECK(query_section_at(score, {2, Beat{3, 4}})->label == "Exposition");
+    CHECK(query_section_at(score, {3, Beat::zero()})->label == "Second group");
+    CHECK(query_section_at(score, {4, Beat{3, 4}})->label == "Second group");
+    CHECK(query_section_at(score, {5, Beat::zero()})->label == "Development");
+    CHECK_FALSE(query_section_at(score, {9, Beat::zero()}).has_value());
+
+    const auto summary = query_form_summary(score);
+    REQUIRE(summary.size() == 2);
+    CHECK(summary[0].key.accidentals == 0);
+    CHECK(summary[1].key.accidentals == 1);
+    CHECK(summary[1].key.root == SpelledPitch{4, 0, 4});
+    CHECK(summary[1].end == ScoreTime{9, Beat::zero()});
+}
+
+TEST_CASE("a chord counts as one attack of a motif", "[score-ir][query]") {
+    auto score = make_valid_score(1);
+    const auto chord = [](std::uint64_t id, Beat offset, SpelledPitch low, SpelledPitch high) {
+        NoteGroup group;
+        group.notes = {Note{low, VelocityValue{{}, 80}}, Note{high, VelocityValue{{}, 80}}};
+        group.duration = Beat{1, 2};
+        return Event{EventId{id}, offset, group};
+    };
+    score.parts[0].measures[0].voices[0].events = {chord(1, Beat::zero(), {0, 0, 4}, {2, 0, 4}),
+                                                   chord(2, Beat{1, 2}, {1, 0, 4}, {3, 0, 4})};
+    REQUIRE(is_compilable(score));
+    const ScoreRegion bar{SCORE_START, {2, Beat::zero()}, {}};
+    // C and D are successive attacks; the E sounding with C is not an attack between them.
+    CHECK(query_find_motif(score, {0, 2}, bar).size() == 1);
+    CHECK(query_find_motif(score, {0, 4}, bar).empty());
 }

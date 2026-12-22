@@ -4,6 +4,7 @@
  *
  */
 
+#include "coherence.hpp"
 #include "id_allocator.hpp"
 
 #include <algorithm>
@@ -11,11 +12,13 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sunny/core/score/mutations.hpp>
 #include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/queries.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/views.hpp>
 #include <tuple>
+#include <utility>
 
 namespace sunny::core {
 
@@ -33,8 +36,222 @@ Score copy_score_skeleton(const Score& source, ScoreId result_id) {
     result.section_map = source.section_map;
     result.rehearsal_marks = source.rehearsal_marks;
     result.harmonic_annotations = source.harmonic_annotations;
+    // A reduction's events are new, so no source note reference applies.
+    for (auto& annotation : result.harmonic_annotations)
+        annotation.non_chord_tones.clear();
     result.version = 1;
     return result;
+}
+
+/// Drop each slur and glissando that loses either of its endpoints. This runs
+/// before content is removed, while the pairs can still be told apart.
+template <typename KeepsNote> void clear_cut_note_spans(Score& score, const KeepsNote& keeps_note) {
+    struct NoteRef {
+        Note* note;
+        bool kept;
+    };
+    struct GroupRef {
+        NoteGroup* group;
+        bool kept;
+    };
+    for (auto& part : score.parts) {
+        std::map<std::uint8_t, GroupRef> slurs;
+        std::map<std::uint8_t, NoteRef> glissandi;
+        for (auto& measure : part.measures)
+            for (auto& voice : measure.voices)
+                for (auto& event : voice.events) {
+                    auto* group = std::get_if<NoteGroup>(&event.payload);
+                    if (!group) continue;
+                    bool group_kept = false;
+                    for (std::size_t index = 0; index < group->notes.size(); ++index)
+                        group_kept |= keeps_note(measure, event, index);
+                    if (group->slur_end)
+                        if (auto start = slurs.extract(voice.voice_index);
+                            !start.empty() && !(start.mapped().kept && group_kept))
+                            start.mapped().group->slur_start = group->slur_end = false;
+                    if (group->slur_start)
+                        slurs.insert_or_assign(voice.voice_index, GroupRef{group, group_kept});
+                    for (std::size_t index = 0; index < group->notes.size(); ++index) {
+                        auto& note = group->notes[index];
+                        if (note.articulation != ArticulationType::GlissandoEnd) continue;
+                        if (auto start = glissandi.extract(voice.voice_index);
+                            !start.empty() &&
+                            !(start.mapped().kept && keeps_note(measure, event, index))) {
+                            start.mapped().note->articulation.reset();
+                            note.articulation.reset();
+                        }
+                    }
+                    for (std::size_t index = 0; index < group->notes.size(); ++index)
+                        if (group->notes[index].articulation == ArticulationType::GlissandoStart)
+                            glissandi.insert_or_assign(
+                                voice.voice_index,
+                                NoteRef{&group->notes[index], keeps_note(measure, event, index)});
+                }
+    }
+}
+
+/// Close lyric words and drop melismas that a view cuts, keeping every syllable
+/// that is still present.
+void close_lyric_lanes(Score& score) {
+    struct Lane {
+        LyricSyllable* open_word = nullptr;
+        LyricSyllable* extended = nullptr;
+        bool spans_note = false;
+    };
+    const auto end_word = [](Lane& lane) {
+        if (auto* last = std::exchange(lane.open_word, nullptr))
+            last->syllabic =
+                last->syllabic == LyricSyllabic::Begin ? LyricSyllabic::Single : LyricSyllabic::End;
+    };
+    const auto end_melisma = [](Lane& lane) {
+        auto* last = std::exchange(lane.extended, nullptr);
+        if (last && !lane.spans_note) last->extend = false;
+        lane.spans_note = false;
+    };
+    for (auto& part : score.parts) {
+        std::map<std::tuple<std::uint8_t, std::uint8_t, std::uint16_t>, Lane> lanes;
+        for (auto& measure : part.measures)
+            for (auto& voice : measure.voices)
+                for (auto& event : voice.events) {
+                    auto* group = std::get_if<NoteGroup>(&event.payload);
+                    if (!group || group->notes.empty() || group->notes.front().grace) continue;
+                    auto& lyrics = group->notes.front().lyrics;
+                    for (auto& [key, lane] : lanes)
+                        if (std::get<0>(key) == voice.staff_index &&
+                            std::get<1>(key) == voice.voice_index && lane.extended &&
+                            std::ranges::find(lyrics, std::get<2>(key), &LyricSyllable::verse) ==
+                                lyrics.end())
+                            lane.spans_note = true;
+                    for (auto& lyric : lyrics) {
+                        auto& lane = lanes[{voice.staff_index, voice.voice_index, lyric.verse}];
+                        end_melisma(lane);
+                        const bool continues = lyric.syllabic == LyricSyllabic::Middle ||
+                                               lyric.syllabic == LyricSyllabic::End;
+                        if (!continues) end_word(lane);
+                        if (continues && !lane.open_word)
+                            lyric.syllabic = lyric.syllabic == LyricSyllabic::Middle
+                                                 ? LyricSyllabic::Begin
+                                                 : LyricSyllabic::Single;
+                        const bool opens = lyric.syllabic == LyricSyllabic::Begin ||
+                                           lyric.syllabic == LyricSyllabic::Middle;
+                        lane.open_word = opens ? &lyric : nullptr;
+                        if (lyric.extend) lane.extended = &lyric;
+                    }
+                }
+        for (auto& [key, lane] : lanes) {
+            end_word(lane);
+            end_melisma(lane);
+        }
+    }
+}
+
+/// Drop references to notes and Parts that a view does not contain.
+void drop_absent_references(Score& score) {
+    std::set<PartId> parts;
+    std::map<std::uint64_t, std::size_t> note_counts;
+    for (const auto& part : score.parts) {
+        parts.insert(part.id);
+        for (const auto& measure : part.measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    if (const auto* group = event.as_note_group())
+                        note_counts[event.id.value] = group->notes.size();
+    }
+    for (auto& annotation : score.harmonic_annotations)
+        std::erase_if(annotation.non_chord_tones, [&](const NonChordToneAnnotation& tone) {
+            const auto found = note_counts.find(tone.event_id.value);
+            return found == note_counts.end() || tone.note_index >= found->second;
+        });
+    const auto absent = [&](const std::optional<PartId>& part) {
+        return part && !parts.contains(*part);
+    };
+    std::erase_if(score.orchestration_annotations, [&](const OrchestrationAnnotation& entry) {
+        return !parts.contains(entry.part_id) || absent(entry.doubled_part) ||
+               absent(entry.dialogue_partner);
+    });
+}
+
+struct DirectionEndpoint {
+    ScoreTime position;
+    std::uint8_t staff;
+    DirectionType type;
+    EventId id;
+};
+
+/// The pedal and ottava endpoints of a Part in score order.
+std::vector<DirectionEndpoint> direction_endpoints(const Part& part) {
+    std::vector<DirectionEndpoint> result;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            for (const auto& event : voice.events)
+                if (const auto* direction = std::get_if<ScoreDirection>(&event.payload))
+                    if (direction->type == DirectionType::PedalDown ||
+                        direction->type == DirectionType::PedalUp ||
+                        direction->type == DirectionType::OttavaStart ||
+                        direction->type == DirectionType::OttavaEnd)
+                        result.push_back({ScoreTime{measure.bar_number, event.offset},
+                                          voice.staff_index,
+                                          direction->type,
+                                          event.id});
+    std::ranges::stable_sort(result, {}, &DirectionEndpoint::position);
+    return result;
+}
+
+/// Reduce the bars of a Part outside [first, last] to rests of the same length.
+/// A pedal held into the first bar is taken again there; one held past the last
+/// bar stays down to its end. An ottava that crosses either boundary is dropped.
+VoidResult blank_bars_outside(Part& part,
+                              std::uint32_t first,
+                              std::uint32_t last,
+                              detail::FreshIdAllocator<EventId>& event_ids) {
+    const ScoreTime origin{first, Beat::zero()};
+    bool pedal_held = false;
+    bool pedal_changes_at_origin = false;
+    std::set<std::uint64_t> dropped;
+    std::map<std::uint8_t, EventId> open_ottavas;
+    for (const auto& endpoint : direction_endpoints(part)) {
+        const bool inside = endpoint.position >= origin && endpoint.position.bar <= last;
+        if (endpoint.type == DirectionType::PedalDown || endpoint.type == DirectionType::PedalUp) {
+            if (endpoint.position < origin) pedal_held = endpoint.type == DirectionType::PedalDown;
+            if (endpoint.position == origin) {
+                pedal_changes_at_origin = true;
+                if (endpoint.type == DirectionType::PedalUp) dropped.insert(endpoint.id.value);
+            }
+        } else if (inside && endpoint.type == DirectionType::OttavaStart) {
+            open_ottavas.insert_or_assign(endpoint.staff, endpoint.id);
+        } else if (inside && open_ottavas.erase(endpoint.staff) == 0) {
+            dropped.insert(endpoint.id.value);
+        }
+    }
+    for (const auto& [staff, id] : open_ottavas)
+        dropped.insert(id.value);
+
+    for (auto& measure : part.measures) {
+        const bool inside = measure.bar_number >= first && measure.bar_number <= last;
+        for (auto& voice : measure.voices) {
+            if (inside) {
+                std::erase_if(voice.events,
+                              [&](const Event& event) { return dropped.contains(event.id.value); });
+                continue;
+            }
+            Beat length = Beat::zero();
+            for (const auto& event : voice.events)
+                length = std::max(length, event.offset + event.duration());
+            voice.beam_groups.clear();
+            voice.events.resize(1);
+            voice.events[0].offset = Beat::zero();
+            voice.events[0].payload = RestEvent{length, true};
+        }
+        if (measure.bar_number == first && pedal_held && !pedal_changes_at_origin) {
+            const auto id = event_ids.allocate();
+            if (!id) return std::unexpected(id.error());
+            ScoreDirection pedal{};
+            pedal.type = DirectionType::PedalDown;
+            auto& events = measure.voices.front().events;
+            events.insert(events.begin(), Event{*id, Beat::zero(), pedal});
+        }
+    }
+    return {};
 }
 
 /// Get the active time signature at a given bar
@@ -66,9 +283,19 @@ std::vector<CollectedNote> collect_notes_from_measure(const Measure& measure, Pa
         for (const auto& event : voice.events) {
             const auto* ng = event.as_note_group();
             if (!ng) continue;
-            for (const auto& note : ng->notes) {
-                notes.push_back(
-                    {note, event.offset, ng->duration, false, false, part_id, voice.voice_index});
+            for (auto note : ng->notes) {
+                // Merged voices have no lyric lane and no glissando partner.
+                note.lyrics.clear();
+                if (note.articulation == ArticulationType::GlissandoStart ||
+                    note.articulation == ArticulationType::GlissandoEnd)
+                    note.articulation.reset();
+                notes.push_back({std::move(note),
+                                 event.offset,
+                                 ng->duration,
+                                 false,
+                                 false,
+                                 part_id,
+                                 voice.voice_index});
             }
         }
     }
@@ -135,6 +362,13 @@ Result<Voice> build_voice_from_collected(std::vector<CollectedNote>& notes,
                 // a new attack. Tuplet scaling is already in the exact duration;
                 // the derived notation respells segments without the old bracket.
                 if (!note.grace && slice.end < spans[index].end) note.tie_forward = true;
+                if (spans[index].start < slice.start) {
+                    // Markings belong to the attack, not to a tied continuation.
+                    note.articulation.reset();
+                    note.dynamic.reset();
+                    note.ornament.reset();
+                    note.technical.clear();
+                }
                 group.notes.push_back(std::move(note));
             }
             voice.events.push_back(
@@ -536,6 +770,8 @@ Result<Score> piano_reduction(const Score& score, ScoreId result_id) {
     }
 
     result.parts.push_back(std::move(piano));
+    // The voice limit may have dropped the continuation of a tied note.
+    detail::clear_severed_ties(result);
     return result;
 }
 
@@ -736,115 +972,66 @@ part_extract(const Score& score, ScoreId result_id, PartId part_id, std::uint32_
                 }
             }
 
+            result.harmonic_annotations = score.harmonic_annotations;
+            drop_absent_references(result);
+
             // Insert cue notes after long rest runs
-            if (rest_threshold > 0 && result.parts.size() == 1) {
-                auto& extracted = result.parts[0];
+            auto& measures = result.parts[0].measures;
+            const auto voice_in = [&](std::uint32_t bar, std::uint8_t index) -> Voice* {
+                auto& voices = measures[bar - 1].voices;
+                const auto found = std::ranges::find(voices, index, &Voice::voice_index);
+                return found == voices.end() ? nullptr : &*found;
+            };
+            const auto insert_cue = [&](std::uint32_t bar, std::uint8_t index) -> VoidResult {
+                const auto pitch = find_cue_pitch(score, part_id, bar);
+                Voice* voice = voice_in(bar, index);
+                if (!pitch || !voice || voice->events.empty()) return {};
+                const auto* rest = voice->events[0].as_rest();
+                if (!rest || rest->tuplet_context) return {};
 
-                // For each voice index, scan for consecutive rest runs
-                if (!extracted.measures.empty()) {
-                    std::uint8_t max_voices = 0;
-                    for (const auto& m : extracted.measures) {
-                        if (m.voices.size() > max_voices)
-                            max_voices = static_cast<std::uint8_t>(m.voices.size());
+                const auto* ts = find_time_sig(score.time_map, bar);
+                const Beat beat =
+                    ts ? Beat::normalise(1, ts->time_signature.denominator()) : Beat{1, 4};
+                const Beat silence = rest->duration;
+                const Beat length = std::min(beat, silence);
+                const auto cue_id = event_ids.allocate();
+                if (!cue_id) return std::unexpected(cue_id.error());
+
+                Note cue;
+                cue.pitch = *pitch;
+                cue.notation_head = NoteHeadType::Cue;
+                NoteGroup group;
+                group.notes.push_back(std::move(cue));
+                group.duration = length;
+                voice->beam_groups.clear();
+                voice->events[0] = Event{*cue_id, Beat::zero(), std::move(group)};
+                if (silence > length) {
+                    const auto rest_id = event_ids.allocate();
+                    if (!rest_id) return std::unexpected(rest_id.error());
+                    voice->events.insert(
+                        voice->events.begin() + 1,
+                        Event{*rest_id, length, RestEvent{silence - length, true}});
+                }
+                return {};
+            };
+
+            std::set<std::uint8_t> voice_indices;
+            for (const auto& measure : measures)
+                for (const auto& voice : measure.voices)
+                    voice_indices.insert(voice.voice_index);
+            const auto bars = static_cast<std::uint32_t>(measures.size());
+            for (const auto index : voice_indices) {
+                std::uint32_t run_length = 0;
+                for (std::uint32_t bar = 1; bar <= bars + 1 && rest_threshold > 0; ++bar) {
+                    const Voice* voice = bar <= bars ? voice_in(bar, index) : nullptr;
+                    if (bar <= bars && (!voice || voice_is_all_rests(*voice))) {
+                        ++run_length;
+                        continue;
                     }
-
-                    for (std::uint8_t vi = 0; vi < max_voices; ++vi) {
-                        std::uint32_t run_length = 0;
-                        for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
-                            std::size_t mi = bar - 1;
-                            if (mi >= extracted.measures.size()) break;
-                            auto& m = extracted.measures[mi];
-
-                            bool is_rest =
-                                (vi < m.voices.size()) ? voice_is_all_rests(m.voices[vi]) : true;
-
-                            if (is_rest) {
-                                ++run_length;
-                            } else {
-                                if (run_length >= rest_threshold) {
-                                    std::uint32_t cue_bar = bar - 1;
-                                    auto pitch = find_cue_pitch(score, part_id, cue_bar);
-                                    if (pitch &&
-                                        vi < extracted.measures[cue_bar - 1].voices.size()) {
-                                        const auto* ts = find_time_sig(score.time_map, cue_bar);
-                                        Beat beat_dur =
-                                            ts ? Beat::normalise(1,
-                                                                 ts->time_signature.denominator())
-                                               : Beat{1, 4};
-
-                                        Note cue_note;
-                                        cue_note.pitch = *pitch;
-                                        cue_note.notation_head = NoteHeadType::Cue;
-
-                                        NoteGroup cue_ng;
-                                        cue_ng.notes.push_back(cue_note);
-                                        cue_ng.duration = beat_dur;
-
-                                        auto& cue_voice =
-                                            extracted.measures[cue_bar - 1].voices[vi];
-                                        // Replace the first rest event with cue note + shortened
-                                        // rest
-                                        if (!cue_voice.events.empty() &&
-                                            cue_voice.events[0].is_rest()) {
-                                            Beat rest_dur = cue_voice.events[0].duration();
-                                            auto cue_id = event_ids.allocate();
-                                            if (!cue_id) return std::unexpected(cue_id.error());
-                                            cue_voice.events[0] =
-                                                Event{*cue_id, Beat::zero(), std::move(cue_ng)};
-                                            if (rest_dur > beat_dur) {
-                                                auto rest_id = event_ids.allocate();
-                                                if (!rest_id)
-                                                    return std::unexpected(rest_id.error());
-                                                cue_voice.events.insert(
-                                                    cue_voice.events.begin() + 1,
-                                                    Event{*rest_id,
-                                                          beat_dur,
-                                                          RestEvent{rest_dur - beat_dur, true}});
-                                            }
-                                        }
-                                    }
-                                }
-                                run_length = 0;
-                            }
-                        }
-                        // Handle run extending to end of score
-                        if (run_length >= rest_threshold) {
-                            std::uint32_t cue_bar = score.metadata.total_bars;
-                            auto pitch = find_cue_pitch(score, part_id, cue_bar);
-                            if (pitch && vi < extracted.measures[cue_bar - 1].voices.size()) {
-                                const auto* ts = find_time_sig(score.time_map, cue_bar);
-                                Beat beat_dur =
-                                    ts ? Beat::normalise(1, ts->time_signature.denominator())
-                                       : Beat{1, 4};
-
-                                Note cue_note;
-                                cue_note.pitch = *pitch;
-                                cue_note.notation_head = NoteHeadType::Cue;
-
-                                NoteGroup cue_ng;
-                                cue_ng.notes.push_back(cue_note);
-                                cue_ng.duration = beat_dur;
-
-                                auto& cue_voice = extracted.measures[cue_bar - 1].voices[vi];
-                                if (!cue_voice.events.empty() && cue_voice.events[0].is_rest()) {
-                                    Beat rest_dur = cue_voice.events[0].duration();
-                                    auto cue_id = event_ids.allocate();
-                                    if (!cue_id) return std::unexpected(cue_id.error());
-                                    cue_voice.events[0] =
-                                        Event{*cue_id, Beat::zero(), std::move(cue_ng)};
-                                    if (rest_dur > beat_dur) {
-                                        auto rest_id = event_ids.allocate();
-                                        if (!rest_id) return std::unexpected(rest_id.error());
-                                        cue_voice.events.insert(
-                                            cue_voice.events.begin() + 1,
-                                            Event{*rest_id,
-                                                  beat_dur,
-                                                  RestEvent{rest_dur - beat_dur, true}});
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    if (run_length >= rest_threshold)
+                        if (auto inserted = insert_cue(bar - 1, index); !inserted)
+                            return std::unexpected(inserted.error());
+                    run_length = 0;
                 }
             }
 
@@ -861,77 +1048,42 @@ part_extract(const Score& score, ScoreId result_id, PartId part_id, std::uint32_
 
 Score harmonic_skeleton(const Score& score, ScoreId result_id) {
     Score result = copy_score_skeleton(score, result_id);
+    result.parts = score.parts;
 
-    // Build a set of (event_id, note_index) pairs that are non-chord tones
-    std::set<std::pair<std::uint64_t, std::size_t>> nct_set;
-    for (const auto& ha : score.harmonic_annotations) {
-        for (const auto& nct : ha.non_chord_tones) {
-            nct_set.insert({nct.event_id.value, nct.note_index});
-        }
-    }
+    std::set<std::pair<std::uint64_t, std::size_t>> non_chord_tones;
+    for (const auto& annotation : score.harmonic_annotations)
+        for (const auto& tone : annotation.non_chord_tones)
+            non_chord_tones.insert({tone.event_id.value, tone.note_index});
+    const auto keeps_note = [&](const Measure&, const Event& event, std::size_t index) {
+        return !event.as_note_group()->notes[index].grace &&
+               !non_chord_tones.contains({event.id.value, index});
+    };
+    clear_cut_note_spans(result, keeps_note);
 
-    for (const auto& part : score.parts) {
-        Part new_part;
-        new_part.id = part.id;
-        new_part.definition = part.definition;
-        new_part.part_directives = part.part_directives;
-        new_part.hairpins = part.hairpins;
-
-        for (const auto& measure : part.measures) {
-            Measure new_measure{measure.bar_number, {}, measure.local_key, measure.local_time};
-
-            for (const auto& voice : measure.voices) {
-                Voice new_voice{voice.voice_index, {}, voice.beam_groups};
-
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng) {
-                        new_voice.events.push_back(event);
+    for (auto& part : result.parts)
+        for (auto& measure : part.measures)
+            for (auto& voice : measure.voices)
+                for (auto& event : voice.events) {
+                    auto* group = std::get_if<NoteGroup>(&event.payload);
+                    if (!group || group->notes.empty()) continue;
+                    // Lyrics belong to the first note that remains.
+                    auto lyrics = std::exchange(group->notes.front().lyrics, {});
+                    std::vector<Note> kept;
+                    for (std::size_t index = 0; index < group->notes.size(); ++index)
+                        if (keeps_note(measure, event, index)) {
+                            kept.push_back(group->notes[index]);
+                            kept.back().ornament.reset();
+                        }
+                    if (kept.empty()) {
+                        event.payload = RestEvent{group->duration, true, group->tuplet_context};
                         continue;
                     }
-
-                    // Filter: keep only chord tones, remove grace notes
-                    NoteGroup new_ng;
-                    new_ng.duration = ng->duration;
-                    new_ng.tuplet_context = ng->tuplet_context;
-                    new_ng.beam_group = ng->beam_group;
-                    new_ng.slur_start = ng->slur_start;
-                    new_ng.slur_end = ng->slur_end;
-
-                    for (std::size_t ni = 0; ni < ng->notes.size(); ++ni) {
-                        const auto& note = ng->notes[ni];
-                        // Skip grace notes
-                        if (note.grace) continue;
-                        // Skip non-chord tones
-                        if (nct_set.contains({event.id.value, ni})) continue;
-                        // Strip ornaments
-                        Note clean = note;
-                        clean.ornament = std::nullopt;
-                        new_ng.notes.push_back(std::move(clean));
-                    }
-
-                    if (new_ng.notes.empty()) {
-                        // All notes removed — convert to rest
-                        RestEvent rest_ev{ng->duration, true, ng->tuplet_context};
-                        EventPayload payload{rest_ev};
-                        Event ev{event.id, event.offset, std::move(payload)};
-                        new_voice.events.push_back(std::move(ev));
-                    } else {
-                        EventPayload payload{std::move(new_ng)};
-                        Event ev{event.id, event.offset, std::move(payload)};
-                        new_voice.events.push_back(std::move(ev));
-                    }
+                    kept.front().lyrics = std::move(lyrics);
+                    group->notes = std::move(kept);
                 }
 
-                new_measure.voices.push_back(std::move(new_voice));
-            }
-
-            new_part.measures.push_back(std::move(new_measure));
-        }
-
-        result.parts.push_back(std::move(new_part));
-    }
-
+    detail::clear_severed_ties(result);
+    close_lyric_lanes(result);
     return result;
 }
 
@@ -962,99 +1114,50 @@ Result<Score> region_view(const Score& score, ScoreId result_id, const ScoreRegi
         end_bar = end_bar - 1;
     }
 
-    std::uint32_t num_bars = (end_bar >= start_bar) ? (end_bar - start_bar + 1) : 0;
-    if (num_bars == 0) num_bars = 1;
+    Score result = score;
+    result.id = result_id;
+    result.version = 1;
+    result.identity_reservations = {};
+    if (!region.parts.empty())
+        std::erase_if(result.parts, [&](const Part& part) {
+            return std::ranges::find(region.parts, part.id) == region.parts.end();
+        });
 
-    Score result = copy_score_skeleton(score, result_id);
-    result.metadata.total_bars = num_bars;
-
-    // A region view contains whole source bars. Rebase every global map at the
-    // selected start-bar downbeat, even when the first source change occurs
-    // later in that bar. This preserves S4/S5/S6 and makes history erasure
-    // explicit rather than leaving an incoming transition orphaned.
-    const ScoreTime source_origin{start_bar, Beat::zero()};
-    result.time_map.clear();
-    result.time_map.push_back(TimeSignatureEntry{1, query_time_signature_at(score, start_bar)});
-    for (const auto& te : score.time_map) {
-        if (te.bar > start_bar && te.bar <= end_bar) {
-            TimeSignatureEntry adj = te;
-            adj.bar = te.bar - start_bar + 1;
-            result.time_map.push_back(adj);
-        }
+    // An analysis already in force at the first bar holds from there.
+    const ScoreTime origin{start_bar, Beat::zero()};
+    const auto origin_beat = score_time_to_absolute_beat(origin, score.time_map);
+    if (!origin_beat) return std::unexpected(origin_beat.error());
+    for (auto& annotation : result.harmonic_annotations) {
+        if (annotation.position >= origin) continue;
+        const auto at = score_time_to_absolute_beat(annotation.position, score.time_map);
+        const auto end = at ? checked_add(*at, annotation.duration) : at;
+        if (!end) return std::unexpected(end.error());
+        if (*end <= *origin_beat) continue;
+        annotation.position = origin;
+        annotation.duration = *end - *origin_beat;
     }
 
-    result.key_map.clear();
-    if (auto initial_key = query_key_at(score, source_origin))
-        result.key_map.push_back(KeySignatureEntry{SCORE_START, *initial_key});
-    for (const auto& key : score.key_map) {
-        if (key.position > source_origin && key.position.bar <= end_bar) {
-            KeySignatureEntry adjusted = key;
-            adjusted.position.bar = key.position.bar - start_bar + 1;
-            result.key_map.push_back(std::move(adjusted));
-        }
-    }
+    // Empty the bars outside the region first, so that a large score costs one
+    // rest per Voice and bar to splice and only spans inside it stay paired.
+    clear_cut_note_spans(result, [&](const Measure& measure, const Event&, std::size_t) {
+        return measure.bar_number >= start_bar && measure.bar_number <= end_bar;
+    });
+    auto event_ids = detail::event_id_allocator(result);
+    for (auto& part : result.parts)
+        if (auto blanked = blank_bars_outside(part, start_bar, end_bar, event_ids); !blanked)
+            return std::unexpected(blanked.error());
+    drop_absent_references(result);
+    close_lyric_lanes(result);
 
-    result.tempo_map.clear();
-    auto initial_quarter_tempo =
-        effective_quarter_tempo_at(source_origin, score.tempo_map, score.time_map);
-    if (!initial_quarter_tempo) return std::unexpected(initial_quarter_tempo.error());
-    result.tempo_map.push_back(TempoEvent{SCORE_START,
-                                          *initial_quarter_tempo,
-                                          BeatUnit::Quarter,
-                                          TempoTransitionType::Immediate,
-                                          Beat::zero(),
-                                          BeatUnit::Quarter,
-                                          BeatUnit::Quarter});
-
-    auto source_origin_absolute = score_time_to_absolute_beat(source_origin, score.time_map);
-    if (!source_origin_absolute) return std::unexpected(source_origin_absolute.error());
-    for (const auto& tempo : score.tempo_map) {
-        if (tempo.position <= source_origin || tempo.position.bar > end_bar) continue;
-
-        TempoEvent adjusted = tempo;
-        adjusted.position.bar = tempo.position.bar - start_bar + 1;
-        if (adjusted.transition_type == TempoTransitionType::Linear &&
-            result.tempo_map.size() == 1) {
-            auto target_absolute = score_time_to_absolute_beat(tempo.position, score.time_map);
-            if (!target_absolute) return std::unexpected(target_absolute.error());
-            auto remaining = checked_sub(*target_absolute, *source_origin_absolute);
-            if (!remaining) return std::unexpected(remaining.error());
-            adjusted.linear_duration = *remaining;
-        }
-        result.tempo_map.push_back(std::move(adjusted));
-    }
-
-    result.section_map.clear();
-
-    // Extract parts
-    for (const auto& part : score.parts) {
-        if (!region.parts.empty()) {
-            bool found = false;
-            for (const auto& pid : region.parts) {
-                if (pid == part.id) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) continue;
-        }
-
-        Part new_part;
-        new_part.id = part.id;
-        new_part.definition = part.definition;
-
-        for (std::uint32_t bar = start_bar; bar <= end_bar && bar <= score.metadata.total_bars;
-             ++bar) {
-            if (bar - 1 < part.measures.size()) {
-                Measure m = part.measures[bar - 1];
-                m.bar_number = bar - start_bar + 1;
-                new_part.measures.push_back(std::move(m));
-            }
-        }
-
-        result.parts.push_back(std::move(new_part));
-    }
-
+    if (end_bar < result.metadata.total_bars)
+        if (auto tail = delete_measures(result, end_bar + 1, result.metadata.total_bars - end_bar);
+            !tail)
+            return std::unexpected(tail.error());
+    if (start_bar > 1)
+        if (auto head = delete_measures(result, 1, start_bar - 1); !head)
+            return std::unexpected(head.error());
+    result.version = 1;
+    result.identity_reservations = {};
     return result;
 }
 

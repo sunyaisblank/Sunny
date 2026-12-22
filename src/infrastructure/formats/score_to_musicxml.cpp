@@ -417,6 +417,11 @@ void emit_attributes(pugi::xml_node measure_node,
     }
 }
 
+/// Fifths added to a key signature when music moves by an interval.
+int transposed_fifths_shift(sunny::core::DiatonicInterval interval) {
+    return 7 * interval.chromatic - 12 * interval.diatonic;
+}
+
 /// Written form of a concert key for a part whose written pitch is the
 /// concert pitch moved by `concert_to_written`: the tonic moves by the same
 /// interval and the signature by the interval's line-of-fifths displacement
@@ -426,8 +431,8 @@ sunny::core::KeySignature written_key(const sunny::core::KeySignature& concert,
     if (concert_to_written.chromatic == 0 && concert_to_written.diatonic == 0) return concert;
     sunny::core::KeySignature written = concert;
     written.root = sunny::core::apply_interval(concert.root, concert_to_written);
-    written.accidentals = static_cast<std::int8_t>(
-        concert.accidentals + 7 * concert_to_written.chromatic - 12 * concert_to_written.diatonic);
+    written.accidentals =
+        static_cast<std::int8_t>(concert.accidentals + transposed_fifths_shift(concert_to_written));
     return written;
 }
 
@@ -714,12 +719,20 @@ void emit_score_direction(pugi::xml_node parent,
 // -----------------------------------------------------------------------------
 
 void emit_chord_symbol(pugi::xml_node parent,
-                       const sunny::core::ChordSymbolEvent& cs,
+                       const sunny::core::ChordSymbolEvent& concert,
+                       sunny::core::DiatonicInterval concert_to_written,
                        int offset_units,
                        int staff_number,
                        sunny::core::CompilationReport& report,
                        std::optional<sunny::core::ScoreTime> location,
                        std::optional<sunny::core::PartId> part_id) {
+    // Harmony is read at the pitch its Part is written in, as its notes are.
+    auto cs = concert;
+    cs.root = sunny::core::apply_interval(cs.root, concert_to_written);
+    if (cs.bass) cs.bass = sunny::core::apply_interval(*cs.bass, concert_to_written);
+    if (cs.numeral)
+        cs.numeral->key.fifths = static_cast<decltype(cs.numeral->key.fifths)>(
+            cs.numeral->key.fifths + transposed_fifths_shift(concert_to_written));
     auto harmony = parent.append_child("harmony");
 
     if (cs.numeral) {
@@ -1775,7 +1788,11 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
 
             // Hairpins are Part-level point boundaries, so emit each exactly once
             // rather than once per Voice/event sharing the boundary.
-            for (const auto& hp : part.hairpins) {
+            // Chronological order puts a wedge's stop before the next one's start
+            // where they meet; the shared default number requires it.
+            auto hairpins = part.hairpins;
+            std::ranges::sort(hairpins, {}, &sunny::core::Hairpin::start);
+            for (const auto& hp : hairpins) {
                 if (hp.start.bar == bar) {
                     emit_hairpin_start(m, hp.type, beat_to_mxml_duration(hp.start.beat, divisions));
                 }
@@ -2092,6 +2109,7 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                         const int event_units = beat_to_mxml_duration(event.offset, divisions);
                         emit_chord_symbol(m,
                                           *cs,
+                                          concert_to_written,
                                           event_units - cursor_units,
                                           staff_number,
                                           report,

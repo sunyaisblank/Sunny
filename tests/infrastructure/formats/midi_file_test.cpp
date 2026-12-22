@@ -1076,3 +1076,32 @@ TEST_CASE("septuplet sixteenths on one key write back-to-back SMF notes",
         CHECK(notes[i].end == boundaries[i + 1]);
     }
 }
+
+TEST_CASE("SMF reader applies running status and reads a silent note-on as a note-off",
+          "[midi][format]") {
+    const auto file = [](std::uint8_t format, std::uint8_t division, std::vector<uint8_t> track) {
+        std::vector<uint8_t> data{'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, format, 0, 1, division, 0x60};
+        track.insert(track.end(), {0x00, 0xFF, 0x2F, 0x00});
+        for (const char c : {'M', 'T', 'r', 'k'})
+            data.push_back(static_cast<uint8_t>(c));
+        data.insert(data.end(), {0, 0, 0, static_cast<uint8_t>(track.size())});
+        data.insert(data.end(), track.begin(), track.end());
+        return data;
+    };
+    // C4 for 96 ticks, then E4 for 48, every message after the first under running status.
+    const std::vector<uint8_t> track{0x00, 0x90, 60, 100, 0x60, 60, 0, 0x00, 64, 90, 0x30, 64, 0};
+    const auto parsed = parse_midi(file(0, 0, track));
+    REQUIRE(parsed);
+    REQUIRE(parsed->notes.size() == 2);
+    CHECK(parsed->ppq == 96);
+    CHECK(parsed->notes[0].note == 60);
+    CHECK(parsed->notes[0].duration_ticks == 96);
+    CHECK(parsed->notes[0].velocity == 100);
+    CHECK(parsed->notes[1].note == 64);
+    CHECK(parsed->notes[1].tick == 96);
+    CHECK(parsed->notes[1].duration_ticks == 48);
+
+    // Independent sequences (format 2) and SMPTE time (high bit of the division) are refused.
+    CHECK(parse_midi(file(2, 0, track)).error() == ErrorCode::InvalidMidiFile);
+    CHECK(parse_midi(file(0, 0xE7, track)).error() == ErrorCode::InvalidMidiPPQ);
+}

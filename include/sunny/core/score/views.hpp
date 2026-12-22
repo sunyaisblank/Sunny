@@ -9,9 +9,9 @@
  *
  * Functions:
  * - piano_reduction: collapse all parts to 2-staff piano
- * - short_score: reduce to 4 SATB voices
+ * - short_score: collapse Parts by instrument family
  * - part_extract: single-part score
- * - harmonic_skeleton: strip ornamentation, keep chord tones
+ * - harmonic_skeleton: strip ornamentation and non-chord tones
  * - region_view: extract a region as standalone score
  *
  * Invariants:
@@ -91,8 +91,8 @@ namespace sunny::core {
 /**
  * @brief Extract a rectangular region as a standalone score
  *
- * Creates a new score containing only the events within the given
- * region. Bar numbers are renumbered starting from 1.
+ * Creates a new score of the bars that the region intersects, with every layer
+ * clipped to them. Bar numbers are renumbered starting from 1.
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score

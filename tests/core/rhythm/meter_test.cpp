@@ -202,7 +202,7 @@ TEST_CASE("classify_metre", "[rhythm][core]") {
 TEST_CASE("metrical_weight", "[rhythm][core]") {
     SECTION("4/4 downbeat is strongest") {
         auto ts = make_time_signature(4, 4);
-        REQUIRE(metrical_weight(*ts, 0) == 4);
+        REQUIRE(metrical_weight(*ts, 0) == 2);
     }
 
     SECTION("4/4 off-beats are weakest") {
@@ -249,43 +249,37 @@ TEST_CASE("is_syncopated", "[rhythm][core]") {
     }
 }
 
-TEST_CASE("is_syncopated with equal weight positions", "[rhythm][core]") {
-    // In 4/4, groups are {1,1,1,1}. Position 1 has metrical_weight 3
-    // (group boundary) and position 2 also has weight 3 (group boundary).
-    // A note starting at position 1, duration 2, sustains through position 2.
-    // sustained_weight (3) > onset_weight (3) is false, so not syncopated.
-    // A mutation of > to >= would incorrectly return true.
-    auto ts = make_time_signature(4, 4);
-    REQUIRE(ts.has_value());
-
-    int w1 = metrical_weight(*ts, 1);
-    int w2 = metrical_weight(*ts, 2);
-    REQUIRE(w1 == w2); // both group boundaries, weight 3
-
-    CHECK_FALSE(is_syncopated(*ts, 1, 2));
+TEST_CASE("Syncopation needs a stronger pulse inside the note", "[rhythm][core]") {
+    const auto common = make_time_signature(4, 4).value();
+    CHECK(is_syncopated(common, 1, 2));       // beat 2 held through the stronger beat 3
+    CHECK_FALSE(is_syncopated(common, 1, 1)); // beat 2 released on beat 3
+    CHECK_FALSE(is_syncopated(common, 2, 2)); // beat 3 held through beat 4
+    CHECK(is_syncopated(common, 2, 3));       // beat 3 held over the bar line
+    const auto waltz = make_time_signature(3, 4).value();
+    CHECK_FALSE(is_syncopated(waltz, 1, 2)); // beats 2 and 3 are equally weak
+    const auto compound = make_time_signature(6, 8).value();
+    CHECK(is_syncopated(compound, 2, 2)); // third quaver held through the second beat
 }
 
-TEST_CASE("metrical_weight mid-group subdivision", "[rhythm][core]") {
-    // In 6/8, groups are {3,3}, numerator is 6.
-    // Position 0: downbeat → weight 4
-    // Position 1: mid-group subdivision of first group (offset=1 in group of 3,
-    //   g/2 = 1, so offset == g/2) → weight 1
-    // Position 2: offset 2 in first group, not g/2 → weight 0
-    // Position 3: group boundary → weight 3
-    auto ts = make_time_signature(6, 8);
-    REQUIRE(ts.has_value());
-
-    CHECK(metrical_weight(*ts, 0) == 4); // downbeat
-    CHECK(metrical_weight(*ts, 1) == 1); // mid-group subdivision
-    CHECK(metrical_weight(*ts, 2) == 0); // weak subdivision
-    CHECK(metrical_weight(*ts, 3) == 3); // group boundary
-
-    // In 4/4, groups are {1,1,1,1}. Each group has size 1, so no mid-group
-    // subdivision is possible. Position 2 is a group boundary (weight 3).
-    // Position 1 is also a group boundary (weight 3).
-    auto ts44 = make_time_signature(4, 4);
-    REQUIRE(ts44.has_value());
-
-    CHECK(metrical_weight(*ts44, 1) == 3); // group boundary, not weight 1
-    CHECK(metrical_weight(*ts44, 2) == 3); // group boundary, not weight 1
+TEST_CASE("metrical_weight ranks every pulse by its level", "[rhythm][core]") {
+    const auto weights = [](const TimeSignature& ts) {
+        std::vector<int> result;
+        for (int pulse = 0; pulse < ts.numerator(); ++pulse)
+            result.push_back(metrical_weight(ts, pulse));
+        return result;
+    };
+    using W = std::vector<int>;
+    CHECK(weights(make_time_signature(1, 4).value()) == W{0});
+    CHECK(weights(make_time_signature(2, 4).value()) == W{1, 0});
+    CHECK(weights(make_time_signature(3, 4).value()) == W{1, 0, 0});
+    CHECK(weights(make_time_signature(4, 4).value()) == W{2, 0, 1, 0});
+    CHECK(weights(make_time_signature(6, 8).value()) == W{2, 0, 0, 1, 0, 0});
+    CHECK(weights(make_time_signature(9, 8).value()) == W{2, 0, 0, 1, 0, 0, 1, 0, 0});
+    CHECK(weights(make_time_signature(12, 8).value()) == W{3, 0, 0, 1, 0, 0, 2, 0, 0, 1, 0, 0});
+    CHECK(weights(make_additive_time_signature({2, 2}, 4).value()) == W{2, 0, 1, 0});
+    CHECK(weights(make_additive_time_signature({3, 2}, 8).value()) == W{2, 0, 0, 1, 0});
+    CHECK(weights(make_additive_time_signature({2, 2, 3}, 8).value()) == W{2, 0, 1, 0, 1, 0, 0});
+    CHECK(weights(make_additive_time_signature({4, 3}, 8).value()) == W{3, 0, 1, 0, 2, 1, 1});
+    CHECK(metrical_weight(make_time_signature(4, 4).value(), -2) == 1);
+    CHECK(metrical_weight(make_time_signature(4, 4).value(), 8) == 2);
 }

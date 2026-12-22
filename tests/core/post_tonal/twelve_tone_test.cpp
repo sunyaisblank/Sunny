@@ -234,6 +234,43 @@ TEST_CASE("Webern Op.21 row I-combinatoriality", "[serialism][core]") {
     REQUIRE(comb.i_combinatorial);
 }
 
+TEST_CASE("Combinatoriality is aggregate completion by the opening of a row form",
+          "[serialism][core]") {
+    // First hexachords: chromatic; {0,1,2,3,4,6} (only I); {0,1,2,3,4,8} (only RI);
+    // {0,1,3,4,6,9} and {0,2,4,6,8,10}.
+    const std::array<std::array<PitchClass, 12>, 5> rows = {{
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+        {0, 1, 2, 3, 4, 6, 5, 7, 8, 9, 10, 11},
+        {0, 1, 2, 3, 4, 8, 5, 6, 7, 9, 10, 11},
+        {0, 1, 3, 4, 6, 9, 2, 5, 7, 8, 10, 11},
+        {0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11},
+    }};
+    for (const auto& pcs : rows) {
+        const auto row = make_tone_row(pcs).value();
+        const auto first_level = [&](auto&& form) {
+            for (int n = 0; n < 12; ++n) {
+                const ToneRow other = form(row, n);
+                PitchClassSet aggregate;
+                for (std::size_t i = 0; i < 6; ++i) {
+                    aggregate.insert(row.elements[i]);
+                    aggregate.insert(other.elements[i]);
+                }
+                if (aggregate.size() == 12) return n;
+            }
+            return -1;
+        };
+        const auto result = analyse_combinatoriality(row);
+        INFO("fifth and sixth: " << static_cast<int>(pcs[4]) << " " << static_cast<int>(pcs[5]));
+        CHECK(result.p_level == first_level(row_prime));
+        CHECK(result.i_level == first_level(row_inversion));
+        CHECK(result.ri_level == first_level(row_retrograde_inversion));
+        CHECK(first_level(row_retrograde) == 0);
+        CHECK(result.ri_combinatorial == (result.ri_level >= 0));
+        CHECK(result.all_combinatorial ==
+              (result.p_level >= 0 && result.i_level >= 0 && result.ri_level >= 0));
+    }
+}
+
 TEST_CASE("double retrograde is identity", "[serialism][core]") {
     std::array<PitchClass, 12> pcs = {0, 11, 3, 1, 7, 8, 2, 6, 4, 9, 5, 10};
     auto row = make_tone_row(pcs);

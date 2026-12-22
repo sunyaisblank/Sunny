@@ -403,3 +403,49 @@ TEST_CASE("BlockClock rejects the exclusive signed tick bound before conversion"
     REQUIRE(clock.process_block(1, 1920.0));
     CHECK(clock.position().ticks == 1);
 }
+
+TEST_CASE("Equal-tick events of one kind keep their order of scheduling", "[transport][render]") {
+    Transport transport;
+    std::vector<int> heard;
+    transport.set_note_on_callback([&](const sunny::core::NoteEvent& event) {
+        heard.push_back(static_cast<int>(event.pitch));
+    });
+    for (const int pitch : {67, 60, 64}) {
+        ScheduledEvent on{480, {}};
+        on.event.pitch = sunny::core::MidiNote::from_int(pitch).value();
+        on.event.velocity = 90;
+        REQUIRE(transport.schedule(on));
+    }
+    transport.play();
+    REQUIRE(transport.advance(480));
+    CHECK(heard == std::vector<int>{67, 60, 64});
+}
+
+TEST_CASE("Events cannot be scheduled before the current position", "[transport][render]") {
+    Transport transport;
+    REQUIRE(transport.set_position(480));
+    ScheduledEvent event{479, {}};
+    event.event.velocity = 90;
+    CHECK_FALSE(transport.schedule(event));
+    event.tick = 480;
+    CHECK(transport.schedule(event));
+}
+
+TEST_CASE("Pause acts only on a running clock and a new position starts on its tick",
+          "[clock][render][block]") {
+    BlockClock clock;
+    clock.pause();
+    CHECK(clock.state() == TransportState::Stopped);
+    clock.record();
+    clock.pause();
+    CHECK(clock.state() == TransportState::Paused);
+
+    // 480 PPQ at 120 BPM is 960 ticks per second: 25 samples at 48 kHz are half a tick.
+    clock.play();
+    REQUIRE(clock.process_block(25, 48'000.0));
+    REQUIRE(clock.set_position(10));
+    REQUIRE(clock.process_block(25, 48'000.0));
+    CHECK(clock.position().ticks == 10);
+    REQUIRE(clock.process_block(25, 48'000.0));
+    CHECK(clock.position().ticks == 11);
+}

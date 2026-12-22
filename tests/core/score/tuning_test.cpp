@@ -118,7 +118,7 @@ TEST_CASE("S28 blocks an invalid root tuning before compilation",
     const auto diagnostics = validate_structural(score);
     CHECK(std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
         return diagnostic.rule == "S28" && diagnostic.severity == ValidationSeverity::Error &&
-               diagnostic.error_code == ErrorCode::InvalidFrequency;
+               diagnostic.error_code == ErrorCode::DocumentStructure;
     }));
     auto compiled = compile_to_midi(score);
     REQUIRE_FALSE(compiled.has_value());

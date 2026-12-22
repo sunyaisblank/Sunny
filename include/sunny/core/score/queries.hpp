@@ -206,6 +206,9 @@ struct MotifOccurrence {
 
 /**
  * @brief Find occurrences of a pitch-class motif pattern within a region
+ *
+ * Each Voice is searched as its own line of attacks; tied continuations do not repeat a pitch and
+ * a chord contributes its first note.
  */
 [[nodiscard]] std::vector<MotifOccurrence> query_find_motif(const Score& score,
                                                             const std::vector<PitchClass>& pattern,

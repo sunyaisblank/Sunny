@@ -9,7 +9,7 @@
  * Invariants:
  * - V/V in C major = D major (root = 2)
  * - Applied function must be V-type or vii°-type
- * - Target degree must support a secondary dominant (not I or vii°)
+ * - Target degree must carry a major or minor triad and not be the tonic
  */
 
 #pragma once
@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <sunny/core/pitch/pitch_class.hpp>
+#include <sunny/core/scale/definitions.hpp>
 #include <sunny/core/types/music_types.hpp>
 #include <sunny/core/types/note_event.hpp>
 
@@ -60,12 +61,15 @@ generate_secondary_dominant(std::string_view notation,
 /**
  * @brief Check if a scale degree is a valid secondary dominant target
  *
- * V/I and V/vii° are invalid (I is tonic, vii° is diminished and
- * does not support a dominant relationship).
+ * The degree must not be the tonic and its diatonic triad must be major or
+ * minor. In a major key that excludes vii°; in natural minor it excludes ii°
+ * and admits the subtonic VII.
  *
  * @param target_degree Scale degree (0-6)
+ * @param scale Heptatonic scale of the key
  * @return true if the degree can be a secondary dominant target
  */
-[[nodiscard]] bool is_valid_secondary_target_degree(int target_degree);
+[[nodiscard]] bool is_valid_secondary_target_degree(int target_degree,
+                                                    std::span<const Interval> scale = SCALE_MAJOR);
 
 } // namespace sunny::core

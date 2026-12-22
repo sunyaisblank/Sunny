@@ -75,7 +75,9 @@ std::optional<std::string> conventional_duration(sunny::core::Beat duration) {
 } // anonymous namespace
 
 sunny::core::Result<std::string> ly_pitch(sunny::core::SpelledPitch sp) {
-    if (sp.letter >= LY_LETTER.size()) return std::unexpected(sunny::core::ErrorCode::FormatError);
+    // The Dutch note names stop at double sharps and double flats.
+    if (sp.letter >= LY_LETTER.size() || sp.accidental < -2 || sp.accidental > 2)
+        return std::unexpected(sunny::core::ErrorCode::FormatError);
     std::string result;
     result += LY_LETTER[sp.letter];
 
@@ -181,10 +183,9 @@ sunny::core::Result<std::string> ly_fragment(std::span<const sunny::core::NoteEv
         if (ev.muted) {
             event = ly_rest(ev.duration);
         } else {
-            const auto octave = static_cast<std::int8_t>(ev.pitch / 12 - 1);
-            const auto pc = sunny::core::pitch_class(ev.pitch);
-            const auto spelling = sunny::core::default_spelling(pc, key_lof, octave);
-            event = ly_note(spelling, ev.duration);
+            const auto spelling = sunny::core::spell_midi(ev.pitch, key_lof);
+            if (!spelling) return std::unexpected(spelling.error());
+            event = ly_note(*spelling, ev.duration);
         }
         if (!event) return std::unexpected(event.error());
         if (out.tellp() > 0) out << ' ';

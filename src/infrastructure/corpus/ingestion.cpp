@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sunny/core/corpus/analysis.hpp>
 #include <sunny/core/pitch/midi_note.hpp>
@@ -21,6 +22,7 @@
 #include <sunny/infrastructure/corpus/ingestion.hpp>
 #include <sunny/infrastructure/formats/midi_file.hpp>
 #include <sunny/infrastructure/formats/musicxml.hpp>
+#include <utility>
 
 namespace sunny::infrastructure::corpus {
 
@@ -544,7 +546,8 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
                                      const KeySignatureMap& key_map,
                                      std::optional<std::uint8_t> source_note_channel,
                                      const std::vector<PartDirective>& part_directives,
-                                     std::uint32_t total_bars) {
+                                     std::uint32_t total_bars,
+                                     SpellingPolicy spelling) {
     if (tempo_map.empty() || time_map.empty() || key_map.empty())
         return std::unexpected(ErrorCode::IngestionFailed);
 
@@ -597,8 +600,15 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
         }
     }
 
+    // Notes are in onset order, so the next note of each voice is the last one met from the end.
+    std::vector<std::optional<MidiNote>> next_in_voice(notes.size());
+    std::array<std::optional<MidiNote>, 256> later;
+    for (std::size_t index = notes.size(); index-- > 0;)
+        next_in_voice[index] = std::exchange(later[notes[index].voice], notes[index].pitch);
+
     // Insert each note into the score
-    for (const auto& vn : notes) {
+    for (std::size_t note_index = 0; note_index < notes.size(); ++note_index) {
+        const auto& vn = notes[note_index];
         if (vn.start < Beat::zero() || vn.duration <= Beat::zero())
             return std::unexpected(ErrorCode::InvalidBeat);
 
@@ -608,9 +618,12 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
         Beat offset = start->beat;
         const auto active_key = query_key_at(score, *start);
         if (!active_key) return std::unexpected(ErrorCode::IngestionFailed);
-        const int key_lof = line_of_fifths_position(active_key->root);
-        SpelledPitch sp = default_spelling(
-            PitchClass::wrapped(vn.pitch), key_lof, static_cast<std::int8_t>(vn.pitch / 12 - 1));
+        const auto sp = spell_midi(vn.pitch,
+                                   SpellingContext{line_of_fifths_position(active_key->root),
+                                                   active_key->accidentals,
+                                                   next_in_voice[note_index]},
+                                   spelling);
+        if (!sp) return std::unexpected(sp.error());
 
         struct NoteSegment {
             std::uint32_t bar_index;
@@ -637,7 +650,7 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
         // never temporarily present without its adjacent same-pitch continuation.
         for (std::size_t index = segments.size(); index-- > 0;) {
             Note note;
-            note.pitch = sp;
+            note.pitch = *sp;
             note.velocity = VelocityValue{std::nullopt, vn.velocity};
             note.release_velocity = vn.release_velocity;
             note.tie_forward = index + 1 < segments.size();
@@ -834,7 +847,8 @@ Result<IngestedWork> ingest_midi(std::span<const std::uint8_t> midi_data,
                                                imported_key_map,
                                                sole_note_channel,
                                                imported_channel_state->directives,
-                                               total_bars);
+                                               total_bars,
+                                               options.spelling);
 
     if (!score_result) return std::unexpected(ErrorCode::IngestionFailed);
 

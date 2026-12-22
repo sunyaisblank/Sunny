@@ -383,3 +383,19 @@ TEST_CASE("motif classification does not depend on intermediate MIDI feasibility
     REQUIRE_FALSE(motif_transpose(original, std::numeric_limits<int>::max()).has_value());
     REQUIRE_FALSE(motif_transpose(original, std::numeric_limits<int>::min()).has_value());
 }
+
+TEST_CASE("Repeated and varied sections do not change the sectional form", "[form][core]") {
+    const std::pair<std::vector<std::string>, SectionalForm> cases[] = {
+        {{"A", "A'", "B", "B'"}, SectionalForm::Binary},
+        {{"A", "A", "B", "B"}, SectionalForm::Binary},
+        {{"A", "A", "B", "A"}, SectionalForm::Ternary},
+        {{"A", "A'", "A''", "B"}, SectionalForm::Binary},
+        {{"A", "B", "B", "A'"}, SectionalForm::RoundedBinary},
+        {{"A", "B", "A", "C", "A"}, SectionalForm::Rondo},
+        {{"A", "B", "A'", "C", "A''"}, SectionalForm::Rondo},
+    };
+    for (const auto& [labels, expected] : cases) {
+        INFO(labels[0] << labels[1] << labels[2] << labels[3]);
+        CHECK(classify_form(labels) == expected);
+    }
+}

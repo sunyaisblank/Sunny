@@ -70,8 +70,8 @@ augmented_sixth(AugSixthType type, PitchClass key_root, int octave = 4);
 /**
  * @brief Generate common-tone diminished seventh chord
  *
- * Built on the semitone above the target chord root.
- * Resolves to the target with the common tone (root) sustained.
+ * Built on the raised second degree of the target (D#°7 for C), whose
+ * seventh is the target root: the common tone sustained in the resolution.
  *
  * @param target_root Root of the target chord
  * @param octave Base octave

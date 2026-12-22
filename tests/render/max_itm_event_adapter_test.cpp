@@ -7,6 +7,7 @@
 #include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <limits>
 #include <sunny/max/itm_event_adapter.hpp>
 #include <thread>
@@ -427,4 +428,25 @@ TEST_CASE("ITM event publishers are serialized before the one scheduler consumer
     CHECK(report.commands_rejected == 0);
     CHECK(actions.scheduled_count == MAX_CONTROL_QUEUE_CAPACITY);
     CHECK(adapter.status().events_reserved == MAX_CONTROL_QUEUE_CAPACITY);
+}
+
+TEST_CASE("Relative ITM targets are the first tick the host places after its position",
+          "[max][itm][event][timing]") {
+    // By definition: with the host exactly on h(k) the next tick is k + 1, and
+    // one representable step earlier it is still k.
+    for (const std::int64_t ppq : {7, 11, 96, 480, 1000, 65535})
+        for (const double resolution : {480.0, 960.0, 479.3})
+            for (std::int64_t tick = 1; tick <= 2000; ++tick) {
+                const double here = sunny::max::map_tick_to_itm(tick, ppq, resolution).value();
+                const auto after =
+                    sunny::max::tick_after_itm(ItmHostSnapshot{here, resolution}, ppq, 0);
+                const auto before = sunny::max::tick_after_itm(
+                    ItmHostSnapshot{std::nextafter(here, 0.0), resolution}, ppq, 0);
+                if (after != tick + 1 || before != tick) {
+                    INFO("ppq " << ppq << ", resolution " << resolution << ", tick " << tick);
+                    REQUIRE(after == tick + 1);
+                    REQUIRE(before == tick);
+                }
+            }
+    CHECK(sunny::max::tick_after_itm(ItmHostSnapshot{480.0, 480.0}, 480, 5) == 486);
 }

@@ -1267,3 +1267,38 @@ TEST_CASE("a corpus holding a freshly ingested sparsely harmonised work reloads"
     REQUIRE(reloaded.has_value());
     CHECK(corpus_to_json(*reloaded) == encoded);
 }
+
+TEST_CASE("MIDI ingestion spells notes at their own pitch by the selected policy",
+          "[corpus-ir][ingestion][spelling]") {
+    const auto spelled = [](std::vector<std::uint8_t> pitches,
+                            std::int8_t accidentals,
+                            sunny::core::SpellingPolicy policy) {
+        MidiFile midi;
+        midi.ppq = 480;
+        midi.time_signatures.push_back({0, 4, 4});
+        midi.key_signatures.push_back({0, accidentals, false});
+        for (std::size_t i = 0; i < pitches.size(); ++i) {
+            midi.notes.push_back({static_cast<std::uint32_t>(480 * i), 480, 0, pitches[i], 80});
+            midi.notes.push_back({static_cast<std::uint32_t>(480 * i), 480, 0, 36, 80});
+        }
+        const auto bytes = write_midi(midi);
+        REQUIRE(bytes.has_value());
+        IngestionOptions options;
+        options.spelling = policy;
+        const auto work = ingest_midi(*bytes, IngestedWorkId{901}, options);
+        REQUIRE(work.has_value());
+        std::string names;
+        for (const auto& measure : work->score->parts[0].measures)
+            for (const auto& event : measure.voices[0].events)
+                if (const auto* group = event.as_note_group())
+                    names += *to_spn(group->notes[0].pitch) + " ";
+        return names;
+    };
+    using enum sunny::core::SpellingPolicy;
+    CHECK(spelled({59}, -6, LineOfFifths) == "Cb4 ");
+    CHECK(spelled({60}, 7, LineOfFifths) == "B#3 ");
+    // The repeated bass is a second voice; it is not what follows a melody note.
+    CHECK(spelled({67, 68, 69, 67}, 0, LineOfFifths) == "G4 Ab4 A4 G4 ");
+    CHECK(spelled({67, 68, 69, 67}, 0, MelodicRule) == "G4 G#4 A4 G4 ");
+    CHECK(spelled({62, 61, 60}, 0, MelodicRule) == "D4 Db4 C4 ");
+}

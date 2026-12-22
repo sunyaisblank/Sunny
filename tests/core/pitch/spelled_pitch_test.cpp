@@ -9,6 +9,9 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <limits>
+#include <optional>
+#include <string>
 #include <sunny/core/pitch/spelled_pitch.hpp>
 
 using namespace sunny::core;
@@ -401,4 +404,92 @@ TEST_CASE("SPN octave text is checked before narrowing", "[pitch][spelled][theor
         REQUIRE(static_cast<int>(parsed->octave) == octave);
     }
     REQUIRE(from_spn("C000000000000000000000000000004")->octave == 4);
+}
+
+// =============================================================================
+// spell_midi()
+// =============================================================================
+
+TEST_CASE("spell_midi keeps the sounding pitch in every key", "[pitch][spelled]") {
+    // The definition of midi(l, a, o), restated here so that the oracle is not midi_value.
+    constexpr int NATURAL[] = {0, 2, 4, 5, 7, 9, 11};
+    for (const auto policy : {SpellingPolicy::LineOfFifths, SpellingPolicy::MelodicRule}) {
+        for (int key = -40; key <= 40; ++key) {
+            for (int m = 0; m <= 127; ++m) {
+                for (int step : {-1, 0, 1}) {
+                    const auto next = MidiNote::from_int(m + step);
+                    if (!next) continue;
+                    const auto sp = spell_midi(
+                        *MidiNote::from_int(m), SpellingContext{key, key, *next}, policy);
+                    REQUIRE(sp.has_value());
+                    REQUIRE(12 * (sp->octave + 1) + NATURAL[sp->letter] + sp->accidental == m);
+                    // At most six fifths from the tonic, or outside the collection by five.
+                    const int distance = line_of_fifths_position(*sp) - key;
+                    REQUIRE(distance >= -6);
+                    REQUIRE(distance <= (policy == SpellingPolicy::LineOfFifths ? 6 : 10));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("spell_midi crosses the octave boundary with its letter", "[pitch][spelled]") {
+    const auto name = [](MidiNote note, int key) { return *to_spn(*spell_midi(note, key)); };
+    CHECK(name(59, -6) == "Cb4"); // G flat major
+    CHECK(name(60, 7) == "B#3");  // C sharp major
+    CHECK(name(0, 7) == "B#-2");
+    CHECK(name(119, -6) == "Cb9");
+    CHECK(name(60, 0) == "C4");
+}
+
+TEST_CASE("spell_midi refuses an accidental that cannot be stored", "[pitch][spelled]") {
+    // floor((q + 1) / 7) = 127 at q = 888..894 and -128 at q = -897..-891.
+    // The top of the window is key + 6 and the bottom key - 5.
+    const auto refused = [](int key) {
+        int count = 0;
+        for (int m = 60; m < 72; ++m) {
+            const auto sp = spell_midi(*MidiNote::from_int(m), key);
+            if (!sp) {
+                CHECK(sp.error() == ErrorCode::InvalidSpelledPitch);
+                ++count;
+            } else {
+                CHECK(midi_value(*sp) == m);
+            }
+        }
+        return count;
+    };
+    CHECK(refused(888) == 0);
+    CHECK(refused(889) == 1);
+    CHECK(refused(-892) == 0);
+    CHECK(refused(-893) == 1);
+    CHECK(refused(std::numeric_limits<int>::max()) == 12);
+    CHECK(refused(std::numeric_limits<int>::min()) == 12);
+}
+
+TEST_CASE("Spelling policies differ on chromatic lines", "[pitch][spelled]") {
+    const auto spell = [](std::vector<int> line, int tonic, int signature, SpellingPolicy policy) {
+        std::string names;
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            SpellingContext context{tonic, signature, std::nullopt};
+            if (i + 1 < line.size()) context.next = *MidiNote::from_int(line[i + 1]);
+            names += *to_spn(*spell_midi(*MidiNote::from_int(line[i]), context, policy)) + " ";
+        }
+        return names;
+    };
+    const std::vector<int> up = {60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72};
+    const std::vector<int> down(up.rbegin(), up.rend());
+    using enum SpellingPolicy;
+    // The chromatic scale as theory primers write it: sharps rising, flats falling.
+    CHECK(spell(up, 0, 0, MelodicRule) == "C4 C#4 D4 D#4 E4 F4 F#4 G4 G#4 A4 A#4 B4 C5 ");
+    CHECK(spell(down, 0, 0, MelodicRule) == "C5 B4 Bb4 A4 Ab4 G4 Gb4 F4 E4 Eb4 D4 Db4 C4 ");
+    // Nearest to C on the line of fifths, whatever the direction.
+    CHECK(spell(up, 0, 0, LineOfFifths) == "C4 Db4 D4 Eb4 E4 F4 F#4 G4 Ab4 A4 Bb4 B4 C5 ");
+    // In E flat major a rising sixth degree is raised to B natural, a falling one is C flat.
+    CHECK(spell({70, 71, 72}, -3, -3, MelodicRule) == "Bb4 B4 C5 ");
+    CHECK(spell({72, 71, 70}, -3, -3, MelodicRule) == "C5 Cb5 Bb4 ");
+    // B Locrian has no accidentals: its fifth is F, although E sharp is nearer to B.
+    CHECK(spell({65}, 5, 0, MelodicRule) == "F4 ");
+    // Without a semitone step a chromatic note takes the default.
+    CHECK(spell({61, 67}, 0, 0, MelodicRule) == "Db4 G4 ");
+    CHECK_FALSE(spell_midi(60, SpellingContext{}, static_cast<SpellingPolicy>(2)).has_value());
 }

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
+#include <sunny/core/harmony/roman_numeral.hpp>
 #include <sunny/core/voice_leading/constraints.hpp>
 #include <sunny/core/voice_leading/voice_leading.hpp>
 
@@ -20,10 +21,10 @@ VLConstraintConfig default_constraint_config() {
         {VLConstraintRule::NoParallelFifths, ConstraintSeverity::Error},
         {VLConstraintRule::NoParallelOctaves, ConstraintSeverity::Error},
         {VLConstraintRule::NoDirectFifthsOctaves, ConstraintSeverity::Warning},
-        {VLConstraintRule::LeadingToneResolution, ConstraintSeverity::Error},
+        {VLConstraintRule::LeadingToneResolution, ConstraintSeverity::Warning},
         {VLConstraintRule::SeventhResolvesDown, ConstraintSeverity::Warning},
-        {VLConstraintRule::NoVoiceCrossing, ConstraintSeverity::Error},
-        {VLConstraintRule::NoLargeLeaps, ConstraintSeverity::Warning},
+        {VLConstraintRule::NoVoiceCrossing, ConstraintSeverity::Warning},
+        {VLConstraintRule::NoLargeLeaps, ConstraintSeverity::Preference},
         {VLConstraintRule::StepwiseAfterLeap, ConstraintSeverity::Preference},
         {VLConstraintRule::CompleteChords, ConstraintSeverity::Preference},
         {VLConstraintRule::DoubleTheRoot, ConstraintSeverity::Preference},
@@ -151,39 +152,37 @@ std::vector<ConstraintViolation> check_voice_leading(const ChordVoicing& prev_ch
     }
 
     // --- LeadingToneResolution ---
-    PitchClass lt = leading_tone(config.key_root);
-    for (std::size_t i = 0; i < voices; ++i) {
-        if (prev[i] % 12 == lt) {
-            // Leading tone should resolve up by semitone to tonic
-            PitchClass tonic = config.key_root;
-            if (next[i] % 12 != tonic) {
-                add_violation(violations,
-                              VLConstraintRule::LeadingToneResolution,
-                              get_severity(config, VLConstraintRule::LeadingToneResolution),
-                              static_cast<int>(i),
-                              -1,
-                              "Leading tone does not resolve to tonic");
-            }
+    // The leading tone is bound upwards only in V → I; elsewhere it may descend (V → vi, iii).
+    const PitchClass lt = leading_tone(config.key_root);
+    const bool dominant_to_tonic =
+        prev_chord.root == transpose(config.key_root, 7) && next_chord.root == config.key_root;
+    for (std::size_t i = 0; dominant_to_tonic && i < voices; ++i) {
+        if (prev[i] % 12 == lt && next[i] - prev[i] != 1) {
+            add_violation(violations,
+                          VLConstraintRule::LeadingToneResolution,
+                          get_severity(config, VLConstraintRule::LeadingToneResolution),
+                          static_cast<int>(i),
+                          -1,
+                          "Leading tone does not rise to the tonic");
         }
     }
 
     // --- SeventhResolvesDown ---
-    // If the previous chord has a 7th (minor 7th = 10 or major 7th = 11 above root)
-    PitchClass prev_root = prev_chord.root;
-    PitchClass seventh_m = transpose(prev_root, 10);
-    PitchClass seventh_M = transpose(prev_root, 11);
+    // A major or minor seventh above the root, or the diminished seventh of a dim7 chord
+    const bool diminished_seventh =
+        chord_quality_intervals(prev_chord.quality) == std::vector<Interval>{0, 3, 6, 9};
     for (std::size_t i = 0; i < voices; ++i) {
-        PitchClass pc = PitchClass::wrapped(prev[i]);
-        if (pc == seventh_m || pc == seventh_M) {
-            // Should resolve down by step (1 or 2 semitones)
-            int motion = static_cast<int>(next[i]) - static_cast<int>(prev[i]);
-            if (motion >= 0) {
+        const int above_root =
+            ((static_cast<int>(prev[i]) - static_cast<int>(prev_chord.root)) % 12 + 12) % 12;
+        if (above_root == 10 || above_root == 11 || (diminished_seventh && above_root == 9)) {
+            const int motion = static_cast<int>(next[i]) - static_cast<int>(prev[i]);
+            if (motion != -1 && motion != -2) {
                 add_violation(violations,
                               VLConstraintRule::SeventhResolvesDown,
                               get_severity(config, VLConstraintRule::SeventhResolvesDown),
                               static_cast<int>(i),
                               -1,
-                              "Chord seventh does not resolve downward");
+                              "Chord seventh does not resolve down by step");
             }
         }
     }

@@ -214,6 +214,9 @@ generate_arpeggio(const sunny::core::ChordVoicing& voicing,
 
     const auto gate_ratio = sunny::core::Beat::from_float(gate);
     if (!gate_ratio) return std::unexpected(gate_ratio.error());
+    // A gate below half the approximation's step would sound no time at all.
+    if (*gate_ratio <= sunny::core::Beat::zero())
+        return std::unexpected(sunny::core::ErrorCode::RenderUnrepresentableTiming);
     auto gate_duration = sunny::core::checked_mul(step_duration, *gate_ratio);
     if (!gate_duration) return std::unexpected(gate_duration.error());
 

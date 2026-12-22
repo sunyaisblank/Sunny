@@ -66,6 +66,7 @@ target_sources(
         core/score/document_test.cpp
         core/score/harmony_analysis_test.cpp
         core/score/midi_compiler_test.cpp
+        core/score/mutation_effects_test.cpp
         core/score/mutations_test.cpp
         core/score/score_document_test.cpp
         core/score/serialization_test.cpp
@@ -74,6 +75,7 @@ target_sources(
         core/score/undo_identity_test.cpp
         core/score/undo_test.cpp
         core/score/validation_and_mutation_test.cpp
+        core/score/validation_clauses_test.cpp
         core/score/validation_rules_test.cpp
         core/score/views_and_queries_test.cpp
         core/score/workflow_tools_test.cpp

@@ -1024,6 +1024,37 @@ TEST_CASE("out-of-range narrow integers reject instead of wrapping",
     }
 }
 
+TEST_CASE("Score JSON integers and fixed arrays are read exactly or not at all",
+          "[score-ir][serialisation][trust-boundary]") {
+    auto score = make_serialisation_score();
+    score.tone_row = ToneRow{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}};
+    score.parts[0].measures[0].local_time = make_time_signature(4, 4).value();
+    auto& group = std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload);
+    group.notes[0].ornament = Ornament{};
+    const auto original = score_to_json(score);
+    REQUIRE(score_from_json(original).has_value());
+
+    using Pointer = nlohmann::json::json_pointer;
+    const std::int64_t wraps_to_two = (std::int64_t{1} << 32) + 2;
+    for (const char* path :
+         {"/parts/0/definition/transposition",
+          "/parts/0/measures/0/voices/0/events/0/notes/0/ornament/trill_interval",
+          "/time_map/0/groups/0",
+          "/parts/0/measures/0/local_time/groups/0"}) {
+        INFO(path);
+        auto fractional = original;
+        fractional.at(Pointer{path}) = fractional.at(Pointer{path}).get<int>() + 0.5;
+        CHECK(score_from_json(fractional).error() == ErrorCode::FormatError);
+        auto wide = original;
+        wide.at(Pointer{path}) = wraps_to_two;
+        CHECK(score_from_json(wide).error() == ErrorCode::FormatError);
+    }
+
+    auto long_row = original;
+    long_row["tone_row"].push_back(0);
+    CHECK(score_from_json(long_row).error() == ErrorCode::FormatError);
+}
+
 TEST_CASE("out-of-range BeatUnit rejects", "[score-ir][serialisation][trust-boundary]") {
     auto original = make_serialisation_score();
     auto j = score_to_json(original);

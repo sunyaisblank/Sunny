@@ -16,6 +16,8 @@
 
 #include <array>
 #include <cassert>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sunny/core/types/music_types.hpp>
@@ -198,9 +200,39 @@ constexpr std::array<int, 7> LOF_BASE = {0, 2, 4, -1, 1, 3, 5};
  *
  * @param target_pc Pitch class to spell [0, 11]
  * @param key_lof LoF position of the key centre (0 = C major)
- * @param octave Octave to assign
+ * @param octave Octave number to write, whatever pitch results: B# and Cb lie across the
+ *        octave boundary from the pitch class they spell. Use spell_midi for a sounding note.
  * @return SpelledPitch with the preferred spelling
  */
 [[nodiscard]] SpelledPitch default_spelling(PitchClass target_pc, int key_lof, int8_t octave);
+
+/**
+ * @brief How a spelling is chosen for a MIDI note
+ */
+enum class SpellingPolicy : std::uint8_t {
+    LineOfFifths, ///< Nearest to the tonic on the line of fifths; the neighbours are ignored
+    MelodicRule,  ///< Chromatic notes are raised when they rise by semitone, lowered when they fall
+};
+
+/**
+ * @brief Musical context of a note to be spelled
+ */
+struct SpellingContext {
+    int tonic_lof = 0;            ///< LoF position of the tonic
+    int signature = 0;            ///< Fifths of the diatonic collection (0 = no accidentals)
+    std::optional<MidiNote> next; ///< Next note of the same melodic line
+};
+
+/**
+ * @brief Spell a MIDI note so that midi_value(result) == note
+ *
+ * @return SpelledPitch, or InvalidSpelledPitch if the accidental or octave is not storable
+ */
+[[nodiscard]] Result<SpelledPitch> spell_midi(MidiNote note,
+                                              const SpellingContext& context,
+                                              SpellingPolicy policy = SpellingPolicy::LineOfFifths);
+
+/// Spell a MIDI note by the default policy around a tonic.
+[[nodiscard]] Result<SpelledPitch> spell_midi(MidiNote note, int key_lof);
 
 } // namespace sunny::core

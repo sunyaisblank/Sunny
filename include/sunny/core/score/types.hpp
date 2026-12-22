@@ -570,7 +570,7 @@ struct TechnicalDirection {
         return 104; // attack velocity
     case DynamicLevel::sfz:
     case DynamicLevel::sfp:
-        return 120; // attack velocity
+        return 116; // attack at ff
     case DynamicLevel::rfz:
         return 110;
     }

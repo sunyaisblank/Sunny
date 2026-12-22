@@ -4,6 +4,7 @@
  *
  */
 
+#include "coherence.hpp"
 #include "id_allocator.hpp"
 #include "version.hpp"
 
@@ -21,6 +22,7 @@
 #include <sunny/core/score/workflows.hpp>
 #include <sunny/core/voice_leading/voice_leading.hpp>
 #include <tuple>
+#include <utility>
 
 namespace sunny::core {
 
@@ -398,15 +400,138 @@ Result<SpelledPitch> checked_apply_interval(SpelledPitch pitch, DiatonicInterval
     return apply_interval(pitch, interval);
 }
 
-/// Mark a region as stale for harmonic re-analysis
-void mark_harmonic_stale(Score& score, std::uint32_t bar) {
-    score.stale_harmonic_regions.push_back(
-        ScoreRegion{ScoreTime{bar, Beat::zero()}, ScoreTime{bar + 1, Beat::zero()}, {}});
+/// Add a region to a stale set, merging it with every overlapping or adjoining
+/// region of the same Parts so that the set stays disjoint.
+void add_stale_region(std::vector<ScoreRegion>& stale, ScoreRegion added) {
+    const auto same_parts = [](const ScoreRegion& lhs, const ScoreRegion& rhs) {
+        return lhs.parts.size() == rhs.parts.size() &&
+               std::is_permutation(lhs.parts.begin(), lhs.parts.end(), rhs.parts.begin());
+    };
+    for (auto it = stale.begin(); it != stale.end();) {
+        if (!same_parts(*it, added) || added.end < it->start || it->end < added.start) {
+            ++it;
+            continue;
+        }
+        added.start = std::min(added.start, it->start);
+        added.end = std::max(added.end, it->end);
+        it = stale.erase(it);
+    }
+    stale.push_back(std::move(added));
 }
 
-/// Mark a region as stale for orchestration re-analysis
+void mark_harmonic_stale(Score& score, const ScoreRegion& region) {
+    add_stale_region(score.stale_harmonic_regions, region);
+}
+
+void mark_harmonic_stale(Score& score, std::uint32_t bar) {
+    mark_harmonic_stale(
+        score, ScoreRegion{ScoreTime{bar, Beat::zero()}, ScoreTime{bar + 1, Beat::zero()}, {}});
+}
+
 void mark_orchestration_stale(Score& score, const ScoreRegion& region) {
-    score.stale_orchestration_regions.push_back(region);
+    add_stale_region(score.stale_orchestration_regions, region);
+}
+
+Result<Beat> part_measure_duration(const Score& score, const Measure& measure) {
+    return checked_measure_duration(measure.local_time
+                                        ? *measure.local_time
+                                        : query_time_signature_at(score, measure.bar_number));
+}
+
+/// The note, chord or rest that follows an event in its own Voice, in the same
+/// or the next bar. Point events are passed over.
+const Event* next_measured_event(const Part& part,
+                                 std::size_t measure_index,
+                                 std::uint8_t voice_index,
+                                 std::size_t event_index) {
+    for (std::size_t mi = measure_index; mi < part.measures.size() && mi < measure_index + 2;
+         ++mi) {
+        for (const auto& voice : part.measures[mi].voices) {
+            if (voice.voice_index != voice_index) continue;
+            const std::size_t first = mi == measure_index ? event_index + 1 : 0;
+            for (std::size_t ei = first; ei < voice.events.size(); ++ei)
+                if (voice.events[ei].duration() > Beat::zero()) return &voice.events[ei];
+        }
+    }
+    return nullptr;
+}
+
+/// Identities of the selected events whose ties lead out of the selection.
+std::set<std::uint64_t> events_tied_out(const Score& score,
+                                        const std::set<std::uint64_t>& selected) {
+    std::set<std::uint64_t> result;
+    for (const auto& part : score.parts)
+        for (std::size_t mi = 0; mi < part.measures.size(); ++mi)
+            for (const auto& voice : part.measures[mi].voices)
+                for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
+                    const auto& event = voice.events[ei];
+                    if (!selected.contains(event.id.value)) continue;
+                    const Event* next = next_measured_event(part, mi, voice.voice_index, ei);
+                    if (!next || !selected.contains(next->id.value)) result.insert(event.id.value);
+                }
+    return result;
+}
+
+void clear_ties(NoteGroup& group) {
+    for (auto& note : group.notes)
+        note.tie_forward = false;
+}
+
+/// Exact start of every bar of a Part, followed by the Part's end.
+Result<std::vector<Beat>> part_bar_starts(const Score& score, const Part& part) {
+    std::vector<Beat> starts{Beat::zero()};
+    starts.reserve(part.measures.size() + 1);
+    for (const auto& measure : part.measures) {
+        const auto duration = part_measure_duration(score, measure);
+        if (!duration) return std::unexpected(duration.error());
+        const auto next = checked_add(starts.back(), *duration);
+        if (!next) return std::unexpected(next.error());
+        starts.push_back(*next);
+    }
+    return starts;
+}
+
+/// Shorten harmonic annotations that reach past the next annotation or past
+/// the end of the score.
+Result<void> clip_harmonic_durations(Score& score) {
+    const auto absolute = [&](ScoreTime time) {
+        return score_time_to_absolute_beat(time, score.time_map);
+    };
+    auto limit = absolute(ScoreTime{score.metadata.total_bars + 1, Beat::zero()});
+    if (!limit) return std::unexpected(limit.error());
+    for (auto it = score.harmonic_annotations.rbegin(); it != score.harmonic_annotations.rend();
+         ++it) {
+        const auto start = absolute(it->position);
+        if (!start) return std::unexpected(start.error());
+        const auto available = checked_sub(*limit, *start);
+        if (!available) return std::unexpected(available.error());
+        it->duration = std::min(it->duration, *available);
+        limit = start;
+    }
+    return {};
+}
+
+/// The region of the same exact length that starts at a destination, clipped
+/// to the end of the score.
+Result<ScoreRegion>
+translated_region(const Score& score, const ScoreRegion& source, ScoreTime destination) {
+    const auto absolute = [&](ScoreTime time) {
+        return score_time_to_absolute_beat(time, score.time_map);
+    };
+    const ScoreTime score_end{score.metadata.total_bars + 1, Beat::zero()};
+    const auto start = absolute(source.start);
+    const auto end = absolute(source.end);
+    const auto target = absolute(destination);
+    const auto limit = absolute(score_end);
+    if (!start || !end || !target || !limit) return std::unexpected(ErrorCode::ArithmeticOverflow);
+    const auto length = checked_sub(*end, *start);
+    const auto target_end = length ? checked_add(*target, *length) : length;
+    if (!target_end) return std::unexpected(target_end.error());
+    if (*target_end >= *limit) return ScoreRegion{destination, score_end, source.parts};
+    const auto clipped =
+        absolute_beat_to_score_time(*target_end, score.time_map, score.metadata.total_bars);
+    if (!clipped) return std::unexpected(clipped.error());
+    return ScoreRegion{destination, *clipped, source.parts};
 }
 
 void shift_position_after_bar(ScoreTime& position, std::uint32_t after_bar, std::uint32_t count) {
@@ -721,6 +846,10 @@ bool delete_event_content_and_repair_spans(Score& score, EventId id) {
                 });
         }
     }
+
+    for (auto& annotation : score.harmonic_annotations)
+        std::erase_if(annotation.non_chord_tones,
+                      [&](const NonChordToneAnnotation& tone) { return tone.event_id == id; });
 
     location = find_event(score, id); // A paired Direction erase may invalidate vector pointers.
     if (!location.event) return true;
@@ -1235,8 +1364,10 @@ Result<MutationResult> delete_event(Score& score, EventId event_id, UndoStack* u
     if (undo) before = score;
 
     auto old_bar = loc.measure->bar_number;
+    const bool removed_beams = remove_beam_groups_touching(score, {event_id.value});
     if (!delete_event_content_and_repair_spans(score, event_id))
         return std::unexpected(ErrorCode::InvalidMutation);
+    detail::clear_severed_ties(score);
 
     if (auto advanced = identities.advance(score); !advanced)
         return std::unexpected(advanced.error());
@@ -1245,7 +1376,17 @@ Result<MutationResult> delete_event(Score& score, EventId event_id, UndoStack* u
 
     mark_harmonic_stale(score, old_bar);
 
-    return MutationResult{{}};
+    MutationResult result;
+    if (removed_beams)
+        result.diagnostics.push_back(
+            {ValidationSeverity::Warning,
+             "MUT1",
+             "Event deletion removed BeamGroups touching the deleted events, "
+             "whose remaining members need a new beaming decision",
+             ScoreTime{old_bar, Beat::zero()},
+             std::nullopt,
+             ErrorCode::InvariantViolation});
+    return result;
 }
 
 Result<MutationResult> modify_pitch(Score& score,
@@ -1554,7 +1695,12 @@ transpose_event(Score& score, EventId event_id, DiatonicInterval interval, UndoS
     Score before_state = score;
 
     for (auto& note : ng->notes) {
-        note.pitch = apply_interval(note.pitch, interval);
+        auto transposed = checked_apply_interval(note.pitch, interval);
+        if (!transposed) {
+            score = std::move(before_state);
+            return std::unexpected(transposed.error());
+        }
+        note.pitch = *transposed;
     }
 
     if (!is_compilable(score)) {
@@ -1700,11 +1846,20 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
     std::optional<Score> before;
     if (undo) before = score;
 
-    const auto source_tempo_map = score.tempo_map;
-    const auto source_key_map = score.key_map;
-    const auto source_time_map = score.time_map;
+    Score candidate = score;
+    const auto source_tempo_map = candidate.tempo_map;
+    const auto source_key_map = candidate.key_map;
+    const auto source_time_map = candidate.time_map;
     const std::uint32_t source_splice_bar = bar + count;
-    const bool retains_following_bar = source_splice_bar <= score.metadata.total_bars;
+    // A ramp under way at the splice loses its endpoint: no tempo event can
+    // stand for the part of it that remains.
+    const auto ramp_end = std::ranges::find_if(source_tempo_map, [&](const TempoEvent& entry) {
+        return entry.position > ScoreTime{bar, Beat::zero()} ||
+               (entry.position.bar == bar && entry.transition_type == TempoTransitionType::Linear);
+    });
+    const bool severed_ramp = bar > 1 && ramp_end != source_tempo_map.end() &&
+                              ramp_end->transition_type == TempoTransitionType::Linear;
+    const bool retains_following_bar = source_splice_bar <= candidate.metadata.total_bars;
     std::optional<PositiveRational> splice_quarter_tempo;
     std::optional<KeySignature> splice_key;
     std::optional<TimeSignature> splice_time;
@@ -1713,20 +1868,20 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
             ScoreTime{source_splice_bar, Beat::zero()}, source_tempo_map, source_time_map);
         if (!tempo) return std::unexpected(tempo.error());
         splice_quarter_tempo = *tempo;
-        splice_key = query_key_at(score, ScoreTime{source_splice_bar, Beat::zero()});
-        splice_time = query_time_signature_at(score, source_splice_bar);
+        splice_key = query_key_at(candidate, ScoreTime{source_splice_bar, Beat::zero()});
+        splice_time = query_time_signature_at(candidate, source_splice_bar);
     }
 
     std::vector<EventId> removed_events;
-    for (const auto& part : score.parts)
+    for (const auto& part : candidate.parts)
         for (std::uint32_t source_bar = bar; source_bar < bar + count; ++source_bar)
             for (const auto& voice : part.measures[source_bar - 1].voices)
                 for (const auto& event : voice.events)
                     removed_events.push_back(event.id);
     for (const auto id : removed_events)
-        delete_event_content_and_repair_spans(score, id);
+        delete_event_content_and_repair_spans(candidate, id);
 
-    for (auto& part : score.parts) {
+    for (auto& part : candidate.parts) {
         part.measures.erase(part.measures.begin() + first, part.measures.begin() + first + count);
         for (std::size_t m = first; m < part.measures.size(); ++m) {
             part.measures[m].bar_number = static_cast<std::uint32_t>(m + 1);
@@ -1734,43 +1889,43 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
     }
 
     const ScoreTime source_splice{source_splice_bar, Beat::zero()};
-    score.time_map.clear();
+    candidate.time_map.clear();
     for (const auto& entry : source_time_map)
-        if (entry.bar < bar) score.time_map.push_back(entry);
+        if (entry.bar < bar) candidate.time_map.push_back(entry);
     if (retains_following_bar && splice_time) {
-        score.time_map.push_back(TimeSignatureEntry{bar, *splice_time});
+        candidate.time_map.push_back(TimeSignatureEntry{bar, *splice_time});
         for (const auto& entry : source_time_map) {
             if (entry.bar <= source_splice_bar) continue;
             auto adjusted = entry;
             adjusted.bar -= count;
-            score.time_map.push_back(std::move(adjusted));
+            candidate.time_map.push_back(std::move(adjusted));
         }
     }
 
-    score.key_map.clear();
+    candidate.key_map.clear();
     for (const auto& entry : source_key_map)
-        if (entry.position.bar < bar) score.key_map.push_back(entry);
+        if (entry.position.bar < bar) candidate.key_map.push_back(entry);
     if (retains_following_bar && splice_key) {
-        score.key_map.push_back(KeySignatureEntry{ScoreTime{bar, Beat::zero()}, *splice_key});
+        candidate.key_map.push_back(KeySignatureEntry{ScoreTime{bar, Beat::zero()}, *splice_key});
         for (const auto& entry : source_key_map) {
             if (entry.position <= source_splice) continue;
             auto adjusted = entry;
             adjusted.position.bar -= count;
-            score.key_map.push_back(std::move(adjusted));
+            candidate.key_map.push_back(std::move(adjusted));
         }
     }
 
-    score.tempo_map.clear();
+    candidate.tempo_map.clear();
     for (const auto& entry : source_tempo_map)
-        if (entry.position.bar < bar) score.tempo_map.push_back(entry);
+        if (entry.position.bar < bar) candidate.tempo_map.push_back(entry);
     if (retains_following_bar && splice_quarter_tempo) {
-        score.tempo_map.push_back(TempoEvent{ScoreTime{bar, Beat::zero()},
-                                             *splice_quarter_tempo,
-                                             BeatUnit::Quarter,
-                                             TempoTransitionType::Immediate,
-                                             Beat::zero(),
-                                             BeatUnit::Quarter,
-                                             BeatUnit::Quarter});
+        candidate.tempo_map.push_back(TempoEvent{ScoreTime{bar, Beat::zero()},
+                                                 *splice_quarter_tempo,
+                                                 BeatUnit::Quarter,
+                                                 TempoTransitionType::Immediate,
+                                                 Beat::zero(),
+                                                 BeatUnit::Quarter,
+                                                 BeatUnit::Quarter});
         bool first_after_splice = true;
         auto splice_absolute = score_time_to_absolute_beat(source_splice, source_time_map);
         if (!splice_absolute) return std::unexpected(splice_absolute.error());
@@ -1785,53 +1940,68 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
                 if (!remaining) return std::unexpected(remaining.error());
                 adjusted.linear_duration = *remaining;
             }
-            score.tempo_map.push_back(std::move(adjusted));
+            candidate.tempo_map.push_back(std::move(adjusted));
             first_after_splice = false;
         }
     }
 
     // Remove and shift annotation structures
-    splice_section_tree_for_deleted_bars(score.section_map, bar, count);
+    splice_section_tree_for_deleted_bars(candidate.section_map, bar, count);
 
-    score.harmonic_annotations.erase(std::remove_if(score.harmonic_annotations.begin(),
-                                                    score.harmonic_annotations.end(),
-                                                    [bar, count](const HarmonicAnnotation& ha) {
-                                                        return ha.position.bar >= bar &&
-                                                               ha.position.bar < bar + count;
-                                                    }),
-                                     score.harmonic_annotations.end());
-    for (auto& ha : score.harmonic_annotations) {
+    candidate.harmonic_annotations.erase(std::remove_if(candidate.harmonic_annotations.begin(),
+                                                        candidate.harmonic_annotations.end(),
+                                                        [bar, count](const HarmonicAnnotation& ha) {
+                                                            return ha.position.bar >= bar &&
+                                                                   ha.position.bar < bar + count;
+                                                        }),
+                                         candidate.harmonic_annotations.end());
+    for (auto& ha : candidate.harmonic_annotations) {
         if (ha.position.bar >= bar + count) ha.position.bar -= count;
     }
 
-    splice_spans_for_deleted_bars(score.orchestration_annotations, bar, count);
+    splice_spans_for_deleted_bars(candidate.orchestration_annotations, bar, count);
 
-    score.rehearsal_marks.erase(std::remove_if(score.rehearsal_marks.begin(),
-                                               score.rehearsal_marks.end(),
-                                               [bar, count](const RehearsalMark& rm) {
-                                                   return rm.position.bar >= bar &&
-                                                          rm.position.bar < bar + count;
-                                               }),
-                                score.rehearsal_marks.end());
-    for (auto& rm : score.rehearsal_marks) {
+    candidate.rehearsal_marks.erase(std::remove_if(candidate.rehearsal_marks.begin(),
+                                                   candidate.rehearsal_marks.end(),
+                                                   [bar, count](const RehearsalMark& rm) {
+                                                       return rm.position.bar >= bar &&
+                                                              rm.position.bar < bar + count;
+                                                   }),
+                                    candidate.rehearsal_marks.end());
+    for (auto& rm : candidate.rehearsal_marks) {
         if (rm.position.bar >= bar + count) rm.position.bar -= count;
     }
 
-    for (auto& part : score.parts) {
+    for (auto& part : candidate.parts) {
         splice_spans_for_deleted_bars(part.hairpins, bar, count);
         splice_spans_for_deleted_bars(part.part_directives, bar, count);
     }
 
-    splice_spans_for_deleted_bars(score.stale_harmonic_regions, bar, count);
-    splice_spans_for_deleted_bars(score.stale_orchestration_regions, bar, count);
+    splice_spans_for_deleted_bars(candidate.stale_harmonic_regions, bar, count);
+    splice_spans_for_deleted_bars(candidate.stale_orchestration_regions, bar, count);
 
-    score.metadata.total_bars -= count;
-    if (auto advanced = identities.advance(score); !advanced)
+    candidate.metadata.total_bars -= count;
+    detail::clear_severed_ties(candidate);
+    if (auto clipped = clip_harmonic_durations(candidate); !clipped)
+        return std::unexpected(clipped.error());
+    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
+    if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
 
+    score = std::move(candidate);
     push_snapshot(undo, std::move(before), "delete_measures");
 
-    return MutationResult{{}};
+    MutationResult result;
+    if (severed_ramp)
+        result.diagnostics.push_back(
+            {ValidationSeverity::Warning,
+             "MUT1",
+             "Measure deletion removed the endpoint of a linear tempo transition; the retained "
+             "bars before the splice hold the transition's starting tempo",
+             ScoreTime{bar, Beat::zero()},
+             std::nullopt,
+             ErrorCode::InvariantViolation});
+    return result;
 }
 
 Result<MutationResult> set_score_tuning(Score& score, ScoreTuning tuning, UndoStack* undo) {
@@ -2249,7 +2419,12 @@ Result<MutationResult> transpose_region(Score& score,
                     if (!ng) continue;
 
                     for (auto& note : ng->notes) {
-                        note.pitch = apply_interval(note.pitch, interval);
+                        auto transposed = checked_apply_interval(note.pitch, interval);
+                        if (!transposed) {
+                            score = std::move(before_state);
+                            return std::unexpected(transposed.error());
+                        }
+                        note.pitch = *transposed;
                     }
                 }
             }
@@ -2267,7 +2442,7 @@ Result<MutationResult> transpose_region(Score& score,
                   undo ? std::optional<Score>{std::move(before_state)} : std::nullopt,
                   "transpose_region");
 
-    score.stale_harmonic_regions.push_back(region);
+    mark_harmonic_stale(score, region);
 
     return MutationResult{{}};
 }
@@ -2284,16 +2459,31 @@ Result<MutationResult> delete_region(Score& score, const ScoreRegion& region, Un
     for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
         selected.push_back(event.id);
     });
+    std::set<std::uint64_t> selected_ids;
+    for (const auto id : selected)
+        selected_ids.insert(id.value);
+    const bool removed_beams = remove_beam_groups_touching(score, selected_ids);
     for (const auto id : selected)
         delete_event_content_and_repair_spans(score, id);
+    detail::clear_severed_ties(score);
 
     if (auto advanced = identities.advance(score); !advanced)
         return std::unexpected(advanced.error());
     push_snapshot(undo, std::move(before), "delete_region");
 
-    score.stale_harmonic_regions.push_back(region);
+    mark_harmonic_stale(score, region);
 
-    return MutationResult{{}};
+    MutationResult result;
+    if (removed_beams)
+        result.diagnostics.push_back(
+            {ValidationSeverity::Warning,
+             "MUT1",
+             "Region deletion removed BeamGroups touching the deleted events, "
+             "whose remaining members need a new beaming decision",
+             region.start,
+             std::nullopt,
+             ErrorCode::InvariantViolation});
+    return result;
 }
 
 // =============================================================================
@@ -2338,11 +2528,10 @@ Result<MutationResult> add_voice(Score& score,
     std::optional<Score> before;
     if (undo) before = score;
 
-    // Determine measure duration from time_map
-    const auto* ts_entry = find_time_signature(score, bar);
-    Beat dur = ts_entry ? ts_entry->time_signature.measure_duration() : Beat{4, 4};
+    const auto duration = part_measure_duration(score, measure);
+    if (!duration) return std::unexpected(duration.error());
 
-    RestEvent rest{dur, true};
+    RestEvent rest{*duration, true};
     auto event_ids = detail::event_id_allocator(score);
     auto event_id = event_ids.allocate();
     if (!event_id) return std::unexpected(event_id.error());
@@ -2402,6 +2591,8 @@ Result<MutationResult> remove_voice(
     });
     if (it == measure.voices.end()) return std::unexpected(ErrorCode::InvalidMutation);
     measure.voices.erase(it);
+    detail::clear_severed_ties(score);
+    mark_harmonic_stale(score, bar);
 
     if (auto advanced = identities.advance(score); !advanced)
         return std::unexpected(advanced.error());
@@ -2568,8 +2759,13 @@ Result<MutationResult> set_articulation_mapping(Score& score,
 // Region-Level Mutations (extended)
 // =============================================================================
 
+namespace {
+
+/// Copy a region's NoteGroups to a destination, keeping every onset's exact
+/// distance from the region start. A move takes the source notes away first,
+/// so that the destination may overlap the source.
 Result<MutationResult>
-copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* undo) {
+place_region(Score& score, const ScoreRegion& src, ScoreTime dest, bool move, UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
     const detail::ScoreIdentityCommit identities(score);
@@ -2578,10 +2774,9 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
     std::optional<Score> before;
     if (undo) before = score;
 
-    // Collect events to copy: (part_id, bar_offset, event_clone)
     struct EventRecord {
         PartId part_id;
-        std::uint32_t bar_offset; // relative bar from region start
+        std::uint32_t source_bar;
         std::uint8_t voice_index;
         Beat offset_in_measure;
         Event event;
@@ -2596,6 +2791,7 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
         if (event.is_note_group()) selected_note_events.insert(event.id.value);
     });
     const auto span_pairs = collect_note_span_pairs(score);
+    const auto tied_out = events_tied_out(score, selected_note_events);
 
     for_each_event_in_region(
         score, src, [&](Part& part, Measure& measure, Voice& voice, Event& event) {
@@ -2606,6 +2802,7 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
             NoteGroup cloned_group = *ng;
             strip_unselected_note_span_endpoints(
                 cloned_group, event.id, selected_note_events, span_pairs);
+            if (tied_out.contains(event.id.value)) clear_ties(cloned_group);
             if (cloned_group.beam_group) {
                 cloned_group.beam_group.reset();
                 stripped_beams = true;
@@ -2616,21 +2813,44 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
                 return;
             }
             Event clone{*event_id, event.offset, std::move(cloned_group)};
-            std::uint32_t bar_off = measure.bar_number - src.start.bar;
             records.push_back(
-                {part.id, bar_off, voice.voice_index, event.offset, std::move(clone)});
+                {part.id, measure.bar_number, voice.voice_index, event.offset, std::move(clone)});
         });
     if (allocation_error) return std::unexpected(*allocation_error);
 
     Score candidate = score;
+    bool removed_beams = false;
+    if (move) {
+        removed_beams = remove_beam_groups_touching(candidate, selected_note_events);
+        for (const auto id : selected_note_events)
+            delete_event_content_and_repair_spans(candidate, EventId{id});
+        detail::clear_severed_ties(candidate);
+    }
 
-    // Insert cloned events at dest
+    // Insert cloned events at dest, in each Part's own exact time
+    std::map<std::uint64_t, std::vector<Beat>> bar_starts;
     for (auto& rec : records) {
-        std::uint32_t target_bar = dest.bar + rec.bar_offset;
-
         Part* part = find_part(candidate, rec.part_id);
-        if (!part || target_bar < 1 || target_bar > part->measures.size())
+        if (!part) return std::unexpected(ErrorCode::InvalidMutation);
+        auto& starts = bar_starts[rec.part_id.value];
+        if (starts.empty()) {
+            auto measured = part_bar_starts(candidate, *part);
+            if (!measured) return std::unexpected(measured.error());
+            starts = std::move(*measured);
+        }
+        const auto source_onset = checked_add(starts[rec.source_bar - 1], rec.offset_in_measure);
+        const auto source_start = checked_add(starts[src.start.bar - 1], src.start.beat);
+        const auto target_start = checked_add(starts[dest.bar - 1], dest.beat);
+        if (!source_onset || !source_start || !target_start)
+            return std::unexpected(ErrorCode::ArithmeticOverflow);
+        const auto distance = checked_sub(*source_onset, *source_start);
+        const auto target_onset = distance ? checked_add(*target_start, *distance) : distance;
+        if (!target_onset) return std::unexpected(target_onset.error());
+        const auto after = std::upper_bound(starts.begin(), starts.end(), *target_onset);
+        if (after == starts.begin() || after == starts.end())
             return std::unexpected(ErrorCode::InvalidMutation);
+        const auto target_bar = static_cast<std::uint32_t>(after - starts.begin());
+        rec.event.offset = *target_onset - *std::prev(after);
 
         auto& measure = part->measures[target_bar - 1];
 
@@ -2644,17 +2864,8 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
         }
         if (!target_voice) return std::unexpected(ErrorCode::InvalidMutation);
 
-        // Adjust offset: for the first bar, add dest.beat offset
-        Beat new_offset = rec.offset_in_measure;
-        if (rec.bar_offset == 0) {
-            new_offset = new_offset - src.start.beat + dest.beat;
-        }
-        rec.event.offset = new_offset;
-
-        const Beat measure_duration =
-            query_time_signature_at(candidate, target_bar).measure_duration();
         auto inserted = insert_group_replacing_rests(
-            *target_voice, measure_duration, std::move(rec.event), event_ids);
+            *target_voice, *after - *std::prev(after), std::move(rec.event), event_ids);
         if (!inserted) return std::unexpected(inserted.error());
     }
 
@@ -2662,9 +2873,12 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
 
     if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
-    candidate.stale_harmonic_regions.push_back(src);
+    auto target = translated_region(candidate, src, dest);
+    if (!target) return std::unexpected(target.error());
+    if (move) mark_harmonic_stale(candidate, src);
+    mark_harmonic_stale(candidate, *target);
     score = std::move(candidate);
-    push_snapshot(undo, std::move(before), "copy_region");
+    push_snapshot(undo, std::move(before), move ? "move_region" : "copy_region");
 
     MutationResult result;
     if (stripped_beams)
@@ -2676,46 +2890,6 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
              src.start,
              std::nullopt,
              ErrorCode::InvariantViolation});
-    return result;
-}
-
-Result<MutationResult>
-move_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* undo) {
-    if (detail::score_version_exhausted(score))
-        return std::unexpected(ErrorCode::ArithmeticOverflow);
-    const detail::ScoreIdentityCommit identities(score);
-    if (!valid_score_region(score, src) || !valid_global_point(score, dest))
-        return std::unexpected(ErrorCode::InvalidRegion);
-    std::optional<Score> before;
-    if (undo) before = score;
-
-    auto copy_result = copy_region(score, src, dest);
-    if (!copy_result) {
-        // Mid-mutation failure: restore the pre-mutation snapshot
-        if (before) score = *before;
-        return copy_result;
-    }
-
-    MutationResult result = std::move(*copy_result);
-
-    // Delete source content through the same span-aware primitive, but do not
-    // double-bump the version already advanced by copy_region.
-    std::vector<EventId> selected;
-    for_each_event_in_region(
-        score, src, [&](Part&, Measure&, Voice&, Event& event) { selected.push_back(event.id); });
-    std::set<std::uint64_t> selected_ids;
-    for (const auto id : selected)
-        selected_ids.insert(id.value);
-    const bool removed_beams = remove_beam_groups_touching(score, selected_ids);
-    for (const auto id : selected)
-        delete_event_content_and_repair_spans(score, id);
-
-    // copy_region already bumped version; no extra bump needed.
-    identities.retain(score);
-    push_snapshot(undo, std::move(before), "move_region");
-
-    score.stale_harmonic_regions.push_back(src);
-
     if (removed_beams)
         result.diagnostics.push_back(
             {ValidationSeverity::Warning,
@@ -2726,6 +2900,37 @@ move_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
              std::nullopt,
              ErrorCode::InvariantViolation});
     return result;
+}
+
+} // namespace
+
+void detail::clear_severed_ties(Score& score) {
+    for (auto& part : score.parts)
+        for (std::size_t mi = 0; mi < part.measures.size(); ++mi)
+            for (auto& voice : part.measures[mi].voices)
+                for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
+                    auto* group = std::get_if<NoteGroup>(&voice.events[ei].payload);
+                    if (!group || std::ranges::none_of(group->notes, &Note::tie_forward)) continue;
+                    const Event* next = next_measured_event(part, mi, voice.voice_index, ei);
+                    const auto* continuation = next ? next->as_note_group() : nullptr;
+                    for (auto& note : group->notes)
+                        if (note.tie_forward &&
+                            (!continuation ||
+                             std::ranges::none_of(continuation->notes, [&](const Note& target) {
+                                 return target.pitch == note.pitch;
+                             })))
+                            note.tie_forward = false;
+                }
+}
+
+Result<MutationResult>
+copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* undo) {
+    return place_region(score, src, dest, false, undo);
+}
+
+Result<MutationResult>
+move_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* undo) {
+    return place_region(score, src, dest, true, undo);
 }
 
 Result<MutationResult>
@@ -2766,9 +2971,10 @@ scale_velocity_region(Score& score, const ScoreRegion& region, double factor, Un
         if (!ng) return;
 
         for (auto& note : ng->notes) {
-            double scaled = static_cast<double>(note.velocity.value) * factor;
-            if (scaled < 0.0) scaled = 0.0;
-            if (scaled > 127.0) scaled = 127.0;
+            // Zero marks an unresolved velocity, so it neither scales nor
+            // results from scaling a resolved one.
+            if (note.velocity.value == 0) continue;
+            const double scaled = std::clamp(std::round(note.velocity.value * factor), 1.0, 127.0);
             note.velocity.value = static_cast<std::uint8_t>(scaled);
         }
     });
@@ -2855,7 +3061,7 @@ Result<MutationResult> retrograde_region(Score& score, const ScoreRegion& region
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
     if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
-    candidate.stale_harmonic_regions.push_back(region);
+    mark_harmonic_stale(candidate, region);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "retrograde_region");
 
@@ -2890,35 +3096,34 @@ invert_region(Score& score, const ScoreRegion& region, SpelledPitch axis, UndoSt
     if (axis.letter > 6) return std::unexpected(ErrorCode::InvalidMutation);
     Score before_state = score;
 
-    int axis_midi = midi_value(axis);
+    // Reflection acts on the staff step and on the pitch together: the letter
+    // and octave mirror diatonically and the accidental carries the remainder.
+    const int axis_midi = midi_value(axis);
+    const int axis_step = 7 * axis.octave + axis.letter;
+    bool representable = true;
 
     for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
         auto* ng = std::get_if<NoteGroup>(&event.payload);
         if (!ng) return;
 
         for (auto& note : ng->notes) {
-            int note_midi = midi_value(note.pitch);
-            int new_midi = 2 * axis_midi - note_midi;
-
-            // Mirror the letter name around the axis letter
-            int mirror_letter = static_cast<int>((2 * axis.letter - note.pitch.letter + 700) % 7);
-
-            // Approximate octave from new midi value
-            int new_octave = (new_midi / 12) - 1;
-
-            // Compute expected midi for this letter+octave with no accidental
-            SpelledPitch candidate{
-                static_cast<std::uint8_t>(mirror_letter), 0, static_cast<std::int8_t>(new_octave)};
-            int candidate_midi = midi_value(candidate);
-            std::int8_t new_acc = static_cast<std::int8_t>(new_midi - candidate_midi);
-
-            note.pitch = SpelledPitch{static_cast<std::uint8_t>(mirror_letter),
-                                      new_acc,
-                                      static_cast<std::int8_t>(new_octave)};
+            const int step = 2 * axis_step - (7 * note.pitch.octave + note.pitch.letter);
+            const int letter = ((step % 7) + 7) % 7;
+            const int octave = (step - letter) / 7;
+            const int natural = midi_value(SpelledPitch{static_cast<std::uint8_t>(letter), 0, 4}) +
+                                12 * (octave - 4);
+            const int accidental = 2 * axis_midi - midi_value(note.pitch) - natural;
+            if (!std::in_range<std::int8_t>(octave) || !std::in_range<std::int8_t>(accidental)) {
+                representable = false;
+                continue;
+            }
+            note.pitch = SpelledPitch{static_cast<std::uint8_t>(letter),
+                                      static_cast<std::int8_t>(accidental),
+                                      static_cast<std::int8_t>(octave)};
         }
     });
 
-    if (!is_compilable(score)) {
+    if (!representable || !is_compilable(score)) {
         score = std::move(before_state);
         return std::unexpected(ErrorCode::InvalidMutation);
     }
@@ -2927,7 +3132,7 @@ invert_region(Score& score, const ScoreRegion& region, SpelledPitch axis, UndoSt
     push_snapshot(
         undo, undo ? std::optional<Score>{std::move(before_state)} : std::nullopt, "invert_region");
 
-    score.stale_harmonic_regions.push_back(region);
+    mark_harmonic_stale(score, region);
 
     return MutationResult{{}};
 }
@@ -2988,7 +3193,7 @@ augment_region(Score& score, const ScoreRegion& region, Beat factor, UndoStack* 
 
     if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
-    candidate.stale_harmonic_regions.push_back(region);
+    mark_harmonic_stale(candidate, region);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "augment_region");
 
@@ -3061,7 +3266,7 @@ diminute_region(Score& score, const ScoreRegion& region, Beat factor, UndoStack*
 
     if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
-    candidate.stale_harmonic_regions.push_back(region);
+    mark_harmonic_stale(candidate, region);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "diminute_region");
 
@@ -3101,6 +3306,11 @@ reorchestrate(Score& score, const ScoreRegion& region, PartId target, UndoStack*
         Event event;
     };
     std::vector<EventRecord> records;
+    std::set<std::uint64_t> selected;
+    for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
+        selected.insert(event.id.value);
+    });
+    const auto tied_out = events_tied_out(score, selected);
     bool stripped_spans = false;
     auto event_ids = detail::event_id_allocator(score);
     std::optional<ErrorCode> allocation_error;
@@ -3113,6 +3323,7 @@ reorchestrate(Score& score, const ScoreRegion& region, PartId target, UndoStack*
             if (!ng) return;
 
             NoteGroup cloned_group = *ng;
+            if (tied_out.contains(event.id.value)) clear_ties(cloned_group);
             stripped_spans = strip_voice_span_metadata(cloned_group) || stripped_spans;
             auto event_id = event_ids.allocate();
             if (!event_id) {
@@ -3147,10 +3358,10 @@ reorchestrate(Score& score, const ScoreRegion& region, PartId target, UndoStack*
         }
         if (!target_voice) return std::unexpected(ErrorCode::InvalidMutation);
 
-        const Beat measure_duration =
-            query_time_signature_at(candidate, rec.bar_number).measure_duration();
+        const auto measure_duration = part_measure_duration(candidate, measure);
+        if (!measure_duration) return std::unexpected(measure_duration.error());
         auto inserted = insert_group_replacing_rests(
-            *target_voice, measure_duration, std::move(rec.event), event_ids);
+            *target_voice, *measure_duration, std::move(rec.event), event_ids);
         if (!inserted) return std::unexpected(inserted.error());
     }
 
@@ -3158,6 +3369,7 @@ reorchestrate(Score& score, const ScoreRegion& region, PartId target, UndoStack*
 
     if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
+    mark_harmonic_stale(candidate, ScoreRegion{region.start, region.end, {target}});
     mark_orchestration_stale(candidate, region);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "reorchestrate");
@@ -3196,6 +3408,11 @@ Result<MutationResult> double_at_interval(Score& score,
         Event event;
     };
     std::vector<EventRecord> records;
+    std::set<std::uint64_t> selected;
+    for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
+        selected.insert(event.id.value);
+    });
+    const auto tied_out = events_tied_out(score, selected);
     bool stripped_spans = false;
     auto event_ids = detail::event_id_allocator(score);
     std::optional<ErrorCode> allocation_error;
@@ -3240,6 +3457,7 @@ Result<MutationResult> double_at_interval(Score& score,
                 }
                 note.pitch = *doubled;
             }
+            if (tied_out.contains(event.id.value)) clear_ties(transposed);
             stripped_spans = strip_voice_span_metadata(transposed) || stripped_spans;
 
             auto event_id = event_ids.allocate();
@@ -3297,10 +3515,10 @@ Result<MutationResult> double_at_interval(Score& score,
             group.tuplet_context = copied->second;
         }
 
-        const Beat measure_duration =
-            query_time_signature_at(candidate, rec.bar_number).measure_duration();
+        const auto measure_duration = part_measure_duration(candidate, measure);
+        if (!measure_duration) return std::unexpected(measure_duration.error());
         auto inserted = insert_group_replacing_rests(
-            *target_voice, measure_duration, std::move(rec.event), event_ids);
+            *target_voice, *measure_duration, std::move(rec.event), event_ids);
         if (!inserted) return std::unexpected(inserted.error());
     }
 
@@ -3308,6 +3526,7 @@ Result<MutationResult> double_at_interval(Score& score,
 
     if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
+    mark_harmonic_stale(candidate, ScoreRegion{region.start, region.end, {target}});
     mark_orchestration_stale(candidate, region);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "double_at_interval");
@@ -3377,6 +3596,53 @@ Result<MutationResult> set_texture_role(
     return MutationResult{{}};
 }
 
+namespace {
+
+/// Lead one source voicing, in ascending order, to a chord. A voicing with
+/// fewer voices than the chord takes the subset of chord tones reached with
+/// least motion; one with more doubles the chord from its first tone on.
+std::optional<std::vector<MidiNote>> lead_to_chord(const std::vector<MidiNote>& source,
+                                                   const std::vector<PitchClass>& chord,
+                                                   VoiceLeadingStyle style) {
+    const bool lock_bass = style == VoiceLeadingStyle::SmoothBach;
+    const bool allow_parallels =
+        style == VoiceLeadingStyle::NearestTone || style == VoiceLeadingStyle::ParallelMotion;
+    std::vector<bool> chosen(chord.size(), false);
+    std::fill_n(chosen.begin(), std::min(source.size(), chord.size()), true);
+    std::optional<std::vector<MidiNote>> best;
+    int best_motion = 0;
+    do {
+        // A locked bass takes the first chord tone, so every subset needs it.
+        if (lock_bass && !chosen.front()) break;
+        std::vector<PitchClass> targets;
+        for (std::size_t i = 0; i < chord.size(); ++i)
+            if (chosen[i]) targets.push_back(chord[i]);
+        for (std::size_t i = 0; targets.size() < source.size(); ++i)
+            targets.push_back(chord[i % chord.size()]);
+        const auto led =
+            voice_lead_nearest_tone(source, targets, lock_bass, allow_parallels, allow_parallels);
+        if (led && (!best || led->total_motion < best_motion)) {
+            best = led->voiced_notes;
+            best_motion = led->total_motion;
+        }
+    } while (std::ranges::prev_permutation(chosen).found);
+    return best;
+}
+
+/// Ascending order of a group's notes, or nothing if one leaves MIDI.
+std::optional<std::vector<std::size_t>> ascending_notes(const NoteGroup& group) {
+    std::vector<std::size_t> order(group.notes.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+        if (!MidiNote::from_int(midi_value(group.notes[i].pitch))) return std::nullopt;
+    }
+    std::ranges::stable_sort(
+        order, {}, [&](std::size_t i) { return midi_value(group.notes[i].pitch); });
+    return order;
+}
+
+} // namespace
+
 Result<MutationResult> apply_voice_leading(Score& score,
                                            const ScoreRegion& region,
                                            VoiceLeadingStyle style,
@@ -3385,110 +3651,124 @@ Result<MutationResult> apply_voice_leading(Score& score,
         return std::unexpected(ErrorCode::ArithmeticOverflow);
     const detail::ScoreIdentityCommit identities(score);
     if (!valid_score_region(score, region)) return std::unexpected(ErrorCode::InvalidRegion);
-    // Require harmonic annotations in the region
-    auto annotations = query_harmony_range(score, region.start, region.end);
-    if (annotations.empty()) {
-        return std::unexpected(ErrorCode::InvalidMutation);
-    }
-
-    // Determine voice leading constraints from style
-    bool lock_bass = (style == VoiceLeadingStyle::SmoothBach);
-    bool allow_par_fifths =
-        (style == VoiceLeadingStyle::NearestTone || style == VoiceLeadingStyle::ParallelMotion);
-    bool allow_par_octaves =
-        (style == VoiceLeadingStyle::NearestTone || style == VoiceLeadingStyle::ParallelMotion);
+    const auto annotations = query_harmony_range(score, region.start, region.end);
+    if (annotations.empty()) return std::unexpected(ErrorCode::InvalidMutation);
 
     std::optional<Score> before;
     if (undo) before = score;
+    Score candidate = score;
 
-    // Process consecutive annotation pairs: for each transition from
-    // one chord to the next, voice-lead the notes at the boundary.
-    for (std::size_t ai = 1; ai < annotations.size(); ++ai) {
-        const auto& target_ann = annotations[ai];
-        auto target_pcs = target_ann.chord.pitch_classes();
-        if (target_pcs.empty()) continue;
+    for (auto& part : candidate.parts) {
+        if (!region.parts.empty() && std::ranges::find(region.parts, part.id) == region.parts.end())
+            continue;
+        if (uses_gm_percussion_channel(part.definition.instrument_type)) continue;
 
-        // Deduplicate pitch classes, placing chord root first when lock_bass
-        // is active so voice_lead_nearest_tone assigns the bass voice to it.
-        std::sort(target_pcs.begin(), target_pcs.end());
-        target_pcs.erase(std::unique(target_pcs.begin(), target_pcs.end()), target_pcs.end());
+        // The last measured event of each Voice, with its pitches as they were
+        // before this operation so that ties can be followed.
+        struct Previous {
+            const NoteGroup* led;
+            std::vector<SpelledPitch> original;
+            std::size_t chord;
+        };
+        std::map<std::uint8_t, std::optional<Previous>> lanes;
 
-        if (lock_bass) {
-            PitchClass root = target_ann.chord.root;
-            auto root_it = std::find(target_pcs.begin(), target_pcs.end(), root);
-            if (root_it != target_pcs.end() && root_it != target_pcs.begin()) {
-                std::rotate(target_pcs.begin(), root_it, root_it + 1);
+        for (auto& measure : part.measures) {
+            for (auto& voice : measure.voices) {
+                auto& previous = lanes[voice.voice_index];
+                for (auto& event : voice.events) {
+                    if (event.duration() == Beat::zero()) continue;
+                    auto* group = std::get_if<NoteGroup>(&event.payload);
+                    if (!group) {
+                        previous.reset();
+                        continue;
+                    }
+
+                    // The governing chord is the latest annotation begun, if
+                    // it still lasts; the first one is the given starting point.
+                    const ScoreTime time{measure.bar_number, event.offset};
+                    std::size_t chord = 0;
+                    if (time >= region.start && time < region.end) {
+                        const auto onset = score_time_to_absolute_beat(time, candidate.time_map);
+                        if (!onset) return std::unexpected(onset.error());
+                        for (std::size_t i = 1; i < annotations.size(); ++i) {
+                            const auto start = score_time_to_absolute_beat(annotations[i].position,
+                                                                           candidate.time_map);
+                            if (!start) return std::unexpected(start.error());
+                            const auto end = checked_add(*start, annotations[i].duration);
+                            if (!end) return std::unexpected(end.error());
+                            if (*start <= *onset && *onset < *end) chord = i;
+                        }
+                    }
+
+                    std::vector<SpelledPitch> original;
+                    for (const auto& note : group->notes)
+                        original.push_back(note.pitch);
+
+                    std::size_t continued = 0;
+                    if (previous) {
+                        for (std::size_t i = 0; i < previous->original.size(); ++i) {
+                            if (!previous->led->notes[i].tie_forward) continue;
+                            for (std::size_t j = 0; j < original.size(); ++j)
+                                if (original[j] == previous->original[i]) {
+                                    group->notes[j].pitch = previous->led->notes[i].pitch;
+                                    ++continued;
+                                    break;
+                                }
+                        }
+                    }
+
+                    std::vector<PitchClass> targets;
+                    if (chord > 0 && continued == 0)
+                        targets = annotations[chord].chord.pitch_classes();
+                    std::ranges::sort(targets);
+                    targets.erase(std::ranges::unique(targets).begin(), targets.end());
+                    const auto order = ascending_notes(*group);
+                    if (!targets.empty() && order) {
+                        const auto root = std::ranges::find(targets, annotations[chord].chord.root);
+                        if (root != targets.end()) std::ranges::rotate(targets, root);
+
+                        // A chord change is led from the voicing before it;
+                        // later attacks move to the nearest tones of the chord.
+                        const NoteGroup* from = group;
+                        auto from_order = order;
+                        if (previous && previous->chord != chord &&
+                            previous->led->notes.size() == group->notes.size()) {
+                            if (auto led_order = ascending_notes(*previous->led)) {
+                                from = previous->led;
+                                from_order = led_order;
+                            }
+                        }
+                        std::vector<MidiNote> source;
+                        for (const auto index : *from_order)
+                            source.push_back(
+                                *MidiNote::from_int(midi_value(from->notes[index].pitch)));
+                        const auto led = lead_to_chord(source, targets, style);
+                        if (!led) return std::unexpected(ErrorCode::VoiceLeadingFailed);
+
+                        const int tonic =
+                            line_of_fifths_position(annotations[chord].key_context.root);
+                        for (std::size_t i = 0; i < led->size(); ++i) {
+                            auto& pitch = group->notes[(*order)[i]].pitch;
+                            const int midi = (*led)[i];
+                            if (midi_value(pitch) == midi) continue;
+                            const auto spelled = spell_midi((*led)[i], tonic);
+                            if (!spelled) return std::unexpected(ErrorCode::VoiceLeadingFailed);
+                            pitch = *spelled;
+                        }
+                    }
+                    previous = Previous{group, std::move(original), chord};
+                }
             }
         }
-
-        // Collect current notes at the target annotation position
-        for_each_event_in_region(
-            score,
-            ScoreRegion{
-                target_ann.position,
-                ScoreTime{target_ann.position.bar, target_ann.position.beat + target_ann.duration},
-                region.parts},
-            [&](Part&, Measure&, Voice&, Event& event) {
-                auto* ng = std::get_if<NoteGroup>(&event.payload);
-                if (!ng || ng->notes.empty()) return;
-
-                // Gather source MIDI pitches
-                std::vector<MidiNote> source;
-                source.reserve(ng->notes.size());
-                for (const auto& note : ng->notes) {
-                    if (auto mv = MidiNote::from_int(midi_value(note.pitch))) {
-                        source.push_back(*mv);
-                    }
-                }
-                if (source.empty()) return;
-
-                // voice_lead_nearest_tone requires equal cardinalities.
-                // Pad target pitch classes by cycling when source is larger,
-                // or truncate when target is larger, to match source size.
-                std::vector<PitchClass> matched_pcs = target_pcs;
-                while (matched_pcs.size() < source.size() && !target_pcs.empty()) {
-                    matched_pcs.push_back(target_pcs[matched_pcs.size() % target_pcs.size()]);
-                }
-                if (matched_pcs.size() > source.size()) {
-                    matched_pcs.resize(source.size());
-                }
-
-                auto vl_result = voice_lead_nearest_tone(
-                    source, matched_pcs, lock_bass, allow_par_fifths, allow_par_octaves);
-                if (!vl_result) return;
-
-                const auto& voiced = vl_result->voiced_notes;
-                std::size_t count = std::min(voiced.size(), ng->notes.size());
-                for (std::size_t ni = 0; ni < count; ++ni) {
-                    int new_midi = voiced[ni];
-                    int old_midi = midi_value(ng->notes[ni].pitch);
-                    if (new_midi == old_midi) continue;
-
-                    // Reconstruct SpelledPitch from MIDI value
-                    // Preserve the letter name; adjust octave and accidental
-                    auto& note = ng->notes[ni];
-                    int base_midi_no_acc = midi_value(SpelledPitch{
-                        note.pitch.letter, 0, static_cast<std::int8_t>((new_midi / 12) - 1)});
-                    std::int8_t new_acc = static_cast<std::int8_t>(new_midi - base_midi_no_acc);
-                    // Clamp accidental range and adjust octave if needed
-                    while (new_acc > 2) {
-                        new_acc -= 12;
-                    }
-                    while (new_acc < -2) {
-                        new_acc += 12;
-                    }
-                    note.pitch = SpelledPitch{
-                        note.pitch.letter, new_acc, static_cast<std::int8_t>((new_midi / 12) - 1)};
-                }
-            });
     }
 
-    if (auto advanced = identities.advance(score); !advanced)
+    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
+    if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
-
+    mark_harmonic_stale(candidate, region);
+    mark_orchestration_stale(candidate, region);
+    score = std::move(candidate);
     push_snapshot(undo, std::move(before), "apply_voice_leading");
-
-    mark_orchestration_stale(score, region);
 
     return MutationResult{{}};
 }

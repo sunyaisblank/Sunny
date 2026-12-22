@@ -13,14 +13,20 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
+#include <map>
+#include <random>
+#include <set>
 #include <sunny/core/score/midi_compiler.hpp>
 #include <sunny/core/score/mutations.hpp>
 #include <sunny/core/score/projection.hpp>
+#include <sunny/core/score/queries.hpp>
 #include <sunny/core/score/serialization.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/tuplets.hpp>
 #include <sunny/core/score/validation.hpp>
+#include <sunny/core/score/views.hpp>
 #include <sunny/core/score/workflows.hpp>
+#include <tuple>
 
 using namespace sunny::core;
 
@@ -1743,4 +1749,621 @@ TEST_CASE("new authoring mutations give version exhaustion precedence and consum
     CHECK(instrument.error() == ErrorCode::ArithmeticOverflow);
     CHECK(score_to_json(score) == before);
     CHECK(history.undo_entries.empty());
+}
+
+// =============================================================================
+// Mutation laws over varied documents (SS-IR §16.4)
+// =============================================================================
+
+namespace {
+
+/// Two Parts over six bars with a meter change at bar 4 and a local meter in
+/// bar 2 of the second Part. Each Voice carries chords, rests, beams, slurs
+/// and ties, some of them across barlines.
+Score make_varied_score(std::mt19937& rng, bool local_metre = true) {
+    auto score = make_valid_score(6);
+    score.time_map.push_back(TimeSignatureEntry{4, *make_time_signature(3, 4)});
+    score.parts.push_back(score.parts[0]);
+    score.parts[1].id = PartId{101};
+    if (local_metre) score.parts[1].measures[1].local_time = *make_time_signature(5, 4);
+
+    const auto below = [&](unsigned bound) { return static_cast<unsigned>(rng() % bound); };
+    std::uint64_t id = 20000;
+    for (auto& part : score.parts) {
+        std::vector<Event*> attacks;
+        for (auto& measure : part.measures) {
+            const Beat length = measure.local_time       ? measure.local_time->measure_duration()
+                                : measure.bar_number < 4 ? Beat{1, 1}
+                                                         : Beat{3, 4};
+            auto& voice = measure.voices[0];
+            voice.events.clear();
+            for (Beat at = Beat::zero(); at < length;) {
+                const bool pair = below(3) == 0;
+                const Beat duration = pair || below(2) == 0 ? Beat{1, 8} : Beat{1, 4};
+                if (!pair && at + duration > length) continue;
+                if (pair && at + Beat{1, 4} > length) continue;
+                if (!pair && below(4) == 0) {
+                    voice.events.push_back(Event{EventId{++id}, at, RestEvent{duration, true}});
+                    at = at + duration;
+                    continue;
+                }
+                BeamGroup beam{BeamGroupId{++id}, {}, {}};
+                for (int member = 0; member < (pair ? 2 : 1); ++member) {
+                    NoteGroup group;
+                    group.duration = duration;
+                    for (unsigned note = 0; note <= below(2); ++note)
+                        group.notes.push_back(
+                            Note{SpelledPitch{static_cast<std::uint8_t>(below(7)), 0, 4},
+                                 VelocityValue{{}, static_cast<std::uint8_t>(1 + below(127))}});
+                    voice.events.push_back(Event{EventId{++id}, at, std::move(group)});
+                    if (pair) {
+                        beam.event_ids.push_back(EventId{id});
+                        std::get<NoteGroup>(voice.events.back().payload).beam_group = beam.id;
+                    }
+                    at = at + duration;
+                }
+                if (pair) voice.beam_groups.push_back(std::move(beam));
+            }
+            for (auto& event : voice.events)
+                attacks.push_back(&event);
+        }
+        for (std::size_t i = 0; i + 1 < attacks.size(); ++i) {
+            auto* group = std::get_if<NoteGroup>(&attacks[i]->payload);
+            auto* next = std::get_if<NoteGroup>(&attacks[i + 1]->payload);
+            if (!group || !next) continue;
+            const auto choice = below(6);
+            if (choice == 0) {
+                next->notes = {group->notes[0]};
+                group->notes[0].tie_forward = true;
+            } else if (choice == 1) {
+                group->slur_start = next->slur_end = true;
+            }
+        }
+    }
+    for (std::uint32_t bar : {1u, 2u, 4u, 5u}) {
+        HarmonicAnnotation annotation;
+        annotation.position = ScoreTime{bar, Beat::zero()};
+        annotation.duration = bar == 2   ? Beat{2, 1}
+                              : bar == 5 ? Beat{3, 2}
+                              : bar == 4 ? Beat{3, 4}
+                                         : Beat{1, 1};
+        annotation.chord.root = bar % 2 == 0 ? PitchClass{7} : PitchClass{0};
+        annotation.chord.quality = "major";
+        annotation.chord.notes =
+            bar % 2 == 0 ? std::vector<MidiNote>{55, 59, 62} : std::vector<MidiNote>{60, 64, 67};
+        annotation.roman_numeral = bar % 2 == 0 ? "V" : "I";
+        annotation.function =
+            bar % 2 == 0 ? ScoreHarmonicFunction::Dominant : ScoreHarmonicFunction::Tonic;
+        score.harmonic_annotations.push_back(annotation);
+    }
+    return score;
+}
+
+/// The document without the counters that undo deliberately leaves advanced.
+std::string content_of(Score score) {
+    score.version = 1;
+    score.identity_reservations = {};
+    return score_to_json(score).dump();
+}
+
+} // namespace
+
+TEST_CASE("Every mutation keeps a valid document, rejects atomically and has an exact inverse",
+          "[score-ir][mutation][property]") {
+    std::mt19937 rng{20260731};
+    std::map<int, int> accepted;
+    for (int trial = 0; trial < 1500; ++trial) {
+        const auto below = [&](unsigned bound) { return static_cast<unsigned>(rng() % bound); };
+        auto score = make_varied_score(rng);
+        const auto errors = validate_structural(score);
+        for (const auto& diagnostic : errors)
+            if (diagnostic.severity == ValidationSeverity::Error) UNSCOPED_INFO(diagnostic.message);
+        REQUIRE(is_compilable(score));
+
+        const auto point = [&](std::uint32_t bar) {
+            return ScoreTime{bar, Beat{static_cast<std::int64_t>(below(6)), 8}};
+        };
+        const std::uint32_t first = 1 + below(5);
+        ScoreRegion region{point(first), point(first + 1 + below(6 - first)), {}};
+        if (below(2) == 0) region.parts = {PartId{100 + below(2)}};
+        const auto& lane = score.parts[below(2)].measures[below(6)].voices[0].events;
+        const auto event = lane[below(static_cast<unsigned>(lane.size()))].id;
+        const auto target = point(1 + below(6));
+        const DiatonicInterval third{4, 2};
+
+        UndoStack history;
+        const auto before = score;
+        const int operation = trial % 18;
+        const auto apply = [&]() -> bool {
+            switch (operation) {
+            case 0:
+                return delete_event(score, event, &history).has_value();
+            case 1:
+                return delete_region(score, region, &history).has_value();
+            case 2:
+                return copy_region(score, region, target, &history).has_value();
+            case 3:
+                return move_region(score, region, target, &history).has_value();
+            case 4:
+                return transpose_region(score, region, third, &history).has_value();
+            case 5:
+                return transpose_event(score, event, third, &history).has_value();
+            case 6:
+                return invert_region(score, region, SpelledPitch{4, 0, 4}, &history).has_value();
+            case 7:
+                return retrograde_region(score, region, &history).has_value();
+            case 8:
+                return augment_region(score, region, Beat{2, 1}, &history).has_value();
+            case 9:
+                return diminute_region(score, region, Beat{2, 1}, &history).has_value();
+            case 10:
+                return insert_measures(score, first, 1 + below(3), &history).has_value();
+            case 11:
+                return delete_measures(score, first, 1 + below(7 - first), &history).has_value();
+            case 12:
+                return add_voice(score, first, PartId{100 + below(2)}, 1, &history).has_value();
+            case 13:
+                return scale_velocity_region(score, region, below(30) / 10.0, &history).has_value();
+            case 14:
+                return set_time_signature(
+                           score, first, *make_time_signature(2 + below(5), 4), &history)
+                    .has_value();
+            case 15:
+                return apply_voice_leading(
+                           score, region, static_cast<VoiceLeadingStyle>(below(4)), &history)
+                    .has_value();
+            case 16:
+                return modify_duration(score, event, Beat{1, 8}, &history).has_value();
+            default:
+                region.parts = {PartId{100}};
+                return delete_region(score, ScoreRegion{region.start, region.end, {PartId{101}}}) &&
+                       double_at_interval(score, region, PartId{101}, third, &history).has_value();
+            }
+        };
+        INFO("operation " << operation << ", trial " << trial);
+        const bool succeeded = apply();
+        for (const auto& diagnostic : validate_structural(score))
+            if (diagnostic.severity == ValidationSeverity::Error) UNSCOPED_INFO(diagnostic.message);
+        CHECK(is_compilable(score));
+        if (!succeeded) {
+            if (operation != 17) CHECK(score_to_json(score) == score_to_json(before));
+            CHECK(history.undo_entries.empty());
+            continue;
+        }
+        ++accepted[operation];
+        CHECK(score.version > before.version);
+        // Stale regions stay disjoint within one selection of Parts.
+        const auto& stale = score.stale_harmonic_regions;
+        for (std::size_t i = 0; i < stale.size(); ++i)
+            for (std::size_t j = i + 1; j < stale.size(); ++j)
+                CHECK((stale[i].parts != stale[j].parts || stale[i].end < stale[j].start ||
+                       stale[j].end < stale[i].start));
+        const auto after = content_of(score);
+        REQUIRE(undo(score, history));
+        if (operation != 17) CHECK(content_of(score) == content_of(before));
+        REQUIRE(redo(score, history));
+        CHECK(content_of(score) == after);
+    }
+    for (int operation = 0; operation < 18; ++operation) {
+        INFO("operation " << operation << " never succeeded");
+        CHECK(accepted[operation] > 0);
+    }
+}
+
+TEST_CASE("Inversion mirrors staff step and pitch about the axis and undoes itself",
+          "[score-ir][mutation][property]") {
+    // Expected values follow from reflection: the step count from the axis
+    // and the semitone count from the axis both change sign.
+    for (std::uint8_t axis_letter = 0; axis_letter < 7; ++axis_letter)
+        for (std::uint8_t letter = 0; letter < 7; ++letter)
+            for (int accidental = -2; accidental <= 2; ++accidental)
+                for (int octave = 3; octave <= 5; ++octave) {
+                    auto score = make_valid_score(1);
+                    const SpelledPitch axis{axis_letter, 0, 4};
+                    const SpelledPitch pitch{letter,
+                                             static_cast<std::int8_t>(accidental),
+                                             static_cast<std::int8_t>(octave)};
+                    place_note_in_bar(score, 1, pitch, Beat{1, 1});
+                    const ScoreRegion all{SCORE_START, ScoreTime{2, Beat::zero()}, {}};
+                    const auto note = [&] {
+                        return score.parts[0]
+                            .measures[0]
+                            .voices[0]
+                            .events[0]
+                            .as_note_group()
+                            ->notes[0]
+                            .pitch;
+                    };
+                    const auto step = [](SpelledPitch p) { return 7 * p.octave + p.letter; };
+                    REQUIRE(invert_region(score, all, axis));
+                    CHECK(midi_value(note()) - midi_value(axis) ==
+                          midi_value(axis) - midi_value(pitch));
+                    CHECK(step(note()) - step(axis) == step(axis) - step(pitch));
+                    REQUIRE(invert_region(score, all, axis));
+                    CHECK(note() == pitch);
+                }
+}
+
+TEST_CASE("A moved passage keeps its exact rhythm across a barline and over its own source",
+          "[score-ir][mutation]") {
+    auto score = make_valid_score(2);
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    const auto note = [](std::uint8_t letter) {
+        return NoteGroup{{Note{SpelledPitch{letter, 0, 4}, VelocityValue{{}, 80}}}, Beat{1, 4}};
+    };
+    events = {Event{EventId{1}, Beat::zero(), note(0)},
+              Event{EventId{2}, Beat{1, 4}, note(1)},
+              Event{EventId{3}, Beat{1, 2}, note(2)},
+              Event{EventId{4}, Beat{3, 4}, note(3)}};
+    REQUIRE(is_compilable(score));
+
+    const ScoreRegion bar_one{SCORE_START, ScoreTime{2, Beat::zero()}, {}};
+    REQUIRE(move_region(score, bar_one, ScoreTime{1, Beat{1, 2}}));
+    const auto onsets = [&] {
+        std::vector<std::pair<Beat, int>> result;
+        for (const auto& measure : score.parts[0].measures)
+            for (const auto& event : measure.voices[0].events)
+                if (const auto* group = event.as_note_group())
+                    result.emplace_back(Beat{measure.bar_number - 1, 1} + event.offset,
+                                        group->notes[0].pitch.letter);
+        return result;
+    }();
+    CHECK(onsets == std::vector<std::pair<Beat, int>>{
+                        {Beat{1, 2}, 0}, {Beat{3, 4}, 1}, {Beat{1, 1}, 2}, {Beat{5, 4}, 3}});
+    REQUIRE(score.stale_harmonic_regions.size() == 1);
+    CHECK(score.stale_harmonic_regions[0].start == SCORE_START);
+    CHECK(score.stale_harmonic_regions[0].end == ScoreTime{2, Beat{1, 2}});
+}
+
+TEST_CASE("Velocity scaling rounds and never yields the unresolved value", "[score-ir][mutation]") {
+    // 80*0.99 = 79.2, 3*0.5 = 1.5, 1*0.1 = 0.1, 100*2 = 200, 0 stays unresolved.
+    const std::vector<std::tuple<int, double, int>> cases{
+        {80, 0.99, 79}, {3, 0.5, 2}, {1, 0.1, 1}, {90, 0.0, 1}, {100, 2.0, 127}, {0, 2.0, 0}};
+    for (const auto& [value, factor, expected] : cases) {
+        auto score = make_valid_score(1);
+        place_note_in_bar(score, 1, SpelledPitch{0, 0, 4}, Beat{1, 1});
+        auto& group = std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload);
+        group.notes[0].velocity.value = static_cast<std::uint8_t>(value);
+        REQUIRE(scale_velocity_region(
+            score, ScoreRegion{SCORE_START, ScoreTime{2, Beat::zero()}, {}}, factor));
+        CHECK(static_cast<int>(group.notes[0].velocity.value) == expected);
+    }
+}
+
+TEST_CASE("Deleting a ramp's endpoint reports the lost tempo transition",
+          "[score-ir][mutation][tempo]") {
+    auto score = make_valid_score(4);
+    TempoEvent ramp = score.tempo_map[0];
+    ramp.position = ScoreTime{3, Beat::zero()};
+    ramp.bpm = make_bpm(60);
+    ramp.transition_type = TempoTransitionType::Linear;
+    ramp.linear_duration = Beat{2, 1};
+    score.tempo_map.push_back(ramp);
+    REQUIRE(is_compilable(score));
+
+    auto kept = score;
+    const auto after_ramp = delete_measures(kept, 4, 1);
+    REQUIRE(after_ramp);
+    CHECK(after_ramp->diagnostics.empty());
+
+    const auto severed = delete_measures(score, 2, 2);
+    REQUIRE(severed);
+    REQUIRE(severed->diagnostics.size() == 1);
+    CHECK(severed->diagnostics[0].rule == "MUT1");
+}
+
+TEST_CASE("Voice leading spells and voices the chord it leads to", "[score-ir][voice-leading]") {
+    // C4-E4-G4 to G major: least total motion keeps G4 and moves the lower
+    // voices to B3 and D4 (3 semitones). In bar 3 A minor's dominant needs G#4.
+    auto score = make_valid_score(3);
+    const auto annotate = [&](std::uint32_t bar, PitchClass root, std::vector<MidiNote> notes) {
+        HarmonicAnnotation annotation;
+        annotation.position = ScoreTime{bar, Beat::zero()};
+        annotation.duration = Beat{1, 1};
+        annotation.chord.root = root;
+        annotation.chord.quality = "major";
+        annotation.chord.notes = std::move(notes);
+        annotation.roman_numeral = "I";
+        annotation.function = ScoreHarmonicFunction::Ambiguous;
+        annotation.key_context.root = SpelledPitch{5, 0, 4};
+        annotation.key_context.mode = *find_scale("minor");
+        score.harmonic_annotations.push_back(annotation);
+    };
+    annotate(1, 0, {60, 64, 67});
+    annotate(2, 7, {55, 59, 62});
+    annotate(3, 4, {64, 68, 71});
+    for (auto& measure : score.parts[0].measures) {
+        NoteGroup group;
+        group.duration = Beat{1, 1};
+        for (std::uint8_t letter : {0, 2, 4})
+            group.notes.push_back(Note{SpelledPitch{letter, 0, 4}, VelocityValue{{}, 80}});
+        measure.voices[0].events[0].payload = group;
+    }
+    REQUIRE(is_compilable(score));
+    REQUIRE(apply_voice_leading(score,
+                                ScoreRegion{SCORE_START, ScoreTime{4, Beat::zero()}, {}},
+                                VoiceLeadingStyle::NearestTone));
+    const auto pitches = [&](std::size_t bar) {
+        std::vector<SpelledPitch> result;
+        for (const auto& note :
+             score.parts[0].measures[bar].voices[0].events[0].as_note_group()->notes)
+            result.push_back(note.pitch);
+        return result;
+    };
+    CHECK(pitches(1) == std::vector<SpelledPitch>{{6, 0, 3}, {1, 0, 4}, {4, 0, 4}}); // B3 D4 G4
+    // B3 D4 G4 to E major: B3 stays, D4 to E4, G4 to G#4 (3 semitones).
+    CHECK(pitches(2) == std::vector<SpelledPitch>{{6, 0, 3}, {2, 0, 4}, {4, 1, 4}}); // B3 E4 G#4
+}
+
+TEST_CASE("Voice leading writes C flat in the octave of the B it sounds",
+          "[score-ir][voice-leading]") {
+    // G flat major to its subdominant: Gb4 Bb4 Db5 (66 70 73) moves to Gb4 Cb5 Eb5 (66 71 75).
+    auto score = make_valid_score(2);
+    const auto annotate = [&](std::uint32_t bar, PitchClass root, std::vector<MidiNote> notes) {
+        HarmonicAnnotation annotation;
+        annotation.position = ScoreTime{bar, Beat::zero()};
+        annotation.duration = Beat{1, 1};
+        annotation.chord.root = root;
+        annotation.chord.quality = "major";
+        annotation.chord.notes = std::move(notes);
+        annotation.roman_numeral = "I";
+        annotation.function = ScoreHarmonicFunction::Ambiguous;
+        annotation.key_context.root = SpelledPitch{4, -1, 4};
+        annotation.key_context.accidentals = -6;
+        score.harmonic_annotations.push_back(annotation);
+    };
+    annotate(1, 6, {54, 58, 61});
+    annotate(2, 11, {59, 63, 66});
+    for (auto& measure : score.parts[0].measures) {
+        NoteGroup group;
+        group.duration = Beat{1, 1};
+        group.notes = {Note{SpelledPitch{4, -1, 4}, VelocityValue{{}, 80}},
+                       Note{SpelledPitch{6, -1, 4}, VelocityValue{{}, 80}},
+                       Note{SpelledPitch{1, -1, 5}, VelocityValue{{}, 80}}};
+        measure.voices[0].events[0].payload = group;
+    }
+    REQUIRE(is_compilable(score));
+    REQUIRE(apply_voice_leading(score,
+                                ScoreRegion{SCORE_START, ScoreTime{3, Beat::zero()}, {}},
+                                VoiceLeadingStyle::NearestTone));
+    std::vector<SpelledPitch> led;
+    for (const auto& note : score.parts[0].measures[1].voices[0].events[0].as_note_group()->notes)
+        led.push_back(note.pitch);
+    CHECK(led == std::vector<SpelledPitch>{{4, -1, 4}, {0, -1, 5}, {2, -1, 5}});
+}
+
+namespace {
+
+/// Lay lyrics, glissandi, a pedal, ottavas, note roles and Part roles over a
+/// varied score. Every span type may cross barlines.
+void add_paired_notation(Score& score, std::mt19937& rng) {
+    const auto below = [&](std::size_t bound) { return static_cast<std::size_t>(rng() % bound); };
+    const auto groups_of = [](Part& part) {
+        std::vector<NoteGroup*> groups;
+        for (auto& measure : part.measures)
+            for (auto& event : measure.voices[0].events)
+                if (auto* group = std::get_if<NoteGroup>(&event.payload)) groups.push_back(group);
+        return groups;
+    };
+
+    const auto sung = groups_of(score.parts[0]);
+    LyricSyllable* last = nullptr;
+    for (std::size_t i = 0; i < sung.size(); ++i) {
+        const bool open = last && (last->syllabic == LyricSyllabic::Begin ||
+                                   last->syllabic == LyricSyllabic::Middle);
+        if (below(3) == 0) {
+            if (last && !open && sung[i - 1]->notes[0].lyrics.size() == 1) last->extend = true;
+            continue;
+        }
+        LyricSyllable syllable{};
+        syllable.verse = 1;
+        syllable.text = "la";
+        syllable.syllabic = open ? (below(2) == 0 ? LyricSyllabic::Middle : LyricSyllabic::End)
+                                 : (below(2) == 0 ? LyricSyllabic::Begin : LyricSyllabic::Single);
+        sung[i]->notes[0].lyrics = {syllable};
+        last = &sung[i]->notes[0].lyrics[0];
+    }
+    if (last && last->syllabic == LyricSyllabic::Begin) last->syllabic = LyricSyllabic::Single;
+    if (last && last->syllabic == LyricSyllabic::Middle) last->syllabic = LyricSyllabic::End;
+
+    bool sliding = false;
+    const auto played = groups_of(score.parts[1]);
+    for (std::size_t i = 0; i < played.size(); ++i) {
+        if (below(4) != 0 || (!sliding && i + 1 == played.size())) continue;
+        played[i]->notes[0].articulation =
+            sliding ? ArticulationType::GlissandoEnd : ArticulationType::GlissandoStart;
+        sliding = !sliding;
+    }
+    if (sliding)
+        for (auto group = played.rbegin(); group != played.rend(); ++group)
+            if (auto& mark = (*group)->notes[0].articulation;
+                mark == ArticulationType::GlissandoStart) {
+                mark.reset();
+                break;
+            }
+
+    std::uint64_t id = 50000;
+    const auto mark_part = [&](Part& part, DirectionType on, DirectionType off, bool close) {
+        bool active = false;
+        std::vector<Event>* opened_in = nullptr;
+        std::uint64_t opened = 0;
+        for (auto& measure : part.measures) {
+            auto& events = measure.voices[0].events;
+            for (std::size_t i = 0; i < events.size(); ++i) {
+                if (events[i].duration() == Beat::zero() || below(5) != 0) continue;
+                ScoreDirection direction{};
+                direction.type = active ? off : on;
+                if (direction.type == DirectionType::OttavaStart) direction.ottava_shift = 12;
+                active = !active;
+                if (active) {
+                    opened = ++id;
+                    opened_in = &events;
+                } else {
+                    ++id;
+                }
+                events.insert(events.begin() + static_cast<std::ptrdiff_t>(i),
+                              Event{EventId{id}, events[i].offset, direction});
+                ++i;
+            }
+        }
+        if (active && close)
+            std::erase_if(*opened_in, [&](const Event& event) { return event.id.value == opened; });
+    };
+    mark_part(score.parts[0], DirectionType::OttavaStart, DirectionType::OttavaEnd, true);
+    mark_part(score.parts[1], DirectionType::PedalDown, DirectionType::PedalUp, false);
+
+    for (auto& annotation : score.harmonic_annotations)
+        for (const auto& part : score.parts)
+            for (const auto& event : part.measures[annotation.position.bar - 1].voices[0].events)
+                if (event.is_note_group() && below(3) == 0)
+                    annotation.non_chord_tones.push_back(
+                        {event.id, 0, NonChordToneType::PassingTone});
+    if (below(2) == 0)
+        for (std::uint64_t part = 0; part < 2; ++part) {
+            OrchestrationAnnotation role{};
+            role.part_id = PartId{100 + part};
+            role.start = SCORE_START;
+            role.end = ScoreTime{static_cast<std::uint32_t>(4 + below(4)), Beat::zero()};
+            role.role = part == 0 ? TexturalRole::Melody : TexturalRole::Doubling;
+            if (part == 1) role.doubled_part = PartId{100};
+            score.orchestration_annotations.push_back(role);
+        }
+}
+
+/// Part, absolute onset, duration, pitch, whether tied onward, whether the
+/// pedal is down.
+using HeardNote = std::tuple<std::uint64_t, Beat, Beat, int, bool, bool>;
+
+/// Every written note, timed by adding up the bars before it.
+std::vector<HeardNote> heard_notes(const Score& score) {
+    std::vector<HeardNote> result;
+    for (const auto& part : score.parts) {
+        Beat bar_start = Beat::zero();
+        bool pedal = false;
+        for (const auto& measure : part.measures) {
+            Beat length = Beat::zero();
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events) {
+                    if (const auto* direction = std::get_if<ScoreDirection>(&event.payload)) {
+                        if (direction->type == DirectionType::PedalDown) pedal = true;
+                        if (direction->type == DirectionType::PedalUp) pedal = false;
+                    }
+                    length = std::max(length, event.offset + event.duration());
+                    if (const auto* group = event.as_note_group())
+                        for (const auto& note : group->notes)
+                            result.emplace_back(part.id.value,
+                                                bar_start + event.offset,
+                                                group->duration,
+                                                midi_value(note.pitch),
+                                                note.tie_forward,
+                                                pedal);
+                }
+            bar_start = bar_start + length;
+        }
+    }
+    return result;
+}
+
+/// Pitches sounding in each eighth, the shortest value the generator writes.
+std::set<std::pair<Beat, int>> sounding_eighths(const Score& score) {
+    std::set<std::pair<Beat, int>> result;
+    for (const auto& [part, onset, duration, pitch, tied, pedal] : heard_notes(score))
+        for (Beat at = onset; at < onset + duration; at = at + Beat{1, 8})
+            result.emplace(at, pitch);
+    return result;
+}
+
+} // namespace
+
+TEST_CASE("Every view of a valid document is a valid document with the content it names",
+          "[score-ir][view][property]") {
+    std::mt19937 rng{20260801};
+    for (int trial = 0; trial < 400; ++trial) {
+        const auto below = [&](unsigned bound) { return static_cast<unsigned>(rng() % bound); };
+        const bool aligned = trial % 2 == 0;
+        auto score = make_varied_score(rng, !aligned);
+        add_paired_notation(score, rng);
+        INFO("trial " << trial);
+        for (const auto& diagnostic : validate_structural(score))
+            if (diagnostic.severity == ValidationSeverity::Error)
+                UNSCOPED_INFO(diagnostic.rule << ' ' << diagnostic.message);
+        REQUIRE(is_compilable(score));
+
+        const auto valid = [&](const char* name, const Result<Score>& view) {
+            INFO(name);
+            REQUIRE(view);
+            for (const auto& diagnostic : validate_structural(*view)) {
+                INFO(diagnostic.rule << ' ' << diagnostic.message);
+                CHECK(diagnostic.severity != ValidationSeverity::Error);
+            }
+            REQUIRE(is_compilable(*view));
+            CHECK(view->id == ScoreId{7});
+        };
+
+        const auto piano = piano_reduction(score, ScoreId{7});
+        const auto condensed = short_score(score, ScoreId{7});
+        if (aligned) {
+            valid("piano", piano);
+            valid("short", condensed);
+            CHECK(sounding_eighths(*condensed) == sounding_eighths(score));
+            if (score.orchestration_annotations.empty())
+                CHECK(sounding_eighths(*piano) == sounding_eighths(score));
+        } else {
+            // Bars of unequal length have no common vertical alignment.
+            CHECK_FALSE(piano);
+            CHECK_FALSE(condensed);
+        }
+
+        const PartId chosen{100 + below(2)};
+        valid("extract", part_extract(score, ScoreId{7}, chosen, 1 + below(3)));
+
+        const auto skeleton = harmonic_skeleton(score, ScoreId{7});
+        valid("skeleton", skeleton);
+        std::set<std::uint64_t> decorated;
+        for (const auto& annotation : score.harmonic_annotations)
+            for (const auto& tone : annotation.non_chord_tones)
+                decorated.insert(tone.event_id.value);
+        std::size_t kept = 0;
+        for (const auto& part : score.parts)
+            for (const auto& measure : part.measures)
+                for (const auto& event : measure.voices[0].events)
+                    if (const auto* group = event.as_note_group())
+                        kept += group->notes.size() - decorated.count(event.id.value);
+        CHECK(heard_notes(skeleton).size() == kept);
+
+        // The view of bars [first, last] holds exactly the source notes whose
+        // onset lies there, moved to the start, under the same pedal and chord.
+        const std::uint32_t first = 1 + below(6);
+        const std::uint32_t last = first + below(7 - first);
+        const auto view = region_view(score,
+                                      ScoreId{7},
+                                      ScoreRegion{ScoreTime{first, Beat::zero()},
+                                                  below(2) == 0 ? ScoreTime{last + 1, Beat::zero()}
+                                                                : ScoreTime{last, Beat{1, 8}},
+                                                  {}});
+        valid("region", view);
+        CHECK(view->metadata.total_bars == last - first + 1);
+        std::vector<HeardNote> expected;
+        for (const auto& [part, onset, duration, pitch, tied, pedal] : heard_notes(score)) {
+            Beat from = Beat::zero();
+            Beat until = Beat::zero();
+            for (std::uint32_t bar = 1; bar <= last; ++bar) {
+                const Beat length = !aligned && part == 101 && bar == 2 ? Beat{5, 4}
+                                    : bar < 4                           ? Beat{1, 1}
+                                                                        : Beat{3, 4};
+                if (bar < first) from = from + length;
+                until = until + length;
+            }
+            if (onset < from || onset >= until) continue;
+            expected.emplace_back(
+                part, onset - from, duration, pitch, tied && onset + duration < until, pedal);
+        }
+        CHECK(heard_notes(*view) == expected);
+        for (std::uint32_t bar = first; bar <= last; ++bar) {
+            const auto source = query_harmony_at(score, ScoreTime{bar, Beat{1, 2}});
+            const auto shown = query_harmony_at(*view, ScoreTime{bar - first + 1, Beat{1, 2}});
+            REQUIRE(source.has_value() == shown.has_value());
+            if (source) CHECK(source->roman_numeral == shown->roman_numeral);
+        }
+    }
 }

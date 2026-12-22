@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <set>
 #include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/queries.hpp>
@@ -422,7 +423,8 @@ std::vector<std::pair<PartId, TexturalRole>> query_orchestration(const Score& sc
 
     for (const auto& ann : score.orchestration_annotations) {
         // Overlaps if annotation starts before region end AND ends after region start
-        if (ann.start < region.end && ann.end > region.start) {
+        if (part_in_region(ann.part_id, region.parts) && ann.start < region.end &&
+            ann.end > region.start) {
             result.emplace_back(ann.part_id, ann.role);
         }
     }
@@ -439,7 +441,7 @@ query_parts_with_role(const Score& score, TexturalRole role, const ScoreRegion& 
     std::vector<PartId> result;
 
     for (const auto& ann : score.orchestration_annotations) {
-        if (ann.role != role) continue;
+        if (ann.role != role || !part_in_region(ann.part_id, region.parts)) continue;
         if (ann.start < region.end && ann.end > region.start) {
             // Avoid duplicates
             bool already = false;
@@ -550,46 +552,31 @@ std::vector<MotifOccurrence> query_find_motif(const Score& score,
                                               const ScoreRegion& region) {
     std::vector<MotifOccurrence> result;
     if (pattern.empty()) return result;
+    const auto spans = project_symbolic_notes(score);
+    if (!spans) return result;
+    const auto notes = fold_symbolic_ties(*spans);
+    if (!notes) return result;
 
+    // One line per Voice: the first note attacked by each group, ties counted once.
+    std::map<std::pair<PartId, std::uint8_t>, std::vector<const SymbolicNoteSpan*>> lines;
+    for (const auto& note : *notes) {
+        if (!part_in_region(note.part_id, region.parts) ||
+            !time_in_region(note.source_position, region))
+            continue;
+        auto& line = lines[{note.part_id, note.voice_index}];
+        if (line.empty() || line.back()->event_id != note.event_id) line.push_back(&note);
+    }
     for (const auto& part : score.parts) {
-        if (!part_in_region(part.id, region.parts)) continue;
-
-        // Collect pitch classes in order from this part within the region
-        struct PcWithPos {
-            PitchClass pc;
-            ScoreTime position;
-        };
-        std::vector<PcWithPos> pcs;
-
-        for (const auto& measure : part.measures) {
-            if (!bar_in_region(measure.bar_number, region)) continue;
-
-            for (const auto& voice : measure.voices) {
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng || ng->notes.empty()) continue;
-
-                    ScoreTime etime{measure.bar_number, event.offset};
-                    if (!time_in_region(etime, region)) continue;
-
-                    pcs.push_back({pc(ng->notes[0].pitch), etime});
-                }
-            }
-        }
-
-        // Sliding window search for the pattern
-        if (pcs.size() < pattern.size()) continue;
-
-        for (std::size_t i = 0; i <= pcs.size() - pattern.size(); ++i) {
-            bool match = true;
-            for (std::size_t j = 0; j < pattern.size(); ++j) {
-                if (pcs[i + j].pc != pattern[j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                result.push_back({part.id, pcs[i].position});
+        for (const auto& [owner, line] : lines) {
+            if (owner.first != part.id) continue;
+            for (std::size_t i = 0; i + pattern.size() <= line.size(); ++i) {
+                const bool match = std::ranges::equal(
+                    pattern,
+                    line | std::views::drop(i) | std::views::take(pattern.size()),
+                    {},
+                    {},
+                    [](const SymbolicNoteSpan* note) { return pc(note->pitch); });
+                if (match) result.push_back({part.id, line[i]->source_position});
             }
         }
     }

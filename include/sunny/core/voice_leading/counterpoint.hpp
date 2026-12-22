@@ -185,8 +185,10 @@ check_fourth_species(std::span<const MidiNote> cantus,
  * @brief Validate fifth species (florid) counterpoint
  *
  * Combines elements of all four preceding species.
- * Uses a simplified rule set: consonance on strong beats,
- * stepwise dissonance on weak beats, proper suspension handling.
+ * Uses a simplified rule set: each downbeat is consonant or a suspension held
+ * from a consonance and resolved down by step to one, dissonance on other
+ * beats is approached and left by step, and consecutive downbeats form no
+ * parallel fifths or octaves.
  *
  * @param cantus Cantus firmus (one note per measure)
  * @param counterpoint Counterpoint (variable notes per measure, 1–4 per measure)

@@ -6,16 +6,20 @@
  * Coverage: S11 (tone row), M3 (parallel fifths), M4 (voice crossing),
  *           M5 (large leaps), M6 (leading tone), M7 (chordal seventh),
  *           M9 (missing orchestration), M10 (dynamic absent),
- *           R4 (grace note duration), R5 (tick rounding)
+ *           R4 (grace note duration), R5 (tick rounding),
+ *           S9, S10 (sections), R2 (vocabulary)
  */
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
+#include <string>
+#include <sunny/core/harmony/roman_numeral.hpp>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
 #include <sunny/core/score/mutations.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/validation.hpp>
+#include <vector>
 
 using namespace sunny::core;
 
@@ -75,6 +79,60 @@ Score make_valid_score(std::uint32_t total_bars = 4) {
 
     score.parts.push_back(piano);
     return score;
+}
+
+struct Harmony {
+    ScoreTime position;
+    Beat duration;
+    int root;
+    std::string quality;
+};
+
+/** Append a root-position annotation in C major. */
+void annotate(Score& score, const Harmony& harmony) {
+    HarmonicAnnotation annotation;
+    annotation.position = harmony.position;
+    annotation.duration = harmony.duration;
+    annotation.chord =
+        generate_chord(PitchClass::wrapped(harmony.root), harmony.quality, 4).value();
+    annotation.roman_numeral = "?";
+    annotation.function = ScoreHarmonicFunction::Ambiguous;
+    annotation.key_context.root = SpelledPitch{0, 0, 4};
+    score.harmonic_annotations.push_back(annotation);
+}
+
+struct LineNote {
+    SpelledPitch pitch;
+    Beat duration;
+    bool tie = false;
+};
+
+/** Fill one bar of one Voice of the first Part with single notes. */
+void set_line(Score& score,
+              std::uint32_t bar,
+              const std::vector<LineNote>& notes,
+              std::uint8_t voice_index = 0) {
+    auto& voices = score.parts[0].measures[bar - 1].voices;
+    if (voices.size() <= voice_index) voices.push_back(Voice{voice_index, {}, {}});
+    auto& events = voices[voice_index].events;
+    events.clear();
+    Beat offset = Beat::zero();
+    for (const auto& note : notes) {
+        NoteGroup group;
+        group.notes.push_back(Note{note.pitch, VelocityValue{{}, 80}});
+        group.notes.back().tie_forward = note.tie;
+        group.duration = note.duration;
+        const EventId id{bar * 100000 + voice_index * 1000 + events.size()};
+        events.push_back(Event{id, offset, group});
+        offset = offset + note.duration;
+    }
+}
+
+std::vector<ScoreTime> rule_locations(const Score& score, const std::string& rule) {
+    std::vector<ScoreTime> result;
+    for (const auto& diagnostic : validate_score(score))
+        if (diagnostic.rule == rule) result.push_back(diagnostic.location.value_or(ScoreTime{}));
+    return result;
 }
 
 TEST_CASE("S13 rejects an unassigned root ScoreId", "[score-ir][validation][S13][identity]") {
@@ -398,175 +456,91 @@ TEST_CASE("S14 beam eligibility uses each member's cumulative written duration",
         const auto diagnostics = validate_structural(score);
         CHECK(std::any_of(diagnostics.begin(), diagnostics.end(), [](const Diagnostic& diagnostic) {
             return diagnostic.rule == "S14" &&
-                   diagnostic.error_code == ErrorCode::ArithmeticOverflow;
+                   diagnostic.error_code == ErrorCode::InvariantViolation;
         }));
     }
 }
 
 // =============================================================================
-// S11: Tone row completeness
+// S11: The governing tone row is a permutation
 // =============================================================================
 
-TEST_CASE("S11 — tone row positive (all 12 PCs present)", "[score-ir][validation]") {
+TEST_CASE("S11 accepts exactly the permutations of the twelve pitch classes",
+          "[score-ir][validation]") {
+    const auto has_s11 = [](const Score& score) {
+        return std::ranges::any_of(validate_structural(score),
+                                   [](const Diagnostic& d) { return d.rule == "S11"; });
+    };
+    // A row governs a piece; the notes written so far need not exhaust it.
     auto score = make_valid_score(1);
-    std::array<PitchClass, 12> pcs = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-    auto row = make_tone_row(pcs);
-    REQUIRE(row.has_value());
-    score.tone_row = *row;
+    score.tone_row =
+        make_tone_row(std::vector<PitchClass>{9, 6, 7, 8, 4, 5, 11, 10, 2, 3, 0, 1}).value();
+    CHECK_FALSE(has_s11(score));
 
-    // Put all 12 pitch classes into the bar via NoteGroups
-    auto& voice = score.parts[0].measures[0].voices[0];
-    voice.events.clear();
-
-    for (int i = 0; i < 12; ++i) {
-        NoteGroup ng;
-        // Map pitch class to a SpelledPitch (C=0, C#=0+1, D=1, D#=1+1, etc.)
-        // Use the natural letter names with accidentals
-        uint8_t letter = 0;
-        int8_t accidental = 0;
-        switch (i) {
-        case 0:
-            letter = 0;
-            accidental = 0;
-            break; // C
-        case 1:
-            letter = 0;
-            accidental = 1;
-            break; // C#
-        case 2:
-            letter = 1;
-            accidental = 0;
-            break; // D
-        case 3:
-            letter = 1;
-            accidental = 1;
-            break; // D#
-        case 4:
-            letter = 2;
-            accidental = 0;
-            break; // E
-        case 5:
-            letter = 3;
-            accidental = 0;
-            break; // F
-        case 6:
-            letter = 3;
-            accidental = 1;
-            break; // F#
-        case 7:
-            letter = 4;
-            accidental = 0;
-            break; // G
-        case 8:
-            letter = 4;
-            accidental = 1;
-            break; // G#
-        case 9:
-            letter = 5;
-            accidental = 0;
-            break; // A
-        case 10:
-            letter = 5;
-            accidental = 1;
-            break; // A#
-        case 11:
-            letter = 6;
-            accidental = 0;
-            break; // B
-        }
-        ng.notes.push_back(Note{SpelledPitch{letter, accidental, 4}, VelocityValue{{}, 80}});
-        ng.duration = Beat{1, 12};
-        Beat offset{i, 12};
-        voice.events.push_back(Event{EventId{static_cast<uint64_t>(2000 + i)}, offset, ng});
-    }
-
-    auto diags = validate_structural(score);
-    bool found_s11 = false;
-    for (const auto& d : diags) {
-        if (d.rule == "S11") {
-            found_s11 = true;
-            break;
-        }
-    }
-    CHECK_FALSE(found_s11);
+    score.tone_row->elements[11] = PitchClass::wrapped(9);
+    CHECK(has_s11(score));
 }
 
-TEST_CASE("S11 — tone row negative (missing pitch class)", "[score-ir][validation]") {
-    auto score = make_valid_score(1);
-    std::array<PitchClass, 12> pcs = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-    auto row = make_tone_row(pcs);
-    REQUIRE(row.has_value());
-    score.tone_row = *row;
+TEST_CASE("S9 rejects overlapping siblings at every level of the section tree",
+          "[score-ir][validation]") {
+    const auto section = [](std::uint64_t id, std::uint32_t start, std::uint32_t end) {
+        ScoreSection result;
+        result.id = SectionId{id};
+        result.label = "S" + std::to_string(id);
+        result.start = {start, Beat::zero()};
+        result.end = {end, Beat::zero()};
+        return result;
+    };
+    const auto s9_count = [](const Score& score) {
+        return std::ranges::count_if(validate_structural(score), [](const Diagnostic& d) {
+            return d.rule == "S9" && d.severity == ValidationSeverity::Error;
+        });
+    };
 
-    // Put only 11 of the 12 pitch classes (omit B = pc 11)
-    auto& voice = score.parts[0].measures[0].voices[0];
-    voice.events.clear();
+    // Half-open spans that meet do not overlap, and a child shares time with its parent only.
+    auto score = make_valid_score(4);
+    score.section_map = {section(1, 1, 3), section(2, 3, 5)};
+    score.section_map[0].children = {section(3, 1, 2), section(4, 2, 3)};
+    CHECK(s9_count(score) == 0);
+    CHECK(is_compilable(score));
 
-    for (int i = 0; i < 11; ++i) {
-        NoteGroup ng;
-        uint8_t letter = 0;
-        int8_t accidental = 0;
-        switch (i) {
-        case 0:
-            letter = 0;
-            accidental = 0;
-            break;
-        case 1:
-            letter = 0;
-            accidental = 1;
-            break;
-        case 2:
-            letter = 1;
-            accidental = 0;
-            break;
-        case 3:
-            letter = 1;
-            accidental = 1;
-            break;
-        case 4:
-            letter = 2;
-            accidental = 0;
-            break;
-        case 5:
-            letter = 3;
-            accidental = 0;
-            break;
-        case 6:
-            letter = 3;
-            accidental = 1;
-            break;
-        case 7:
-            letter = 4;
-            accidental = 0;
-            break;
-        case 8:
-            letter = 4;
-            accidental = 1;
-            break;
-        case 9:
-            letter = 5;
-            accidental = 0;
-            break;
-        case 10:
-            letter = 5;
-            accidental = 1;
-            break;
-        }
-        ng.notes.push_back(Note{SpelledPitch{letter, accidental, 4}, VelocityValue{{}, 80}});
-        ng.duration = Beat{1, 11};
-        Beat offset{i, 11};
-        voice.events.push_back(Event{EventId{static_cast<uint64_t>(2000 + i)}, offset, ng});
-    }
+    auto overlapping_roots = score;
+    overlapping_roots.section_map[1].start = {2, Beat{3, 4}};
+    CHECK(s9_count(overlapping_roots) == 1);
+    CHECK_FALSE(is_compilable(overlapping_roots));
 
-    auto diags = validate_structural(score);
-    bool found_s11 = false;
-    for (const auto& d : diags) {
-        if (d.rule == "S11") {
-            found_s11 = true;
-            break;
-        }
-    }
-    CHECK(found_s11);
+    auto overlapping_children = score;
+    overlapping_children.section_map[0].children[0].end = {2, Beat{1, 4}};
+    CHECK(s9_count(overlapping_children) == 1);
+    CHECK_FALSE(is_compilable(overlapping_children));
+}
+
+TEST_CASE("S10 rejects a child section that leaves its parent on either side",
+          "[score-ir][validation]") {
+    ScoreSection parent;
+    parent.id = SectionId{1};
+    parent.label = "A";
+    parent.start = {2, Beat::zero()};
+    parent.end = {4, Beat::zero()};
+    ScoreSection child = parent;
+    child.id = SectionId{2};
+    child.label = "a";
+    const auto s10_count = [&](ScoreTime start, ScoreTime end) {
+        auto score = make_valid_score(4);
+        score.section_map = {parent};
+        score.section_map[0].children = {child};
+        score.section_map[0].children[0].start = start;
+        score.section_map[0].children[0].end = end;
+        const auto count =
+            std::ranges::count_if(validate_structural(score), [](const Diagnostic& d) {
+                return d.rule == "S10" && d.severity == ValidationSeverity::Error;
+            });
+        CHECK(is_compilable(score) == (count == 0));
+        return count;
+    };
+    CHECK(s10_count({2, Beat::zero()}, {4, Beat::zero()}) == 0);
+    CHECK(s10_count({1, Beat{3, 4}}, {4, Beat::zero()}) == 1);
+    CHECK(s10_count({2, Beat::zero()}, {4, Beat{1, 4}}) == 1);
 }
 
 // =============================================================================
@@ -645,8 +619,7 @@ TEST_CASE("M3 — no parallel fifths in contrary motion", "[score-ir][validation
 TEST_CASE("M4 — voice crossing detected", "[score-ir][validation]") {
     auto score = make_valid_score(1);
 
-    // Create 2 voices in bar 1. Voice 0 has C5 (higher) and voice 1 has C3 (lower).
-    // Voice crossing occurs because voice 0 should be lower than voice 1.
+    // Voices are numbered from the top. Voice 0 has C3 and voice 1 has C5.
     auto& measure = score.parts[0].measures[0];
     measure.voices.clear();
 
@@ -658,8 +631,8 @@ TEST_CASE("M4 — voice crossing detected", "[score-ir][validation]") {
     ng_low.notes.push_back(Note{SpelledPitch{0, 0, 3}, VelocityValue{{}, 80}}); // C3
     ng_low.duration = Beat{1, 1};
 
-    Voice v0{0, {Event{EventId{4001}, Beat::zero(), ng_high}}, {}};
-    Voice v1{1, {Event{EventId{4002}, Beat::zero(), ng_low}}, {}};
+    Voice v0{0, {Event{EventId{4001}, Beat::zero(), ng_low}}, {}};
+    Voice v1{1, {Event{EventId{4002}, Beat::zero(), ng_high}}, {}};
     measure.voices.push_back(v0);
     measure.voices.push_back(v1);
 
@@ -677,7 +650,7 @@ TEST_CASE("M4 — voice crossing detected", "[score-ir][validation]") {
 TEST_CASE("M4 — no voice crossing when properly ordered", "[score-ir][validation]") {
     auto score = make_valid_score(1);
 
-    // Voice 0 = C3 (low), Voice 1 = C5 (high) — no crossing
+    // Voice 0 = C5 (high), Voice 1 = C3 (low) — no crossing
     auto& measure = score.parts[0].measures[0];
     measure.voices.clear();
 
@@ -689,8 +662,8 @@ TEST_CASE("M4 — no voice crossing when properly ordered", "[score-ir][validati
     ng_high.notes.push_back(Note{SpelledPitch{0, 0, 5}, VelocityValue{{}, 80}}); // C5
     ng_high.duration = Beat{1, 1};
 
-    Voice v0{0, {Event{EventId{4003}, Beat::zero(), ng_low}}, {}};
-    Voice v1{1, {Event{EventId{4004}, Beat::zero(), ng_high}}, {}};
+    Voice v0{0, {Event{EventId{4003}, Beat::zero(), ng_high}}, {}};
+    Voice v1{1, {Event{EventId{4004}, Beat::zero(), ng_low}}, {}};
     measure.voices.push_back(v0);
     measure.voices.push_back(v1);
 
@@ -792,7 +765,7 @@ TEST_CASE("M6 — unresolved leading tone", "[score-ir][validation]") {
     auto score = make_valid_score(1);
 
     // Key is C major (root = C4). Leading tone is B (pc=11).
-    // B4 followed by A4 (not resolving to C) triggers M6.
+    // Over V → I, B4 followed by A4 (not resolving to C) triggers M6.
     auto& voice = score.parts[0].measures[0].voices[0];
     voice.events.clear();
 
@@ -806,6 +779,9 @@ TEST_CASE("M6 — unresolved leading tone", "[score-ir][validation]") {
 
     voice.events.push_back(Event{EventId{6001}, Beat::zero(), ng1});
     voice.events.push_back(Event{EventId{6002}, Beat{1, 2}, ng2});
+
+    annotate(score, {SCORE_START, Beat{1, 2}, 7, "major"});
+    annotate(score, {ScoreTime{1, Beat{1, 2}}, Beat{1, 2}, 0, "major"});
 
     auto diags = validate_musical(score);
     bool found_m6 = false;
@@ -835,6 +811,9 @@ TEST_CASE("M6 — leading tone properly resolved", "[score-ir][validation]") {
 
     voice.events.push_back(Event{EventId{6003}, Beat::zero(), ng1});
     voice.events.push_back(Event{EventId{6004}, Beat{1, 2}, ng2});
+
+    annotate(score, {SCORE_START, Beat{1, 2}, 7, "major"});
+    annotate(score, {ScoreTime{1, Beat{1, 2}}, Beat{1, 2}, 0, "major"});
 
     auto diags = validate_musical(score);
     bool found_m6 = false;
@@ -946,7 +925,8 @@ TEST_CASE("M9 — orchestration gap triggers warning", "[score-ir][validation]")
     oa.role = TexturalRole::Melody;
     score.orchestration_annotations.push_back(oa);
 
-    // Bars 3-20 have no orchestration coverage: gap of 18 bars > 8
+    // Bars 3-20 have no orchestration coverage: gap of 18 bars > 8, with a note in bar 20
+    set_line(score, 20, {{SpelledPitch{0, 0, 4}, Beat{1, 1}}});
 
     auto diags = validate_musical(score);
     bool found_m9 = false;
@@ -979,15 +959,17 @@ TEST_CASE("M9 — no warning when part has no orchestration at all", "[score-ir]
 // M10: Dynamic absent > 16 bars
 // =============================================================================
 
-TEST_CASE("M10 — dynamic absent triggers info", "[score-ir][validation]") {
+TEST_CASE("M10 — dynamic absent triggers a warning", "[score-ir][validation]") {
     auto score = make_valid_score(20);
 
-    // 20 bars of rests, no dynamics at all — gap of 20 bars > 16
+    // One note and no dynamics at all — gap of 20 bars > 16
+    set_line(score, 3, {{SpelledPitch{0, 0, 4}, Beat{1, 1}}});
 
     auto diags = validate_musical(score);
     bool found_m10 = false;
     for (const auto& d : diags) {
         if (d.rule == "M10") {
+            CHECK(d.severity == ValidationSeverity::Warning);
             found_m10 = true;
             break;
         }
@@ -1592,6 +1574,51 @@ TEST_CASE("R5 — standard beat values produce no rounding errors", "[score-ir][
     CHECK_FALSE(found_r5);
 }
 
+TEST_CASE("R5 reports exactly the bar lines between ticks", "[score-ir][validation]") {
+    // At 480 PPQ a whole note is 1920 ticks, so a bar of 1/256 is 7.5 ticks: the lines after
+    // bars 1, 2 and 3 stand at ticks 7.5, 15 and 22.5.
+    auto score = make_valid_score(3);
+    score.time_map[0].time_signature = make_time_signature(1, 256).value();
+    for (auto& measure : score.parts[0].measures)
+        std::get<RestEvent>(measure.voices[0].events[0].payload).duration = Beat{1, 256};
+    REQUIRE(is_compilable(score));
+
+    std::vector<ScoreTime> reported;
+    for (const auto& diagnostic : validate_rendering(score)) {
+        if (diagnostic.rule != "R5") continue;
+        CHECK(diagnostic.severity == ValidationSeverity::Warning);
+        reported.push_back(diagnostic.location.value());
+    }
+    CHECK(reported == std::vector<ScoreTime>{{1, Beat::zero()}, {3, Beat::zero()}});
+}
+
+TEST_CASE("R2 warns only about an articulation missing from a stated vocabulary",
+          "[score-ir][validation]") {
+    auto score = make_valid_score(1);
+    Note note;
+    note.pitch = SpelledPitch{0, 0, 4};
+    note.articulation = ArticulationType::Staccato;
+    NoteGroup group;
+    group.notes = {note};
+    group.duration = Beat{1, 1};
+    score.parts[0].measures[0].voices[0].events[0].payload = group;
+    const auto severities = [&] {
+        std::vector<ValidationSeverity> found;
+        for (const auto& diagnostic : validate_rendering(score))
+            if (diagnostic.rule == "R2") found.push_back(diagnostic.severity);
+        return found;
+    };
+
+    auto& vocabulary = score.parts[0].definition.articulation_vocabulary;
+    vocabulary = {ArticulationType::Tenuto};
+    CHECK(severities() == std::vector{ValidationSeverity::Warning});
+    vocabulary = {ArticulationType::Tenuto, ArticulationType::Staccato};
+    CHECK(severities().empty());
+    // An empty vocabulary states no restriction.
+    vocabulary.clear();
+    CHECK(severities().empty());
+}
+
 TEST_CASE("R3 — an articulation without any map still reports fallback use",
           "[score-ir][validation][articulation-mapping]") {
     auto score = make_valid_score(1);
@@ -1629,4 +1656,135 @@ TEST_CASE("R6 and R7 reject rendering-domain and velocity-semantic contradiction
     CHECK(std::any_of(diagnostics.begin(), diagnostics.end(), [](const Diagnostic& diagnostic) {
         return diagnostic.rule == "R7" && diagnostic.severity == ValidationSeverity::Error;
     }));
+}
+
+TEST_CASE("Melodic rules follow a Voice across barlines and ties", "[score-ir][validation]") {
+    const Beat half{1, 2};
+    const Beat whole{1, 1};
+    const SpelledPitch c4{0, 0, 4};
+    const SpelledPitch a4{5, 0, 4};
+    const SpelledPitch b4{6, 0, 4};
+    const SpelledPitch c5{0, 0, 5};
+    const SpelledPitch d5{1, 0, 5};
+    using Places = std::vector<ScoreTime>;
+
+    SECTION("M5 counts a leap into a new bar and its recovery after a tie") {
+        auto score = make_valid_score(3);
+        set_line(score, 1, {{c4, whole}});
+        set_line(score, 2, {{d5, whole, true}});
+        set_line(score, 3, {{d5, half}, {c5, half}});
+        CHECK(rule_locations(score, "M5") == Places{});
+        set_line(score, 3, {{d5, half}, {a4, half}});
+        CHECK(rule_locations(score, "M5") == Places{{2, Beat::zero()}});
+    }
+    SECTION("M6 needs V before I and accepts the tonic in the next bar") {
+        auto score = make_valid_score(2);
+        annotate(score, {SCORE_START, whole, 7, "major"});
+        annotate(score, {ScoreTime{2, Beat::zero()}, whole, 0, "major"});
+        set_line(score, 1, {{b4, whole}});
+        set_line(score, 2, {{c5, whole}});
+        CHECK(rule_locations(score, "M6") == Places{});
+        set_line(score, 2, {{a4, whole}});
+        CHECK(rule_locations(score, "M6") == Places{SCORE_START});
+        score.harmonic_annotations[1].chord = generate_chord(9, "minor", 4).value();
+        CHECK(rule_locations(score, "M6") == Places{});
+    }
+    SECTION("M7 concerns only a seventh that the sounding chord contains") {
+        auto score = make_valid_score(2);
+        annotate(score, {SCORE_START, whole, 0, "major"});
+        set_line(score, 1, {{b4, half}, {d5, half}}); // passing B over a C triad
+        set_line(score, 2, {{b4, half}, {d5, half}}); // no analysis here
+        CHECK(rule_locations(score, "M7") == Places{});
+        annotate(score, {ScoreTime{2, Beat::zero()}, whole, 2, "dim7"}); // D F A♭ C♭
+        CHECK(rule_locations(score, "M7") == Places{{2, Beat::zero()}});
+        set_line(score, 2, {{b4, half}, {a4, half}});
+        CHECK(rule_locations(score, "M7") == Places{});
+    }
+    SECTION("M3 compares the outer Voices of a Part") {
+        auto score = make_valid_score(2);
+        const SpelledPitch f3{3, 0, 3};
+        const SpelledPitch g3{4, 0, 3};
+        set_line(score, 1, {{c4, whole}});
+        set_line(score, 1, {{f3, whole}}, 1);
+        set_line(score, 2, {{SpelledPitch{1, 0, 4}, whole}});
+        set_line(score, 2, {{g3, whole}}, 1);
+        CHECK(rule_locations(score, "M3") == Places{{2, Beat::zero()}});
+        set_line(score, 2, {{b4, whole}});
+        CHECK(rule_locations(score, "M3") == Places{});
+    }
+    SECTION("M4 compares every pair of notes that sound together") {
+        auto score = make_valid_score(1);
+        set_line(score, 1, {{a4, whole}});
+        set_line(score, 1, {{c4, half}, {c5, half}}, 1);
+        CHECK(rule_locations(score, "M4") == Places{SCORE_START});
+        set_line(score, 1, {{c4, half}, {a4, half}}, 1); // a unison is not a crossing
+        CHECK(rule_locations(score, "M4") == Places{});
+    }
+}
+
+TEST_CASE("M8 reports stale regions and contradicted chord symbols", "[score-ir][validation]") {
+    auto score = make_valid_score(2);
+    set_line(score, 1, {{SpelledPitch{0, 0, 4}, Beat{1, 1}}});
+    annotate(score, {SCORE_START, Beat{1, 1}, 0, "major"});
+    CHECK(rule_locations(score, "M8").empty());
+
+    ChordSymbolEvent symbol;
+    symbol.root = SpelledPitch{0, 0, 4};
+    symbol.quality = "major";
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.insert(events.begin(), Event{EventId{77}, Beat::zero(), symbol});
+    CHECK(rule_locations(score, "M8").empty());
+    std::get<ChordSymbolEvent>(events.front().payload).quality = "minor";
+    CHECK(rule_locations(score, "M8") == std::vector<ScoreTime>{SCORE_START});
+
+    events.erase(events.begin());
+    score.stale_harmonic_regions.push_back(
+        ScoreRegion{ScoreTime{2, Beat::zero()}, ScoreTime{3, Beat::zero()}, {}});
+    CHECK(rule_locations(score, "M8") == std::vector<ScoreTime>{{2, Beat::zero()}});
+}
+
+TEST_CASE("M9 and M10 leave tacet bars and Parts alone", "[score-ir][validation]") {
+    auto score = make_valid_score(20);
+    CHECK(rule_locations(score, "M10").empty()); // tacet Part
+
+    OrchestrationAnnotation annotation;
+    annotation.part_id = PartId{100};
+    annotation.start = SCORE_START;
+    annotation.end = ScoreTime{3, Beat::zero()};
+    annotation.role = TexturalRole::Melody;
+    score.orchestration_annotations.push_back(annotation);
+    set_line(score, 1, {{SpelledPitch{0, 0, 4}, Beat{1, 1}}});
+    CHECK(rule_locations(score, "M9").empty()); // bars 3-20 are silent
+
+    // VelocityValue.written marks a dynamic as Note.dynamic does.
+    auto& note =
+        std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload).notes[0];
+    CHECK(rule_locations(score, "M10") == std::vector<ScoreTime>{SCORE_START});
+    note.velocity.written = DynamicLevel::p;
+    CHECK(rule_locations(score, "M10") == std::vector<ScoreTime>{{2, Beat::zero()}});
+}
+
+TEST_CASE("S7 measures a tie in the Part's own metre", "[score-ir][validation]") {
+    auto score = make_valid_score(2);
+    const SpelledPitch c4{0, 0, 4};
+    score.parts[0].measures[0].local_time = make_time_signature(5, 4).value();
+    set_line(score, 1, {{c4, Beat{1, 1}}, {c4, Beat{1, 4}, true}});
+    set_line(score, 2, {{c4, Beat{1, 1}}});
+    CHECK(is_compilable(score));
+    set_line(score, 2, {{SpelledPitch{1, 0, 4}, Beat{1, 1}}});
+    CHECK(rule_locations(score, "S7") == std::vector<ScoreTime>{{1, Beat{1, 1}}});
+}
+
+TEST_CASE("S16 marks reference fields that another role would own", "[score-ir][validation]") {
+    auto score = make_valid_score(1);
+    OrchestrationAnnotation annotation;
+    annotation.part_id = PartId{100};
+    annotation.start = SCORE_START;
+    annotation.end = ScoreTime{2, Beat::zero()};
+    annotation.role = TexturalRole::PedalTone;
+    annotation.pedal_pitch = SpelledPitch{0, 0, 2};
+    score.orchestration_annotations.push_back(annotation);
+    CHECK(rule_locations(score, "S16").empty());
+    score.orchestration_annotations[0].dialogue_partner = PartId{100};
+    CHECK(rule_locations(score, "S16").size() == 1);
 }

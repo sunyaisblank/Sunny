@@ -269,3 +269,24 @@ TEST_CASE("Chromatic penultimate chords are not read as diatonic degrees", "[har
     CHECK(analysis.type == CadenceType::None);
     CHECK(analysis.penultimate_degree == 5);
 }
+
+TEST_CASE("Cadence types depend on the bass of both chords", "[harmony][core]") {
+    const auto chord = [](int root, std::string_view quality, std::vector<MidiNote> notes) {
+        ChordVoicing voicing;
+        voicing.root = PitchClass::wrapped(root);
+        voicing.quality = std::string(quality);
+        voicing.notes = std::move(notes);
+        return voicing;
+    };
+    const auto tonic = chord(0, "major", {60, 64, 67, 72});
+    CHECK(detect_cadence(chord(7, "major", {55, 62, 71}), tonic, 0).type == CadenceType::PAC);
+    CHECK(detect_cadence(chord(7, "major", {59, 62, 67}), tonic, 0).type == CadenceType::IAC);
+
+    const auto dominant = chord(7, "major", {55, 62, 71});
+    const auto dominant_sixth = chord(7, "major", {59, 62, 67});
+    const auto iv6 = chord(5, "minor", {56, 65, 72});  // A flat in the bass
+    const auto iv64 = chord(5, "minor", {48, 65, 68}); // C in the bass
+    CHECK(detect_cadence(iv6, dominant, 0, true).type == CadenceType::PhrygianHalf);
+    CHECK(detect_cadence(iv6, dominant_sixth, 0, true).type == CadenceType::Half);
+    CHECK(detect_cadence(iv64, dominant, 0, true).type == CadenceType::Half);
+}

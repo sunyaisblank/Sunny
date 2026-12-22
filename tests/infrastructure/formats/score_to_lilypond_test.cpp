@@ -7,6 +7,8 @@
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
+#include <set>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
 #include <sunny/core/score/mutations.hpp>
 #include <sunny/infrastructure/formats/score_to_lilypond.hpp>
@@ -1201,4 +1203,93 @@ TEST_CASE("additive meter groups use LilyPond compoundMeter", "[lilypond][compil
     auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
     CHECK(result->ly.find("\\compoundMeter #'(3 2 8)") != std::string::npos);
+}
+
+TEST_CASE("LilyPond part names stay letters for any number of parts",
+          "[lilypond][compiler][regression]") {
+    // LilyPond Notation Reference: an unquoted variable name is alphabetic.
+    auto score = make_test_score(1);
+    const Part first = score.parts[0];
+    for (std::uint64_t i = 1; i < 60; ++i) {
+        score.parts.push_back(first);
+        score.parts.back().id = PartId{1000 + i};
+        score.parts.back().measures[0].voices[0].events[0].id = EventId{8100000 + i};
+    }
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE(compiled);
+    std::set<std::string> names;
+    const std::regex definition{"\npart([^ ]*) = "};
+    for (std::sregex_iterator it{compiled->ly.begin(), compiled->ly.end(), definition}, end;
+         it != end;
+         ++it) {
+        const std::string name = (*it)[1];
+        CHECK(std::ranges::all_of(name, [](char c) { return c >= 'A' && c <= 'Z'; }));
+        CHECK(compiled->ly.find("    \\part" + name + "\n") != std::string::npos);
+        names.insert(name);
+    }
+    CHECK(names.size() == 60);
+}
+
+TEST_CASE("LilyPond state that \\transpose cannot reach is written for the player",
+          "[lilypond][compiler][transposition][regression]") {
+    // A B-flat clarinet reads a major second above concert pitch: two sharps
+    // more, and C7/G for a concert B-flat 7/F.
+    auto score = make_test_score(2);
+    score.parts[0].definition.transposition = -2;
+    score.key_map[0].key.mode = *find_scale("harmonic_minor");
+    KeySignatureEntry change = score.key_map[0];
+    change.position = ScoreTime{1, Beat{1, 2}};
+    change.key.accidentals = 1;
+    score.key_map.push_back(change);
+    ChordSymbolEvent symbol;
+    symbol.root = SpelledPitch{6, -1, 4};
+    symbol.quality = "7";
+    symbol.bass = SpelledPitch{3, 0, 4};
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.insert(events.begin(), Event{EventId{8200001}, Beat::zero(), symbol});
+    REQUIRE(is_compilable(score));
+
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE(compiled);
+    const auto count = [&](std::string_view text) {
+        std::size_t found = 0;
+        for (auto at = compiled->ly.find(text); at != std::string::npos;
+             at = compiled->ly.find(text, at + 1))
+            ++found;
+        return found;
+    };
+    CHECK(count("\"C7/G\"") == 1);
+    CHECK(count("keyAlterations = #`((3 . 1/2) (0 . 1/2)) ") == 1);
+    // The change inside bar 1 is not stated again at the head of bar 2.
+    CHECK(count("keyAlterations = #`((3 . 1/2) (0 . 1/2) (4 . 1/2)) ") == 1);
+}
+
+TEST_CASE("LilyPond keeps time per staff when a bar has its own length",
+          "[lilypond][compiler][regression]") {
+    // Notation Reference 1.2.3: metres of unequal length need the timing
+    // translator in each Staff; the engraved barlines follow from it.
+    auto score = make_test_score(2);
+    const auto ordinary = compile_score_to_lilypond(score);
+    REQUIRE(ordinary);
+    CHECK(ordinary->ly.find("Timing_translator") == std::string::npos);
+
+    auto& measure = score.parts[0].measures[1];
+    measure.local_time = *make_time_signature(3, 4);
+    measure.voices[0].events = {Event{EventId{8300001}, Beat::zero(), RestEvent{Beat{3, 4}, true}}};
+    REQUIRE(is_compilable(score));
+    const auto local = compile_score_to_lilypond(score);
+    REQUIRE(local);
+    CHECK(local->ly.find("\\context { \\Score \\remove Timing_translator }") != std::string::npos);
+    CHECK(local->ly.find("\\context { \\Staff \\consists Timing_translator }") !=
+          std::string::npos);
+}
+
+TEST_CASE("LilyPond refuses a pitch it has no name for", "[lilypond][compiler][regression]") {
+    auto score = make_test_score(1);
+    insert_note_at(score, SpelledPitch{0, 3, 4}, Beat{1, 4});
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE_FALSE(compiled);
+    CHECK(compiled.error() == ErrorCode::TargetValueUnrepresentable);
 }

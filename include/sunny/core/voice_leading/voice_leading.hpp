@@ -70,7 +70,7 @@ voice_lead_nearest_tone(std::span<const MidiNote> source_pitches,
  *
  * @param pitch_classes Pitch classes to voice
  * @param root_octave Octave for the root
- * @return MIDI notes in close position
+ * @return MIDI notes in close position; empty if one would exceed MIDI 127
  */
 [[nodiscard]] std::vector<MidiNote>
 generate_close_voicing(std::span<const PitchClass> pitch_classes, int root_octave = 4);
@@ -82,7 +82,7 @@ generate_close_voicing(std::span<const PitchClass> pitch_classes, int root_octav
  *
  * @pre close_voicing.size() >= 4
  * @param close_voicing Close position voicing (ascending)
- * @return Drop-2 voicing or error (VoiceLeadingFailed if fewer than 4 notes)
+ * @return Drop-2 voicing or error (VoiceLeadingFailed if fewer than 4 notes or below MIDI 0)
  */
 [[nodiscard]] Result<std::vector<MidiNote>>
 generate_drop2_voicing(std::span<const MidiNote> close_voicing);
@@ -94,7 +94,7 @@ generate_drop2_voicing(std::span<const MidiNote> close_voicing);
  *
  * @pre close_voicing.size() >= 4
  * @param close_voicing Close position voicing (ascending)
- * @return Drop-3 voicing or error (VoiceLeadingFailed if fewer than 4 notes)
+ * @return Drop-3 voicing or error (VoiceLeadingFailed if fewer than 4 notes or below MIDI 0)
  */
 [[nodiscard]] Result<std::vector<MidiNote>>
 generate_drop3_voicing(std::span<const MidiNote> close_voicing);
@@ -106,7 +106,7 @@ generate_drop3_voicing(std::span<const MidiNote> close_voicing);
  * by dropping every other voice down an octave from close position.
  *
  * @param close_voicing Close position voicing (ascending)
- * @return Open voicing
+ * @return Open voicing; empty if a dropped voice would fall below MIDI 0
  */
 [[nodiscard]] std::vector<MidiNote> generate_open_voicing(std::span<const MidiNote> close_voicing);
 
@@ -118,7 +118,7 @@ generate_drop3_voicing(std::span<const MidiNote> close_voicing);
  *
  * @pre close_voicing.size() >= 4
  * @param close_voicing Close position voicing (ascending)
- * @return Drop 2+4 voicing or error (VoiceLeadingFailed if fewer than 4 notes)
+ * @return Drop 2+4 voicing or error (VoiceLeadingFailed if fewer than 4 notes or below MIDI 0)
  */
 [[nodiscard]] Result<std::vector<MidiNote>>
 generate_drop24_voicing(std::span<const MidiNote> close_voicing);
@@ -131,7 +131,7 @@ generate_drop24_voicing(std::span<const MidiNote> close_voicing);
  *
  * @pre close_voicing.size() >= 3
  * @param close_voicing Close position voicing (ascending)
- * @return Spread voicing or error (VoiceLeadingFailed if fewer than 3 notes)
+ * @return Spread voicing or error (VoiceLeadingFailed if fewer than 3 notes or below MIDI 0)
  */
 [[nodiscard]] Result<std::vector<MidiNote>>
 generate_spread_voicing(std::span<const MidiNote> close_voicing);
@@ -163,8 +163,11 @@ classify_voice_motion(MidiNote a1, MidiNote a2, MidiNote b1, MidiNote b2);
  * @brief Compute optimal voice leading using Hungarian algorithm (§7.2)
  *
  * Finds the minimum-cost assignment (bijection) between source pitches
- * and target pitch classes. Produces provably optimal total motion,
- * unlike the greedy nearest-tone approximation.
+ * and target pitch classes, each voice moving to the nearest tone of its
+ * class, so total motion is least over all bijections. Voices keep the order
+ * of their sources; two voices may meet in a unison. With lock_bass the bass
+ * takes the nearest tone of the first target class and no other voice goes
+ * below it. Parallels are reported, not avoided.
  *
  * @pre source_pitches.size() == target_pitch_classes.size()
  * @param source_pitches Current voicing as MIDI notes

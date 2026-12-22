@@ -191,6 +191,15 @@ TEST_CASE("follows_tendency B->C in C major", "[melody][core]") {
     REQUIRE(follows_tendency(71, 72, 0, SCALE_MAJOR));
 }
 
+TEST_CASE("Flat sixth and raised fourth resolve to the fifth", "[melody][core]") {
+    CHECK(follows_tendency(68, 67, 0, SCALE_MINOR));       // A flat to G
+    CHECK_FALSE(follows_tendency(68, 70, 0, SCALE_MINOR)); // A flat to B flat
+    CHECK_FALSE(follows_tendency(69, 67, 0, SCALE_MAJOR)); // A natural carries no tendency
+    CHECK(follows_tendency(65, 64, 0, SCALE_MAJOR));       // F to E
+    CHECK(follows_tendency(66, 67, 0, SCALE_LYDIAN));      // F sharp to G
+    CHECK_FALSE(follows_tendency(66, 64, 0, SCALE_LYDIAN));
+}
+
 TEST_CASE("follows_tendency B->A does not follow", "[melody][core]") {
     // B (71) -> A (69): leading tone resolving down — not a standard tendency
     REQUIRE_FALSE(follows_tendency(71, 69, 0, SCALE_MAJOR));
@@ -290,11 +299,11 @@ TEST_CASE("conjunct threshold at exact boundary", "[melody][core]") {
 
     auto result_at = is_predominantly_conjunct(notes, 0.5);
     REQUIRE(result_at.has_value());
-    REQUIRE(*result_at == true); // ratio (0.5) >= threshold (0.5)
+    REQUIRE(*result_at == false); // the ratio must exceed the threshold
 
-    auto result_above = is_predominantly_conjunct(notes, 0.51);
-    REQUIRE(result_above.has_value());
-    REQUIRE(*result_above == false); // ratio (0.5) < threshold (0.51)
+    auto result_below = is_predominantly_conjunct(notes, 0.49);
+    REQUIRE(result_below.has_value());
+    REQUIRE(*result_below == true);
 }
 
 TEST_CASE("statistics with descending interval", "[melody][core]") {
@@ -408,4 +417,29 @@ TEST_CASE("tonal sequences carry register and fixed degree transposition",
     REQUIRE(detect_tonal_sequences(shared, 0, SCALE_MAJOR, 2, 2, SequenceLayout::SharedEndpoint)
                 ->front()
                 .transposition_interval == 2);
+}
+
+TEST_CASE("contour reduction keeps local minima as well as maxima", "[melody][core]") {
+    const std::vector<MidiNote> line{60, 63, 67, 65, 64, 72, 62, 63, 65, 60};
+    CHECK(contour_reduction(line) == std::vector<MidiNote>{60, 67, 64, 72, 62, 65, 60});
+}
+
+TEST_CASE("a whole tone is a step and a minor third is a leap in either direction",
+          "[melody][core]") {
+    const std::vector<MidiNote> line{60, 62, 59, 57, 60, 60};
+    using enum MotionType;
+    CHECK(classify_motion(line) ==
+          std::vector<MotionType>{Conjunct, Disjunct, Conjunct, Disjunct, Conjunct});
+}
+
+TEST_CASE("tessitura reads the sorted pitches at one tenth and nine tenths", "[melody][core]") {
+    // Twenty pitches, 60 to 79, out of order: the indices are 2 and 18, not the extremes.
+    std::vector<MidiNote> line;
+    for (int i = 0; i < 20; ++i)
+        line.push_back(MidiNote::from_int(60 + (i * 7) % 20).value());
+    const auto stats = compute_melody_statistics(line);
+    REQUIRE(stats.has_value());
+    CHECK(stats->tessitura.first == 62);
+    CHECK(stats->tessitura.second == 78);
+    CHECK(stats->range == 19);
 }

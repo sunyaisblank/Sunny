@@ -327,7 +327,8 @@ For a positive rational step \(d\), accepted gate \(g\), and pattern
 e_i=(p_i,\;i d,\;d\hat g,\;100),
 \]
 
-where \(\hat g\) is the rational approximation produced by `Beat::from_float(g, 10000)`.
+where \(\hat g\) is the rational approximation produced by `Beat::from_float(g, 10000)`. A gate whose
+approximation is zero returns `RenderUnrepresentableTiming`.
 Multiplication and onset calculation use checked rational arithmetic. Consequently timing after the
 single documented floating-to-rational boundary is exact, reduced, and either wholly produced or
 declined. There is no minimum-duration coercion.
@@ -590,11 +591,12 @@ Relative publication is a derived convenience over the same absolute model. For 
 integer delay \(d\), `tick_after_itm` computes
 
 \[
-k_0=\left\lfloor\frac{cq_s}{q_h}\right\rfloor+1,\qquad k=k_0+d,
+k_0=\min\{j\ge 1 : h(j)>c\},\qquad k=k_0+d,
 \]
 
-with checked integer arithmetic, then reuses the full injectivity check and requires
-\(h(k)>c\). Thus `event_after 0` means the first representable Sunny tick strictly after the
+with checked integer arithmetic. In real arithmetic \(k_0=\lfloor cq_s/q_h\rfloor+1\); the
+comparison is made on the rounded \(h\), so a host standing exactly on \(h(j)\) yields \(j+1\).
+The full injectivity check is then reused. Thus `event_after 0` means the first representable Sunny tick strictly after the
 sampled host position; it never means “now.” Sampling does not reserve host time. The command is
 still preflighted against a later scheduler-consumer snapshot, so latency that makes \(h(k)\le c\)
 causes transactional `RenderInvalidPosition` rejection rather than a late event.

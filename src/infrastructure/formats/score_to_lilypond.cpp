@@ -31,6 +31,28 @@ std::string compilable_ly_pitch(SpelledPitch pitch) {
     return result.value_or(std::string{});
 }
 
+/** @brief Whether every written note and key tonic has a LilyPond pitch name. */
+bool has_lilypond_pitch_names(const Score& score) {
+    const auto named = [](SpelledPitch pitch) { return ly_pitch(pitch).has_value(); };
+    const auto key_named = [&](const KeySignature& key) { return named(key.root); };
+    for (const auto& entry : score.key_map)
+        if (!key_named(entry.key)) return false;
+    for (const auto& part : score.parts) {
+        for (const auto& measure : part.measures) {
+            if (measure.local_key && !key_named(*measure.local_key)) return false;
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events) {
+                    const auto* group = event.as_note_group();
+                    if (group && !std::ranges::all_of(group->notes, [&](const Note& note) {
+                            return named(note.pitch);
+                        }))
+                        return false;
+                }
+        }
+    }
+    return true;
+}
+
 std::string compilable_ly_time_signature(int numerator, int denominator) {
     const auto result = ly_time_signature(numerator, denominator);
     assert(result.has_value() && "compilable Score produced an invalid LilyPond time signature");
@@ -331,6 +353,19 @@ std::string lily_pitch_alteration(int semitones) {
     return std::to_string(semitones) + "/2";
 }
 
+/// A, B, ..., Z, AA, AB, ...: LilyPond identifiers admit letters only.
+std::string alphabetic_index(std::size_t index) {
+    std::string result;
+    for (std::size_t rest = index + 1; rest > 0; rest = (rest - 1) / 26)
+        result.insert(result.begin(), static_cast<char>('A' + (rest - 1) % 26));
+    return result;
+}
+
+/// Fifths added to a key signature when music moves by an interval.
+int transposed_fifths_shift(DiatonicInterval interval) {
+    return 7 * interval.chromatic - 12 * interval.diatonic;
+}
+
 void emit_stored_fifths(std::ostringstream& out, int fifths) {
     constexpr std::array sharp_order{3, 0, 4, 1, 5, 2, 6}; // F C G D A E B
     constexpr std::array flat_order{6, 2, 5, 1, 4, 0, 3};  // B E A D G C F
@@ -358,14 +393,16 @@ void emit_key_signature(std::ostringstream& out,
                         const KeySignature& key,
                         CompilationReport& report,
                         ScoreTime position,
-                        std::optional<PartId> part_id) {
+                        std::optional<PartId> part_id,
+                        DiatonicInterval concert_to_written) {
     if (const auto mode = native_lilypond_mode(key.mode.name)) {
         SpelledPitch tonic{key.root.letter, key.root.accidental, 3};
         out << "\\key " << compilable_ly_pitch(tonic) << " \\" << *mode << " ";
         return;
     }
 
-    emit_stored_fifths(out, key.accidentals);
+    // \transpose moves notes and \key, but not a context property.
+    emit_stored_fifths(out, key.accidentals + transposed_fifths_shift(concert_to_written));
     const auto scale_label = key.mode.name.empty() ? std::string{"an anonymous Sunny scale"}
                                                    : "Sunny scale '" + key.mode.name + "'";
     add_loss_diagnostic(
@@ -795,7 +832,8 @@ void emit_note_group(std::ostringstream& out,
                 note.technical.clear();
                 note.dynamic.reset();
                 note.velocity.written.reset();
-                note.notation_head.reset();
+                // The marker text stands once; a native head stays on every piece.
+                if (note.notation_head == NoteHeadType::Square) note.notation_head.reset();
             }
         }
         if (piece > 0) out << " ";
@@ -925,9 +963,14 @@ std::string display_pitch_name(SpelledPitch pitch) {
     return result;
 }
 
-std::string chord_symbol_text(const ChordSymbolEvent& symbol) {
-    std::string text = display_pitch_name(symbol.root) + symbol.quality;
-    if (symbol.bass) text += "/" + display_pitch_name(*symbol.bass);
+DiatonicInterval concert_to_written(const Part& part) {
+    return interval_negate(written_to_sounding_interval(part.definition));
+}
+
+/// Display text at written pitch: \transpose does not reach into markup.
+std::string chord_symbol_text(const ChordSymbolEvent& symbol, DiatonicInterval to_written) {
+    std::string text = display_pitch_name(apply_interval(symbol.root, to_written)) + symbol.quality;
+    if (symbol.bass) text += "/" + display_pitch_name(apply_interval(*symbol.bass, to_written));
     if (symbol.roman) text += " [" + *symbol.roman + "]";
     for (const auto& extension : symbol.extensions)
         text += " " + extension;
@@ -1073,7 +1116,8 @@ bool emit_annotation_layer(std::ostringstream& out,
 
         for (const auto& key : score.key_map) {
             if (key.position.bar == bar && key.position.beat == offset && offset > Beat::zero())
-                emit_key_signature(out, key.key, report, key.position, part.id);
+                emit_key_signature(
+                    out, key.key, report, key.position, part.id, concert_to_written(part));
         }
         if (global_scope_owner) {
             for (std::size_t tempo_index = 0; tempo_index < score.tempo_map.size(); ++tempo_index) {
@@ -1129,7 +1173,8 @@ bool emit_annotation_layer(std::ostringstream& out,
                 if (const auto* direction = std::get_if<ScoreDirection>(&event.payload)) {
                     emit_direction(out, *direction);
                 } else if (const auto* symbol = std::get_if<ChordSymbolEvent>(&event.payload)) {
-                    out << "<>^\\markup { \\bold \"" << ly_escape(chord_symbol_text(*symbol))
+                    out << "<>^\\markup { \\bold \""
+                        << ly_escape(chord_symbol_text(*symbol, concert_to_written(part)))
                         << "\" } ";
                     add_loss_diagnostic(
                         report,
@@ -1334,6 +1379,8 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
     }
     if (auto valid = validate_tuplet_written_durations(score); !valid)
         return std::unexpected(valid.error());
+    if (!has_lilypond_pitch_names(score))
+        return std::unexpected(ErrorCode::TargetValueUnrepresentable);
 
     CompilationReport report;
     report.tuning_definitions_requested = 1;
@@ -1449,7 +1496,7 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
         const Part& part = score.parts[pi];
         const PartDefinition& def = part.definition;
 
-        std::string var_name = "part" + std::string(1, static_cast<char>('A' + pi));
+        std::string var_name = "part" + alphabetic_index(pi);
         staff_var_names.push_back(var_name);
 
         out << var_name << " = ";
@@ -1489,39 +1536,38 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
 
             // LilyPond key state belongs to each Staff, so every configured Staff
             // receives the complete initial and changing key sequence.
-            if (!score.key_map.empty()) {
-                const KeySignature& initial_key = score.key_map.front().key;
-                out << "  ";
-                emit_key_signature(out, initial_key, report, SCORE_START, part.id);
-                out << "\n";
-            }
-            if (!score.time_map.empty()) {
-                const TimeSignature& initial_ts = score.time_map.front().time_signature;
-                out << "  " << score_time_signature_to_lilypond(initial_ts) << "\n";
-            }
-
+            const auto to_written = concert_to_written(part);
+            const KeySignature first_key =
+                part.measures.front().local_key.value_or(key_at_bar(score.key_map, 1));
+            const TimeSignature first_ts =
+                part.measures.front().local_time.value_or(time_at_bar(score.time_map, 1));
             out << "  ";
-            std::optional<KeySignature> prev_key =
-                score.key_map.empty() ? std::nullopt
-                                      : std::optional<KeySignature>{score.key_map.front().key};
-            std::optional<TimeSignature> prev_ts =
-                score.time_map.empty()
-                    ? std::nullopt
-                    : std::optional<TimeSignature>{score.time_map.front().time_signature};
+            emit_key_signature(out, first_key, report, SCORE_START, part.id, to_written);
+            out << "\n  " << score_time_signature_to_lilypond(first_ts) << "\n  ";
+            KeySignature prev_key = first_key;
+            TimeSignature prev_ts = first_ts;
 
             for (const auto& measure : part.measures) {
                 const std::uint32_t bar = measure.bar_number;
                 const KeySignature current_key =
                     measure.local_key.value_or(key_at_bar(score.key_map, bar));
-                if (prev_key && !same_key_signature_state(current_key, *prev_key)) {
-                    emit_key_signature(
-                        out, current_key, report, ScoreTime{bar, Beat::zero()}, part.id);
+                if (!same_key_signature_state(current_key, prev_key)) {
+                    emit_key_signature(out,
+                                       current_key,
+                                       report,
+                                       ScoreTime{bar, Beat::zero()},
+                                       part.id,
+                                       to_written);
                 }
                 prev_key = current_key;
+                // The annotation layer states a change inside the bar.
+                for (const auto& entry : score.key_map)
+                    if (entry.position.bar == bar && entry.position.beat > Beat::zero())
+                        prev_key = entry.key;
 
                 const TimeSignature current_ts =
                     measure.local_time.value_or(time_at_bar(score.time_map, bar));
-                if (prev_ts && current_ts != *prev_ts) {
+                if (current_ts != prev_ts) {
                     out << score_time_signature_to_lilypond(current_ts) << " ";
                 }
                 prev_ts = current_ts;
@@ -1596,7 +1642,19 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
         out << "    \\" << var << "\n";
     }
     out << "  >>\n";
-    out << "  \\layout { }\n";
+    const bool has_local_time = std::ranges::any_of(score.parts, [](const Part& part) {
+        return std::ranges::any_of(
+            part.measures, [](const Measure& measure) { return measure.local_time.has_value(); });
+    });
+    // Bars of unequal length need one time-keeper per Staff (Notation
+    // Reference 1.2.3, polymetric notation).
+    if (has_local_time)
+        out << "  \\layout {\n"
+               "    \\context { \\Score \\remove Timing_translator }\n"
+               "    \\context { \\Staff \\consists Timing_translator }\n"
+               "  }\n";
+    else
+        out << "  \\layout { }\n";
     out << "}\n";
 
     return LilyPondCompilationResult{out.str(), std::move(report)};

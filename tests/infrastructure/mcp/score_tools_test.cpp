@@ -491,3 +491,74 @@ TEST_CASE("MCP undo restores the prior document and redo reapplies it",
     REQUIRE(fixture.call("score_undo", {{"score_id", score_id}}).contains("ok"));
     CHECK(fixture.call("score_undo", {{"score_id", score_id}}).contains("error"));
 }
+
+TEST_CASE("the Score tools are exactly those that Score IR 12.2 lists", "[mcp][score][tools]") {
+    const std::set<std::string> documented{
+        "score_create",
+        "score_set_tuning",
+        "score_set_formal_plan",
+        "score_add_part",
+        "score_remove_part",
+        "score_reorder_parts",
+        "score_insert_measures",
+        "score_delete_measures",
+        "score_set_time_signature",
+        "score_set_key_signature",
+        "score_set_tempo_map",
+        "score_assign_instrument",
+        "score_set_section_harmony",
+        "score_write_melody",
+        "score_write_harmony",
+        "score_reorchestrate",
+        "score_double_part",
+        "score_set_dynamics",
+        "score_set_articulation",
+        "score_set_articulation_mapping",
+        "score_delete_region",
+        "score_copy_region",
+        "score_move_region",
+        "score_retrograde_region",
+        "score_invert_region",
+        "score_augment_region",
+        "score_diminish_region",
+        "score_insert_note",
+        "score_insert_chord_symbol",
+        "score_modify_note",
+        "score_delete_event",
+        "score_set_tie",
+        "score_add_voice",
+        "score_remove_voice",
+        "score_insert_hairpin",
+        "score_create_tuplet_group",
+        "score_remove_tuplet_group",
+        "score_transpose",
+        "score_undo",
+        "score_redo",
+        "score_analyze_harmony",
+        "score_get_orchestration",
+        "score_get_reduction",
+        "score_validate",
+        "score_get_form_summary",
+        "score_get_json",
+        "score_query_harmony_at",
+        "score_find_motif",
+        "score_compile_to_midi",
+        "score_export_midi",
+        "score_compile_to_musicxml",
+        "score_compile_to_lilypond",
+    };
+    ScoreFixture fixture;
+    std::set<std::string> registered;
+    json params = json::object();
+    for (int page = 0; page < 20; ++page) {
+        const auto response = fixture.server.process_request({{"jsonrpc", "2.0"},
+                                                              {"method", "tools/list"},
+                                                              {"params", params},
+                                                              {"id", 1000 + page}});
+        for (const auto& tool : response["result"]["tools"])
+            registered.insert(tool["name"].get<std::string>());
+        if (!response["result"].contains("nextCursor")) break;
+        params["cursor"] = response["result"]["nextCursor"];
+    }
+    CHECK(registered == documented);
+}

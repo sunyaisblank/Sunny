@@ -147,25 +147,8 @@ derive_for_range(const Score& score, std::uint32_t start_bar, std::uint32_t end_
             // rather than calling analyze_chord_function, which
             // would re-derive the root independently and risk
             // divergence between numeral and function.
-            if (numeral) {
-                auto parsed = parse_roman_numeral_full(*numeral);
-                if (parsed && parsed->degree >= 0 && parsed->degree < 7) {
-                    static constexpr HarmonicFunction DEGREE_FN[7] = {
-                        HarmonicFunction::Tonic,
-                        HarmonicFunction::Subdominant,
-                        HarmonicFunction::Tonic,
-                        HarmonicFunction::Subdominant,
-                        HarmonicFunction::Dominant,
-                        HarmonicFunction::Tonic,
-                        HarmonicFunction::Dominant,
-                    };
-                    ann.function = map_function(DEGREE_FN[parsed->degree]);
-                } else {
-                    ann.function = ScoreHarmonicFunction::Ambiguous;
-                }
-            } else {
-                ann.function = ScoreHarmonicFunction::Ambiguous;
-            }
+            ann.function = numeral ? map_function(harmonic_function_of_root(root, key_root, minor))
+                                   : ScoreHarmonicFunction::Ambiguous;
             ann.confidence = 1.0f;
         } else {
             ann.chord.notes = midi_notes;
