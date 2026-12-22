@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from ctypes import POINTER, byref, c_void_p, c_wchar_p, windll, wstring_at
+from ctypes.wintypes import DWORD
 from pathlib import Path
 
 
@@ -15,6 +17,42 @@ def access(path: Path) -> str:
         saved = Path(d) / "access"
         subprocess.run(["icacls", path, "/save", saved], check=True, capture_output=True)
         return saved.read_text("utf-16-le").splitlines()[1]
+
+
+def canonical(sddl: str) -> str:
+    """Spell an access list as Windows does.
+
+    Windows names well-known accounts such as the built-in Administrator by
+    alias rather than by SID.
+    """
+    advapi, descriptor, text = windll.advapi32, c_void_p(), c_wchar_p()
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        c_wchar_p,
+        DWORD,
+        POINTER(c_void_p),
+        c_void_p,
+    ]
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        c_void_p,
+        DWORD,
+        DWORD,
+        POINTER(c_wchar_p),
+        c_void_p,
+    ]
+    dacl = 4  # DACL_SECURITY_INFORMATION
+    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, byref(descriptor), None
+    )
+    try:
+        assert advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, dacl, byref(text), None
+        )
+        try:
+            return wstring_at(text)
+        finally:
+            windll.kernel32.LocalFree(text)
+    finally:
+        windll.kernel32.LocalFree(descriptor)
 
 
 def exercise(exe: Path) -> None:
@@ -102,7 +140,7 @@ def exercise(exe: Path) -> None:
         assert ledger.read_bytes() == baseline
         # POSIX writes these with mode 0600: only the user and the system's own
         # administrators may read them, whatever the folder grants.
-        private = f"D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        private = canonical(f"D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
         sidecar = path.with_name(".first.json.sunny-writer.lock")
         for file in (
             path,
