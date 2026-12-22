@@ -99,10 +99,12 @@ function ConvertFrom-SunnyTransferJson([byte[]]$Bytes) {
     $stack = [Collections.Generic.Stack[object]]::new()
     $strings = [regex]::new('"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"',
         [Text.RegularExpressions.RegexOptions]::None,[TimeSpan]::FromSeconds(1))
+    # PowerShell 7 scans every string passed to a method, so pass the document once and
+    # walk the matches. The loop sees each character between them, so none is skipped.
+    $match=$strings.Match($text)
     for ($i=0; $i -lt $text.Length; $i++) {
         $c=$text[$i]
         if ($c -eq '"') {
-            $match=$strings.Match($text,$i)
             if (-not $match.Success -or $match.Index -ne $i) { throw 'Malformed transfer JSON string.' }
             $end=$i+$match.Length; $j=$end
             while ($j -lt $text.Length -and [char]::IsWhiteSpace($text[$j])) { $j++ }
@@ -111,7 +113,7 @@ function ConvertFrom-SunnyTransferJson([byte[]]$Bytes) {
                 $key=(' {"key":'+$match.Value+'}' | ConvertFrom-Json).key
                 if (-not $stack.Peek().Add($key)) { throw 'Duplicate transfer JSON field.' }
             }
-            $i=$end-1
+            $i=$end-1; $match=$match.NextMatch()
         } elseif ($c -eq '{' -or $c -eq '[') {
             if ($stack.Count -ge 8) { throw 'Transfer JSON exceeds depth 8.' }
             if ($c -eq '{') { $stack.Push([Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)) }

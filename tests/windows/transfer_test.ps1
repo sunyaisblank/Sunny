@@ -162,6 +162,13 @@ try {
     }
     Fails { ConvertFrom-SunnyTransferJson ([Text.Encoding]::UTF8.GetBytes('{"x":1,"\u0078":2}')) } 'Duplicate'
     Fails { ConvertFrom-SunnyTransferJson ([Text.Encoding]::UTF8.GetBytes('{"x":1,"X":2}')) } 'Duplicate'
+    # Each opening quote must begin the next valid string, wherever a bad one stands.
+    foreach ($text in @('{"\q":1,"b":"c"}','{"a":"\q","b":"c"}','{"a":"b","c":"\q"}','{"a":"b","c":"d','{"a":1,"b":"','"')) {
+        Fails { ConvertFrom-SunnyTransferJson ([Text.Encoding]::UTF8.GetBytes($text)) } '^Malformed transfer JSON string\.$'
+    }
+    Fails { ConvertFrom-SunnyTransferJson ([Text.Encoding]::UTF8.GetBytes('{"a\"b":1,"c":2,"a\u0022b":3}')) } '^Duplicate transfer JSON field\.$'
+    $escaped=ConvertFrom-SunnyTransferJson ([Text.Encoding]::UTF8.GetBytes('{"a\"b":"c\\","e":"\"","d":["{","]"]}'))
+    Check ($escaped['a"b'] -ceq 'c\' -and $escaped['e'] -ceq '"' -and ($escaped['d'] -join '') -ceq '{]') 'Escaped quotes were misread'
     $oversized=NewPlan 'over-budget';$oversized.files[0].bytes=[long]4294967297
     Fails { Receiver $oversized 0 } 'bounded JSON integer'
     Check (-not (Test-Path -LiteralPath ($oversized.destination+'.sunny-transfer.json'))) 'Over-budget request wrote ownership state'

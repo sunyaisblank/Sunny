@@ -12,10 +12,15 @@
 #include <sunny/core/acoustics/harmonic_series.hpp>
 #include <sunny/core/acoustics/roughness.hpp>
 #include <sunny/core/acoustics/virtual_pitch.hpp>
+#include <sunny/core/timbre/types.hpp>
+#include <type_traits>
 
 using namespace sunny::core;
 using Catch::Matchers::WithinAbs;
 using Catch::Matchers::WithinRel;
+
+// The harmonic series table and a timbre's custom harmonics are different types, usable together.
+static_assert(!std::is_same_v<decltype(HARMONIC_SERIES)::value_type, HarmonicPartial>);
 
 // =============================================================================
 // §14.1 Harmonic Series//

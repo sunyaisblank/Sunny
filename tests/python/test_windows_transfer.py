@@ -98,3 +98,50 @@ def test_windows_release_transfer_foundation():
         "changed_host_identity_and_denied_authentication_refused",
         "actual_sender_receiver_deadlines_pid_absence_and_recovery",
     ]
+
+
+def test_transfer_reads_the_largest_permitted_request_quickly():
+    """PowerShell 7 scans every string method argument, so the parser must not pass the text often.
+
+    One call per JSON string took about 50 s for 512 files and 4 GiB on an idle
+    machine and about half a second without it.
+    """
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        pytest.skip("PowerShell 7 (pwsh) is required for the transfer receiver")
+    digest = "0123456789abcdef" * 4
+    files = [
+        {"path": f"native/Sunny/{index}.py", "bytes": 1048576, "sha256": digest, "chunks": [digest]}
+        for index in range(511)
+    ]
+    chunks = 4096 - len(files)
+    files.append(
+        {
+            "path": "image.tar",
+            "bytes": chunks * 1048576,
+            "sha256": digest,
+            "chunks": [digest] * chunks,
+        }
+    )
+    tools = Path(__file__).resolve().parents[2] / "tools/windows"
+    with tempfile.TemporaryDirectory(prefix="Sunny-transfer-request-") as directory:
+        request = Path(directory) / "request.json"
+        request.write_text(json.dumps({"files": files}), encoding="utf-8")
+        script = (
+            f". '{tools / 'Sunny.ps1'}'; . '{tools / 'SunnyTransfer.ps1'}';"
+            f"$bytes=[IO.File]::ReadAllBytes('{request}');"
+            "$watch=[Diagnostics.Stopwatch]::StartNew();"
+            "$value=ConvertFrom-SunnyTransferJson $bytes; $seconds=$watch.Elapsed.TotalSeconds;"
+            "@{files=$value.files.Count;seconds=$seconds} | ConvertTo-Json -Compress"
+        )
+        completed = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["files"] == 512
+    assert report["seconds"] < 10

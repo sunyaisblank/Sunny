@@ -25,7 +25,7 @@ namespace sunny::core {
 /**
  * @brief Harmonic series entry
  */
-struct HarmonicPartial {
+struct HarmonicSeriesEntry {
     int partial;               ///< Partial number (1 = fundamental)
     double ratio;              ///< Frequency ratio to fundamental
     std::string_view interval; ///< Approximate interval name
@@ -33,7 +33,7 @@ struct HarmonicPartial {
 };
 
 /// First 16 partials of the harmonic series (§14.1.1)
-constexpr std::array<HarmonicPartial, 16> HARMONIC_SERIES = {{
+constexpr std::array<HarmonicSeriesEntry, 16> HARMONIC_SERIES = {{
     {1, 1.0, "P1", 0.0},
     {2, 2.0, "P8", 0.0},
     {3, 3.0, "P8+P5", 2.0},
