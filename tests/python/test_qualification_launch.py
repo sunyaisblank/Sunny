@@ -434,6 +434,163 @@ def test_fault_observer_failure_withholds_real_socket_and_retains_evidence(
     assert events[0]["token"] == "1" * 32 and events[0]["reason"] == failure.__name__
 
 
+def redirect(link, target):
+    """Create the platform's unprivileged directory redirection."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def private_history(root, entry, base=None):
+    """Lay out the durable files the server keeps for a workspace saved in this directory."""
+    base = base or root
+    ledger = base / ("a" * 32) / "ledger.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(
+        json.dumps(
+            {
+                "format": "sunny-realization-ledger",
+                "schema_version": 1,
+                "workspace_namespace": "a" * 32,
+                "attempts": [entry],
+            }
+        )
+    )
+    workspace = root / "workspace.json"
+    native = {"workspace_namespace": "a" * 32, "history_base_directory": str(base)}
+    workspace.write_text(json.dumps({"native_realization": native}))
+    return workspace, ledger, native
+
+
+def disk_observer(fault_proxy, root, workspace, log):
+    """Run the shipped ledger reader directly; launch admission has its own tests."""
+    observer = fault_proxy.LedgerObserver.__new__(fault_proxy.LedgerObserver)
+    observer.native, observer.log = True, log
+    observer.namespace = observer.ledger = None
+    observer.environment = dict(os.environ)
+    observer.workspace, observer.root = str(workspace), str(root)
+    return observer
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_shipped_ledger_reader_admits_history_beside_or_below_the_workspace(
+    fault_proxy, tmp_path, nested
+):
+    """The server keeps history beside its workspace, which is the data directory itself."""
+    request, entry = fence_fixture()
+    workspace, ledger, _ = private_history(
+        tmp_path, entry, tmp_path / "history" if nested else None
+    )
+    observer = disk_observer(fault_proxy, tmp_path, workspace, tmp_path / "evidence.jsonl")
+    before = ledger.read_bytes()
+    for _ in range(2):
+        assert (
+            fault_proxy.observe_fence(observer, request, observer.log, time.monotonic() + 10)
+            == entry
+        )
+    assert observer.ledger == str(ledger) and ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_ledger",
+        "unfenced",
+        "other_token",
+        "invalid_namespace",
+        "replacement_namespace",
+        "outside_base",
+        "parent_step",
+        "redirected_base",
+        "redirected_namespace",
+        "redirected_ledger",
+        "changed_original_path",
+        "ledger_namespace_mismatch",
+        "duplicate_field",
+        pytest.param(
+            "exclusive_lock",
+            marks=pytest.mark.skipif(os.name != "nt", reason="Windows sharing modes"),
+        ),
+    ],
+)
+def test_shipped_ledger_reader_withholds_every_unproved_fence(fault_proxy, tmp_path, fault):
+    """No missing, foreign, redirected or unreadable history lets a mutation reach Live."""
+    request, entry = fence_fixture()
+    data = tmp_path / "data"
+    outside = tmp_path / "outside"
+    kept = data / "kept"  # Even a redirection that stays inside the data directory is refused.
+    data.mkdir()
+    workspace, ledger, native = private_history(data, entry, data / "history")
+    log = tmp_path / "evidence.jsonl"
+    observer = disk_observer(fault_proxy, data, workspace, log)
+    fault_proxy.observe_fence(observer, request, log, time.monotonic() + 10)
+    if fault not in ("replacement_namespace", "changed_original_path"):
+        # Without a retained original, each other refusal must stand on its own.
+        observer.namespace = observer.ledger = None
+    document = json.loads(ledger.read_text())
+    lock = None
+    if fault == "missing_ledger":
+        ledger.unlink()
+    elif fault == "unfenced":
+        document["attempts"][0]["dispatch_state"] = "prepared"
+    elif fault == "other_token":
+        document["attempts"][0]["intent"]["attempt_id"] = "9" * 32
+    elif fault == "invalid_namespace":
+        native["workspace_namespace"] = "not-a-namespace"
+    elif fault == "replacement_namespace":
+        ledger.parent.rename(data / "history" / ("b" * 32))
+        ledger = data / "history" / ("b" * 32) / "ledger.json"
+        native["workspace_namespace"] = document["workspace_namespace"] = "b" * 32
+    elif fault == "outside_base":
+        (data / "history").rename(outside)
+        native["history_base_directory"] = str(outside)
+        ledger = outside / ("a" * 32) / "ledger.json"
+    elif fault == "parent_step":
+        native["history_base_directory"] = os.path.join(data, "history", "..", "history")
+    elif fault == "redirected_base":
+        (data / "history").rename(kept)
+        redirect(data / "history", kept)
+    elif fault == "redirected_namespace":
+        ledger.parent.rename(kept)
+        redirect(ledger.parent, kept)
+    elif fault == "redirected_ledger":
+        ledger.rename(kept)
+        ledger.symlink_to(kept)
+    elif fault == "changed_original_path":
+        (data / "history").rename(data / "alternate")
+        native["history_base_directory"] = str(data / "alternate")
+        ledger = data / "alternate" / ("a" * 32) / "ledger.json"
+    elif fault == "ledger_namespace_mismatch":
+        document["workspace_namespace"] = "c" * 32
+    if fault == "duplicate_field":
+        ledger.write_text(ledger.read_text().replace("{", '{"format": "other", ', 1))
+    elif fault != "missing_ledger":
+        ledger.write_text(json.dumps(document))
+    workspace.write_text(json.dumps({"native_realization": native}))
+    if fault == "exclusive_lock":
+        import _winapi
+
+        lock = _winapi.CreateFile(str(ledger), 0x80000000, 0, 0, 3, 0, 0)
+    outgoing, peer = socket.socketpair()
+    try:
+        with outgoing, peer:
+            peer.setblocking(False)
+            with pytest.raises(RuntimeError, match="withheld"):
+                fault_proxy.forward_once(
+                    observer, outgoing, b"unsent", request, log, time.monotonic() + 10
+                )
+            with pytest.raises(BlockingIOError):
+                peer.recv(1)
+    finally:
+        if lock is not None:
+            _winapi.CloseHandle(lock)
+    events = [json.loads(line)["kind"] for line in log.read_text().splitlines()]
+    assert events == ["actual_predispatch_fence", "native_request_withheld"]
+
+
 @pytest.mark.parametrize("mode", ["success", "output_limit", "timeout", "inherited_stdout"])
 def test_fault_observer_output_is_finite_and_cleans_its_process_group(fault_proxy, mode):
     """Use real isolated processes for output, time, and exited-parent pipe bounds."""

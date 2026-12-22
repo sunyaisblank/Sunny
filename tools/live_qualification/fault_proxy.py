@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 
 from common import (  # noqa: E402 - preserve the release before peer imports.
     addresses,
+    launch_kind,
     qualification_command,
     record,
     recv_frame,
@@ -39,12 +40,17 @@ HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 MAX_OBSERVER_BYTES = 64 * 1024 * 1024 + 65536
 OBSERVER_SECONDS = 10.0
 
-# Runs with the selected image's default UID, isolated from networking and with
-# only the already-admitted data bind mounted read-only. It returns one matching
-# record, not permission to dispatch; require_fence checks the actual wire bytes.
+# Docker: runs with the selected image's default UID, isolated from networking and
+# with only the already-admitted data bind mounted read-only. Native Windows: runs
+# as the same user, whom the private ledger's access list admits, and shares every
+# access so that reading never blocks the running server's atomic replacement. It
+# returns one matching record, not permission to dispatch; require_fence checks the
+# actual wire bytes.
 LEDGER_OBSERVER = r"""
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 LIMIT = 64 * 1024 * 1024
+workspace, operation, original, root = sys.argv[1:]
+root = pathlib.Path(root)
 def unique(pairs):
     result = {}
     for key, value in pairs:
@@ -52,28 +58,38 @@ def unique(pairs):
             raise ValueError("duplicate field")
         result[key] = value
     return result
-def load(path, limit):
-    path = pathlib.Path(path)
+def physical(path):
     resolved = path.resolve(strict=True)
-    resolved.relative_to(pathlib.Path('/data').resolve(strict=True))
+    resolved.relative_to(root.resolve(strict=True))
     if not resolved.is_file() or resolved != path:
         raise ValueError("file is missing or redirected")
-    with resolved.open('rb') as source:
+    return resolved
+def opened(path):
+    if os.name != 'nt':
+        return path.open('rb')
+    import _winapi, msvcrt
+    # GENERIC_READ; share read, write and delete; OPEN_EXISTING; do not follow a link.
+    handle = _winapi.CreateFile(str(path), 0x80000000, 7, 0, 3, 0x00200000, 0)
+    source = os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), 'rb')
+    if not os.path.samestat(os.fstat(source.fileno()), os.stat(physical(path))):
+        raise ValueError("file changed while opening")
+    return source
+def load(path, limit):
+    with opened(physical(pathlib.Path(path))) as source:
         data = source.read(limit + 1)
     if len(data) > limit:
         raise ValueError("file limit")
     return json.loads(data, object_pairs_hook=unique,
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
-workspace, operation, original = sys.argv[1:]
 metadata = load(workspace, 1024 * 1024)['native_realization']
 namespace = metadata['workspace_namespace']
 base = metadata['history_base_directory']
 if (type(namespace) is not str or not re.fullmatch('[0-9a-f]{32}', namespace)
     or (original and namespace != original) or type(base) is not str
-    or not base.startswith('/data/') or str(pathlib.PurePosixPath(base)) != base
-    or '..' in pathlib.PurePosixPath(base).parts):
+    or str(pathlib.Path(base)) != base or '..' in pathlib.Path(base).parts
+    or root not in (pathlib.Path(base), *pathlib.Path(base).parents)):
     raise ValueError("original namespace/mount mismatch")
-path = pathlib.PurePosixPath(base) / namespace / 'ledger.json'
+path = pathlib.Path(base) / namespace / 'ledger.json'
 ledger = load(path, LIMIT)
 if (ledger.get('format') != 'sunny-realization-ledger'
     or type(ledger.get('schema_version')) is not int
@@ -220,12 +236,19 @@ class LedgerObserver:
     def __init__(self, config, log):
         """Verify the complete paired release and exact launch before any listener/child."""
         verified = verify_selected_release(config)
-        self.image = config["image_local_immutable_id"]
+        self.native = launch_kind(config) == "native"
+        self.image = config.get("image_local_immutable_id")
         self.command = qualification_command(config, self.image)
         self.log, self.namespace, self.ledger, self.daemon = log, None, None, None
         self.environment = dict(os.environ)
         self.mount = config["host_mount_directory"]
         self.workspace = config.get("server_workspace")
+        self.source_revision = verified["source_revision"]
+        if self.native:
+            # The admitted launch already joined both workspace names to this directory.
+            self.root = self.mount
+            return
+        self.root = "/data"
         if (
             type(self.workspace) is not str
             or not self.workspace.startswith("/data/")
@@ -262,7 +285,6 @@ class LedgerObserver:
         self.doctor = ModuleType("sunny_fault_observer_cleanup")
         self.doctor.__file__ = str(helper)
         exec(compile(captured, str(helper), "exec"), self.doctor.__dict__)
-        self.source_revision = verified["source_revision"]
 
     def _local_daemon(self, deadline):
         host = self.environment.get("DOCKER_HOST")
@@ -282,11 +304,8 @@ class LedgerObserver:
         ):
             raise ValueError("Fault observer requires an observed local Docker context")
 
-    def observe(self, operation, deadline):
+    def _image_output(self, operation, deadline):
         """One same-image default-UID read with exact daemon/ownership cleanup."""
-        if not isinstance(operation, str) or not HEX32.fullmatch(operation):
-            raise RuntimeError("Managed mutation lacks a typed original token; withheld")
-        deadline = min(deadline, time.monotonic() + OBSERVER_SECONDS)
         self._local_daemon(deadline)
         owned = self.doctor.OwnedDocker(
             self.command,
@@ -302,10 +321,7 @@ class LedgerObserver:
                 "-I",
                 "-S",
                 "-c",
-                LEDGER_OBSERVER,
-                self.workspace,
-                operation,
-                self.namespace or "",
+                *self._arguments(operation),
             ],
             self.environment,
             deadline,
@@ -328,6 +344,22 @@ class LedgerObserver:
             owned.directory.cleanup()
         if cleanup.get("removed") is not True:
             raise RuntimeError("Ledger observer cleanup is unconfirmed; native request withheld")
+        return output
+
+    def _arguments(self, operation):
+        """Pass the one observer source and its original correlation to either interpreter."""
+        return [LEDGER_OBSERVER, self.workspace, operation, self.namespace or "", self.root]
+
+    def observe(self, operation, deadline):
+        """Read the original private record once; every failure withholds the request."""
+        if not isinstance(operation, str) or not HEX32.fullmatch(operation):
+            raise RuntimeError("Managed mutation lacks a typed original token; withheld")
+        deadline = min(deadline, time.monotonic() + OBSERVER_SECONDS)
+        if self.native:
+            command = [sys.executable, "-I", "-S", "-c", *self._arguments(operation)]
+            output = observer_output(command, deadline, self.environment)
+        else:
+            output = self._image_output(operation, deadline)
         result = json.loads(output)
         if (
             not isinstance(result, dict)
@@ -419,14 +451,16 @@ def main():
         parser.error("Fault proxy requires a numeric IPv4 loopback and port 1..65535")
     if not listener_address.is_loopback or not 1 <= args.listen_port <= 65535:
         parser.error("Fault proxy requires a numeric IPv4 loopback and port 1..65535")
-    config = json.loads(Path(args.config).read_text())
+    config = json.loads(Path(args.config).read_text(encoding="utf-8"))
     observer = LedgerObserver(config, args.log)
     session_deadline = time.monotonic() + seconds(config.get("mcp_session_timeout", 1800), 3600)
     frame_budget = seconds(config.get("mcp_timeout", 120), 120)
     dropped = False
     stop = threading.Event()
     with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # On Windows SO_REUSEADDR would let another process take this same address.
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+        listener.setsockopt(socket.SOL_SOCKET, exclusive, 1)
         listener.bind((str(listener_address), args.listen_port))
         listener.listen(1)
         print("Fault proxy ready: one matched reply only; Ctrl-C stops", flush=True)

@@ -1,4 +1,5 @@
 {
+  "launch_kind": "docker",
   "release_directory": "COPY_VERIFIED_OFFLINE_RELEASE_DIRECTORY",
   "expected_release_manifest_sha256": null,
   "expected_commit": null,

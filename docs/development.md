@@ -165,7 +165,8 @@ On Windows, `test_windows_history_crash.py` attaches a debugger to the built ser
 and kills it at each flush, rename and temporary write. `test_windows_native_package.py`
 packages the build and runs install, update, rollback, interrupted update and uninstall
 in temporary roots; `test_windows_installed_server.py` drives the installed server
-through its MCP client entry against the modelled Live. Both need PowerShell 7.
+through its MCP client entry against the modelled Live; `test_windows_native_qualification.py`
+runs the packaged qualification kit against the installed server. All three need PowerShell 7.
 
 The explicit native directory must contain the extension; pytest and the stub
 checker refuse a different installed copy. Without that selector, pytest honours

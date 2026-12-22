@@ -26,12 +26,11 @@ def bridge_sha(root):
     return digest.hexdigest(), len(paths)
 
 
-def verify_paired_release(root, trusted_sha256):
-    """Verify the full paired OCI release without executing its bridge or opening sockets."""
+def authenticated_verifier(root, trusted_sha256, manifest_name):
+    """Load the packaged release verifier only after the trusted manifest authenticates it."""
     if not re.fullmatch(r"[0-9a-f]{64}", trusted_sha256 or ""):
         raise ValueError("Supply the separately retained lowercase release manifest SHA256")
-    root = Path(root)
-    manifest = root / "release.json"
+    manifest = root / manifest_name
     if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024 * 1024:
         raise ValueError("Supply a bounded physical release manifest")
     if sha(manifest) != trusted_sha256:
@@ -75,6 +74,13 @@ def verify_paired_release(root, trusted_sha256):
     module = ModuleType("sunny_qualification_release")
     module.__file__ = str(verifier)
     exec(compile(delegate_bytes, str(verifier), "exec"), module.__dict__)
+    return module
+
+
+def verify_paired_release(root, trusted_sha256):
+    """Verify the full paired OCI release without executing its bridge or opening sockets."""
+    root = Path(root)
+    module = authenticated_verifier(root, trusted_sha256, "release.json")
     expected = module.verify_release(root, trusted_sha256)
     bundled = root / "operator" / "live_qualification"
     return {
@@ -89,11 +95,30 @@ def verify_paired_release(root, trusted_sha256):
     }
 
 
+def verify_native_package(root, trusted_sha256):
+    """Verify an installed or extracted Windows package without running any of its programs."""
+    root = Path(root).absolute()
+    module = authenticated_verifier(root, trusted_sha256, "package.json")
+    expected = module.verify_windows_package(root, trusted_sha256)
+    return {
+        "release_manifest_sha256": trusted_sha256,
+        "source_revision": expected["source"]["revision"],
+        "bridge": expected["bridge"],
+        "package": expected["package"],
+        "server_sha256": expected["server"]["sha256"],
+        "configuration_schema_version": expected["configuration_schema_version"],
+        "toolkit_in_release": True,
+        "host_executed": False,
+        "qualification": {"native_live": "pending"},
+    }
+
+
 def main():
-    """Select full paired-release verification or the retained original candidate mode."""
+    """Select one release or package verification, or the retained original candidate mode."""
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--release", help="Full verified release directory including image.tar")
+    mode.add_argument("--package", help="Installed version or extracted native Windows package")
     mode.add_argument("--candidate", help="Retained original candidate metadata")
     parser.add_argument("--expected-manifest-sha256")
     parser.add_argument("--archive")
@@ -102,10 +127,11 @@ def main():
         "--binary", help="Optional extracted actual container binary, not a different local build"
     )
     args = parser.parse_args()
-    if args.release:
+    if args.release or args.package:
         if args.archive or args.sunny_directory or args.binary:
-            parser.error("Legacy candidate arguments cannot accompany --release")
-        actual = verify_paired_release(args.release, args.expected_manifest_sha256)
+            parser.error("Legacy candidate arguments cannot accompany --release or --package")
+        verify = verify_paired_release if args.release else verify_native_package
+        actual = verify(args.release or args.package, args.expected_manifest_sha256)
         print(json.dumps(actual, indent=2))
         return
     if args.expected_manifest_sha256 or not args.archive or not args.sunny_directory:

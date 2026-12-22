@@ -3,7 +3,8 @@
 Set SUNNY_LIVE_QUALIFICATION_CONFIG to an external copy of the release's
 qualification configuration and SUNNY_LIVE_SCRATCH_APPROVED=1 only after
 approving its saved disposable Set and original Bridge/Document tokens.
-The exact exported POSIX developer kit supplies the production Docker client.
+The exact exported kit supplies the production client: Docker from POSIX, or the
+installed native server on Windows when the configuration selects launch_kind native.
 This two-Part check leaves its authored material for independent observation;
 it does not satisfy the remaining 23 Live/UI/audio validation groups.
 """
@@ -40,7 +41,9 @@ def test_project_deploys_to_a_real_live_set(monkeypatch) -> None:
         compile((project / "tools/release.py").read_bytes(), str(specification.origin), "exec"),
         verifier.__dict__,
     )
-    verifier.verify_release(release, config["expected_release_manifest_sha256"])
+    native = config.get("launch_kind", "docker") == "native"
+    verify = verifier.verify_windows_package if native else verifier.verify_release
+    verify(release, config["expected_release_manifest_sha256"])
     # Authenticate all operator bytes before executing the image-owned kit.
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     kit = release / "operator/live_qualification"
@@ -70,5 +73,5 @@ def test_project_deploys_to_a_real_live_set(monkeypatch) -> None:
         saved = client.call("workspace_save", path=config["server_workspace"])
         assert saved.get("durability_confirmed") is True, saved
     common.record(log, "real_live_smoke_observation", observation=observed)
-    verifier.verify_release(release, config["expected_release_manifest_sha256"])
+    verify(release, config["expected_release_manifest_sha256"])
     print(json.dumps(observed, indent=2, default=str))

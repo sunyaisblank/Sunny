@@ -4,7 +4,7 @@
 #   bin/sunny-mcp.exe and the Visual C++ runtime DLLs it imports
 #   remote_script/Sunny/    the paired Remote Script (bridge hash of the binary)
 #   installer/windows/      the PowerShell operators
-#   operator/               README and operator guides
+#   operator/               README, operator guides and the Live qualification kit
 #   package.json            identity, bridge, imports and SHA-256 of every other file
 # <id>.zip.sha256 holds the archive checksum to retain separately.
 cmake_minimum_required(VERSION 3.28)

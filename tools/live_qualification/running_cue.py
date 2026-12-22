@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--beat", type=float, default=8.0)
     parser.add_argument("--label", required=True)
     args = parser.parse_args()
-    config = json.loads(Path(args.config).read_text())
+    config = json.loads(Path(args.config).read_text(encoding="utf-8"))
     verify_selected_release(config)
     if not args.scratch_running_approved or not args.label.startswith("SUNNY_HOST_PROBE_CUE_"):
         raise ValueError(

@@ -89,8 +89,14 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def repackage(source: Path, output: Path, label: str, extra: dict[str, bytes]) -> tuple[Path, str]:
-    """Write a new valid package from another one plus extra files, with its own manifest."""
+def repackage(
+    source: Path, output: Path, label: str, extra: dict[str, bytes], committed: bool = False
+) -> tuple[Path, str]:
+    """Write a new valid package from another one plus extra files, with its own manifest.
+
+    ``committed`` states a committed source, as a release build does, when the checkout
+    under test still has edits. It changes the identity only, never the packaged bytes.
+    """
     with zipfile.ZipFile(source) as archive:
         top = archive.namelist()[0].split("/")[0]
         manifest = json.loads(archive.read(top + "/package.json"))
@@ -100,6 +106,9 @@ def repackage(source: Path, output: Path, label: str, extra: dict[str, bytes]) -
             if not name.endswith("/") and name != top + "/package.json"
         }
     identity = re.sub(r"-[a-z0-9]+-windows-x64$", f"-{label}-windows-x64", top)
+    if committed:
+        identity = identity.replace("-modified", "")
+        manifest["source"]["modified"] = False
     payload.update(extra)
     manifest["package"]["id"] = identity
     manifest["files"] = [

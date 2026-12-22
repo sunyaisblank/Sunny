@@ -450,19 +450,21 @@ jobs:
           Remove-Item Env:PSModulePath
           uv run --no-sync pytest tests/python/ -v --tb=short `
             --ignore=tests/python/test_windows_native_package.py `
-            --ignore=tests/python/test_windows_installed_server.py
+            --ignore=tests/python/test_windows_installed_server.py `
+            --ignore=tests/python/test_windows_native_qualification.py
 
       - name: Build the native Windows package
         run: |
           cmake --build --preset release --target sunny-windows-package
           Get-ChildItem .bin\package\sunny-*-windows-x64.zip, .bin\package\sunny-*-windows-x64.zip.sha256 -ErrorAction Stop
 
-      - name: Native package lifecycle and installed server
+      - name: Native package lifecycle, installed server and qualification kit
         run: |
           Remove-Item Env:PSModulePath
           uv run --no-sync pytest -v --tb=short `
             tests/python/test_windows_native_package.py `
-            tests/python/test_windows_installed_server.py
+            tests/python/test_windows_installed_server.py `
+            tests/python/test_windows_native_qualification.py
 
   # Python linting
   lint:

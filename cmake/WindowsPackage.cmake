@@ -3,7 +3,8 @@
 # The component holds everything the installed server needs on a machine
 # without build tools: sunny-mcp.exe, the app-local Visual C++ runtime it
 # imports, the paired Remote Script bundle (same bridge hash as the binary),
-# the PowerShell operators and the operator guides. The Universal CRT and the
+# the PowerShell operators, the operator guides and the Live qualification kit
+# with the two Python helpers it authenticates, as in the Docker image. The Universal CRT and the
 # other imported system DLLs are part of Windows 10 and 11.
 #
 # `cmake --build --preset release --target sunny-windows-package` stages that
@@ -47,6 +48,13 @@ install(FILES
         "${PROJECT_SOURCE_DIR}/docs/operations.md"
         "${PROJECT_SOURCE_DIR}/docs/qualification.md"
     DESTINATION operator/docs COMPONENT SunnyRuntime)
+install(FILES
+        "${PROJECT_SOURCE_DIR}/tools/doctor.py"
+        "${PROJECT_SOURCE_DIR}/tools/release.py"
+    DESTINATION operator COMPONENT SunnyRuntime)
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/tools/live_qualification"
+    DESTINATION operator COMPONENT SunnyRuntime
+    PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
 
 find_program(SUNNY_DUMPBIN NAMES dumpbin llvm-readobj
     HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64")

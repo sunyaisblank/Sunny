@@ -74,7 +74,8 @@ without extra tools, and like the Docker release it carries a manifest (`package
 size and SHA256 of every other file. It holds `bin\sunny-mcp.exe` with the Visual C++ runtime
 DLLs it imports (the packaging step reads the server's imports and fails if any DLL is neither
 bundled nor part of Windows), the paired Remote Script in `remote_script\Sunny` (the same bridge
-hash as the server), the operators in `installer\windows` and these guides in `operator`. A
+hash as the server), the operators in `installer\windows`, and these guides and the maintainers'
+[qualification kit](qualification.md#qualify-the-installed-windows-server) in `operator`. A
 `-modified` identity means tracked files differed from the recorded revision. The packaging step
 refuses to replace an existing archive of the same identity; move or delete it first. Retain the
 archive checksum separately when you copy the package to another machine.

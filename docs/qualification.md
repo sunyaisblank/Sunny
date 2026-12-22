@@ -49,8 +49,107 @@ recovery checks. Native API or operating-profile changes require new host eviden
 previous compatible release, external config and whole stopped-writer backup until replacement
 health/lifecycle checks pass. Breaking changes require an explicit migration and rollback constraint.
 
-The qualification kit is developer POSIX Python tooling, not a Python prerequisite for Windows
-operation. The image owns every kit byte and its read-only release verifier. Exporting now wraps the
+The qualification kit is developer Python 3.10+ tooling, not a Python prerequisite for Windows
+operation. One kit serves two launches, selected by `launch_kind` in the external configuration:
+
+| `launch_kind` | Runs on | Server under qualification |
+|---|---|---|
+| `native` | Windows, without Docker or WSL | The [installed native server](#qualify-the-installed-windows-server) |
+| `docker` (also when absent) | POSIX | The [immutable Docker image](#qualify-the-docker-release) |
+
+Both use the same probes, scratch approval, evidence records and obligations described under
+[scratch approval and probes](#scratch-approval-and-probes).
+
+## Qualify the installed Windows server
+
+The native package contains the kit in `operator\live_qualification`, so the package is also the kit's
+export. `package.json` lists the SHA256 of every kit file. Only a package built from a committed
+checkout is accepted; its identity has no `-modified`.
+
+Install the package as described in [native Windows installation](operations.md#native-windows-installation).
+`Plan` checks the archive against its separately kept SHA256 and prints the checksum of its
+`package.json`. Keep that value: it is the kit's trusted checksum.
+
+```powershell
+$package = 'D:\Sunny\sunny-0.4.0-REVISION-windows-x64.zip'
+$sha256 = 'REPLACE_WITH_SEPARATELY_RETAINED_LOWERCASE_SHA256'
+$sunny = 'C:\Path\To\installer\windows\Sunny.ps1'
+$plan = pwsh -File $sunny -Native -Action Plan -Package $package -ExpectedPackageSHA256 $sha256 | ConvertFrom-Json
+$manifest = $plan.package.manifest_sha256
+```
+
+Configure the installed server for a new, empty workspace folder and the approved bridge address.
+This replaces the installed server's current workspace selection, so run your usual `Configure` again
+afterwards. To leave your normal installation alone, install into another folder with `-InstallRoot`
+and give `Configure` a separate `-ClientConfigPath`; use the same `$root` below.
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'Programs\Sunny'
+$data = 'D:\Sunny Qualification\run-1'
+pwsh -File $sunny -Native -Action Configure -InstallRoot $root -WorkspaceDirectory "$data\workspace" -LiveHost 127.0.0.1 -LivePort 9001
+```
+
+Verify the installed version with its own kit, then write the external configuration from the
+installed state. Never edit the template or any other file in the installed version.
+
+```powershell
+$state = Get-Content "$root\state.json" -Raw | ConvertFrom-Json
+$release = "$($state.root)\versions\$($state.current.id)"
+$kit = "$release\operator\live_qualification"
+python "$kit\verify_artifacts.py" --package $release --expected-manifest-sha256 $manifest
+
+$installed = Get-Content "$($state.root)\configuration.json" -Raw | ConvertFrom-Json
+$q = Get-Content "$kit\configuration.json" -Raw | ConvertFrom-Json
+$q.launch_kind = 'native'
+$q.release_directory = $release
+$q.expected_release_manifest_sha256 = $manifest
+$q.expected_commit = $state.current.source_revision
+$q.expected_bridge_source_sha256 = $state.current.bridge_source_sha256
+$q.mcp_command = @($state.configured.entry.command) + $state.configured.entry.args
+$q.host_mount_directory = $q.server_mount_prefix = $state.configured.workspace_directory
+$q.host_workspace = $q.server_workspace = $installed.client.workspace.path
+$q.evidence_directory = "$data\evidence"
+$q.bridge_host = $q.diagnostic_host = '127.0.0.1'
+$q.scratch_set_name = 'SUNNY_HOST_QUALIFICATION_RUN_1'
+$q | ConvertTo-Json -Depth 8 | Set-Content "$data\qualification.json" -Encoding utf8NoBOM
+```
+
+Then record the Live version, edition, Windows version and licences in that file.
+`image_local_immutable_id` and `docker_engine` stay `null`.
+
+Before every launch the kit checks the whole installed version against the trusted checksum. It also
+checks that `state.json` selects that version, that the launcher copy and `configuration.json` are the
+ones the installer wrote, and that `mcp_command` is exactly the installed entry. Extra arguments, an
+alternate configuration, inherited `SUNNY_*` server settings, and paths through a junction or symbolic
+link are refused before anything starts.
+
+Run the read-only inventory first, and continue with
+[scratch approval and probes](#scratch-approval-and-probes):
+
+```powershell
+python "$kit\host_runner.py" --config "$data\qualification.json" inventory
+```
+
+For the lost-reply check, configure the installed server for the proxy's port and keep `bridge_port`
+in the qualification file at the real bridge. Start the proxy in a second window with the same
+variables:
+
+```powershell
+pwsh -File $sunny -Native -Action Configure -InstallRoot $root -WorkspaceDirectory "$data\workspace" -LiveHost 127.0.0.1 -LivePort 9003
+python "$kit\fault_proxy.py" --config "$data\qualification.json" --drop-method sunny_managed_create_clip --log "$data\proxy.jsonl"
+```
+
+The proxy reads the server's private ledger as the same Windows user, through a read-only handle that
+does not block the server. If it cannot read an exact matching fence, it withholds the request.
+Afterwards reconcile the original attempt:
+
+```powershell
+python "$kit\host_runner.py" --config "$data\qualification.json" --attempt ORIGINAL_ATTEMPT_ID reconcile
+```
+
+## Qualify the Docker release
+
+The image owns every kit byte and its read-only release verifier. Exporting wraps the
 exact complete offline release tree, including image archive and operators:
 
 ```bash
@@ -81,7 +180,7 @@ config identities. Tags and inferred labels do not substitute for that graph. Cr
 unit fixtures are not a real cross-store daemon witness. Production runtime JSON and this
 qualification configuration are separate contracts, even though each currently uses version 1.
 
-The final kit launch must be direct `docker run -i --rm --pull=never`, with that selected immutable
+The final Docker kit launch must be direct `docker run -i --rm --pull=never`, with that selected immutable
 image as its actual final image argument and no trailing command override. Bind one existing
 external production JSON file read-only at `/run/sunny/configuration.json`, set exactly
 `SUNNY_CONFIG_PATH=/run/sunny/configuration.json`, and bind the configured existing disposable
@@ -99,13 +198,16 @@ profile; substitute the exact paths and verified ID in the external configuratio
 ```
 
 Executable/operator overlays, extra mounts, entrypoint or container-command changes, legacy/env-file
-selectors, user/workdir overrides and host networking are declined before launch. This POSIX kit
+selectors, user/workdir overrides and host networking are declined before launch. This
 profile does not wrap SunnyClient or establish SSH; use the separately approved forwarded endpoint.
 
 Finish local gates on the integrated release first: real stdio and ordinary Docker networking,
 resolver/unavailable/busy/wrong-pairing/deadline cases, restart, separate-process writer refusal on a
 named volume, and stopped-writer backup/new-volume restore with literal authored/history readback.
-Then manually establish and verify both approved SSH directions as the last machine setup step.
+
+## Scratch approval and probes
+
+These steps apply to both launches; on Windows use the PowerShell forms above. Manually establish and verify both approved SSH directions as the last machine setup step.
 Record actual host identities and loopback-only native/forwarding scope before transfer/install/doctor.
 
 Use a separately saved unique scratch Set named `SUNNY_HOST_QUALIFICATION_...`. Record its original
@@ -130,8 +232,8 @@ For a managed-operation lost-reply check, run the paired `fault_proxy.py` with `
 `--drop-method` and `--log` (use `--help` for the supported methods). Point the client's production
 JSON bridge route at its loopback listener; keep the qualification configuration's `bridge_host`
 and `bridge_port` at the approved native forward. The proxy checks the original durable dispatch
-fence using a bounded, network-isolated child of the same verified image and a read-only `/data`
-bind. This preserves the image user's private history permissions when the host has a different
+fence. For Docker it uses a bounded, network-isolated child of the same verified image and a read-only
+`/data` bind. This preserves the image user's private history permissions when the host has a different
 UID. Failed observation withholds the native request. One matched reply is retained in the evidence
 log and withheld from the client; reconcile using the original token before any further write.
 
@@ -144,8 +246,9 @@ SUNNY_LIVE_SCRATCH_APPROVED=1 \
 python3 -m pytest tests/python/test_live_host.py -s
 ```
 
-It authenticates the full paired release and image-owned kit, actual Docker/source contracts and
-original B/D through a current doctor. It requires the same named stopped scratch Song, recording
+On Windows set both variables with `$env:NAME = 'value'` first and use `python`. The test
+authenticates the full paired release or package and its own kit, the actual launch and source
+contracts, and the original B/D through a current doctor. It requires the same named stopped scratch Song, recording
 and input monitoring Off, a new disposable workspace, and native history saved before and after
 authoring. It leaves the authored material for independent observation and verifies that the release
 inventory stayed unchanged. Old `SUNNY_LIVE_HOST`/legacy command settings no longer select native
@@ -153,7 +256,7 @@ writes. This smoke check does not satisfy the remaining musical/UI/audio obligat
 
 Complete transfer, install, fresh doctor, Confirm, author/revise, reconnect/lost-reply reconciliation,
 update/failed-update recovery, compatible rollback and uninstall without losing user data/history.
-Retain all 23 original groups in the image-owned `obligations.json`, including native runtime types,
+Retain all 23 original groups in the shipped `obligations.json`, including native runtime types,
 independent note/control readback, saved-envelope reopen/recovery, visual/audible observations and
 RDP connect/disconnect audio readiness. Local tests, an owned forward and a doctor pass do not mark
 these groups passed. Keep evidence outside the release and against the exact artifacts/hosts in

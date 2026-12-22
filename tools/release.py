@@ -3,7 +3,8 @@
 Commands build/export create a fresh directory containing image.tar, native/Sunny,
 installer, operator/doctor.py, provenance and release.json. verify needs no Docker
 or network. load verifies that same archive before importing it; it never rebuilds
-or edits native payloads.
+or edits native payloads. The Windows package has its own producer in CMake;
+verify_windows_package only reads one.
 The primary producer uses Docker's OCI-capable image store. A destination store
 may expose a different local ID; load reports that identity separately.
 A local ID, archived OCI digest and published registry digest are separate fields.
@@ -16,6 +17,7 @@ import argparse
 import ast
 import gzip
 import hashlib
+import itertools
 import json
 import re
 import shutil
@@ -598,12 +600,12 @@ def check_pair(root: Path, image: dict) -> tuple[dict, dict, dict]:
     return bridge, provenance, lock
 
 
-def file_inventory(root: Path) -> list[dict]:
+def file_inventory(root: Path, manifest: str = "release.json") -> list[dict]:
     """Record every payload file and reject symlinks or unexpected special paths."""
     files = []
     for path in sorted(root.rglob("*")):
         require(not path.is_symlink(), "Release contains a symbolic link")
-        if path.is_dir() or path == root / "release.json":
+        if path.is_dir() or path == root / manifest:
             continue
         require(path.is_file(), "Release contains a special file")
         files.append(
@@ -772,6 +774,43 @@ def verify_release(root: Path, expected_sha256: str | None = None) -> dict:
         "This producer has no native qualification or publication approval",
     )
     return manifest
+
+
+def verify_windows_package(root: Path, expected_sha256: str) -> dict:
+    """Verify an installed or extracted native package offline against its trusted manifest."""
+    # Lazily: a junction, which is not a symbolic link, is refused before it is entered.
+    for path in itertools.chain((root,), root.rglob("*")):
+        require(path.resolve() == path, "Package contains a redirected path: " + str(path))
+    data = (root / "package.json").read_bytes()
+    require(
+        hashlib.sha256(data).hexdigest() == expected_sha256,
+        "Package manifest differs from trusted checksum",
+    )
+    manifest = json.loads(data)
+    require(
+        manifest["package_schema_version"] == 1
+        and manifest["package"] == {"id": root.name, "platform": "windows-x64"},
+        "Unknown package manifest or identity",
+    )
+    require(
+        bool(REVISION.fullmatch(manifest["source"]["revision"]))
+        and manifest["source"]["modified"] is False,
+        "Package source is not a committed revision",
+    )
+    files = file_inventory(root, "package.json")
+    require(
+        sorted(manifest["files"], key=lambda row: row["path"])
+        == sorted(files, key=lambda row: row["path"]),
+        "Package file checksum/inventory mismatch",
+    )
+    server = [row["sha256"] for row in files if row["path"] == "bin/sunny-mcp.exe"]
+    require(
+        [manifest["server"]] == [{"path": "bin/sunny-mcp.exe", "sha256": item} for item in server],
+        "Package server mismatch",
+    )
+    bridge = root / "remote_script" / "Sunny"
+    require(manifest["bridge"] == bridge_info(bridge), "Package bridge mismatch")
+    return {**manifest, **native_configuration_contract(bridge)}
 
 
 def build_release(output: Path, tag: str) -> dict:

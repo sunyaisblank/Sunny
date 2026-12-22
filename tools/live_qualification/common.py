@@ -1,5 +1,6 @@
 """Host qualification I/O; no Live imports or mutation retry."""
 
+import errno
 import hashlib
 import ipaddress
 import json
@@ -77,7 +78,7 @@ def addresses(host, port, deadline):
 def record(path, kind, **fields):
     """Append one deliberate timestamped qualification observation."""
     row = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kind": kind, **fields}
-    with Path(path).open("a", encoding="utf-8") as stream:
+    with Path(path).open("a", encoding="utf-8", newline="\n") as stream:
         stream.write(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n")
     return row
 
@@ -190,12 +191,35 @@ def approved_origin(configuration):
     return pair
 
 
+def launch_kind(configuration):
+    """Read the explicit launch profile; an original configuration without one is Docker."""
+    kind = configuration.get("launch_kind", "docker")
+    if type(kind) is not str or kind not in ("docker", "native"):
+        raise ValueError("Select launch_kind docker or native")
+    return kind
+
+
+def physical(path, purpose):
+    """Require an existing absolute path that no link, junction or alias redirects."""
+    if type(path) is not str or not path or "\x00" in path:
+        raise ValueError(purpose + " must be an explicit path")
+    value = Path(path)
+    try:
+        direct = value.is_absolute() and value.resolve(strict=True) == value
+    except (OSError, RuntimeError):
+        direct = False
+    if not direct:
+        raise ValueError(purpose + " must exist at a physical path without links: " + path)
+    return value
+
+
 def verify_selected_release(configuration):
     """Verify the immutable full release before native qualification launches or effects."""
+    native = launch_kind(configuration) == "native"
     directory = configuration.get("release_directory")
     if type(directory) is not str or not directory:
         raise ValueError("Select the complete verified release before qualification launches")
-    root = Path(directory)
+    root = physical(directory, "The installed package version") if native else Path(directory)
     checksum = configuration.get("expected_release_manifest_sha256")
     if (
         not isinstance(checksum, str)
@@ -203,7 +227,7 @@ def verify_selected_release(configuration):
         or any(c not in "0123456789abcdef" for c in checksum)
     ):
         raise ValueError("Supply the separately retained release manifest checksum")
-    manifest = root / "release.json"
+    manifest = root / ("package.json" if native else "release.json")
     if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024 * 1024:
         raise ValueError("Supply a physical bounded paired release manifest")
     data = manifest.read_bytes()
@@ -236,7 +260,8 @@ def verify_selected_release(configuration):
     module = ModuleType("sunny_qualification_verifier")
     module.__file__ = str(helper)
     exec(compile(verifier_bytes, str(helper), "exec"), module.__dict__)
-    verified = module.verify_paired_release(root, checksum)
+    verify = module.verify_native_package if native else module.verify_paired_release
+    verified = verify(root, checksum)
     contract = verified["bridge"]["contract"]
     if (
         type(configuration.get("configuration_schema_version")) is not int
@@ -248,17 +273,7 @@ def verify_selected_release(configuration):
         or configuration["expected_bridge_protocol_version"] != contract["bridge_protocol_version"]
         or configuration["expected_target_snapshot_schema_version"]
         != contract["target_snapshot_schema_version"]
-        or type(configuration.get("image_local_immutable_id")) is not str
-        or configuration.get("image_local_immutable_id")
-        not in {
-            verified["image"][name]
-            for name in (
-                "local_immutable_id",
-                "oci_index_digest",
-                "oci_manifest_digest",
-                "oci_config_digest",
-            )
-        }
+        or not selected_image(configuration, verified)
         or (
             configuration.get("expected_commit") is not None
             and configuration["expected_commit"] != verified["source_revision"]
@@ -266,6 +281,22 @@ def verify_selected_release(configuration):
     ):
         raise ValueError("External qualification configuration differs from the verified release")
     return verified
+
+
+def selected_image(configuration, verified):
+    """Join the image to the verified graph; a native run must not claim to have used one."""
+    image = configuration.get("image_local_immutable_id")
+    if launch_kind(configuration) == "native":
+        return image is None
+    return type(image) is str and image in {
+        verified["image"][name]
+        for name in (
+            "local_immutable_id",
+            "oci_index_digest",
+            "oci_manifest_digest",
+            "oci_config_digest",
+        )
+    }
 
 
 def require_primary_context(configuration, observed):
@@ -321,8 +352,91 @@ def legacy_call(client, configuration, command):
     return result
 
 
+def native_command(configuration):
+    """Admit only the launcher entry recorded for the verified, current, configured version.
+
+    The installed operators choose the server from state.json, so its current version,
+    the launcher copy and the production JSON must all join the trusted manifest.
+    """
+    for key in (
+        "SUNNY_CONFIG_PATH",
+        "SUNNY_ABLETON_HOST",
+        "SUNNY_TCP_PORT",
+        "SUNNY_BIND_HOST",
+        "SUNNY_WORKSPACE_PATH",
+        "SUNNY_WORKSPACE_RECOVERY",
+    ):
+        if key in os.environ:
+            raise ValueError("Remove the inherited setting before native qualification: " + key)
+    release = physical(configuration.get("release_directory"), "The installed package version")
+    root = release.parent.parent
+    launcher = physical(str(root / "SunnyClient.ps1"), "The installed launcher")
+    data = {}
+    for name in ("state.json", "configuration.json"):
+        path = physical(str(root / name), "The installed " + name)
+        if path.stat().st_size > 1024 * 1024:
+            raise ValueError("The installed " + name + " exceeds 1 MiB")
+        data[name] = path.read_bytes()
+    package = (release / "package.json").read_bytes()
+    manifest = json.loads(package)
+    state = json.loads(data["state.json"].decode("utf-8-sig"))
+    current, configured = state.get("current") or {}, state.get("configured") or {}
+    launchers = [
+        row["sha256"]
+        for row in manifest["files"]
+        if row["path"] == "installer/windows/SunnyClient.ps1"
+    ]
+    if (
+        hashlib.sha256(package).hexdigest() != configuration["expected_release_manifest_sha256"]
+        or release.parent.name != "versions"
+        or state.get("native_state_schema_version") != 1
+        or state.get("pending") is not None
+        or state.get("root") != str(root)
+        or current.get("id") != release.name
+        or current.get("manifest_sha256") != configuration["expected_release_manifest_sha256"]
+        or current.get("server_sha256") != manifest["server"]["sha256"]
+        or launchers != [hashlib.sha256(launcher.read_bytes()).hexdigest()]
+        or configured.get("configuration_sha256")
+        != hashlib.sha256(data["configuration.json"]).hexdigest()
+    ):
+        raise ValueError(
+            "The verified package is not the current, unchanged and configured installation"
+        )
+    command, entry = configuration.get("mcp_command"), configured.get("entry") or {}
+    if (
+        not isinstance(command, list)
+        or not all(type(value) is str for value in command)
+        or not command
+        or not Path(command[0]).is_absolute()
+        or Path(command[0]).name.lower() != "pwsh.exe"
+        or command[1:]
+        != ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(launcher)]
+        + ["-Action", "Run", "-Native", "-InstallRoot", str(root)]
+        or command != [entry.get("command"), *entry.get("args", [])]
+    ):
+        raise ValueError("Native qualification requires the exact installed launcher entry")
+    client = json.loads(data["configuration.json"])["client"]
+    workspace = (client.get("workspace") or {}).get("path")
+    directory = configuration.get("host_mount_directory")
+    physical(directory, "The disposable workspace directory")
+    if (
+        client["transport"]["mode"] != "tcp"
+        or type(workspace) is not str
+        or configuration.get("host_workspace") != workspace
+        or configuration.get("server_workspace") != workspace
+        or configuration.get("server_mount_prefix") != directory
+        or str(Path(workspace).parent) != directory
+    ):
+        raise ValueError("Workspace or transport differs from the installed production JSON")
+    if os.path.lexists(workspace):
+        physical(workspace, "The disposable workspace")
+    return command
+
+
 def qualification_command(configuration, image):
     """Admit one image-owned final launch with explicit configuration and data mounts."""
+    if launch_kind(configuration) == "native":
+        return native_command(configuration)
     command = configuration.get("mcp_command")
     if (
         not isinstance(command, list)
@@ -457,11 +571,11 @@ class Mcp:
         self.log = log
         self.config = configuration
         verify_selected_release(configuration)
-        qualification_command(configuration, configuration["image_local_immutable_id"])
-        if os.name != "posix":
+        qualification_command(configuration, configuration.get("image_local_immutable_id"))
+        if os.name != ("nt" if launch_kind(configuration) == "native" else "posix"):
             raise ValueError(
-                "The developer qualification kit requires POSIX Python; "
-                "use SunnyDoctor.ps1 for Windows operations"
+                "The Docker qualification launch requires POSIX Python; "
+                "the native launch requires Windows"
             )
         if any(
             key in os.environ
@@ -575,14 +689,23 @@ class Mcp:
 
 
 class BoundedInput:
-    """Write one bounded request through an owned POSIX pipe within its absolute budget."""
+    """Write one bounded request through an owned pipe within its absolute budget."""
 
     def __init__(self, original):
         """Borrow the existing pipe while retaining its original close ownership."""
         self.original = original
         self.deadline = time.monotonic()
         self.last_bytes = 0
-        os.set_blocking(original.fileno(), False)
+        if os.name == "posix":
+            os.set_blocking(original.fileno(), False)
+        else:
+            import _winapi
+            import msvcrt
+
+            # PIPE_READMODE_BYTE | PIPE_NOWAIT: a full pipe refuses at once.
+            # os.set_blocking supports Windows pipes only from Python 3.12.
+            handle = msvcrt.get_osfhandle(original.fileno())
+            _winapi.SetNamedPipeHandleState(handle, 1, None, None)
 
     def write(self, data):
         """Send only once; a partial write followed by timeout remains uncertain."""
@@ -593,11 +716,16 @@ class BoundedInput:
         self.last_bytes = 0
         while offset < len(data):
             wait = min(0.05, remaining(self.deadline))
-            if not select.select([], [fd], [], wait)[1]:
+            if os.name == "posix" and not select.select([], [fd], [], wait)[1]:
                 continue
             try:
                 count = os.write(fd, data[offset : offset + 65536])
-            except BlockingIOError:
+            except OSError as error:
+                # Windows cannot select on a pipe and reports a full one as either error.
+                if error.errno not in (errno.EAGAIN, errno.ENOSPC):
+                    raise
+                if os.name != "posix":
+                    time.sleep(min(0.005, wait))
                 continue
             if count <= 0:
                 raise BrokenPipeError("Qualification stdin closed; preserve the original request")

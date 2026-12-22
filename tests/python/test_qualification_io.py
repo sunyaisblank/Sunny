@@ -16,6 +16,9 @@ from types import ModuleType
 import pytest
 from test_live_end_to_end import _sunny_mcp_binary
 
+# Each platform runs its own supported launch: Docker from POSIX, native on Windows.
+LAUNCH_KIND = "native" if os.name == "nt" else "docker"
+
 
 @pytest.fixture
 def kit(monkeypatch):
@@ -101,8 +104,6 @@ def test_numeric_address_needs_no_dns_and_typed_endpoint_precedes_effects(kit, m
 
 def test_actual_mcp_uses_json_and_owns_its_process_group(kit, tmp_path, monkeypatch):
     """The actual server negotiates MCP and returns the literal authored value before clean EOF."""
-    if os.name != "posix":
-        pytest.skip("Developer qualification uses POSIX Python")
     configuration = tmp_path / "offline configuration.json"
     configuration.write_text(
         json.dumps(
@@ -115,7 +116,7 @@ def test_actual_mcp_uses_json_and_owns_its_process_group(kit, tmp_path, monkeypa
     monkeypatch.setenv("SUNNY_CONFIG_PATH", str(configuration))
     log = tmp_path / "qualification.jsonl"
     with kit.Mcp(
-        {"mcp_command": [str(_sunny_mcp_binary())], "image_local_immutable_id": "io-fixture"}, log
+        {"launch_kind": LAUNCH_KIND, "mcp_command": [str(_sunny_mcp_binary())]}, log
     ) as client:
         score = client.call(
             "score_create",
@@ -136,8 +137,6 @@ def test_actual_mcp_uses_json_and_owns_its_process_group(kit, tmp_path, monkeypa
 
 def test_unread_child_stdin_cannot_block_a_musical_request(kit, tmp_path):
     """An actual backpressured pipe expires and the owned child is reaped without retry."""
-    if os.name != "posix":
-        pytest.skip("Developer qualification uses POSIX Python")
     script = tmp_path / "unread-input.py"
     script.write_text(
         "import json,sys,time\n"
@@ -149,9 +148,9 @@ def test_unread_child_stdin_cannot_block_a_musical_request(kit, tmp_path):
     log = tmp_path / "uncertain.jsonl"
     client = kit.Mcp(
         {
+            "launch_kind": LAUNCH_KIND,
             "mcp_command": [sys.executable, str(script)],
             "mcp_timeout": 2,
-            "image_local_immutable_id": "io-fixture",
         },
         log,
     )
