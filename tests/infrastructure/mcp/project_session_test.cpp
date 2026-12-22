@@ -624,6 +624,21 @@ TEST_CASE("Project history capacity bounds the complete shared authoring timelin
     CHECK(fixture.call("score_undo", {{"score_id", 1}}).contains("error"));
 }
 
+TEST_CASE("Project history keeps the newest 64 edits by default", "[mcp][project][authoring]") {
+    ProjectFixture fixture;
+    for (int value = 1000; value < 1065; ++value)
+        REQUIRE(!fixture
+                     .call("set_parameter",
+                           {{"profile_id", 1}, {"path", "source.filter.cutoff"}, {"value", value}})
+                     .contains("error"));
+    CHECK(fixture.session.project->projects.at(1).undo_entries.size() == 64);
+    for (int step = 0; step < 64; ++step)
+        REQUIRE(!fixture.call("score_undo", {{"score_id", 1}}).contains("error"));
+    // The first of the 65 edits left the history, so its value remains.
+    CHECK(*get_parameter(*fixture.session.timbre->find(1), "source.filter.cutoff") ==
+          Catch::Approx(1000));
+}
+
 TEST_CASE("Project history preserves finite quiet Mix levels and rejects infinity atomically",
           "[mcp][project][authoring]") {
     ProjectFixture fixture;

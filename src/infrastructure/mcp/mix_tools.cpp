@@ -1365,13 +1365,14 @@ void register_mix_tools(McpServer& server, std::shared_ptr<MixSession> session) 
            {"integrated_lufs",
             {{"type", "number"}, {"description", "Target integrated loudness LUFS"}}},
            {"true_peak_dbfs",
-            {{"type", "number"}, {"description", "True peak ceiling dBFS (default -1.0)"}}},
+            {{"type", "number"},
+             {"description", "True peak ceiling dBFS (default: the limit of the standard)"}}},
            {"loudness_range_lu", {{"type", "number"}, {"description", "Target loudness range LU"}}},
            {"standard",
             {{"type", "integer"},
              {"description",
               "LoudnessStandard enum: 0=StreamingLoud, 1=StreamingDynamic, 2=Broadcast, 3=Film, "
-              "4=Vinyl, 5=Custom"}}}}},
+              "4=Vinyl, 5=Custom. Default: StreamingLoud when the values meet it, else Custom"}}}}},
          {"required", json::array({"graph_id", "integrated_lufs"})}},
         [session](const json& params) -> json {
             const auto graph_id =
@@ -1380,7 +1381,6 @@ void register_mix_tools(McpServer& server, std::shared_ptr<MixSession> session) 
             if (!g) return graph_not_found(graph_id);
             LoudnessTarget target;
             target.integrated_lufs = static_cast<float>(params.at("integrated_lufs").get<double>());
-            target.true_peak_dbfs = static_cast<float>(params.value("true_peak_dbfs", -1.0));
             if (params.contains("loudness_range_lu"))
                 target.loudness_range_lu =
                     static_cast<float>(params["loudness_range_lu"].get<double>());
@@ -1388,6 +1388,12 @@ void register_mix_tools(McpServer& server, std::shared_ptr<MixSession> session) 
                 checked_enum_or<LoudnessStandard>(params, "standard", 0, LoudnessStandard_Max);
             if (!std) return error_response("Invalid loudness standard");
             target.standard = *std;
+            const double peak = target.standard == LoudnessStandard::Film    ? -2.0
+                                : target.standard == LoudnessStandard::Vinyl ? -0.5
+                                                                             : -1.0;
+            target.true_peak_dbfs = static_cast<float>(params.value("true_peak_dbfs", peak));
+            if (!params.contains("standard") && !matches_loudness_standard(target))
+                target.standard = LoudnessStandard::Custom;
             if (!set_loudness_target(*g, target))
                 return error_response(
                     "Loudness target requires integrated_lufs <= 0 LUFS, true_peak_dbfs <= 0 "

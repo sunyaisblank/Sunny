@@ -307,6 +307,42 @@ TEST_CASE("Selected native project plans fit the real public apply byte limit",
     CHECK(fixture.session.realization->store->attempts().empty());
 }
 
+TEST_CASE("Selected native project plans bound Parts, routing phases and removed Parts",
+          "[mcp][realization][coordinator][capacity]") {
+    // The largest admitted count is refused later, for a different reason.
+    Directory directory;
+    LostReplyTransport transport;
+    Fixture fixture(&transport);
+    transport.session = &fixture.session;
+    REQUIRE(fixture.call("workspace_save", {{"path", (directory.path / "limits.json").string()}})
+                .at("success") == true);
+    const auto over_limit = [&](std::size_t parts, std::size_t routes, std::size_t removed) {
+        json selection{{"score_id", 1},
+                       {"expected_project_revision", 1},
+                       {"parts", json::array()},
+                       {"routing", json::array()},
+                       {"retire_part_ids", json::array()}};
+        for (std::size_t index = 0; index < parts; ++index)
+            selection["parts"].push_back({{"part_id", index + 1}});
+        for (std::size_t index = 0; index < routes; ++index)
+            selection["routing"].push_back(
+                {{"part_id", 1}, {"kind", "send_level"}, {"aux_id", index + 1}});
+        for (std::size_t index = 0; index < removed; ++index)
+            selection["retire_part_ids"].push_back(1000 + index);
+        const auto result = fixture.call("project_realization_plan", selection);
+        INFO(result.dump());
+        CHECK(result.at("success") == false);
+        return result.at("error").get<std::string>().starts_with("Select at most");
+    };
+    CHECK_FALSE(over_limit(64, 0, 0));
+    CHECK(over_limit(65, 0, 0));
+    CHECK_FALSE(over_limit(1, 128, 0));
+    CHECK(over_limit(1, 129, 0));
+    CHECK_FALSE(over_limit(1, 0, 64));
+    CHECK(over_limit(1, 0, 65));
+    CHECK(transport.mutations == 0);
+}
+
 TEST_CASE("Native product requires durable namespace before any bridge operation",
           "[mcp][realization][fence]") {
     LostReplyTransport transport;

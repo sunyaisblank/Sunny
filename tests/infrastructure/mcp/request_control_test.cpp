@@ -254,21 +254,29 @@ TEST_CASE("Batch admission cannot inherit a doctor ahead of the worker",
     });
     OwnedIo io;
     auto running = std::async(std::launch::async, [&] { server.run(io); });
+    // Only versions before 2025-06-18 admit a batch.
+    io.feed(R"({"jsonrpc":"2.0","id":0,"method":"initialize",)"
+            R"("params":{"protocolVersion":"2025-03-26"}})"
+            "\n");
+    const auto ready_until = std::chrono::steady_clock::now() + 1s;
+    while (io.output().empty() && std::chrono::steady_clock::now() < ready_until)
+        std::this_thread::sleep_for(1ms);
+    const auto handshake = io.output().size();
     io.feed(json::array({named_tool(1, "doctor_ableton"), named_tool(2, "writer")}).dump() + "\n");
     const bool doctor_held = held.get_future().wait_for(1s) == std::future_status::ready;
     const bool admitted = io.wait_input_processed();
     release.set_value();
     const auto until = std::chrono::steady_clock::now() + 1s;
-    while (io.output().empty() && std::chrono::steady_clock::now() < until)
+    while (io.output().size() == handshake && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(1ms);
-    const auto batch_text = io.output();
+    const auto batch_text = io.output().substr(handshake);
     io.feed(named_tool(3, "origin").dump() + "\n");
     // wait_reply handles single replies; the preceding batch is read separately.
     const auto future_until = std::chrono::steady_clock::now() + 1s;
-    while (io.output().size() == batch_text.size() &&
+    while (io.output().size() == handshake + batch_text.size() &&
            std::chrono::steady_clock::now() < future_until)
         std::this_thread::sleep_for(1ms);
-    const auto future_text = io.output().substr(batch_text.size());
+    const auto future_text = io.output().substr(handshake + batch_text.size());
     io.close();
     REQUIRE(running.wait_for(2s) == std::future_status::ready);
     running.get();
@@ -674,7 +682,7 @@ TEST_CASE("An output deadline revokes active native permission without requiring
     CHECK(server.process_request(tool(8)).is_null());
 }
 
-TEST_CASE("Saturated admission still returns null-ID errors for invalid requests",
+TEST_CASE("Saturated admission still returns errors without an ID for invalid requests",
           "[mcp][stdio][admission][bounded]") {
     McpServer server;
     OwnedIo io;
@@ -709,7 +717,8 @@ TEST_CASE("Saturated admission still returns null-ID errors for invalid requests
     while (std::getline(lines, line)) {
         const auto response = json::parse(line);
         if (response.contains("error") && response.at("error").at("code") == -32600) {
-            CHECK(response.at("id").is_null());
+            // No handshake, so an unreadable ID is left out.
+            CHECK_FALSE(response.contains("id"));
             ++invalid;
         }
     }

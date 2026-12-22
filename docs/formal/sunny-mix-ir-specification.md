@@ -99,7 +99,7 @@ ChannelStrip[] ──→ GroupBus[] ──→ MasterBus ──→ Output
 | `id` | `Id<MixGraph>` | Unique identifier |
 | `channels` | `Vec<ChannelStrip>` | One per Score IR Part |
 | `group_buses` | `Vec<GroupBus>` | Grouping and collective processing |
-| `aux_sends` | `Vec<AuxBus>` | Parallel effects buses |
+| `aux_buses` | `Vec<AuxBus>` | Parallel effects buses |
 | `master_bus` | `MasterBus` | Master output chain |
 | `mix_annotations` | `Vec<MixAnnotation>` | Semantic intent annotations |
 | `reference_profiles` | `Vec<ReferenceProfile>` | Target mix characteristics |
@@ -115,6 +115,9 @@ ChannelStrip[] ──→ GroupBus[] ──→ MasterBus ──→ Output
 - No group bus routes to a group bus that is its own ancestor.
 - Aux sends do not create feedback loops (an aux return does not feed back into the same aux bus's input).
 - Every channel ultimately reaches the master bus through some path.
+
+An aux feedback loop runs through enabled sends only. It is reported as a Warning (rule X14) so
+that a stored graph that contains one can still be opened and corrected.
 
 ---
 
@@ -314,7 +317,7 @@ refuses an unrepresentable enabled send rather than clamping it (§10.1).
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `filter_type` | `EQBandType` | Typically `HighPass` or `BandPass` |
+| `filter_type` | `EQBandType` | Typically `LowCut` or `Peak` |
 | `frequency` | `f32` | Frequency in Hz |
 | `q` | `f32` | Bandwidth |
 
@@ -703,7 +706,9 @@ Each stage is optional; the chain is configured by the agent based on genre and 
 Every value is relative to digital full scale (ITU-R BS.1770, EBU R128), so a positive target is
 unreachable. A LoudnessTarget therefore requires finite `integrated_lufs <= 0`, finite
 `true_peak_dbfs <= 0`, and, when present, a finite non-negative `loudness_range_lu` (rule X13).
-`set_loudness_target` rejects a target outside this domain without mutation.
+`set_loudness_target` rejects a target outside this domain without mutation. A target that names a
+standard other than `Custom` should have that row's integrated loudness and a true peak no higher
+than that row's limit; a difference is a Warning (rule X14).
 
 ### 7.4 DitheringConfig
 
@@ -763,7 +768,7 @@ The *ReferenceProfile* system allows an agent to mix toward the characteristics 
 | Field | Type | Description |
 |-------|------|-------------|
 | `crest_factor` | `f32` | Peak-to-RMS ratio in dB |
-| `loudness_range` | `f32` | LRA in LU (per ITU-R BS.1770) |
+| `loudness_range` | `f32` | LRA in LU (per EBU Tech 3342) |
 | `dynamic_range_dr` | `f32` | DR value (per Pleasurize Music Foundation) |
 | `peak_to_loudness_ratio` | `f32` | PLR in dB |
 
@@ -1102,9 +1107,10 @@ caller-supplied.
 | X1 | Error | Every Score IR Part has a corresponding ChannelStrip |
 | X2 | Error | Signal flow graph is acyclic |
 | X3 | Error | Every channel reaches the master bus through some path |
+| X3b | Error | Group nesting is deeper than the graph's maximum (§15.1(4)) |
 | X4 | Warning | Channel has no insert processing (intentional?) |
-| X5 | Warning | Channel fader is at −∞ (silence) but not muted |
-| X6 | Error | Sidechain source references a non-existent channel or bus |
+| X5 | Warning | Channel's effective fader level is below −96 dB (treated as −∞, silence) but the channel is not muted |
+| X6 | Error | Sidechain source references a non-existent channel or bus, or a send references a non-existent AuxBus |
 | X7 | Error | Any effect variant violates its documented finite numeric/cardinality domain, or Channel input trim is non-finite/outside [-24,+24] dB |
 | X8 | Error | An effect target mapping has an unresolved path, invalid domain/curve, empty target, or same-effect target alias |
 | X9 | Error | Relative faders contain a missing reference, dependency cycle, non-finite value, invalid loudness target, or derived value above +12 dB |
@@ -1112,6 +1118,7 @@ caller-supplied.
 | X11 | Error | A Channel/Group send level is non-finite or above +12 dB, or the same source contains more than one send record for an AuxBus |
 | X12 | Error | An automation lane has an unresolvable target (§9.2), an undefined interpolation mode, no breakpoint, a non-finite value, a time before bar 1 beat 0, or breakpoint times that are not strictly increasing (§15.3(9)) |
 | X13 | Error | The master loudness target has integrated loudness above 0 LUFS, true peak above 0 dBTP, or a non-finite or negative loudness range (§7.3) |
+| X14 | Warning | A spatial axis or width is outside its range (§6.2), an aux return level is non-finite or above +12 dB, an aux bus returns to a missing group or feeds itself (§1.3), a dither bit depth is neither 16 nor 24 (§7.4), or a loudness target disagrees with its named standard (§7.3) |
 
 X7 uses a deliberately target-independent, tractable source envelope. Device-specific intervals
 remain mapping facts:
@@ -1154,8 +1161,8 @@ relocate position-addressed automation to preserve the identities of retained ef
 |------|----------|-------------|
 | I1 | Info | Channel has no ChannelIntent annotation |
 | I2 | Info | Group has no GroupIntent annotation |
-| I3 | Warning | Channel marked as `Lead` role but fader level is below average |
-| I4 | Warning | Channel marked as `Foundation` but has a high-pass filter removing sub-bass |
+| I3 | Warning | Channel marked as `Lead` role but its effective fader level is below the mean of the unmuted channels |
+| I4 | Warning | Channel marked as `Foundation` but has an enabled low-cut EQ band above 60 Hz, removing sub-bass |
 | I5 | Info | Depth positions are all the same (flat depth staging) |
 
 ---
@@ -1192,6 +1199,7 @@ relocate position-addressed automation to preserve the identities of retained ef
 | `remove_mix_effect` | Remove an unreferenced effect and relocate later effect lanes atomically |
 | `reorder_mix_effects` | Apply an exact effect-ID permutation to a canonical owner chain; lanes follow effect identities |
 | `remove_mix_parameter_mapping` | Remove one mapping by effect identity and source path |
+| `set_channel_input_trim` | Set the input gain trim in dB, within [-24, +24] |
 | `set_channel_level` | Set an absolute fader value and clear prior relative intent |
 | `set_channel_flags` | Set selected authored mute/solo booleans atomically; preserve other flags and Channels |
 | `set_channel_relative_level` | Set and transactionally preflight a channel relation |
@@ -1274,7 +1282,7 @@ snake_case fields, Beat values as `{"n": ..., "d": ...}`, enumerations as intege
 the current schema). Version 2 added `delay` and `reverb`; version 3 requires every encoded effect
 to carry a `parameter_map` object. The reader migrates version 1 and 2 effects to an empty map,
 without inventing target facts. Unknown effect discriminators or malformed mappings are format
-errors, and the MixGraph-internal rules (X0 and X2–X13) run after parsing. No binary Mix IR codec is implemented or
+errors, and the MixGraph-internal rules (X0 and X2–X14) run after parsing. No binary Mix IR codec is implemented or
 advertised.
 
 ### 13.2 Invariant Re-Validation on Load

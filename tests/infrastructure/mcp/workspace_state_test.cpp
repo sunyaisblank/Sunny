@@ -274,6 +274,99 @@ TEST_CASE("Corrupt workspace candidates cannot change live documents history pla
     CHECK(snapshot(fixture.session) == valid);
 }
 
+TEST_CASE("Workspace envelope refuses every malformed record", "[mcp][workspace][persistence]") {
+    Fixture fixture;
+    const auto valid = snapshot(fixture.session);
+    REQUIRE(workspace_from_json(valid).has_value());
+    const auto refused = [&](const std::string& what, const auto& change) {
+        auto bad = valid;
+        change(bad);
+        INFO(what);
+        REQUIRE(bad != valid);
+        CHECK_FALSE(workspace_from_json(bad).has_value());
+    };
+
+    for (const auto& [field, value] : valid.items()) {
+        static_cast<void>(value);
+        refused("missing " + field, [&](json& bad) { bad.erase(field); });
+    }
+    for (const auto& [name, value] : valid.at("counters").items()) {
+        static_cast<void>(value);
+        refused("missing counter " + name, [&](json& bad) { bad["counters"].erase(name); });
+        refused("zero counter " + name, [&](json& bad) { bad["counters"][name] = 0; });
+    }
+    // The fixture represents one identity in each of these stores.
+    for (const auto* name : {"next_score_id",
+                             "next_profile_id",
+                             "next_timbre_effect_id",
+                             "next_preset_id",
+                             "next_graph_id",
+                             "next_group_id",
+                             "next_mix_effect_id",
+                             "next_composer_id",
+                             "next_work_id"})
+        refused(std::string("reused counter ") + name,
+                [&](json& bad) { bad["counters"][name] = 1; });
+
+    for (const auto* list :
+         {"scores", "timbre_profiles", "mix_graphs", "projects", "native_realization", "counters"})
+        refused(std::string("unknown field in ") + list, [&](json& bad) {
+            auto& owner = bad[list].is_array() ? bad[list][0] : bad[list];
+            owner["extra"] = 1;
+        });
+    refused("unknown envelope field", [](json& bad) { bad["extra"] = 1; });
+    refused("other format", [](json& bad) { bad["format"] = "sunny"; });
+    refused("version zero", [](json& bad) { bad["version"] = 0; });
+    refused("zero store identity", [](json& bad) { bad["scores"][0]["id"] = 0; });
+    refused("duplicate preset",
+            [](json& bad) { bad["preset_library"].push_back(bad["preset_library"][0]); });
+    refused("zero preset", [](json& bad) { bad["preset_library"][0]["id"] = 0; });
+    refused("morph without its preset", [](json& bad) { bad["preset_library"] = json::array(); });
+    refused("zero revision", [](json& bad) { bad["projects"][0]["revision"] = 0; });
+    refused("revision away from its floor", [](json& bad) { bad["projects"][0]["revision"] = 5; });
+    refused("Score version away from its floor",
+            [](json& bad) { bad["namespace_history"]["scores"][0]["version_floor"] = 5; });
+    refused("project without its graph", [](json& bad) { bad["projects"][0]["mix_graph_id"] = 9; });
+    refused("empty history location",
+            [](json& bad) { bad["native_realization"]["history_base_directory"] = ""; });
+    refused("version 1 without its namespace history", [](json& bad) {
+        bad["version"] = 1;
+        bad.erase("native_realization");
+        bad.erase("namespace_history");
+    });
+    refused("version 1 with native realization", [](json& bad) { bad["version"] = 1; });
+}
+
+TEST_CASE("Workspace refuses a Mix graph or Timbre profile owned by two projects",
+          "[mcp][workspace][persistence]") {
+    Fixture fixture;
+    Fixture other(2);
+    auto& session = fixture.session;
+    session.score->scores.merge(other.session.score->scores);
+    session.score->next_score_id = 3;
+    session.timbre->profiles.merge(other.session.timbre->profiles);
+    session.timbre->next_profile_id = 3;
+    session.timbre->preset_library.push_back(other.session.timbre->preset_library.at(0));
+    session.timbre->next_preset_id = 3;
+    session.mix->graphs.merge(other.session.mix->graphs);
+    session.mix->next_graph_id = 3;
+    session.project->projects.merge(other.session.project->projects);
+    const auto valid = snapshot(session);
+    REQUIRE(workspace_from_json(valid).has_value());
+
+    auto shared_graph = valid;
+    shared_graph["projects"][1]["mix_graph_id"] = 1;
+    const auto graph_result = workspace_from_json(shared_graph);
+    REQUIRE_FALSE(graph_result.has_value());
+    CHECK(graph_result.error().message.find("Mix graph") != std::string::npos);
+
+    auto shared_profile = valid;
+    shared_profile["projects"][1]["timbre_profile_ids"] = {1};
+    const auto profile_result = workspace_from_json(shared_profile);
+    REQUIRE_FALSE(profile_result.has_value());
+    CHECK(profile_result.error().message.find("Timbre profile") != std::string::npos);
+}
+
 TEST_CASE(
     "Workspace envelope delegates supported child migrations without guessing typed reservations",
     "[mcp][workspace][persistence]") {

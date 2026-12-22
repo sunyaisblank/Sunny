@@ -5,7 +5,7 @@
  *
  * Implements the validation rules from Timbre Spec §10:
  *
- *   Structural (T1-T13):
+ *   Structural (T1-T14):
  *     T1 Error:   Every Score IR Part has a corresponding TimbreProfile
  *     T2 Error:   SoundSource type is valid and all required fields present
  *     T3 Warning: Filter cutoff exceeds Nyquist frequency
@@ -14,18 +14,19 @@
  *     T6 Error:   Effect chain contains a cycle (structurally impossible)
  *     T7 Error:   Modulation routing source/target/depth is invalid
  *     T8 Info:    Semantic descriptors are stale
- *     T9 Warning: TimbreRenderingConfig has unmapped parameters
+ *     T9 Warning: TimbreRenderingConfig names a device but maps no parameter
  *     T10 Error:  Rendering mapping cannot be resolved or materialised
  *     T11 Error:  Timbral automation is structurally invalid
  *     T12 Error:  An owned modulation generator or macro is invalid
  *     T13 Error:  An intrinsic source/effect/descriptor domain is invalid,
  *                 an effect identity is zero/duplicated, or sample rate is invalid
+ *     T14 Warning: A stored value exceeds a declared range that T13 admits
  *
  * Validation produces a vector of Diagnostic. Error-level
  * diagnostics block compilation; warnings and info do not.
  *
  * Invariants:
- * - validate_timbre runs all single-profile rules (T2-T13)
+ * - validate_timbre runs all single-profile rules (T2-T14)
  * - validate_timbre_correspondence runs T1
  * - Diagnostics are deterministic given the same input
  */
@@ -44,7 +45,7 @@ namespace sunny::core {
 // =============================================================================
 
 /**
- * @brief Run all single-profile validation rules (T2-T13) on a TimbreProfile
+ * @brief Run all single-profile validation rules (T2-T14) on a TimbreProfile
  *
  * @param profile           The timbre profile to validate
  * @param sample_rate_hz    System sample rate for Nyquist checks (default 44100)
@@ -77,6 +78,7 @@ namespace sunny::core {
 [[nodiscard]] Result<void> validate_modulation_lfo(const LFO& lfo);
 [[nodiscard]] Result<void> validate_modulation_envelope(const Envelope& envelope);
 [[nodiscard]] Result<void> validate_modulation_step_sequencer(const StepSequencer& sequencer);
+[[nodiscard]] Result<void> validate_mapping_curve(const MappingCurve& curve);
 [[nodiscard]] Result<void> validate_modulation_macro(const TimbreProfile& profile,
                                                      const MacroKnob& macro);
 

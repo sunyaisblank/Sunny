@@ -10,6 +10,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <deque>
 #include <limits>
 #include <sunny/core/timbre/serialization.hpp>
 #include <sunny/core/timbre/workflows.hpp>
@@ -1019,8 +1020,8 @@ TEST_CASE("search_presets filters by brightness range", "[timbre-ir][workflow]")
     library.push_back(p3);
 
     PresetSearchQuery q;
-    q.min_brightness = 0.4f;
-    q.max_brightness = 0.6f;
+    q.brightness.minimum = 0.4f;
+    q.brightness.maximum = 0.6f;
     auto results = search_presets(library, q);
     REQUIRE(results.size() == 1);
     CHECK(results[0].name == "Medium");
@@ -1487,4 +1488,241 @@ TEST_CASE("Timbre replacement retains reference semantics or rejects kind change
     REQUIRE(remove_parameter_mapping(profile, "insert_chain.effects[0].threshold"));
     REQUIRE(replace_effect(profile, {EffectId{1}, ReverbEffect{}, true, 1.0f}));
     CHECK(profile.insert_chain.effects[0].id == EffectId{1});
+}
+
+namespace {
+
+/// Number of JSON values stored as floating point: every continuous leaf, however named.
+std::size_t float_leaves(const nlohmann::json& value) {
+    if (value.is_number_float()) return 1;
+    std::size_t count = 0;
+    if (value.is_structured())
+        for (const auto& child : value)
+            count += float_leaves(child);
+    return count;
+}
+
+TimbreProfile profile_with(SoundSourceVariant source) {
+    auto profile = create_timbre_profile(TimbreProfileId{1}, PartId{1}, "Full");
+    profile.source.data = std::move(source);
+    return profile;
+}
+
+Envelope released() {
+    return Envelope{
+        .stages = {{1.0f, 1.0f, EnvelopeCurve::Linear}, {2.0f, 0.0f, EnvelopeCurve::Exponential}}};
+}
+
+Filter filter_with_envelope() {
+    Filter filter;
+    filter.envelope = released();
+    return filter;
+}
+
+} // namespace
+
+TEST_CASE("save_preset records every continuous leaf of the profile", "[timbre-ir][workflow]") {
+    std::deque<TimbreProfile> profiles; // move-only elements must not relocate
+
+    SubtractiveSynth subtractive;
+    subtractive.oscillators = {Oscillator{}, Oscillator{}};
+    subtractive.oscillators[0].waveform.type = WaveformType::SuperSaw;
+    subtractive.oscillators[1].waveform = {
+        WaveformType::Custom, 0.0f, 7, {{1, 1.0f, 0.0f}, {2, 0.5f, 0.0f}}};
+    subtractive.oscillator_mix = {0.5f, 0.5f};
+    subtractive.filter = filter_with_envelope();
+    subtractive.filter_2 = Filter{};
+    subtractive.amplifier = released();
+    subtractive.noise = NoiseGenerator{};
+    subtractive.unison = UnisonConfig{};
+    subtractive.portamento = PortamentoConfig{};
+    profiles.push_back(profile_with(std::move(subtractive)));
+
+    FMSynth fm;
+    fm.operators = {FMOperator{}, FMOperator{}};
+    fm.operators[1].fixed_frequency = 110.0f;
+    fm.operators[1].envelope = released();
+    fm.algorithm.use_preset = false;
+    fm.algorithm.custom_routing = {{0, 1, 0.5f}};
+    profiles.push_back(profile_with(std::move(fm)));
+
+    WavetableSynth wavetable;
+    wavetable.filter = filter_with_envelope();
+    wavetable.amplifier = released();
+    profiles.push_back(profile_with(std::move(wavetable)));
+
+    profiles.push_back(profile_with(GranularSynth{}));
+
+    AdditiveSynth additive;
+    additive.partials = {PartialDefinition{}, PartialDefinition{}};
+    additive.partials[1].envelope = released();
+    additive.global_envelope = released();
+    profiles.push_back(profile_with(std::move(additive)));
+
+    profiles.push_back(profile_with(PhysicalModelSource{}));
+
+    SamplerSource sampler;
+    sampler.library = "Library";
+    sampler.filter = Filter{};
+    sampler.envelope_override = released();
+    sampler.microphone_positions = {{"Close", 1.0f, true}, {"Tree", 0.5f, true}};
+    profiles.push_back(profile_with(sampler));
+
+    HybridSource hybrid;
+    for (int i = 0; i < 2; ++i) {
+        hybrid.layers.push_back(std::make_unique<SoundSourceData>());
+        hybrid.layers.back()->data = sampler;
+    }
+    hybrid.routing.mix_levels = {0.5f, 0.25f};
+    profiles.push_back(profile_with(std::move(hybrid)));
+
+    for (std::size_t i = 0; i < profiles.size(); ++i) {
+        CAPTURE(i);
+        auto& profile = profiles[i];
+        DelayEffect delay;
+        delay.filter = Filter{};
+        CompressorEffect compressor;
+        compressor.sidechain = SidechainConfig{PartId{2}, Filter{}};
+        const std::vector<EffectParameters> effects{DistortionEffect{},
+                                                    delay,
+                                                    ReverbEffect{},
+                                                    ChorusEffect{},
+                                                    PhaserEffect{},
+                                                    FlangerEffect{},
+                                                    EQEffect{{EQBand{}, EQBand{}}},
+                                                    compressor};
+        for (std::size_t effect = 0; effect < effects.size(); ++effect)
+            profile.insert_chain.effects.push_back(
+                Effect{EffectId{effect + 1}, effects[effect], true, 1.0f});
+        LFO lfo;
+        lfo.waveform = LFOWaveformType::Custom;
+        lfo.custom_points = {{0.0f, 0.0f}, {1.0f, 1.0f}};
+        profile.modulation.lfos = {lfo};
+        profile.modulation.envelopes = {released()};
+        profile.modulation.step_sequencers = {StepSequencer{{0.0f, 0.5f, 1.0f}}};
+        profile.modulation.macro_knobs = {
+            MacroKnob{0,
+                      "Tone",
+                      0.5f,
+                      {{"insert_chain.effects[0].drive",
+                        0.0f,
+                        1.0f,
+                        {MappingCurveType::Custom, {{0.0f, 0.0f}, {1.0f, 1.0f}}}}}}};
+        REQUIRE(is_timbre_valid(profile));
+
+        const auto preset = save_preset(profile, TimbrePresetId{1}, "Full");
+        const auto stored = timbre_to_json(profile);
+        CHECK(preset.parameter_state.size() == float_leaves(stored.at("source")) +
+                                                   float_leaves(stored.at("insert_chain")) +
+                                                   float_leaves(stored.at("modulation")));
+        for (const auto& [path, value] : preset.parameter_state) {
+            CAPTURE(path);
+            const auto read = get_parameter(profile, path);
+            REQUIRE(read.has_value());
+            CHECK(*read == value);
+        }
+    }
+}
+
+TEST_CASE("load_preset restores an edited profile exactly", "[timbre-ir][workflow]") {
+    auto profile = create_timbre_profile(TimbreProfileId{1}, PartId{1}, "Round trip");
+    REQUIRE(add_effect(profile, Effect{EffectId{1}, ReverbEffect{}, true, 1.0f}));
+    const auto saved = timbre_to_json(profile);
+    const auto preset = save_preset(profile, TimbrePresetId{1}, "Start");
+
+    // The two cuts move past each other's old values: restoring them one at a
+    // time would pass through a low cut above the high cut.
+    REQUIRE(set_parameter(profile, "insert_chain.effects[0].eq_low_cut", 20.0f));
+    REQUIRE(set_parameter(profile, "insert_chain.effects[0].eq_high_cut", 70.0f));
+    REQUIRE(set_parameter(profile, "source.amplifier.stages[0].duration", 900.0f));
+    REQUIRE(load_preset(profile, preset));
+    CHECK(timbre_to_json(profile) == saved);
+}
+
+TEST_CASE("load_preset leaves the profile alone when the loaded values are invalid together",
+          "[timbre-ir][workflow]") {
+    auto profile = create_timbre_profile(TimbreProfileId{1}, PartId{1}, "Atomic");
+    REQUIRE(add_effect(profile, Effect{EffectId{1}, ReverbEffect{}, true, 1.0f}));
+    const auto before = timbre_to_json(profile);
+    TimbrePreset preset;
+    preset.semantic_descriptors.brightness = 0.9f;
+    preset.parameter_state = {{"insert_chain.effects[0].eq_low_cut", 9000.0f},
+                              {"insert_chain.effects[0].eq_high_cut", 8000.0f}};
+    CHECK_FALSE(load_preset(profile, preset));
+    CHECK(timbre_to_json(profile) == before);
+}
+
+TEST_CASE("search_presets filters by description, every descriptor and compatibility",
+          "[timbre-ir][workflow]") {
+    TimbrePreset airy;
+    airy.id = TimbrePresetId{1};
+    airy.name = "Airy";
+    airy.description = "Slow choir";
+    airy.semantic_descriptors.weight = 0.1f;
+    airy.parameter_state = {{"source.filter.cutoff", 900.0f}};
+    TimbrePreset heavy;
+    heavy.id = TimbrePresetId{2};
+    heavy.name = "Heavy";
+    heavy.semantic_descriptors.weight = 0.9f;
+    heavy.parameter_state = {{"source.feedback", 0.4f}};
+    const std::vector<TimbrePreset> library{airy, heavy};
+    const auto ids = [&](const PresetSearchQuery& query) {
+        std::vector<std::uint64_t> found;
+        for (const auto& preset : search_presets(library, query))
+            found.push_back(preset.id.value);
+        return found;
+    };
+
+    PresetSearchQuery text;
+    text.name_contains = "choir";
+    CHECK(ids(text) == std::vector<std::uint64_t>{1});
+    CHECK(ids({}) == std::vector<std::uint64_t>{1, 2});
+
+    for (const auto member : {&PresetSearchQuery::brightness,
+                              &PresetSearchQuery::warmth,
+                              &PresetSearchQuery::roughness,
+                              &PresetSearchQuery::width,
+                              &PresetSearchQuery::density,
+                              &PresetSearchQuery::movement,
+                              &PresetSearchQuery::weight}) {
+        PresetSearchQuery none;
+        (none.*member).minimum = 0.95f;
+        CHECK(ids(none).empty());
+    }
+    PresetSearchQuery light;
+    light.weight.maximum = 0.5f;
+    CHECK(ids(light) == std::vector<std::uint64_t>{1});
+
+    const auto subtractive = create_timbre_profile(TimbreProfileId{1}, PartId{1}, "Subtractive");
+    PresetSearchQuery compatible;
+    compatible.compatible_with = &subtractive;
+    CHECK(ids(compatible) == std::vector<std::uint64_t>{1});
+    const auto fm = profile_with(FMSynth{{FMOperator{}}, {}, 0.0f});
+    compatible.compatible_with = &fm;
+    CHECK(ids(compatible) == std::vector<std::uint64_t>{2});
+}
+
+TEST_CASE("morph_presets refuses a curve that is not defined on the whole interval",
+          "[timbre-ir][workflow]") {
+    auto profile = create_timbre_profile(TimbreProfileId{1}, PartId{1}, "Morph");
+    TimbrePreset from;
+    from.id = TimbrePresetId{1};
+    TimbrePreset to;
+    to.id = TimbrePresetId{2};
+    PresetMorph morph{from.id, to.id, SCORE_START, ScoreTime{2, Beat::zero()}, {}};
+    morph.curve.type = MappingCurveType::Custom;
+    CHECK_FALSE(morph_presets(profile, morph, {from, to}));
+    CHECK(profile.preset_morphs.empty());
+    morph.curve.custom_points = {{0.0f, 0.0f}, {1.0f, 1.0f}};
+    CHECK(morph_presets(profile, morph, {from, to}));
+}
+
+TEST_CASE("parameter paths accept the stored JSON names of renamed fields",
+          "[timbre-ir][workflow][parameters]") {
+    auto profile = create_timbre_profile(TimbreProfileId{1}, PartId{1}, "Names");
+    REQUIRE(add_effect(profile, Effect{EffectId{1}, DelayEffect{}, true, 1.0f}));
+    REQUIRE(set_parameter(profile, "source.filter.env_depth", -0.5f));
+    CHECK(*get_parameter(profile, "source.filter.envelope_depth") == -0.5f);
+    REQUIRE(set_parameter(profile, "insert_chain.effects[0].mod_rate", 3.0f));
+    CHECK(*get_parameter(profile, "insert_chain.effects[0].modulation_rate") == 3.0f);
 }

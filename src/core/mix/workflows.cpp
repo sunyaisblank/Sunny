@@ -1030,18 +1030,14 @@ set_channel_spatial(MixGraph& graph, ChannelStripId channel_id, SpatialPosition 
     auto* ch = find_channel(graph, channel_id);
     if (!ch) return std::unexpected(not_found());
 
-    // Validate bounds
-    if (spatial.pan < -1.0f || spatial.pan > 1.0f) return std::unexpected(invalid_param());
-    if (spatial.depth < 0.0f || spatial.depth > 1.0f) return std::unexpected(invalid_param());
-    if (spatial.elevation < -1.0f || spatial.elevation > 1.0f)
-        return std::unexpected(invalid_param());
+    if (!is_spatial_position_valid(spatial)) return std::unexpected(invalid_param());
 
     ch->spatial = spatial;
     return {};
 }
 
 Result<void> set_channel_pan(MixGraph& graph, ChannelStripId channel_id, float pan) {
-    if (pan < -1.0f || pan > 1.0f) return std::unexpected(invalid_param());
+    if (!std::isfinite(pan) || pan < -1.0f || pan > 1.0f) return std::unexpected(invalid_param());
 
     auto* ch = find_channel(graph, channel_id);
     if (!ch) return std::unexpected(not_found());

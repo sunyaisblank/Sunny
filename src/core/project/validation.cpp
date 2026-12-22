@@ -80,6 +80,7 @@ void validate_effect_part_references(const Score& score,
 
 std::vector<Diagnostic> validate_project(const ProjectView& project) {
     auto diagnostics = validate_score(project.score);
+    std::vector<Diagnostic> temporal;
 
     const auto control_time = [&](ScoreTime position,
                                   const std::string& role,
@@ -94,12 +95,12 @@ std::vector<Diagnostic> validate_project(const ProjectView& project) {
         if (final_downbeat) return;
         if (position.bar == 0 || position.bar > project.score.metadata.total_bars ||
             !score_time_to_absolute_beat(position, project.score.time_map))
-            diagnostics.push_back({ValidationSeverity::Error,
-                                   "P4",
-                                   role + " lies outside its owning Score's exact temporal domain",
-                                   position,
-                                   part,
-                                   ErrorCode::ProjectValidationFailed});
+            temporal.push_back({ValidationSeverity::Error,
+                                "P4",
+                                role + " lies outside its owning Score's exact temporal domain",
+                                position,
+                                part,
+                                ErrorCode::ProjectValidationFailed});
     };
 
     for (const auto* profile : project.timbre_profiles) {
@@ -158,6 +159,9 @@ std::vector<Diagnostic> validate_project(const ProjectView& project) {
     diagnostics.insert(diagnostics.end(),
                        std::make_move_iterator(mix_correspondence.begin()),
                        std::make_move_iterator(mix_correspondence.end()));
+    diagnostics.insert(diagnostics.end(),
+                       std::make_move_iterator(temporal.begin()),
+                       std::make_move_iterator(temporal.end()));
 
     std::stable_sort(diagnostics.begin(), diagnostics.end(), [](const auto& lhs, const auto& rhs) {
         return static_cast<int>(lhs.severity) < static_cast<int>(rhs.severity);

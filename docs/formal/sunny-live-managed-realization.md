@@ -1,7 +1,7 @@
 # Sunny Managed Live Realization
 
 **Managed receipt schema:** 1  
-**Bridge protocol:** 46, unreleased coordinated contract  
+**Bridge protocol:** 47, unreleased coordinated contract  
 **Status:** Durable selected-project notes, finite physical devices, Mixer/routing, Step pan, Song settings and explicit current-object recovery; host qualification pending
 
 Live 12.4 is the primary product target, with compatible Live 12.3 behavior retained.
@@ -148,7 +148,7 @@ retain uncertain delivery rather than claiming the request stayed local.
 retained operation identity, name and exact payload against the original request.
 A failed read preserves original mutation delivery. `unknown_operation` in the same
 epoch and `unknown_epoch` across changed epochs remain unknown, never safe-retry or
-absence proofs. Persisted receipts retain the original version46 request, context,
+absence proofs. Persisted receipts retain the original request, context,
 delivery, outcome, journal and error. Schema/version/type mismatches are rejected.
 Persisted binding receipts retain tags, logical keys and the actual observed manifest;
 they do not contain usable native pointers or transfer ownership by index.

@@ -452,7 +452,10 @@ Examples:
 
 Variant names such as `wavetable` or `granular` are type discriminators, not synthetic path
 segments. Effect parameters are fields of the active effect variant rather than members of a
-synthetic `parameters` object.
+synthetic `parameters` object. The stored JSON names `env_depth`, `mod_rate`, `mod_depth`,
+`output`, `decay`, `spread`, `center` and `makeup` resolve to the same leaf as `envelope_depth`,
+`modulation_rate`, `modulation_depth`, `output_level`, `decay_time`, `stereo_spread`,
+`center_frequency` and `makeup_gain`.
 
 ### 4.4 LFO
 
@@ -691,12 +694,13 @@ Semantic descriptors can be:
 
 The first two modes are implemented. `AudioDerived` is a reserved provenance value; the current runtime has no rendered-audio analyser.
 
-The derivation mode is stored alongside the descriptor:
+The derivation mode is stored alongside the descriptor. Setting descriptors through
+`set_semantic_descriptors` stores `Manual`:
 
 | Mode | Meaning |
 |------|---------|
 | `Manual` | Assigned by user/agent; not automatically updated |
-| `ParameterDerived` | Computed from parameter state; updated when parameters change |
+| `ParameterDerived` | Computed from parameter state by `analyze_timbre`; T8 reports it once the parameters no longer give the same values |
 | `AudioDerived` | Computed from rendered audio; updated on explicit re-analysis |
 
 ---
@@ -745,7 +749,7 @@ Timbral automation is the mechanism by which an agent can, for example, graduall
 
 All numeric parameters are interpolated; discrete parameters (waveform type, filter type) switch at the midpoint unless explicitly sequenced.
 
-`morph_presets` admits a morph only when both preset IDs exist in the session's preset library and the interval starts at or after bar 1 beat 0 and ends after it starts; a rejected morph leaves the profile unchanged.
+`morph_presets` admits a morph only when both preset IDs exist in the session's preset library, the interval starts at or after bar 1 beat 0 and ends after it starts, and the curve is one that §9.1 defines; a rejected morph leaves the profile unchanged.
 
 ---
 
@@ -761,15 +765,15 @@ All numeric parameters are interpolated; discrete parameters (waveform type, fil
 | `name` | `String` | Display name |
 | `description` | `Option<String>` | Human-readable description |
 | `semantic_descriptors` | `SemanticTimbreDescriptor` | Perceptual characterisation |
-| `parameter_state` | `Map<String, f32>` | Complete map of parameter path → value |
+| `parameter_state` | `Map<String, f32>` | Parameter path → value. `save_preset` records every continuous leaf of the source, the insert chain and the modulation definitions |
 | `tags` | `Vec<String>` | Searchable tags (e.g., "bass", "lead", "pad", "orchestral", "vintage") |
 
 ### 8.2 Preset Library
 
 A preset library is a collection of TimbrePresets, searchable by:
-- Semantic descriptor ranges (e.g., brightness > 0.7 AND warmth > 0.5).
+- Semantic descriptor ranges (e.g., brightness ≥ 0.7 AND warmth ≥ 0.5), on each of the seven numeric descriptors.
 - Tags (e.g., "pad" AND "evolving").
-- Instrument class compatibility (e.g., presets for SubtractiveSynth sources).
+- Compatibility with a profile: every parameter path of the preset resolves in it, so the preset can address that instrument.
 - Name or description text search.
 
 ---
@@ -928,16 +932,17 @@ TimbreAutomation breakpoints are target-independent IR data. A target may compil
 | T1 | Error | Every Score IR Part has a corresponding TimbreProfile |
 | T2 | Error | SoundSource type is valid and all required fields are present |
 | T3 | Warning | Filter cutoff exceeds Nyquist frequency (inaudible) |
-| T4 | Warning | Oscillator detune exceeds ±100 cents |
-| T5 | Warning | FM feedback exceeds stability threshold |
+| T4 | Warning | The fine detune of an oscillator or FM operator exceeds ±100 cents |
+| T5 | Warning | FM feedback exceeds the stability threshold of 0.95 |
 | T6 | Error | Effect chain contains a cycle (should be impossible by structure) |
 | T7 | Error | A modulation routing has an unresolved target, non-finite/out-of-range depth, undefined/non-canonical source payload, or missing owned source; the same applies to `via` |
-| T8 | Info | Semantic descriptors are stale (parameters changed since last derivation) |
-| T9 | Warning | TimbreRenderingConfig has unmapped parameters |
+| T8 | Info | `ParameterDerived` descriptors are stale: deriving them again from the current parameters gives different values |
+| T9 | Warning | TimbreRenderingConfig names a device but maps no parameter |
 | T10 | Error | A rendering map has an unresolved IR path, invalid/aliased target, invalid domain/curve/current value, or non-materialisable device index |
 | T11 | Error | An automation lane has an unresolved target, undefined interpolation, no breakpoints, a non-finite value, an invalid time, or non-increasing times |
 | T12 | Error | An owned LFO, modulation envelope, step sequencer, or macro violates its enum, numeric domain, curve, timing, target, or identity invariant |
 | T13 | Error | A source/effect/semantic descriptor violates its intrinsic numeric or enum domain, an effect identity is zero/duplicated, or the supplied sample rate is non-positive/non-finite |
+| T14 | Warning | A value exceeds a declared range that T13 admits: unison above 16 voices, more than 512 additive partials, an EQ band gain beyond ±24 dB, or a Hybrid crossfade source that T7 would refuse in a routing |
 
 T13 admits finite physical frequencies/ratios above zero, non-negative elapsed times,
 normalised controls in `[0,1]`, and bipolar controls in `[-1,1]`. Compression ratios are at least

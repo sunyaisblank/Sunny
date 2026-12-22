@@ -195,13 +195,25 @@ set_parameter(TimbreProfile& profile, const std::string& path, float value);
 /**
  * @brief Search criteria for preset lookup.
  */
+/// Inclusive bounds on one semantic descriptor; an absent bound does not filter.
+struct DescriptorRange {
+    std::optional<float> minimum;
+    std::optional<float> maximum;
+};
+
 struct PresetSearchQuery {
+    /// Substring of the preset's name or description.
     std::optional<std::string> name_contains;
     std::vector<std::string> required_tags;
-    std::optional<float> min_brightness;
-    std::optional<float> max_brightness;
-    std::optional<float> min_warmth;
-    std::optional<float> max_warmth;
+    DescriptorRange brightness;
+    DescriptorRange warmth;
+    DescriptorRange roughness;
+    DescriptorRange width;
+    DescriptorRange density;
+    DescriptorRange movement;
+    DescriptorRange weight;
+    /// Keep only presets whose every parameter path resolves in this profile.
+    const TimbreProfile* compatible_with = nullptr;
     std::size_t max_results = 10;
 };
 
@@ -216,18 +228,19 @@ struct PresetSearchQuery {
 /**
  * @brief Apply a preset's parameter state to a profile.
  *
- * Overwrites each parameter listed in the preset's parameter_state
- * map using the path-based setter. Parameters not listed in the
- * preset remain unchanged. The load is atomic: if any path fails to
- * resolve or validate, the profile is left unchanged.
+ * Overwrites each parameter listed in the preset's parameter_state map,
+ * then validates the result. Parameters not listed in the preset remain
+ * unchanged. The load is atomic: if a path does not resolve or the result
+ * is invalid, the profile is left unchanged.
  */
 [[nodiscard]] Result<void> load_preset(TimbreProfile& profile, const TimbrePreset& preset);
 
 /**
  * @brief Capture the profile's current parameter state as a preset.
  *
- * Extracts key parameters (source, filter, effects) into the preset's
- * parameter_state map, and copies the current semantic descriptors.
+ * Records every continuous parameter of the source, the insert chain and the
+ * modulation definitions in parameter_state, and copies the current semantic
+ * descriptors.
  */
 [[nodiscard]] TimbrePreset
 save_preset(const TimbreProfile& profile, TimbrePresetId id, const std::string& name);

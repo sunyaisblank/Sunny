@@ -248,6 +248,16 @@ json example_j(const AnnotatedExample& e) {
     return j;
 }
 
+json signatures_j(const std::vector<SignaturePattern>& patterns) {
+    json encoded = json::array();
+    for (const auto& p : patterns)
+        encoded.push_back({{"id", p.id.value},
+                           {"description", p.description},
+                           {"domain", static_cast<int>(p.domain)},
+                           {"distinctiveness", p.distinctiveness}});
+    return encoded;
+}
+
 /// Serialise a StyleComparison to JSON
 json comparison_j(const StyleComparison& sc) {
     return {{"composer_a", sc.composer_a.value},
@@ -257,7 +267,11 @@ json comparison_j(const StyleComparison& sc) {
             {"rhythmic_divergence", sc.rhythmic_divergence},
             {"formal_divergence", sc.formal_divergence},
             {"most_similar_dimensions", sc.most_similar_dimensions},
-            {"most_divergent_dimensions", sc.most_divergent_dimensions}};
+            {"most_divergent_dimensions", sc.most_divergent_dimensions},
+            {"unavailable_dimensions", sc.unavailable_dimensions},
+            {"shared_patterns", signatures_j(sc.shared_patterns)},
+            {"distinctive_to_a", signatures_j(sc.distinctive_to_a)},
+            {"distinctive_to_b", signatures_j(sc.distinctive_to_b)}};
 }
 
 /// Serialise an EvolutionaryAnalysis to JSON
@@ -270,8 +284,16 @@ json evolution_j(const EvolutionaryAnalysis& ea) {
                           {"late_value", t.late_value},
                           {"description", t.description}});
     }
-    return {
-        {"composer", ea.composer.value}, {"period_count", ea.periods.size()}, {"trends", trends}};
+    json periods = json::array();
+    for (const auto& period : ea.periods)
+        periods.push_back({{"label", period.label},
+                           {"year_start", period.year_start},
+                           {"year_end", period.year_end},
+                           {"sample_size", period.profile.sample_size}});
+    return {{"composer", ea.composer.value},
+            {"period_count", ea.periods.size()},
+            {"periods", periods},
+            {"trends", trends}};
 }
 
 /// Convert FormClassification from integer
@@ -824,7 +846,7 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
 
     server.register_tool(
         "get_formal_template",
-        "Get typical formal proportions for a form type from a composer",
+        "Get typical formal proportions and the tonal plans for a form type from a composer",
         {{"composer_id", "integer"}, {"form_type", "integer (FormClassification enum)"}},
         [session](const json& params) -> json {
             auto cid = ComposerProfileId{
@@ -841,7 +863,21 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             json j = {{"composer_id", cid.value},
                       {"preferred_form_count", fp.preferred_forms.size()},
                       {"average_work_length", fp.average_work_length},
-                      {"climax_placement", fp.climax_placement}};
+                      {"climax_placement", fp.climax_placement},
+                      {"section_proportions", fp.section_proportions}};
+            json plans = json::array();
+            for (const auto id : session->corpus.composers.at(cid.value).works) {
+                const auto& work = session->corpus.works.at(id.value);
+                if (!work.analysis_complete || work.analysis.formal_analysis.form_type != *ft)
+                    continue;
+                plans.push_back({{"work_id", id.value},
+                                 {"tonal_plan",
+                                  work_analysis_to_json(work.analysis)
+                                      .at("formal_analysis")
+                                      .at("tonal_plan")}});
+            }
+            j["work_count"] = plans.size();
+            j["tonal_plans"] = std::move(plans);
             if (fp.development_proportion) j["development_proportion"] = *fp.development_proportion;
             return j;
         });
@@ -849,14 +885,17 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
     server.register_tool(
         "query_how_would_x_handle",
         "Get insights for a described compositional situation from a composer's corpus",
-        {{"composer_id", "integer"}, {"situation", "string"}},
+        {{"composer_id", "integer"},
+         {"situation", "string"},
+         {"focus", "array of strings (analytical domains listed first, optional)"}},
         [session](const json& params) -> json {
             auto cid = ComposerProfileId{
                 detail::checked_integer_or<std::uint64_t>(params, "composer_id", 0, "composer id")};
             auto situation = params.value("situation", "");
             if (situation.empty()) return error_response("situation is required");
 
-            auto r = how_would_x_handle(session->corpus, cid, situation);
+            const auto focus = params.value("focus", std::vector<std::string>{});
+            auto r = how_would_x_handle(session->corpus, cid, situation, focus);
             if (!r) return error_response("query failed: composer not found");
 
             const auto& result = *r;
@@ -872,17 +911,9 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                                       {"supporting_examples_count", t.supporting_examples_count}});
             }
 
-            json patterns = json::array();
-            for (const auto& p : result.signature_patterns) {
-                patterns.push_back({{"id", p.id.value},
-                                    {"description", p.description},
-                                    {"domain", static_cast<int>(p.domain)},
-                                    {"distinctiveness", p.distinctiveness}});
-            }
-
             return {{"relevant_examples", examples},
                     {"statistical_tendencies", tendencies},
-                    {"signature_patterns", patterns},
+                    {"signature_patterns", signatures_j(result.signature_patterns)},
                     {"available", !result.relevant_examples.empty()},
                     {"statistics_available", !result.statistical_tendencies.empty()},
                     {"statistics_unavailable_reason",

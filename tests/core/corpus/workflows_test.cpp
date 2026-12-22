@@ -685,3 +685,168 @@ TEST_CASE("validate_corpus", "[corpus-ir][workflow]") {
     auto diags = validate_corpus(db);
     CHECK(diags.empty());
 }
+
+// =============================================================================
+// Specification rules for comparison, evolution and formal templates
+// =============================================================================
+
+TEST_CASE("compare_composers measures Jensen-Shannon divergence and scaled length",
+          "[corpus-ir][workflow]") {
+    CorpusDatabase db;
+    db.composers[1] = create_composer_profile(ComposerProfileId{1}, "A");
+    db.composers[2] = create_composer_profile(ComposerProfileId{2}, "B");
+    auto& a = db.composers[1].style_profile;
+    auto& b = db.composers[2].style_profile;
+    // Disjoint distributions are one bit apart; equal ones are zero apart.
+    a.harmonic_profile.chord_frequency = {{"I", 1.0f}};
+    b.harmonic_profile.chord_frequency = {{"V", 1.0f}};
+    a.rhythmic_profile.duration_distribution = {{"1/4", 1.0f}};
+    b.rhythmic_profile.duration_distribution = {{"1/4", 1.0f}};
+    a.formal_profile.average_work_length = 100.0f;
+    b.formal_profile.average_work_length = 350.0f;
+    // B has no melodic observations, so that dimension has no distance.
+    a.melodic_profile.interval_distribution = {{2, 1.0f}};
+
+    const auto r = compare_composers(db, ComposerProfileId{1}, ComposerProfileId{2});
+    REQUIRE(r.has_value());
+    CHECK(r->harmonic_divergence == Catch::Approx(1.0f));
+    CHECK(r->rhythmic_divergence == 0.0f);
+    CHECK(r->formal_divergence == Catch::Approx(0.5f));
+    CHECK(r->melodic_divergence == 0.0f);
+    CHECK(r->unavailable_dimensions == std::vector<std::string>{"melodic"});
+    CHECK(r->most_similar_dimensions == std::vector<std::string>{"rhythmic"});
+    CHECK(r->most_divergent_dimensions == std::vector<std::string>{"harmonic"});
+
+    // Half the mass is shared: JSD = 1/2 bit.
+    b.harmonic_profile.chord_frequency = {{"I", 0.5f}, {"V", 0.5f}};
+    a.harmonic_profile.chord_frequency = {{"I", 0.5f}, {"IV", 0.5f}};
+    CHECK(compare_composers(db, ComposerProfileId{1}, ComposerProfileId{2})->harmonic_divergence ==
+          Catch::Approx(0.5f));
+}
+
+TEST_CASE("compare_composers separates shared and distinctive signatures",
+          "[corpus-ir][workflow]") {
+    CorpusDatabase db;
+    db.composers[1] = create_composer_profile(ComposerProfileId{1}, "A");
+    db.composers[2] = create_composer_profile(ComposerProfileId{2}, "B");
+    const auto signature =
+        [](std::uint64_t id, PatternDomain domain, std::vector<std::string> data) {
+            SignaturePattern pattern;
+            pattern.id = SignaturePatternId{id};
+            pattern.domain = domain;
+            pattern.pattern_data = std::move(data);
+            return pattern;
+        };
+    db.composers[1].style_profile.signature_patterns = {
+        signature(1, PatternDomain::Harmonic, {"I", "IV"}),
+        signature(2, PatternDomain::Harmonic, {"V", "I"})};
+    db.composers[2].style_profile.signature_patterns = {
+        signature(1, PatternDomain::Harmonic, {"V", "I"}),
+        signature(2, PatternDomain::Formal, {"I", "IV"})};
+    const auto r = compare_composers(db, ComposerProfileId{1}, ComposerProfileId{2});
+    REQUIRE(r.has_value());
+    REQUIRE(r->shared_patterns.size() == 1);
+    CHECK(r->shared_patterns[0].id == SignaturePatternId{2});
+    REQUIRE(r->distinctive_to_a.size() == 1);
+    CHECK(r->distinctive_to_a[0].id == SignaturePatternId{1});
+    REQUIRE(r->distinctive_to_b.size() == 1);
+    CHECK(r->distinctive_to_b[0].domain == PatternDomain::Formal);
+    CHECK(r->unavailable_dimensions.size() == 4);
+    CHECK(r->most_similar_dimensions.empty());
+}
+
+TEST_CASE("analyze_evolution orders periods by year and finds every direction",
+          "[corpus-ir][workflow]") {
+    CorpusDatabase db;
+    db.composers[1] = create_composer_profile(ComposerProfileId{1}, "A");
+    const auto period = [](const char* label, std::uint16_t start, std::uint32_t chords, float c) {
+        PeriodProfile p;
+        p.label = label;
+        p.year_start = start;
+        p.year_end = start == 0 ? std::uint16_t{0} : static_cast<std::uint16_t>(start + 5);
+        p.profile.harmonic_profile.chord_vocabulary_size = chords;
+        p.profile.harmonic_profile.chromatic_density = c;
+        return p;
+    };
+    auto& periods = db.composers[1].period_profiles;
+    const auto run = [&] { return *analyze_evolution(db, ComposerProfileId{1}); };
+
+    // Stored out of order, with an undated period that must not count as latest.
+    periods = {period("Late", 1820, 30, 0.10f),
+               period("Undated", 0, 1, 0.9f),
+               period("Early", 1800, 10, 0.12f)};
+    auto result = run();
+    REQUIRE(result.periods.size() == 3);
+    CHECK(result.periods[0].label == "Early");
+    CHECK(result.periods[1].label == "Late");
+    CHECK(result.periods[2].label == "Undated");
+    REQUIRE(result.trends.size() == 2);
+    CHECK(result.trends[0].direction == TrendDirection::Increasing);
+    CHECK(result.trends[0].early_value == 10.0f);
+    CHECK(result.trends[0].late_value == 30.0f);
+    CHECK(result.trends[1].direction == TrendDirection::Stable);
+
+    // A peak in the middle is neither an increase nor a decrease.
+    periods = {period("Early", 1800, 10, 0.1f),
+               period("Middle", 1810, 40, 0.5f),
+               period("Late", 1820, 12, 0.1f)};
+    result = run();
+    CHECK(result.trends[0].direction == TrendDirection::NonMonotonic);
+    CHECK(result.trends[1].direction == TrendDirection::NonMonotonic);
+
+    // Without years the stored order stands.
+    periods = {period("First", 0, 20, 0.4f), period("Second", 0, 10, 0.1f)};
+    result = run();
+    CHECK(result.periods[0].label == "First");
+    CHECK(result.trends[0].direction == TrendDirection::Decreasing);
+    CHECK(result.trends[1].direction == TrendDirection::Decreasing);
+
+    periods.pop_back();
+    CHECK(run().trends.empty());
+}
+
+TEST_CASE("get_formal_template follows the profile's proportion rules", "[corpus-ir][workflow]") {
+    auto db = make_corpus();
+    for (std::uint64_t id : {1, 2}) {
+        auto& formal = db.works[id].analysis.formal_analysis;
+        formal.form_type = FormClassification::Rondo;
+        formal.proportions = {{"Exposition", id == 1 ? 0.4f : 0.6f, 0.0f},
+                              {"Development", 0.2f, 0.0f}};
+    }
+    auto r = get_formal_template(db, ComposerProfileId{1}, FormClassification::Rondo);
+    REQUIRE(r.has_value());
+    CHECK(r->preferred_forms.at(static_cast<std::uint8_t>(FormClassification::Rondo)) == 2);
+    CHECK(r->section_proportions.at("Exposition") == Catch::Approx(0.5f));
+    REQUIRE(r->development_proportion.has_value());
+    CHECK(*r->development_proportion == Catch::Approx(0.2f));
+
+    // A work whose sections end inside a bar has no usable proportions.
+    AnalysisEvidence partial;
+    partial.kind = AnalysisEvidenceKind::Heuristic;
+    partial.method = "test";
+    partial.observations = 1;
+    partial.unavailable_fields = {"partial_bar_sections.proportions"};
+    db.works[2].analysis.evidence["formal"] = partial;
+    r = get_formal_template(db, ComposerProfileId{1}, FormClassification::Rondo);
+    REQUIRE(r.has_value());
+    CHECK(r->section_proportions.at("Exposition") == Catch::Approx(0.4f));
+}
+
+TEST_CASE("context query lists focused domains first", "[corpus-ir][workflow]") {
+    auto db = make_corpus();
+    FormalSection coda;
+    coda.label = "Coda";
+    coda.start_bar = 1;
+    coda.end_bar = 3;
+    coda.length_bars = 2;
+    auto& analysis = db.works[1].analysis;
+    analysis.formal_analysis.section_plan = {coda};
+    analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {1.0f, 2.0f};
+    analysis.rhythmic_analysis.onset_density = {4.0f, 6.0f};
+    const auto plain = how_would_x_handle(db, ComposerProfileId{1}, "coda");
+    REQUIRE(plain->statistical_tendencies.size() == 2);
+    CHECK(plain->statistical_tendencies[0].domain == "harmonic");
+    const auto focused = how_would_x_handle(db, ComposerProfileId{1}, "coda", {"rhythmic"});
+    REQUIRE(focused->statistical_tendencies.size() == 2);
+    CHECK(focused->statistical_tendencies[0].domain == "rhythmic");
+}

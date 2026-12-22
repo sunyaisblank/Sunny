@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
 #include <string>
+#include <sunny/core/timbre/workflows.hpp>
 #include <sunny/infrastructure/ableton/transport.hpp>
 #include <sunny/infrastructure/mcp/mix_tools.hpp>
 #include <sunny/infrastructure/mcp/project_tools.hpp>
@@ -612,4 +613,49 @@ TEST_CASE("MCP Mix effect mistakes reject atomically and valid effects remain re
     REQUIRE(
         succeeded(call_tool(server, "remove_mix_effect", {{"graph_id", 1}, {"effect_id", id}}, 7)));
     CHECK(session->find(1)->channels[0].insert_chain.effects.empty());
+}
+
+TEST_CASE("Setting descriptors marks them manual and presets are searchable by profile",
+          "[mcp][timbre][preset]") {
+    McpServer server;
+    auto session = std::make_shared<TimbreSession>();
+    register_timbre_tools(server, session);
+    REQUIRE(
+        succeeded(call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "A"}}, 1)));
+    session->find(1)->semantic_descriptors = sunny::core::analyze_timbre(*session->find(1));
+    REQUIRE(succeeded(
+        call_tool(server, "set_semantic_descriptors", {{"profile_id", 1}, {"warmth", 0.25}}, 2)));
+    CHECK(session->find(1)->semantic_descriptors.derivation == sunny::core::DerivationMode::Manual);
+
+    REQUIRE(succeeded(call_tool(server, "save_preset", {{"profile_id", 1}, {"name", "P"}}, 3)));
+    REQUIRE(succeeded(
+        call_tool(server, "set_sound_source", {{"profile_id", 1}, {"source_type", "fm"}}, 4)));
+    CHECK(call_tool(server, "search_presets", {{"max_warmth", 0.25}}, 5)["count"] == 1);
+    CHECK(call_tool(server, "search_presets", {{"min_warmth", 0.26}}, 6)["count"] == 0);
+    CHECK(call_tool(server, "search_presets", {{"profile_id", 1}}, 7)["count"] == 0);
+    CHECK(call_tool(server, "search_presets", {{"profile_id", 9}}, 8).contains("error"));
+    CHECK(call_tool(server,
+                    "set_sound_source",
+                    {{"profile_id", 1}, {"source_type", "additive"}, {"partial_count", 513}},
+                    9)
+              .contains("error"));
+}
+
+TEST_CASE("Loudness targets take the peak limit and name of their standard",
+          "[mcp][mix][loudness]") {
+    McpServer server;
+    auto session = std::make_shared<MixSession>();
+    register_mix_tools(server, session);
+    REQUIRE(succeeded(call_tool(server, "create_mix_graph", {{"part_ids", {1}}}, 1)));
+    const auto stored = [&](nlohmann::json arguments) {
+        arguments["graph_id"] = 1;
+        REQUIRE(succeeded(call_tool(server, "set_loudness_target", arguments, 2)));
+        return *session->find(1)->master_bus.target_loudness;
+    };
+    using enum sunny::core::LoudnessStandard;
+    CHECK(stored({{"integrated_lufs", -24}, {"standard", 3}}).true_peak_dbfs == -2.0f);
+    CHECK(stored({{"integrated_lufs", -10}, {"standard", 4}}).true_peak_dbfs == -0.5f);
+    CHECK(stored({{"integrated_lufs", -23}, {"standard", 2}}).true_peak_dbfs == -1.0f);
+    CHECK(stored({{"integrated_lufs", -14}}).standard == StreamingLoud);
+    CHECK(stored({{"integrated_lufs", -18}}).standard == Custom);
 }

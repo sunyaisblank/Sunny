@@ -1100,3 +1100,26 @@ def test_device_preview_still_clears_only_retired_document_capacity(target: Any)
     assert helper._preview_document == target.context["document_token"]
     assert list(helper._previews) == [result["preview_token"]]
     assert target.record["track"]._devices[0].parameters[1].writes == [0.5]
+
+
+def test_chain_and_parameter_populations_are_bounded(target: Any) -> None:
+    """A chain holds at most 16 devices and a device at most 512 parameter descriptors."""
+    chain: list[object] = []
+    registry = SimpleNamespace(_handler=SimpleNamespace(_device_chain=lambda _: chain))
+    chain.extend(object() for _ in range(16))
+    assert len(ManagedDevices(registry)._chain({"track": None})) == 16
+    chain.append(object())
+    with pytest.raises(RuntimeError, match="16-device domain"):
+        ManagedDevices(registry)._chain({"track": None})
+
+    apply(target, request(target, "source"))
+    native = target.record["track"]._devices[0]
+    original = native._parameters
+    # 512 descriptors are read in full; the later refusal is the changed population.
+    for total, reason in ((512, "identity/order changed"), (513, "population/type/parent")):
+        extra = tuple(Parameter(f"Extra {index}") for index in range(total - len(original)))
+        for parameter in extra:
+            parameter._canonical_parent = native
+        native._parameters = original + extra
+        with pytest.raises(RuntimeError, match=reason):
+            target.registry.devices.capture(target.record)

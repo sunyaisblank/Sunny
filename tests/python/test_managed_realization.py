@@ -13,7 +13,13 @@ from typing import Any
 import pytest
 from live_model import Clip, ClipSlot, LiveSet, MidiNoteVector, Song, inject
 from Sunny.handler import BRIDGE_PROTOCOL_VERSION, LomHandler, _request_allowed
-from Sunny.managed import ManagedRegistry, _canonical_bytes, _digest, _proposed_notes
+from Sunny.managed import (
+    ManagedRegistry,
+    _canonical_bytes,
+    _digest,
+    _proposed_notes,
+    _proposed_population,
+)
 
 
 def test_managed_typed_digest_literal_oracle() -> None:
@@ -1338,6 +1344,20 @@ def population_request(target: Any, operation: str = "population") -> dict[str, 
     )
     request["additions"] = [{"note_key": "e3_n0", "note": new}]
     return request
+
+
+def test_population_revision_is_bounded_by_the_final_note_count() -> None:
+    """65536 notes may remain after a revision; one more is refused."""
+    note = dict.fromkeys(("start_time", "velocity", "velocity_deviation", "release_velocity"), 0.0)
+    note.update(pitch=60, duration=0.25, mute=False, probability=1.0)
+    addition = {"note_key": "e1_n0", "note": dict(note, pitch=61)}
+    request = {"changes": [], "deletions": [], "additions": [addition]}
+    notes = [dict(note, note_id=index) for index in range(65536)]
+    identity = {"entire_clip_population_observed": True, "notes": notes[:-1]}
+    assert len(_proposed_population(identity, request, 4.0)) == 65535
+    identity["notes"] = notes
+    with pytest.raises(RuntimeError, match="exceeds 65536"):
+        _proposed_population(identity, request, 4.0)
 
 
 def test_population_revision_literal_preserves_native_id_and_opaque_fields(

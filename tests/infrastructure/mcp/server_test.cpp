@@ -15,6 +15,7 @@
 #include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <future>
 #include <latch>
@@ -799,6 +800,17 @@ std::vector<json> run_stdio_session(McpServer& server, const std::vector<std::st
     return responses;
 }
 
+std::string initialize_line(const std::string& version, int id = 100) {
+    return json{{"jsonrpc", "2.0"},
+                {"id", id},
+                {"method", "initialize"},
+                {"params",
+                 {{"protocolVersion", version},
+                  {"capabilities", json::object()},
+                  {"clientInfo", {{"name", "test"}, {"version", "1"}}}}}}
+        .dump();
+}
+
 } // namespace
 
 TEST_CASE("compact schemas mark a field optional only by its own top-level qualifier",
@@ -835,21 +847,23 @@ TEST_CASE("stdio loop answers each non-object message with -32600 and keeps serv
     server.add_tool("echo", [](const json& params) -> json { return params; });
     const std::string tools_list = R"({"jsonrpc":"2.0","method":"tools/list","id":)";
 
-    const auto responses = run_stdio_session(server,
-                                             {"[]",
-                                              tools_list + "1}",
-                                              R"("just a string")",
-                                              tools_list + "2}",
-                                              "5",
-                                              tools_list + "3}",
-                                              "null",
-                                              tools_list + "4}",
-                                              "[1,2]",
-                                              tools_list + "5}",
-                                              "{not json",
-                                              tools_list + "6}"});
+    auto responses = run_stdio_session(server,
+                                       {initialize_line("2025-03-26"),
+                                        "[]",
+                                        tools_list + "1}",
+                                        R"("just a string")",
+                                        tools_list + "2}",
+                                        "5",
+                                        tools_list + "3}",
+                                        "null",
+                                        tools_list + "4}",
+                                        "[1,2]",
+                                        tools_list + "5}",
+                                        "{not json",
+                                        tools_list + "6}"});
 
-    REQUIRE(responses.size() == 12);
+    REQUIRE(responses.size() == 13);
+    responses.erase(responses.begin());
     for (std::size_t index = 0; index < responses.size(); index += 2) {
         CAPTURE(index);
         const auto& listed = responses[index + 1];
@@ -869,14 +883,17 @@ TEST_CASE("stdio loop answers each non-object message with -32600 and keeps serv
 
 TEST_CASE("stdio loop answers a batch element by element and omits notifications",
           "[mcp][protocol][stdio]") {
-    // JSON-RPC 2.0 section 6; MCP 2025-03-26, which initialize negotiates,
-    // requires servers to accept batches.
+    // JSON-RPC 2.0 section 6. MCP 2025-03-26 requires servers to accept batches;
+    // 2024-11-05 follows JSON-RPC 2.0 and says nothing against them.
+    const std::string version = GENERATE("2024-11-05", "2025-03-26");
+    CAPTURE(version);
     TestMcpServer server;
     server.add_tool("echo", [](const json& params) -> json { return params; });
 
-    const auto responses =
+    auto responses =
         run_stdio_session(server,
-                          {R"([{"jsonrpc":"2.0","method":"ping","id":"a"},)"
+                          {initialize_line(version),
+                           R"([{"jsonrpc":"2.0","method":"ping","id":"a"},)"
                            R"({"jsonrpc":"2.0","method":"notifications/initialized"},)"
                            R"({"jsonrpc":"2.0","method":"tools/list","id":7},)"
                            R"(42])",
@@ -884,7 +901,9 @@ TEST_CASE("stdio loop answers a batch element by element and omits notifications
                            R"({"jsonrpc":"2.0","method":"ping","id":8})"});
 
     // The all-notification batch produces no output at all.
-    REQUIRE(responses.size() == 2);
+    REQUIRE(responses.size() == 3);
+    CHECK(responses[0]["result"]["protocolVersion"] == version);
+    responses.erase(responses.begin());
     const auto& batch = responses[0];
     REQUIRE(batch.is_array());
     REQUIRE(batch.size() == 3);
@@ -895,6 +914,102 @@ TEST_CASE("stdio loop answers a batch element by element and omits notifications
     CHECK(batch[2]["id"].is_null());
     CHECK(batch[2]["error"]["code"] == -32600);
     CHECK(responses[1]["id"] == 8);
+}
+
+TEST_CASE("stdio loop refuses a batch where the protocol version has none",
+          "[mcp][protocol][stdio]") {
+    // MCP 2025-06-18 removed batches, so an array is one invalid message there
+    // and later. No handshake means 2026-07-28. An unknown version negotiates
+    // 2025-11-25.
+    const std::string version = GENERATE("", "2025-06-18", "2025-11-25", "2099-01-01");
+    CAPTURE(version);
+    TestMcpServer server;
+    int calls = 0;
+    server.add_tool("count", [&](const json&) -> json {
+        ++calls;
+        return json::object();
+    });
+    std::vector<std::string> lines{
+        R"([{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"count"}},)"
+        R"({"jsonrpc":"2.0","method":"ping","id":2}])",
+        "[]",
+        R"([{"jsonrpc":"2.0","method":"notifications/initialized"}])",
+        R"({"jsonrpc":"2.0","method":"tools/list","id":3})"};
+    if (!version.empty()) lines.insert(lines.begin(), initialize_line(version));
+
+    auto responses = run_stdio_session(server, lines);
+    if (!version.empty()) responses.erase(responses.begin());
+
+    REQUIRE(responses.size() == 4);
+    for (std::size_t index = 0; index < 3; ++index) {
+        CAPTURE(index);
+        REQUIRE(responses[index].is_object());
+        CHECK(responses[index]["error"]["code"] == -32600);
+    }
+    CHECK(responses[3]["id"] == 3);
+    CHECK(calls == 0);
+}
+
+TEST_CASE("an initialize inside a batch is refused and selects no version",
+          "[mcp][protocol][stdio]") {
+    // MCP 2025-03-26 lifecycle: initialize MUST NOT be part of a batch.
+    TestMcpServer server;
+    const auto responses = run_stdio_session(
+        server,
+        {initialize_line("2025-03-26"),
+         "[" + initialize_line("2025-11-25", 1) + R"(,{"jsonrpc":"2.0","method":"ping","id":2}])",
+         R"([{"jsonrpc":"2.0","method":"ping","id":3}])"});
+    REQUIRE(responses.size() == 3);
+    REQUIRE(responses[1].size() == 2);
+    CHECK(responses[1][0]["id"] == 1);
+    CHECK(responses[1][0]["error"]["code"] == -32600);
+    CHECK(responses[1][1]["result"] == json::object());
+    REQUIRE(responses[2].is_array());
+    CHECK(responses[2][0]["id"] == 3);
+}
+
+TEST_CASE("an unreadable request id is null or absent as the protocol version requires",
+          "[mcp][protocol][stdio]") {
+    // JSON-RPC 2.0 section 5 asks for null. The MCP schema makes the id of an
+    // error optional from 2025-11-25 and never lets it be null.
+    const auto [version, null_id] = GENERATE(table<std::string, bool>({{"2024-11-05", true},
+                                                                       {"2025-03-26", true},
+                                                                       {"2025-06-18", true},
+                                                                       {"2025-11-25", false},
+                                                                       {"", false}}));
+    CAPTURE(version);
+    TestMcpServer server;
+    std::vector<std::string> lines{"{not json",
+                                   "5",
+                                   std::string(MCP_MAX_INPUT_BYTES + 1, 'x'),
+                                   R"({"jsonrpc":"2.0","method":"ping","id":null})",
+                                   R"({"jsonrpc":"2.0","method":"ping","id":1.5})",
+                                   R"({"jsonrpc":"2.0"})",
+                                   R"({"method":"ping","id":"known"})"};
+    if (!version.empty()) lines.insert(lines.begin(), initialize_line(version));
+
+    auto responses = run_stdio_session(server, lines);
+    if (!version.empty()) responses.erase(responses.begin());
+
+    REQUIRE(responses.size() == 7);
+    for (std::size_t index = 0; index < 6; ++index) {
+        CAPTURE(index);
+        CHECK(responses[index]["error"]["code"] == (index == 0 ? -32700 : -32600));
+        CHECK(responses[index].contains("id") == null_id);
+        if (null_id) CHECK(responses[index]["id"].is_null());
+    }
+    CHECK(responses[6]["id"] == "known");
+}
+
+TEST_CASE("each session negotiates its own protocol version", "[mcp][protocol][stdio]") {
+    TestMcpServer server;
+    const std::string batch = R"([{"jsonrpc":"2.0","method":"ping","id":1}])";
+    const auto first = run_stdio_session(server, {initialize_line("2025-03-26"), batch});
+    REQUIRE(first.size() == 2);
+    CHECK(first[1].is_array());
+    const auto second = run_stdio_session(server, {batch});
+    REQUIRE(second.size() == 1);
+    CHECK(second[0]["error"]["code"] == -32600);
 }
 
 TEST_CASE("stdio loop answers ping with an empty result", "[mcp][protocol][stdio]") {
@@ -935,14 +1050,16 @@ TEST_CASE("stdio loop rejects structurally invalid request objects with a null i
           "[mcp][protocol][stdio]") {
     TestMcpServer server;
 
-    const auto responses = run_stdio_session(server,
-                                             {R"({"jsonrpc":"2.0"})",
-                                              R"({"method":"ping","id":{"nested":true}})",
-                                              R"({"jsonrpc":"2.0","method":"ping","id":1.5})",
-                                              R"({"jsonrpc":"2.0","method":"ping","id":null})",
-                                              R"({"jsonrpc":"2.0","method":"ping","id":3})"});
+    auto responses = run_stdio_session(server,
+                                       {initialize_line("2025-06-18"),
+                                        R"({"jsonrpc":"2.0"})",
+                                        R"({"method":"ping","id":{"nested":true}})",
+                                        R"({"jsonrpc":"2.0","method":"ping","id":1.5})",
+                                        R"({"jsonrpc":"2.0","method":"ping","id":null})",
+                                        R"({"jsonrpc":"2.0","method":"ping","id":3})"});
 
-    REQUIRE(responses.size() == 5);
+    REQUIRE(responses.size() == 6);
+    responses.erase(responses.begin());
     for (std::size_t index = 0; index < 4; ++index) {
         CAPTURE(index);
         CHECK(responses[index]["id"].is_null());
@@ -1172,7 +1289,32 @@ TEST_CASE("modern request metadata and versions are validated", "[mcp][protocol]
                              {"io.modelcontextprotocol/clientCapabilities", json::object()}}}}},
                          {"id", 25}});
     CHECK(unsupported["error"]["code"] == -32022);
-    CHECK(unsupported["error"]["data"]["supported"][0] == "2026-07-28");
+    CHECK(unsupported["error"]["data"]["requested"] == "2099-01-01");
+    CHECK(unsupported["error"]["data"]["supported"] ==
+          json::array({"2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}));
+}
+
+TEST_CASE("modern requests need every required key and have no ping", "[mcp][protocol]") {
+    // MCP 2026-07-28: a request without a required _meta key gets -32602, and
+    // the revision removed ping.
+    TestMcpServer server;
+    const auto code = [&](const std::string& method, const json& meta) {
+        return server.dispatch({{"jsonrpc", "2.0"},
+                                {"method", method},
+                                {"params", {{"_meta", meta}}},
+                                {"id", 26}})["error"]["code"];
+    };
+    const std::string version_key = "io.modelcontextprotocol/protocolVersion";
+    const std::string capabilities_key = "io.modelcontextprotocol/clientCapabilities";
+    CHECK(code("tools/list", {{capabilities_key, json::object()}}) == -32602);
+    CHECK(code("tools/list", {{version_key, 20260728}, {capabilities_key, json::object()}}) ==
+          -32602);
+    CHECK(code("server/discover", json::object()) == -32602);
+    CHECK(server.dispatch(
+              {{"jsonrpc", "2.0"}, {"method", "server/discover"}, {"id", 27}})["error"]["code"] ==
+          -32602);
+    CHECK(code("ping", {{version_key, "2026-07-28"}, {capabilities_key, json::object()}}) ==
+          -32601);
 }
 
 TEST_CASE("schema and business failures are visible tool execution errors", "[mcp][tools]") {

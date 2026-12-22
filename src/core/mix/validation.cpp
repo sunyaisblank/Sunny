@@ -943,6 +943,82 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
 }
 
 // -------------------------------------------------------------------------
+// X14: documented ranges and aux returns that older files may already violate
+// -------------------------------------------------------------------------
+
+void check_aux_returns(const MixGraph& graph, const auto& warn) {
+    std::unordered_map<std::uint64_t, const GroupBus*> groups;
+    std::unordered_map<std::uint64_t, const AuxBus*> auxes;
+    for (const auto& group : graph.group_buses)
+        groups.emplace(group.id.value, &group);
+    for (const auto& aux : graph.aux_buses)
+        auxes.emplace(aux.id.value, &aux);
+
+    for (const auto& start : graph.aux_buses) {
+        if (start.output.type != AuxOutputType::Group) continue;
+        if (!groups.contains(start.output.group_id.value)) {
+            warn("Aux bus " + std::to_string(start.id.value) + " returns to a missing group",
+                 ErrorCode::MixInvalidParameter);
+            continue;
+        }
+        // Follow every enabled send reached from this return.
+        std::unordered_set<std::uint64_t> seen_groups;
+        std::unordered_set<std::uint64_t> seen_auxes;
+        std::vector<std::uint64_t> pending{start.output.group_id.value};
+        bool feedback = false;
+        while (!pending.empty() && !feedback) {
+            const auto found = groups.find(pending.back());
+            pending.pop_back();
+            if (found == groups.end() || !seen_groups.insert(found->first).second) continue;
+            const auto& group = *found->second;
+            if (group.output.type == GroupOutputType::Group)
+                pending.push_back(group.output.parent_group_id.value);
+            for (const auto& send : group.sends) {
+                if (!send.enabled) continue;
+                if (send.aux_bus_id == start.id) feedback = true;
+                const auto aux = auxes.find(send.aux_bus_id.value);
+                if (aux != auxes.end() && seen_auxes.insert(aux->first).second &&
+                    aux->second->output.type == AuxOutputType::Group)
+                    pending.push_back(aux->second->output.group_id.value);
+            }
+        }
+        if (feedback)
+            warn("Aux bus " + std::to_string(start.id.value) + " feeds back into itself",
+                 ErrorCode::SignalFlowCycle);
+    }
+}
+
+void check_declared_ranges(const MixGraph& graph, std::vector<Diagnostic>& out) {
+    const auto warn = [&](std::string message, ErrorCode code) {
+        add_diagnostic(out, ValidationSeverity::Warning, "X14", message, code);
+    };
+    const auto spatial = [&](const SpatialPosition& position, const std::string& owner) {
+        if (!is_spatial_position_valid(position))
+            warn(owner + " has a spatial position outside its documented ranges",
+                 ErrorCode::MixInvalidParameter);
+    };
+    for (const auto& channel : graph.channels)
+        spatial(channel.spatial, "Channel " + std::to_string(channel.id.value));
+    for (const auto& group : graph.group_buses)
+        spatial(group.spatial, "Group bus " + std::to_string(group.id.value));
+    for (const auto& aux : graph.aux_buses) {
+        const auto owner = "Aux bus " + std::to_string(aux.id.value);
+        spatial(aux.return_spatial, owner);
+        if (!std::isfinite(aux.return_level) || aux.return_level > MIX_LEVEL_CEILING_DB)
+            warn(owner + " return level is not finite and at most +12 dB",
+                 ErrorCode::MixInvalidParameter);
+    }
+    const auto& dithering = graph.master_bus.dithering;
+    if (dithering && dithering->target_bit_depth != 16 && dithering->target_bit_depth != 24)
+        warn("Dithering target bit depth must be 16 or 24", ErrorCode::MixInvalidParameter);
+    const auto& loudness = graph.master_bus.target_loudness;
+    if (loudness && !matches_loudness_standard(*loudness))
+        warn("Loudness target does not have the values of its named standard",
+             ErrorCode::MixInvalidParameter);
+    check_aux_returns(graph, warn);
+}
+
+// -------------------------------------------------------------------------
 // X8: target parameter mappings resolve and are non-aliasing
 // -------------------------------------------------------------------------
 
@@ -1001,6 +1077,7 @@ std::vector<Diagnostic> validate_mix(const MixGraph& graph) {
     check_relative_levels(graph, diags);
     check_automation(graph, diags);
     check_loudness_target(graph, diags);
+    check_declared_ranges(graph, diags);
 
     // Intent rules
     check_intent_annotations(graph, diags);
@@ -1072,6 +1149,34 @@ bool is_loudness_target_valid(const LoudnessTarget& target) {
         (!std::isfinite(*target.loudness_range_lu) || *target.loudness_range_lu < 0.0f))
         return false;
     return true;
+}
+
+bool matches_loudness_standard(const LoudnessTarget& target) {
+    const auto row = [&](float lowest, float highest, float peak) {
+        return target.integrated_lufs >= lowest && target.integrated_lufs <= highest &&
+               target.true_peak_dbfs <= peak;
+    };
+    switch (target.standard) {
+    case LoudnessStandard::StreamingLoud:
+        return row(-14.0f, -14.0f, -1.0f);
+    case LoudnessStandard::StreamingDynamic:
+        return row(-16.0f, -16.0f, -1.0f);
+    case LoudnessStandard::Broadcast:
+        return row(-23.0f, -23.0f, -1.0f);
+    case LoudnessStandard::Film:
+        return row(-24.0f, -24.0f, -2.0f);
+    case LoudnessStandard::Vinyl:
+        return row(-12.0f, -9.0f, -0.5f);
+    case LoudnessStandard::Custom:
+        return true;
+    }
+    return false;
+}
+
+bool is_spatial_position_valid(const SpatialPosition& position) {
+    return finite_range(position.pan, -1.0f, 1.0f) && finite_range(position.depth, 0.0f, 1.0f) &&
+           finite_range(position.elevation, -1.0f, 1.0f) &&
+           finite_range(position.width, 0.0f, 1.0f);
 }
 
 bool is_mix_valid(const MixGraph& graph) {

@@ -265,7 +265,7 @@ std::vector<Diagnostic> validate_ingested_work(const IngestedWork& work) {
     }
 
     // C8: No thematic units identified
-    if (work.analysis.motivic_analysis.thematic_units.empty() && total_bars > 8) {
+    if (work.analysis.motivic_analysis.thematic_units.empty()) {
         diags.push_back(make_diag(ValidationSeverity::Warning,
                                   "C8",
                                   "No thematic units identified in the work",
@@ -273,8 +273,7 @@ std::vector<Diagnostic> validate_ingested_work(const IngestedWork& work) {
     }
 
     // C9: Single-instrument work (no orchestration analysis possible)
-    if (!work.analysis.orchestration_analysis.has_value() &&
-        work.analysis.melodic_analysis.per_voice_analysis.size() > 1) {
+    if (!work.analysis.orchestration_analysis.has_value()) {
         diags.push_back(make_diag(ValidationSeverity::Info,
                                   "C9",
                                   "Orchestration analysis not available",
@@ -292,21 +291,24 @@ std::vector<Diagnostic> validate_ingested_work(const IngestedWork& work) {
 std::vector<Diagnostic> validate_composer_profile(const ComposerProfile& profile) {
     std::vector<Diagnostic> diags;
 
+    // The profile rests on analysed works, which can be fewer than the owned works.
+    const auto sample = profile.style_profile.sample_size;
+
     // C10: Small corpus (fewer than 5 works)
-    if (profile.works.size() < 5) {
-        diags.push_back(make_diag(ValidationSeverity::Warning,
-                                  "C10",
-                                  "Style profile based on fewer than 5 works (" +
-                                      std::to_string(profile.works.size()) + ")",
-                                  ErrorCode::SmallCorpus));
+    if (sample < 5) {
+        diags.push_back(
+            make_diag(ValidationSeverity::Warning,
+                      "C10",
+                      "Style profile based on fewer than 5 works (" + std::to_string(sample) + ")",
+                      ErrorCode::SmallCorpus));
     }
     // C11: Moderate corpus (fewer than 10 works)
-    else if (profile.works.size() < 10) {
-        diags.push_back(make_diag(ValidationSeverity::Info,
-                                  "C11",
-                                  "Style profile based on fewer than 10 works (" +
-                                      std::to_string(profile.works.size()) + ")",
-                                  ErrorCode::ModerateCorpus));
+    else if (sample < 10) {
+        diags.push_back(
+            make_diag(ValidationSeverity::Info,
+                      "C11",
+                      "Style profile based on fewer than 10 works (" + std::to_string(sample) + ")",
+                      ErrorCode::ModerateCorpus));
     }
 
     // C12: Small period corpus

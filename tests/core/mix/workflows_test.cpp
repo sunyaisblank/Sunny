@@ -13,6 +13,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <limits>
 #include <sunny/core/mix/serialization.hpp>
 #include <sunny/core/mix/validation.hpp>
 #include <sunny/core/mix/workflows.hpp>
@@ -581,6 +582,17 @@ TEST_CASE("set_channel_spatial validates bounds", "[mix-ir][workflow]") {
     SpatialPosition invalid_depth;
     invalid_depth.depth = -0.1f;
     CHECK_FALSE(set_channel_spatial(graph, graph.channels[0].id, invalid_depth).has_value());
+
+    SpatialPosition invalid_width;
+    invalid_width.width = 1.5f;
+    CHECK_FALSE(set_channel_spatial(graph, graph.channels[0].id, invalid_width).has_value());
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    SpatialPosition undefined;
+    undefined.elevation = nan;
+    CHECK_FALSE(set_channel_spatial(graph, graph.channels[0].id, undefined).has_value());
+    CHECK_FALSE(set_channel_pan(graph, graph.channels[0].id, nan).has_value());
+    CHECK(graph.channels[0].spatial.pan == -0.5f);
 }
 
 TEST_CASE("set_channel_pan validates range", "[mix-ir][workflow]") {

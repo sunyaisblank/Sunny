@@ -194,10 +194,14 @@ get_progression_examples(const CorpusDatabase& corpus,
 
 /**
  * @brief HowWouldXHandle query — find insights for a compositional situation.
+ *
+ * Tendencies in the @p focus domains come first.
  */
-[[nodiscard]] Result<HowWouldXHandleResult> how_would_x_handle(const CorpusDatabase& corpus,
-                                                               ComposerProfileId composer_id,
-                                                               const std::string& situation);
+[[nodiscard]] Result<HowWouldXHandleResult>
+how_would_x_handle(const CorpusDatabase& corpus,
+                   ComposerProfileId composer_id,
+                   const std::string& situation,
+                   const std::vector<std::string>& focus = {});
 
 // =============================================================================
 // Comparison
@@ -205,6 +209,9 @@ get_progression_examples(const CorpusDatabase& corpus,
 
 /**
  * @brief Compare two composers across all analytical domains.
+ *
+ * A dimension that either composer has no observations for is listed in
+ * unavailable_dimensions and is not ranked.
  */
 [[nodiscard]] Result<StyleComparison> compare_composers(const CorpusDatabase& corpus,
                                                         ComposerProfileId composer_a,
@@ -212,6 +219,9 @@ get_progression_examples(const CorpusDatabase& corpus,
 
 /**
  * @brief Analyse a composer's stylistic evolution across periods.
+ *
+ * Periods are returned in order of year, undated ones last. Trends compare the
+ * dated periods, or every period in stored order when fewer than two are dated.
  */
 [[nodiscard]] Result<EvolutionaryAnalysis> analyze_evolution(const CorpusDatabase& corpus,
                                                              ComposerProfileId composer_id);

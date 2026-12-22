@@ -144,7 +144,7 @@ std::optional<SoundSourceData> build_source(const json& params) {
         AdditiveSynth add;
         const auto count = detail::checked_integer_or<std::uint16_t>(
             params, "partial_count", 8, "additive partial count");
-        if (count < 1 || count > 1024) return std::nullopt;
+        if (count < 1 || count > 512) return std::nullopt;
         add.partial_count = count;
         for (std::uint16_t i = 0; i < count; ++i) {
             PartialDefinition p;
@@ -859,6 +859,7 @@ void register_timbre_tools(McpServer& server, std::shared_ptr<TimbreSession> ses
             if (params.contains("weight"))
                 d.weight = static_cast<float>(params["weight"].get<double>());
             if (params.contains("tags")) d.tags = params["tags"].get<std::vector<std::string>>();
+            d.derivation = DerivationMode::Manual;
             if (!set_semantic_descriptors(*p, d))
                 return error_response("Semantic descriptor values must be finite and in [0, 1]");
             return {{"success", true}};
@@ -892,13 +893,26 @@ void register_timbre_tools(McpServer& server, std::shared_ptr<TimbreSession> ses
         {{"type", "object"},
          {"properties",
           {{"name_contains",
-            {{"type", "string"}, {"description", "Substring match on preset name"}}},
+            {{"type", "string"}, {"description", "Substring of the preset name or description"}}},
            {"required_tags",
             {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Required tags"}}},
-           {"min_brightness", {{"type", "number"}, {"description", "Minimum brightness"}}},
-           {"max_brightness", {{"type", "number"}, {"description", "Maximum brightness"}}},
-           {"min_warmth", {{"type", "number"}, {"description", "Minimum warmth"}}},
-           {"max_warmth", {{"type", "number"}, {"description", "Maximum warmth"}}},
+           {"min_brightness", {{"type", "number"}}},
+           {"max_brightness", {{"type", "number"}}},
+           {"min_warmth", {{"type", "number"}}},
+           {"max_warmth", {{"type", "number"}}},
+           {"min_roughness", {{"type", "number"}}},
+           {"max_roughness", {{"type", "number"}}},
+           {"min_width", {{"type", "number"}}},
+           {"max_width", {{"type", "number"}}},
+           {"min_density", {{"type", "number"}}},
+           {"max_density", {{"type", "number"}}},
+           {"min_movement", {{"type", "number"}}},
+           {"max_movement", {{"type", "number"}}},
+           {"min_weight", {{"type", "number"}}},
+           {"max_weight", {{"type", "number"}}},
+           {"profile_id",
+            {{"type", "integer"},
+             {"description", "Keep only presets that can be loaded into this TimbreProfile"}}},
            {"max_results",
             {{"type", "integer"}, {"description", "Maximum results (default 10)"}}}}},
          {"required", json::array()}},
@@ -908,14 +922,25 @@ void register_timbre_tools(McpServer& server, std::shared_ptr<TimbreSession> ses
                 q.name_contains = params["name_contains"].get<std::string>();
             if (params.contains("required_tags"))
                 q.required_tags = params["required_tags"].get<std::vector<std::string>>();
-            if (params.contains("min_brightness"))
-                q.min_brightness = static_cast<float>(params["min_brightness"].get<double>());
-            if (params.contains("max_brightness"))
-                q.max_brightness = static_cast<float>(params["max_brightness"].get<double>());
-            if (params.contains("min_warmth"))
-                q.min_warmth = static_cast<float>(params["min_warmth"].get<double>());
-            if (params.contains("max_warmth"))
-                q.max_warmth = static_cast<float>(params["max_warmth"].get<double>());
+            const auto range = [&](const std::string& name, DescriptorRange& bounds) {
+                if (params.contains("min_" + name))
+                    bounds.minimum = params["min_" + name].get<float>();
+                if (params.contains("max_" + name))
+                    bounds.maximum = params["max_" + name].get<float>();
+            };
+            range("brightness", q.brightness);
+            range("warmth", q.warmth);
+            range("roughness", q.roughness);
+            range("width", q.width);
+            range("density", q.density);
+            range("movement", q.movement);
+            range("weight", q.weight);
+            if (params.contains("profile_id")) {
+                const auto profile_id =
+                    detail::checked_integer<std::uint64_t>(params.at("profile_id"), "profile id");
+                q.compatible_with = session->find(profile_id);
+                if (!q.compatible_with) return profile_not_found(profile_id);
+            }
             q.max_results = detail::checked_integer_or<std::size_t>(
                 params, "max_results", 10, "maximum result count");
 

@@ -147,7 +147,8 @@ Live; no per-document compile tool or position-based track overload remains.
 `validate_project(J)` evaluates, in deterministic source order:
 
 1. all Score validation rules;
-2. all local Timbre validation rules for every supplied profile;
+2. all local Timbre validation rules for every supplied profile, or P1 (error 9001) for a null
+   profile reference;
 3. T1 correspondence;
 4. P2 cross-Part AudioFollower references;
 5. all local Mix validation rules;
@@ -155,6 +156,9 @@ Live; no per-document compile tool or position-based track overload remains.
 7. P4 exact temporal closure of all Timbre automation, preset morph endpoints, and Mix automation.
    Controls occupy a measured bar with an in-meter rational offset, or the final downbeat
    `(total_bars + 1, 0)`. They cannot refer to absent bars or the interior of the final endpoint.
+
+A bound project adds P3: shared preset identities are positive and unique, and every preset morph
+names a preset held by its profile or by the shared library.
 
 Diagnostics are stable-sorted by severity. `is_project_compilable(J)` holds iff the result contains
 no Error diagnostic. Warning and Info diagnostics remain visible but do not block compilation.

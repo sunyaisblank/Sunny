@@ -1177,7 +1177,7 @@ StyleProfile build_style_profile(const std::vector<const WorkAnalysis*>& analyse
     profile.sample_size = static_cast<std::uint32_t>(analyses.size());
 
     if (!analyses.empty()) {
-        // Confidence scales with sample size: 5 works = 0.5, 10 = 0.75, 20+ = 0.9+
+        // Confidence scales with sample size: 5 works = 0.5, 10 = 0.67, 20 = 0.8
         const float n = static_cast<float>(analyses.size());
         profile.confidence = std::min(0.95f, 1.0f - 1.0f / (0.2f * n + 1.0f));
 
@@ -1714,34 +1714,18 @@ Result<FormalStyleProfile> get_formal_template(const CorpusDatabase& corpus,
         }
     }
 
-    FormalStyleProfile result;
-    result.preferred_forms[static_cast<std::uint8_t>(form_type)] =
+    // The same rules as the composer profile, restricted to works of this form.
+    StyleProfile style;
+    if (!matching.empty()) aggregate_formal(style, matching);
+    style.formal_profile.preferred_forms[static_cast<std::uint8_t>(form_type)] =
         static_cast<std::uint32_t>(matching.size());
-
-    if (!matching.empty()) {
-        float total_length = 0.0f;
-        for (const auto* a : matching)
-            total_length += static_cast<float>(a->formal_analysis.total_duration_bars);
-        result.average_work_length = total_length / static_cast<float>(matching.size());
-
-        // Aggregate section proportions
-        std::map<std::string, std::vector<float>> section_props;
-        for (const auto* a : matching) {
-            for (const auto& sp : a->formal_analysis.proportions)
-                section_props[sp.label].push_back(sp.proportion);
-        }
-        for (const auto& [label, props] : section_props) {
-            float sum = std::accumulate(props.begin(), props.end(), 0.0f);
-            result.section_proportions[label] = sum / static_cast<float>(props.size());
-        }
-    }
-
-    return result;
+    return std::move(style.formal_profile);
 }
 
 Result<HowWouldXHandleResult> how_would_x_handle(const CorpusDatabase& corpus,
                                                  ComposerProfileId composer_id,
-                                                 const std::string& situation) {
+                                                 const std::string& situation,
+                                                 const std::vector<std::string>& focus) {
     const auto* composer = find_composer(corpus, composer_id);
     if (!composer) return std::unexpected(not_found());
 
@@ -1813,6 +1797,10 @@ Result<HowWouldXHandleResult> how_would_x_handle(const CorpusDatabase& corpus,
                        return analysis.rhythmic_analysis.onset_density;
                    });
 
+    std::ranges::stable_partition(result.statistical_tendencies, [&](const Tendency& tendency) {
+        return std::ranges::find(focus, tendency.domain) != focus.end();
+    });
+
     for (const auto& pattern : composer->style_profile.signature_patterns) {
         auto contextual = pattern;
         std::erase_if(contextual.examples, [&](const auto& occurrence) {
@@ -1865,23 +1853,59 @@ Result<StyleComparison> compare_composers(const CorpusDatabase& corpus,
                                  b->style_profile.formal_profile.average_work_length);
     comparison.formal_divergence = std::min(1.0f, formal_diff / 500.0f);
 
-    // Classify dimensions
-    struct DimScore {
+    // A dimension with no observations on one side has no distance, so it is
+    // named as unavailable and never ranked.
+    const auto& style_a = a->style_profile;
+    const auto& style_b = b->style_profile;
+    struct Dimension {
         std::string name;
-        float score;
+        float& divergence;
+        bool observed;
     };
-    std::vector<DimScore> dims = {{"harmonic", comparison.harmonic_divergence},
-                                  {"melodic", comparison.melodic_divergence},
-                                  {"rhythmic", comparison.rhythmic_divergence},
-                                  {"formal", comparison.formal_divergence}};
-    std::sort(dims.begin(), dims.end(), [](const DimScore& x, const DimScore& y) {
-        return x.score < y.score;
-    });
-
-    if (!dims.empty()) {
-        comparison.most_similar_dimensions.push_back(dims.front().name);
-        comparison.most_divergent_dimensions.push_back(dims.back().name);
+    std::vector<Dimension> dimensions = {
+        {"harmonic",
+         comparison.harmonic_divergence,
+         !style_a.harmonic_profile.chord_frequency.empty() &&
+             !style_b.harmonic_profile.chord_frequency.empty()},
+        {"melodic",
+         comparison.melodic_divergence,
+         !style_a.melodic_profile.interval_distribution.empty() &&
+             !style_b.melodic_profile.interval_distribution.empty()},
+        {"rhythmic",
+         comparison.rhythmic_divergence,
+         !style_a.rhythmic_profile.duration_distribution.empty() &&
+             !style_b.rhythmic_profile.duration_distribution.empty()},
+        {"formal",
+         comparison.formal_divergence,
+         style_a.formal_profile.average_work_length > 0.0f &&
+             style_b.formal_profile.average_work_length > 0.0f}};
+    const Dimension* least = nullptr;
+    const Dimension* most = nullptr;
+    for (auto& dimension : dimensions) {
+        if (!dimension.observed) {
+            dimension.divergence = 0.0f;
+            comparison.unavailable_dimensions.push_back(dimension.name);
+            continue;
+        }
+        if (!least || dimension.divergence < least->divergence) least = &dimension;
+        if (!most || dimension.divergence >= most->divergence) most = &dimension;
     }
+    if (least) comparison.most_similar_dimensions.push_back(least->name);
+    if (most) comparison.most_divergent_dimensions.push_back(most->name);
+
+    // Two signatures are the same pattern when domain and data agree; ids and
+    // descriptions belong to one composer.
+    const auto holds = [](const StyleProfile& profile, const SignaturePattern& pattern) {
+        return std::ranges::any_of(profile.signature_patterns, [&](const auto& candidate) {
+            return candidate.domain == pattern.domain &&
+                   candidate.pattern_data == pattern.pattern_data;
+        });
+    };
+    for (const auto& pattern : style_a.signature_patterns)
+        (holds(style_b, pattern) ? comparison.shared_patterns : comparison.distinctive_to_a)
+            .push_back(pattern);
+    for (const auto& pattern : style_b.signature_patterns)
+        if (!holds(style_a, pattern)) comparison.distinctive_to_b.push_back(pattern);
 
     return comparison;
 }
@@ -1895,49 +1919,65 @@ Result<EvolutionaryAnalysis> analyze_evolution(const CorpusDatabase& corpus,
     result.composer = composer_id;
     result.periods = composer->period_profiles;
 
-    // Detect trends across periods (requires at least 2 periods)
-    if (composer->period_profiles.size() >= 2) {
-        const auto& early = composer->period_profiles.front().profile;
-        const auto& late = composer->period_profiles.back().profile;
+    // A period is dated when either end of its range is known.
+    const auto year = [](const PeriodProfile& period) {
+        return period.year_start != 0 ? period.year_start : period.year_end;
+    };
+    const auto undated = std::stable_partition(
+        result.periods.begin(), result.periods.end(), [&](const auto& p) { return year(p) != 0; });
+    std::stable_sort(result.periods.begin(), undated, [&](const auto& x, const auto& y) {
+        return year(x) < year(y);
+    });
+    // Undated periods have no place in time unless too few periods are dated,
+    // in which case the stored order is taken as chronological.
+    const auto dated = static_cast<std::size_t>(undated - result.periods.begin());
+    if (dated < 2) result.periods = composer->period_profiles;
+    const auto compared = dated < 2 ? result.periods.size() : dated;
 
-        // Harmonic complexity trend
-        {
+    const auto add_trend =
+        [&](const std::string& dimension, const std::string& subject, auto value, auto larger) {
+            std::vector<float> values;
+            for (std::size_t i = 0; i < compared; ++i)
+                values.push_back(value(result.periods[i].profile));
+            if (values.size() < 2) return;
+            bool rises = false;
+            bool falls = false;
+            for (std::size_t i = 0; i < values.size(); ++i)
+                for (std::size_t j = i + 1; j < values.size(); ++j) {
+                    rises |= larger(values[j], values[i]);
+                    falls |= larger(values[i], values[j]);
+                }
             EvolutionaryTrend trend;
-            trend.dimension = "harmonic_vocabulary";
-            trend.early_value = static_cast<float>(early.harmonic_profile.chord_vocabulary_size);
-            trend.late_value = static_cast<float>(late.harmonic_profile.chord_vocabulary_size);
-            if (trend.late_value > trend.early_value * 1.1f) {
+            trend.dimension = dimension;
+            trend.early_value = values.front();
+            trend.late_value = values.back();
+            if (rises && falls) {
+                trend.direction = TrendDirection::NonMonotonic;
+                trend.description = subject + " both rises and falls";
+            } else if (rises) {
                 trend.direction = TrendDirection::Increasing;
-                trend.description = "Harmonic vocabulary expands";
-            } else if (trend.late_value < trend.early_value * 0.9f) {
+                trend.description = subject + " increases";
+            } else if (falls) {
                 trend.direction = TrendDirection::Decreasing;
-                trend.description = "Harmonic vocabulary contracts";
+                trend.description = subject + " decreases";
             } else {
                 trend.direction = TrendDirection::Stable;
-                trend.description = "Harmonic vocabulary remains stable";
+                trend.description = subject + " is stable";
             }
             result.trends.push_back(std::move(trend));
-        }
-
-        // Chromatic density trend
-        {
-            EvolutionaryTrend trend;
-            trend.dimension = "chromatic_density";
-            trend.early_value = early.harmonic_profile.chromatic_density;
-            trend.late_value = late.harmonic_profile.chromatic_density;
-            if (trend.late_value > trend.early_value + 0.05f) {
-                trend.direction = TrendDirection::Increasing;
-                trend.description = "Chromaticism increases";
-            } else if (trend.late_value < trend.early_value - 0.05f) {
-                trend.direction = TrendDirection::Decreasing;
-                trend.description = "Chromaticism decreases";
-            } else {
-                trend.direction = TrendDirection::Stable;
-                trend.description = "Chromatic density stable";
-            }
-            result.trends.push_back(std::move(trend));
-        }
-    }
+        };
+    add_trend(
+        "harmonic_vocabulary",
+        "Harmonic vocabulary",
+        [](const StyleProfile& p) {
+            return static_cast<float>(p.harmonic_profile.chord_vocabulary_size);
+        },
+        [](float x, float y) { return x > y * 1.1f; });
+    add_trend(
+        "chromatic_density",
+        "Chromatic density",
+        [](const StyleProfile& p) { return p.harmonic_profile.chromatic_density; },
+        [](float x, float y) { return x > y + 0.05f; });
 
     return result;
 }

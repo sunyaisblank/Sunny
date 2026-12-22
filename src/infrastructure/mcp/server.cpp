@@ -263,8 +263,45 @@ bool supported_legacy_version(std::string_view version) {
     return std::ranges::find(LEGACY_PROTOCOL_VERSIONS, version) != LEGACY_PROTOCOL_VERSIONS.end();
 }
 
+/// The legacy version that initialize selects, or nullopt when the request is
+/// not a well-formed initialize.
+std::optional<std::string> negotiated_version(const nlohmann::json& message) {
+    if (!message.is_object() || message.value("method", nlohmann::json()) != "initialize" ||
+        !message.contains("params") || !message["params"].is_object())
+        return std::nullopt;
+    const auto& params = message["params"];
+    if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string())
+        return std::nullopt;
+    const auto requested = params["protocolVersion"].get<std::string>();
+    return supported_legacy_version(requested) ? requested
+                                               : std::string(LATEST_LEGACY_PROTOCOL_VERSION);
+}
+
+/// 2025-03-26 requires batches and 2024-11-05 inherits them from JSON-RPC 2.0.
+/// 2025-06-18 removed them, and a session without a handshake is modern.
+bool admits_batches(const std::optional<std::string>& version) {
+    return version == "2024-11-05" || version == "2025-03-26";
+}
+
+/// Up to 2025-06-18 an error response needs an id, so an unreadable one is the
+/// null of JSON-RPC 2.0 section 5. From 2025-11-25 the member is left out,
+/// because an id may only be a string or a number.
+bool writes_null_ids(const std::optional<std::string>& version) {
+    return admits_batches(version) || version == "2025-06-18";
+}
+
 nlohmann::json server_info() {
     return {{"name", SERVER_NAME}, {"version", SERVER_VERSION}};
+}
+
+/// Newest first: the modern version, then every legacy version.
+nlohmann::json supported_versions() {
+    auto versions = nlohmann::json::array({MODERN_PROTOCOL_VERSION});
+    for (auto version = LEGACY_PROTOCOL_VERSIONS.rbegin();
+         version != LEGACY_PROTOCOL_VERSIONS.rend();
+         ++version)
+        versions.push_back(*version);
+    return versions;
 }
 
 nlohmann::json modern_meta() {
@@ -518,6 +555,7 @@ void McpServer::run(McpIo& io) {
         session_stopped_ = false;
         input_revoked_ = false;
         native_origin_.reset();
+        session_version_.reset();
         running_.store(true);
     }
     struct Entry {
@@ -575,6 +613,9 @@ void McpServer::run(McpIo& io) {
     // Errors join the same FIFO as admitted requests, preserving normal stream
     // response order. Saturation still rejects immediately without blocking input.
     const auto enqueue = [&](Group group) {
+        const auto version =
+            group.batch ? std::nullopt : negotiated_version(group.entries.front().message);
+        const bool refused = !group.entries.front().error.is_null();
         bool full = false;
         {
             std::lock_guard queue_lock(queue_mutex);
@@ -593,11 +634,14 @@ void McpServer::run(McpIo& io) {
             }
             write_line(group.batch ? errors : errors.front());
         } else {
+            // The reader selects the version here, so the lines after an
+            // initialize follow it even before the worker has answered.
+            if (version && !refused) select_session_version(*version);
             ready.notify_one();
         }
     };
     const auto input_error = [&](int code, const std::string& error) {
-        enqueue(Group{false, {{nullptr, nullptr, make_error(nullptr, code, error)}}});
+        enqueue(Group{false, {{nullptr, nullptr, unreadable_error(code, error)}}});
     };
     const auto finish = [&] {
         revoke_native_input();
@@ -715,6 +759,10 @@ void McpServer::run(McpIo& io) {
             }
             if (cancel_notification(message)) continue;
             const bool batch = message.is_array();
+            if (batch && !session_admits_batches()) {
+                input_error(-32600, "Invalid Request: this protocol version has no batches");
+                continue;
+            }
             if (batch && (message.empty() || message.size() > MAX_BATCH_ENTRIES)) {
                 input_error(-32600, "Invalid Request: empty or excessive batch");
                 continue;
@@ -726,6 +774,9 @@ void McpServer::run(McpIo& io) {
                 if (auto terminal = preflight(element)) {
                     if (terminal->is_null()) return;
                     entry.error = std::move(*terminal);
+                } else if (batch && element["method"] == "initialize") {
+                    entry.error =
+                        make_error(element["id"], -32600, "initialize must not be part of a batch");
                 } else {
                     try {
                         entry.control = admit_request(element);
@@ -857,19 +908,39 @@ void McpServer::revoke_native_input() {
     }
 }
 
+void McpServer::select_session_version(const std::string& version) {
+    std::lock_guard control_lock(control_mutex_);
+    session_version_ = version;
+}
+
+bool McpServer::session_admits_batches() {
+    std::lock_guard control_lock(control_mutex_);
+    return admits_batches(session_version_);
+}
+
+nlohmann::json McpServer::unreadable_error(int code, const std::string& message) {
+    auto response = make_error(nullptr, code, message);
+    std::lock_guard control_lock(control_mutex_);
+    if (!writes_null_ids(session_version_)) response.erase("id");
+    return response;
+}
+
 std::optional<nlohmann::json> McpServer::preflight(const nlohmann::json& message) {
     if (!message.is_object())
-        return make_error(nullptr, -32600, "Invalid Request: message must be a JSON object");
+        return unreadable_error(-32600, "Invalid Request: message must be a JSON object");
     if (!message.contains("method") && (message.contains("result") || message.contains("error")))
         return nlohmann::json(nullptr);
     const auto error_id = request_id_or_null(message);
+    const auto invalid = [&](const std::string& reason) {
+        return error_id.is_null() ? unreadable_error(-32600, reason)
+                                  : make_error(error_id, -32600, reason);
+    };
     if (!message.contains("jsonrpc") || message["jsonrpc"] != "2.0")
-        return make_error(error_id, -32600, "Invalid Request: missing jsonrpc 2.0");
+        return invalid("Invalid Request: missing jsonrpc 2.0");
     if (!message.contains("method") || !message["method"].is_string())
-        return make_error(error_id, -32600, "Invalid Request: missing method");
+        return invalid("Invalid Request: missing method");
     if (!message.contains("id")) return nlohmann::json(nullptr);
-    if (error_id.is_null())
-        return make_error(nullptr, -32600, "Invalid Request: id must be a string or integer");
+    if (error_id.is_null()) return invalid("Invalid Request: id must be a string or integer");
     return std::nullopt;
 }
 
@@ -902,32 +973,41 @@ nlohmann::json McpServer::process_request(const nlohmann::json& message) {
     const auto params = message.value("params", nlohmann::json::object());
     if (!params.is_object()) return make_error(id, -32602, "params must be an object");
 
-    bool modern = false;
-    if (params.contains("_meta") && params["_meta"].is_object() &&
-        params["_meta"].contains("io.modelcontextprotocol/protocolVersion")) {
-        const auto& version = params["_meta"]["io.modelcontextprotocol/protocolVersion"];
-        if (!version.is_string() ||
-            version.get_ref<const std::string&>() != MODERN_PROTOCOL_VERSION) {
+    // Either required key marks a request of 2026-07-28 or later; discovery
+    // exists only there.
+    const auto meta = params.value("_meta", nlohmann::json());
+    const bool modern =
+        method == "server/discover" ||
+        (meta.is_object() && (meta.contains("io.modelcontextprotocol/protocolVersion") ||
+                              meta.contains("io.modelcontextprotocol/clientCapabilities")));
+    if (modern) {
+        if (!meta.is_object() || !meta.contains("io.modelcontextprotocol/protocolVersion") ||
+            !meta["io.modelcontextprotocol/protocolVersion"].is_string())
+            return make_error(id, -32602, "Modern MCP requests require protocolVersion metadata");
+        const auto& version = meta["io.modelcontextprotocol/protocolVersion"];
+        if (version.get_ref<const std::string&>() != MODERN_PROTOCOL_VERSION) {
             return {{"jsonrpc", "2.0"},
                     {"id", id},
                     {"error",
                      {{"code", -32022},
                       {"message", "Unsupported protocol version"},
-                      {"data",
-                       {{"supported", nlohmann::json::array({MODERN_PROTOCOL_VERSION})},
-                        {"requested", version}}}}}};
+                      {"data", {{"supported", supported_versions()}, {"requested", version}}}}}};
         }
-        if (!params["_meta"].contains("io.modelcontextprotocol/clientCapabilities") ||
-            !params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object()) {
+        if (!meta.contains("io.modelcontextprotocol/clientCapabilities") ||
+            !meta["io.modelcontextprotocol/clientCapabilities"].is_object()) {
             return make_error(
                 id, -32602, "Modern MCP requests require clientCapabilities metadata");
         }
-        modern = true;
     }
 
     if (method == "server/discover") return handle_discover(id);
-    if (method == "initialize") return handle_initialize(id, params);
-    if (method == "ping") return make_response(id, nlohmann::json::object());
+    if (method == "initialize") {
+        if (const auto version = negotiated_version(message); version && direct)
+            select_session_version(*version);
+        return handle_initialize(id, message);
+    }
+    // 2026-07-28 removed ping.
+    if (method == "ping" && !modern) return make_response(id, nlohmann::json::object());
     if (method == "tools/list") {
         // The list is complete in one page, so this server never issues a cursor.
         if (params.contains("cursor") && !params["cursor"].is_null())
@@ -945,12 +1025,7 @@ nlohmann::json McpServer::process_request(const nlohmann::json& message) {
 nlohmann::json McpServer::handle_discover(const nlohmann::json& id) {
     nlohmann::json result = {
         {"resultType", "complete"},
-        {"supportedVersions",
-         nlohmann::json::array({MODERN_PROTOCOL_VERSION,
-                                LATEST_LEGACY_PROTOCOL_VERSION,
-                                "2025-06-18",
-                                "2025-03-26",
-                                "2024-11-05"})},
+        {"supportedVersions", supported_versions()},
         {"capabilities", {{"tools", {{"listChanged", false}}}}},
         {"_meta", modern_meta()},
         {"instructions",
@@ -961,15 +1036,10 @@ nlohmann::json McpServer::handle_discover(const nlohmann::json& id) {
 }
 
 nlohmann::json McpServer::handle_initialize(const nlohmann::json& id,
-                                            const nlohmann::json& params) {
-    if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string()) {
-        return make_error(id, -32602, "initialize requires a protocolVersion string");
-    }
-    const auto requested = params["protocolVersion"].get<std::string>();
-    const auto selected = supported_legacy_version(requested)
-                              ? requested
-                              : std::string(LATEST_LEGACY_PROTOCOL_VERSION);
-    nlohmann::json result = {{"protocolVersion", selected},
+                                            const nlohmann::json& message) {
+    const auto selected = negotiated_version(message);
+    if (!selected) return make_error(id, -32602, "initialize requires a protocolVersion string");
+    nlohmann::json result = {{"protocolVersion", *selected},
                              {"capabilities", {{"tools", {{"listChanged", false}}}}},
                              {"serverInfo", server_info()}};
     return make_response(id, result);

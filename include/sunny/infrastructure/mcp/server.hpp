@@ -147,7 +147,8 @@ class McpServer {
      * Pre:  message is any parsed JSON value
      * Post: returns the response to write, or null when JSON-RPC forbids a
      *       reply (notifications and client responses); a message that is not
-     *       a valid Request yields -32600 with a null id when none is readable
+     *       a valid Request yields -32600, whose unreadable id is null up to
+     *       2025-06-18 and absent from 2025-11-25 or without a handshake
      */
     [[nodiscard]] nlohmann::json process_request(const nlohmann::json& message);
 
@@ -171,15 +172,21 @@ class McpServer {
     bool session_stopped_ = false;
     bool input_revoked_ = false;
     std::optional<NativeOrigin> native_origin_;
+    /// The legacy version that initialize selected; empty without a handshake.
+    std::optional<std::string> session_version_;
 
     std::shared_ptr<RequestControl> admit_request(const nlohmann::json& message);
     void retire_request(const std::shared_ptr<RequestControl>& control);
     bool cancel_notification(const nlohmann::json& message);
     void revoke_native_input();
-    static std::optional<nlohmann::json> preflight(const nlohmann::json& message);
+    std::optional<nlohmann::json> preflight(const nlohmann::json& message);
+    void select_session_version(const std::string& version);
+    bool session_admits_batches();
+    /// An error for a message whose id cannot be read, in the session's form.
+    nlohmann::json unreadable_error(int code, const std::string& message);
 
     nlohmann::json handle_discover(const nlohmann::json& id);
-    nlohmann::json handle_initialize(const nlohmann::json& id, const nlohmann::json& params);
+    nlohmann::json handle_initialize(const nlohmann::json& id, const nlohmann::json& message);
     nlohmann::json handle_tools_list(const nlohmann::json& id, bool modern);
     nlohmann::json
     handle_tools_call(const nlohmann::json& id, const nlohmann::json& params, bool modern);

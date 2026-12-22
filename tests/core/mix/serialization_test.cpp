@@ -497,3 +497,16 @@ TEST_CASE("MixMultibandDynamics round-trip", "[mix-ir][serialisation]") {
     REQUIRE(rt_mb.bands[0].compressor.has_value());
     CHECK(rt_mb.bands[0].gain == Catch::Approx(2.0f));
 }
+
+TEST_CASE("Mix parser opens a graph that only breaks rule X14", "[mix-ir][serialization]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}});
+    graph.channels[0].spatial.width = 2.0f;
+    AuxBus aux;
+    aux.id = AuxBusId{1};
+    aux.output = {AuxOutputType::Group, GroupBusId{7}};
+    graph.aux_buses.push_back(aux);
+    const auto loaded = mix_from_json(mix_to_json(graph));
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->channels[0].spatial.width == 2.0f);
+    CHECK(loaded->aux_buses[0].output.group_id == GroupBusId{7});
+}

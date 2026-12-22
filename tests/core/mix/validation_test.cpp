@@ -640,3 +640,138 @@ TEST_CASE("Mix diagnostics are sorted by severity", "[mix-ir][validation]") {
         CHECK(static_cast<int>(diags[i - 1].severity) <= static_cast<int>(diags[i].severity));
     }
 }
+
+// =============================================================================
+// X14: documented ranges and aux returns
+// =============================================================================
+
+namespace {
+
+std::size_t count_rule(const MixGraph& graph, const std::string& rule) {
+    const auto diagnostics = validate_mix(graph);
+    return static_cast<std::size_t>(std::count_if(
+        diagnostics.begin(), diagnostics.end(), [&](const auto& d) { return d.rule == rule; }));
+}
+
+GroupBus make_group(std::uint64_t id) {
+    GroupBus group;
+    group.id = GroupBusId{id};
+    return group;
+}
+
+AuxBus make_aux_into(std::uint64_t id, std::uint64_t group) {
+    AuxBus aux;
+    aux.id = AuxBusId{id};
+    aux.output = {AuxOutputType::Group, GroupBusId{group}};
+    return aux;
+}
+
+} // namespace
+
+TEST_CASE("X14 warns about spatial values outside their ranges at every owner",
+          "[mix-ir][validation]") {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    auto base = make_graph(1);
+    base.group_buses.push_back(make_group(1));
+    base.aux_buses.push_back({});
+    base.aux_buses[0].id = AuxBusId{1};
+    const std::vector<SpatialPosition*> owners{
+        &base.channels[0].spatial, &base.group_buses[0].spatial, &base.aux_buses[0].return_spatial};
+    CHECK(count_rule(base, "X14") == 0);
+    for (auto* owner : owners) {
+        const auto restore = *owner;
+        for (const float edge : {-1.0f, 1.0f}) {
+            owner->pan = edge;
+            owner->elevation = edge;
+            CHECK(count_rule(base, "X14") == 0);
+        }
+        for (const float edge : {0.0f, 1.0f}) {
+            owner->depth = edge;
+            owner->width = edge;
+            CHECK(count_rule(base, "X14") == 0);
+        }
+        for (auto field : {&SpatialPosition::pan,
+                           &SpatialPosition::depth,
+                           &SpatialPosition::elevation,
+                           &SpatialPosition::width}) {
+            for (const float bad : {-1.01f, 1.01f, nan}) {
+                *owner = restore;
+                owner->*field = bad;
+                CHECK(count_rule(base, "X14") == 1);
+                CHECK(is_mix_valid(base));
+            }
+        }
+        *owner = restore;
+    }
+}
+
+TEST_CASE("X14 warns about aux return level, dither depth and loudness standard",
+          "[mix-ir][validation]") {
+    auto graph = make_graph(1);
+    graph.aux_buses.push_back({});
+    graph.aux_buses[0].id = AuxBusId{1};
+    graph.aux_buses[0].return_level = 12.0f;
+    graph.master_bus.dithering = DitheringConfig{};
+    graph.master_bus.dithering->target_bit_depth = 24;
+    CHECK(count_rule(graph, "X14") == 0);
+    graph.aux_buses[0].return_level = 12.1f;
+    CHECK(count_rule(graph, "X14") == 1);
+    graph.master_bus.dithering->target_bit_depth = 20;
+    CHECK(count_rule(graph, "X14") == 2);
+
+    // Rows of the Mix specification's LoudnessStandard table.
+    using enum LoudnessStandard;
+    for (const LoudnessTarget& row : {LoudnessTarget{-14.0f, -1.0f, std::nullopt, StreamingLoud},
+                                      LoudnessTarget{-16.0f, -1.0f, std::nullopt, StreamingDynamic},
+                                      LoudnessTarget{-23.0f, -1.0f, std::nullopt, Broadcast},
+                                      LoudnessTarget{-24.0f, -2.0f, std::nullopt, Film},
+                                      LoudnessTarget{-12.0f, -0.5f, std::nullopt, Vinyl},
+                                      LoudnessTarget{-9.0f, -0.5f, std::nullopt, Vinyl}}) {
+        auto target = row;
+        CHECK(matches_loudness_standard(target));
+        target.true_peak_dbfs = row.true_peak_dbfs - 1.0f;
+        CHECK(matches_loudness_standard(target));
+        target.true_peak_dbfs = row.true_peak_dbfs + 0.1f;
+        CHECK_FALSE(matches_loudness_standard(target));
+        target = row;
+        target.integrated_lufs = -20.0f;
+        CHECK_FALSE(matches_loudness_standard(target));
+        graph.master_bus.target_loudness = target;
+        CHECK(count_rule(graph, "X14") == 3);
+        target.standard = Custom;
+        CHECK(matches_loudness_standard(target));
+    }
+    CHECK(is_mix_valid(graph));
+}
+
+TEST_CASE("X14 finds aux feedback through groups, parents and other aux buses",
+          "[mix-ir][validation]") {
+    auto graph = make_graph(1);
+    graph.group_buses = {make_group(1), make_group(2)};
+    REQUIRE(assign_group_to_group(graph, GroupBusId{1}, GroupBusId{2}).has_value());
+    graph.aux_buses = {make_aux_into(1, 1), make_aux_into(2, 1)};
+    CHECK(count_rule(graph, "X14") == 0);
+
+    SECTION("a group that sends back to its own return") {
+        graph.group_buses[0].sends = {{AuxBusId{1}, -6.0f, false, true}};
+        CHECK(count_rule(graph, "X14") == 1);
+        graph.group_buses[0].sends[0].enabled = false;
+        CHECK(count_rule(graph, "X14") == 0);
+    }
+    SECTION("the send sits on the parent group") {
+        graph.group_buses[1].sends = {{AuxBusId{1}, -6.0f, false, true}};
+        CHECK(count_rule(graph, "X14") == 1);
+    }
+    SECTION("the loop passes through a second aux bus") {
+        graph.aux_buses[0].output.group_id = GroupBusId{2};
+        graph.group_buses[1].sends = {{AuxBusId{2}, -6.0f, false, true}};
+        graph.group_buses[0].sends = {{AuxBusId{1}, -6.0f, false, true}};
+        // 1 -> group 2 -> 2 -> group 1 -> 1; aux 2 also returns to itself through group 2.
+        CHECK(count_rule(graph, "X14") == 2);
+    }
+    SECTION("a return to a missing group") {
+        graph.aux_buses[0].output.group_id = GroupBusId{9};
+        CHECK(count_rule(graph, "X14") == 1);
+    }
+    CHECK(is_mix_valid(graph));
+}

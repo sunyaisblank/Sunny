@@ -52,7 +52,7 @@ Inherits all conventions from preceding specifications. Additional conventions:
 
 ### 0.5 Implemented Runtime Profile
 
-The current runtime provides an in-memory CorpusDatabase, versioned JSON serialisation, MIDI and uncompressed MusicXML ingestion, analytical and lifecycle workflows, synchronised composer/period profiles, comparison, and 22 MCP tools. It does not ingest audio, MEI, ABC, Humdrum, or compressed `.mxl`; it has no SQLite index or automatic persistence. Those formats and storage extensions are not accepted by the current MCP surface.
+The current runtime provides an in-memory CorpusDatabase, versioned JSON serialisation, MIDI and uncompressed MusicXML ingestion, analytical and lifecycle workflows, synchronised composer/period profiles, comparison, and the MCP tools in §6.1. It does not ingest audio, MEI, ABC, Humdrum, or compressed `.mxl`; it has no SQLite index or automatic persistence. Those formats and storage extensions are not accepted by the current MCP surface.
 
 ---
 
@@ -420,7 +420,7 @@ same folding governs the rhythmic record's onsets, durations, and syncopation in
 |-------|------|-------------|
 | `label` | `String` | Section label |
 | `start_bar` | `u32` | Starting bar |
-| `end_bar` | `u32` | Ending bar |
+| `end_bar` | `u32` | First bar after the section, so `length_bars = end_bar - start_bar` |
 | `length_bars` | `u32` | Duration in bars |
 | `key` | `KeySignature` | Primary key of the section |
 | `tempo` | `f32` | Primary tempo |
@@ -916,11 +916,20 @@ The Corpus IR supports comparison between any two ComposerProfiles across all an
 | `formal_divergence` | `f32` | Statistical distance between formal profiles |
 | `most_similar_dimensions` | `Vec<String>` | Domains where the composers are most alike |
 | `most_divergent_dimensions` | `Vec<String>` | Domains where they differ most |
+| `unavailable_dimensions` | `Vec<String>` | Domains with no observations for at least one composer |
 | `shared_patterns` | `Vec<SignaturePattern>` | Patterns common to both |
 | `distinctive_to_a` | `Vec<SignaturePattern>` | Patterns present in A but not B |
 | `distinctive_to_b` | `Vec<SignaturePattern>` | Patterns present in B but not A |
 
-Statistical distance is computed using the Jensen-Shannon divergence for probability distributions and Euclidean distance for scalar values, normalised to a [0, 1] scale.
+Statistical distance is computed using the Jensen-Shannon divergence for probability distributions and Euclidean distance for scalar values, normalised to a [0, 1] scale. The harmonic, melodic and
+rhythmic distances are the base-2 Jensen-Shannon divergences of the chord, interval and duration
+distributions. The formal distance is `min(1, |a - b| / 500)` for average work lengths `a` and `b`
+in bars. A dimension without observations for both composers has no distance: it is listed in
+`unavailable_dimensions`, its value is 0, and it is not ranked. The ranked lists name the single
+least and most distant observed dimension.
+
+Two signature patterns are the same when their domain and pattern data are equal. Shared patterns
+are returned as composer A holds them.
 
 ### 4.2 Evolutionary Analysis
 
@@ -931,7 +940,7 @@ For a single composer with works spanning a long period, the Corpus IR can analy
 | Field | Type | Description |
 |-------|------|-------------|
 | `composer` | `Id<ComposerProfile>` | The composer |
-| `periods` | `Vec<PeriodProfile>` | Chronological period profiles |
+| `periods` | `Vec<PeriodProfile>` | Period profiles in order of year, undated periods last |
 | `trends` | `Vec<EvolutionaryTrend>` | Identified trends across periods |
 
 **EvolutionaryTrend**:
@@ -944,6 +953,13 @@ For a single composer with works spanning a long period, the Corpus IR can analy
 | `late_value` | `f32` | Characteristic value in the latest period |
 | `description` | `String` | e.g., "Harmonic vocabulary expands from 12 chord types to 28" |
 
+A period is dated when either end of its year range is known. Trends compare the dated periods; when
+fewer than two are dated, every period is compared in its stored order. The runtime reports two
+dimensions: `harmonic_vocabulary`, where a change counts when one value exceeds the other by more
+than 10%, and `chromatic_density`, where it counts when the values differ by more than 0.05. Over
+all ordered pairs of periods, counted rises alone give `Increasing`, counted falls alone
+`Decreasing`, both together `NonMonotonic`, and neither `Stable`.
+
 This is how the system captures observations such as Beethoven's increasing formal freedom, Debussy's growing harmonic ambiguity, or Stravinsky's shift from late-Romantic to neoclassical to serial practice.
 
 ---
@@ -952,7 +968,7 @@ This is how the system captures observations such as Beethoven's increasing form
 
 ### 5.1 Composition-Time Queries
 
-These queries are designed for use during active composition, when the agent needs to make an informed creative decision.
+These queries are designed for use during active composition, when the agent needs to make an informed creative decision. The names are conceptual: `query_style_profile` returns the whole profile and so answers every query from `GetStyleProfile` to `GetSignaturePatterns` except `GetFormalProportions`, which is `get_formal_template`. The tools in §6.1 answer the others.
 
 | Query | Parameters | Returns |
 |-------|-----------|---------|
@@ -980,7 +996,7 @@ predict a composer's decisions from arbitrary natural-language situations.
 |-------|------|-------------|
 | `composer_id` | `Id<ComposerProfile>` | Which composer |
 | `situation` | `String` | Natural-language description of the compositional problem |
-| `focus` | `Vec<String>` | Which analytical domains to prioritise (optional) |
+| `focus` | `Vec<String>` | Analytical domains whose tendencies are listed first (optional) |
 
 **Example situations**:
 
@@ -1045,6 +1061,10 @@ local statistics and unavailable evidence.
 | `GetCorpusStatistics` | — | Aggregate statistics across the entire corpus |
 | `MostDistinctiveFeature` | composer_id, domain | Single most statistically distinctive feature |
 
+`get_corpus_json` returns the data for `ListComposers`, `ListWorks` and `GetCorpusStatistics`.
+Pattern search is limited to `get_progression_examples` and `find_examples`.
+`MostDistinctiveFeature` is reserved and has no tool.
+
 ---
 
 ## 6. Ingestion and Analysis Workflow
@@ -1084,12 +1104,13 @@ local statistics and unavailable evidence.
 | `query_how_would_x_handle` | Get insights for a described compositional situation |
 | `find_examples` | Find passages matching specific analytical criteria |
 | `get_progression_examples` | Find examples of a specific chord progression in a composer's corpus |
-| `get_formal_template` | Get typical formal proportions and tonal plan for a form type from a composer |
+| `get_formal_template` | Get average section proportions, and each work's tonal plan, for a form type from a composer |
 
 **Corpus inspection tools**:
 
 | Tool | Description |
 |------|-------------|
+| `get_work_analysis` | Return one work's complete analysis with each domain's method and availability |
 | `validate_corpus` | Validate the corpus and return diagnostics, with `valid` (no Error diagnostic) and `loadable` (no load-blocking structural Error) |
 | `get_corpus_json` | Serialise the complete in-memory corpus |
 
@@ -1209,15 +1230,15 @@ have unavailable field status even when other fields in their domain have observ
 |------|----------|-------------|
 | C6 | Error | Harmonic analysis coverage, the proportion of the work's bars that carry at least one recognised chord, is less than 80%; a work with no recognised chord has zero coverage |
 | C7 | Warning | Formal segmentation produced sections shorter than 4 bars (possible over-segmentation) |
-| C8 | Warning | No thematic units identified (work may be too short or too complex for automated extraction) |
-| C9 | Info | Orchestration analysis not possible (single-instrument work) |
+| C8 | Warning | An analysed work has no identified thematic units (work may be too short or too complex for automated extraction) |
+| C9 | Info | An analysed work has no orchestration analysis (single-instrument work) |
 
 ### 8.3 Profile Validation
 
 | Rule | Severity | Description |
 |------|----------|-------------|
-| C10 | Warning | Style profile based on fewer than 5 works (low statistical reliability) |
-| C11 | Info | Style profile based on fewer than 10 works (moderate reliability) |
+| C10 | Warning | Style profile based on fewer than 5 analysed works, its `sample_size` (low statistical reliability) |
+| C11 | Info | Style profile based on 5 to 9 analysed works (moderate reliability) |
 | C12 | Warning | Period profile has fewer than 3 works (insufficient for period characterisation) |
 | C13 | Info | Signature pattern distinctiveness below 1.5 standard deviations (may not be truly distinctive) |
 | C14 | Error | Corpus map identities, composer ownership, period membership, or bounded period ranges contradict one another |
@@ -1257,20 +1278,21 @@ Theory Spec ←── Score IR ←── Timbre IR
 
 The Corpus IR depends on the Theory Spec (it uses the theory engine for analysis) and on the Score IR (ingested works are stored as Score IR documents). It does not depend on the Timbre IR or Mix IR (corpus analysis is concerned with compositional content, not production parameters). The Mix IR's reference profile system (§8 of the Mix IR Spec) is a parallel but independent concept: it analyses *recordings* for production characteristics, while the Corpus IR analyses *scores* for compositional characteristics.
 
-### 9.2 Tool Count
+### 9.2 Tool Groups
 
-The full MCP tool set across the IR specifications and aggregate project model:
+The MCP tools across the IR specifications and aggregate project model:
 
-| Registration group | Tools | Examples |
-|--------------------|------:|----------|
-| Core and Ableton | 11 | `analyze_harmony`, `voice_lead`, `get_ableton_session_state`, `get_ableton_remote_log` |
-| Score IR | 52 | `score_create`, `score_remove_part`, `score_reorder_parts`, `score_compile_to_musicxml` |
-| Timbre IR | 28 | `set_sound_source`, `map_timbre_parameter`, `validate_timbre` |
-| Mix IR | 33 | `set_channel_relative_level`, `resolve_mix_fader_levels`, `validate_mix` |
-| Corpus IR | 23 | `ingest_midi`, `get_work_analysis`, `query_how_would_x_handle` |
-| Project and workspace | 11 | `create_project`, `bind_project`, `get_project_json`, `project_plan_to_ableton`, `project_apply_ableton_plan` |
+| Registration group | Examples |
+|--------------------|----------|
+| Core and Ableton | `analyze_harmony`, `voice_lead`, `get_ableton_session_state`, `get_ableton_remote_log` |
+| Score IR | `score_create`, `score_remove_part`, `score_reorder_parts`, `score_compile_to_musicxml` |
+| Timbre IR | `set_sound_source`, `map_timbre_parameter`, `validate_timbre` |
+| Mix IR | `set_channel_relative_level`, `resolve_mix_fader_levels`, `validate_mix` |
+| Corpus IR | `ingest_midi`, `get_work_analysis`, `query_how_would_x_handle` |
+| Project and workspace | `create_project`, `bind_project`, `get_project_json`, `project_plan_to_ableton`, `project_apply_ableton_plan` |
+| Managed native realization | `project_realization_create`, `project_realization_reconcile` |
 
-Total: 158 MCP tools. `tools/list` is the runtime authority.
+`tools/list` is the runtime authority for the complete inventory.
 
 ---
 
@@ -1294,7 +1316,7 @@ Total: 158 MCP tools. `tools/list` is the runtime authority.
 8. Signature patterns are populated only by the explicit detection workflow and are invalidated when their underlying composer analysis set changes.
 9. `remove_ingested_work` removes all reverse references, refreshes affected aggregates, and never rewinds the session id sequence. Failed lifecycle and mixed metadata/period operations leave corpus state unchanged.
 10. C14 checks root map key/embedded-id agreement, ownership and reverse references, signature-example membership, unique period membership, metadata agreement, unique labels, valid ranges, and non-overlap for fully bounded period ranges.
-11. C15 compares every composer and period's deterministic aggregate against its analysed membership after C14 succeeds. Explicit signature patterns are excluded because they belong to the separate detection lifecycle. Version-2 migration loads skip this newer invariant; direct validation and v3/v4 loads enforce it.
+11. C15 compares every composer and period's deterministic aggregate against its analysed membership after C14 succeeds. Explicit signature patterns are excluded because they belong to the separate detection lifecycle. Version-2 migration loads skip this newer invariant; direct validation and v3–v5 loads enforce it.
 12. `IngestionConfidence` dimensions are finite values in `[0,1]`; onset and duration quantisation residuals are finite non-negative whole-note RMS errors. A zero migrated duration residual in schema v1–v3 means “historically absent,” not “measured lossless.”
 
 ---

@@ -700,6 +700,7 @@ struct StyleComparison {
     float formal_divergence = 0.0f;
     std::vector<std::string> most_similar_dimensions;
     std::vector<std::string> most_divergent_dimensions;
+    std::vector<std::string> unavailable_dimensions; ///< No observations on one side
     std::vector<SignaturePattern> shared_patterns;
     std::vector<SignaturePattern> distinctive_to_a;
     std::vector<SignaturePattern> distinctive_to_b;

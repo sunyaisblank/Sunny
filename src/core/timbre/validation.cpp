@@ -79,7 +79,7 @@ bool filter_domain(const Filter& filter) {
            (!filter.envelope || envelope_domain(*filter.envelope));
 }
 
-bool source_mapping_curve_domain(const MappingCurve& curve) {
+bool mapping_curve_domain(const MappingCurve& curve) {
     if (!defined(curve.type, MappingCurveType::Custom)) return false;
     if (curve.type != MappingCurveType::Custom) return curve.custom_points.empty();
     if (curve.custom_points.size() < 2 || curve.custom_points.front().first != 0.0f ||
@@ -222,7 +222,7 @@ bool source_domain(const SoundSourceData& source) {
                     value.routing.key_ranges.size() != value.layers.size())
                     return false;
                 if (value.routing.type == LayerRoutingType::Crossfade &&
-                    !source_mapping_curve_domain(value.routing.crossfade_curve))
+                    !mapping_curve_domain(value.routing.crossfade_curve))
                     return false;
                 return true;
             }
@@ -471,21 +471,25 @@ void check_filters_in_source(const SoundSourceData& src,
 // -------------------------------------------------------------------------
 
 void check_detune(const SoundSourceData& src, std::vector<Diagnostic>& out, PartId part) {
+    const auto check = [&](float cents) {
+        if (std::abs(cents) > 100.0f)
+            add_diagnostic(out,
+                           ValidationSeverity::Warning,
+                           "T4",
+                           "Oscillator detune exceeds +/-100 cents",
+                           ErrorCode::ExcessiveDetune,
+                           part);
+    };
     std::visit(
         [&](const auto& s) {
             using T = std::decay_t<decltype(s)>;
 
             if constexpr (std::is_same_v<T, SubtractiveSynth>) {
-                for (const auto& osc : s.oscillators) {
-                    if (std::abs(osc.tune_cents) > 100.0f) {
-                        add_diagnostic(out,
-                                       ValidationSeverity::Warning,
-                                       "T4",
-                                       "Oscillator detune exceeds +/-100 cents",
-                                       ErrorCode::ExcessiveDetune,
-                                       part);
-                    }
-                }
+                for (const auto& osc : s.oscillators)
+                    check(osc.tune_cents);
+            } else if constexpr (std::is_same_v<T, FMSynth>) {
+                for (const auto& op : s.operators)
+                    check(op.detune);
             } else if constexpr (std::is_same_v<T, HybridSource>) {
                 for (const auto& layer : s.layers) {
                     if (layer) check_detune(*layer, out, part);
@@ -524,62 +528,6 @@ void check_fm_feedback(const SoundSourceData& src, std::vector<Diagnostic>& out,
             }
         },
         src.data);
-}
-
-// -------------------------------------------------------------------------
-// T6b: Envelope loop stage indices
-// -------------------------------------------------------------------------
-
-void check_envelope_loop(const Envelope& env,
-                         const char* context,
-                         std::vector<Diagnostic>& out,
-                         PartId part) {
-    if (!env.loop) return;
-    const auto stage_count = env.stages.size();
-    if (env.loop->start_stage >= stage_count || env.loop->end_stage >= stage_count) {
-        add_diagnostic(out,
-                       ValidationSeverity::Error,
-                       "T6b",
-                       std::string(context) + " envelope loop indices (" +
-                           std::to_string(env.loop->start_stage) + ", " +
-                           std::to_string(env.loop->end_stage) + ") exceed stage count " +
-                           std::to_string(stage_count),
-                       ErrorCode::InvalidSource,
-                       part);
-    }
-    if (env.loop->start_stage > env.loop->end_stage) {
-        add_diagnostic(out,
-                       ValidationSeverity::Error,
-                       "T6b",
-                       std::string(context) + " envelope loop start_stage > end_stage",
-                       ErrorCode::InvalidSource,
-                       part);
-    }
-}
-
-void check_envelope_loops(const TimbreProfile& profile, std::vector<Diagnostic>& out) {
-    PartId part = profile.part_id;
-    // Check source envelopes
-    std::visit(
-        [&](const auto& s) {
-            using T = std::decay_t<decltype(s)>;
-            if constexpr (std::is_same_v<T, SubtractiveSynth>) {
-                check_envelope_loop(s.amplifier, "SubtractiveSynth amplifier", out, part);
-                if (s.filter.envelope)
-                    check_envelope_loop(*s.filter.envelope, "SubtractiveSynth filter", out, part);
-                if (s.filter_2 && s.filter_2->envelope)
-                    check_envelope_loop(
-                        *s.filter_2->envelope, "SubtractiveSynth filter_2", out, part);
-            } else if constexpr (std::is_same_v<T, FMSynth>) {
-                for (std::size_t i = 0; i < s.operators.size(); ++i)
-                    check_envelope_loop(s.operators[i].envelope,
-                                        ("FMOperator[" + std::to_string(i) + "]").c_str(),
-                                        out,
-                                        part);
-            }
-        },
-        profile.source.data);
-    // Check LFO envelopes not applicable (LFOs have no Envelope with loop)
 }
 
 // -------------------------------------------------------------------------
@@ -807,6 +755,76 @@ void check_modulation_definitions(const TimbreProfile& profile, std::vector<Diag
 }
 
 // -------------------------------------------------------------------------
+// T8: Stale parameter-derived descriptors
+// -------------------------------------------------------------------------
+
+void check_stale_descriptors(const TimbreProfile& profile, std::vector<Diagnostic>& out) {
+    const auto& stored = profile.semantic_descriptors;
+    if (stored.derivation != DerivationMode::ParameterDerived) return;
+    // The derivation is a pure function of the parameters, so the stored
+    // values are current exactly when deriving them again changes nothing.
+    const auto derived = analyze_timbre(profile);
+    if (stored.brightness == derived.brightness && stored.warmth == derived.warmth &&
+        stored.roughness == derived.roughness && stored.width == derived.width &&
+        stored.density == derived.density && stored.movement == derived.movement &&
+        stored.weight == derived.weight && stored.attack_character == derived.attack_character &&
+        stored.sustain_character == derived.sustain_character)
+        return;
+    add_diagnostic(out,
+                   ValidationSeverity::Info,
+                   "T8",
+                   "Semantic descriptors no longer match the parameters they were derived from",
+                   ErrorCode::TimbreInvalidParameter,
+                   profile.part_id);
+}
+
+// -------------------------------------------------------------------------
+// T14: Declared ranges that stored profiles may exceed
+// -------------------------------------------------------------------------
+
+void check_declared_ranges(const TimbreProfile& profile,
+                           const SoundSourceData& source,
+                           std::vector<Diagnostic>& out) {
+    const auto warn = [&](const std::string& message) {
+        add_diagnostic(out,
+                       ValidationSeverity::Warning,
+                       "T14",
+                       message,
+                       ErrorCode::TimbreInvalidParameter,
+                       profile.part_id);
+    };
+    if (const auto* subtractive = std::get_if<SubtractiveSynth>(&source.data)) {
+        if (subtractive->unison && subtractive->unison->voice_count > 16)
+            warn("Unison voice count exceeds 16");
+    } else if (const auto* additive = std::get_if<AdditiveSynth>(&source.data)) {
+        if (additive->partial_count > 512 || additive->partials.size() > 512)
+            warn("Additive partial count exceeds 512");
+    } else if (const auto* hybrid = std::get_if<HybridSource>(&source.data)) {
+        if (hybrid->routing.type == LayerRoutingType::Crossfade) {
+            if (const auto failure = modulation_source_failure(
+                    profile, hybrid->routing.crossfade_source, "Layer crossfade"))
+                warn(failure->message);
+        }
+        for (const auto& layer : hybrid->layers)
+            if (layer) check_declared_ranges(profile, *layer, out);
+    }
+}
+
+void check_declared_gains(const TimbreProfile& profile, std::vector<Diagnostic>& out) {
+    for (const auto& effect : profile.insert_chain.effects) {
+        const auto* eq = std::get_if<EQEffect>(&effect.parameters);
+        if (eq && std::ranges::any_of(
+                      eq->bands, [](const EQBand& band) { return std::abs(band.gain) > 24.0f; }))
+            add_diagnostic(out,
+                           ValidationSeverity::Warning,
+                           "T14",
+                           "EQ band gain exceeds +/-24 dB",
+                           ErrorCode::TimbreInvalidParameter,
+                           profile.part_id);
+    }
+}
+
+// -------------------------------------------------------------------------
 // T11: Timbral automation structural validity
 // -------------------------------------------------------------------------
 
@@ -965,6 +983,11 @@ Result<void> validate_modulation_step_sequencer(const StepSequencer& sequencer) 
     return {};
 }
 
+Result<void> validate_mapping_curve(const MappingCurve& curve) {
+    if (!mapping_curve_domain(curve)) return std::unexpected(ErrorCode::TimbreInvalidParameter);
+    return {};
+}
+
 Result<void> validate_modulation_macro(const TimbreProfile& profile, const MacroKnob& macro) {
     if (modulation_macro_failure(profile, macro))
         return std::unexpected(ErrorCode::TimbreInvalidParameter);
@@ -1013,15 +1036,11 @@ std::vector<Diagnostic> validate_timbre(const TimbreProfile& profile, float samp
     // T6: Effect chain cycle — structurally impossible with Vec; no-op check
     // Included for spec completeness.
 
-    // T6b: Envelope loop stage indices
-    check_envelope_loops(profile, diags);
-
     // T7: Modulation source, target, and depth
     check_modulation_routings(profile, diags);
 
-    // T8: Stale semantic descriptors (requires tracking parameter
-    // change timestamps; emit Info if derivation is not Manual and
-    // no mechanism exists to verify staleness yet)
+    // T8: Stale parameter-derived descriptors
+    check_stale_descriptors(profile, diags);
 
     // T9: Rendering config
     check_rendering_config(profile, diags, profile.part_id);
@@ -1031,6 +1050,10 @@ std::vector<Diagnostic> validate_timbre(const TimbreProfile& profile, float samp
 
     // T12: Owned modulation generator and macro definitions
     check_modulation_definitions(profile, diags);
+
+    // T14: Declared ranges outside T13
+    check_declared_ranges(profile, profile.source, diags);
+    check_declared_gains(profile, diags);
 
     // Sort: Error first, then Warning, then Info
     std::sort(diags.begin(), diags.end(), [](const Diagnostic& a, const Diagnostic& b) {

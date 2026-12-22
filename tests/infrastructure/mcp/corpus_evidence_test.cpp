@@ -20,6 +20,68 @@ json corpus_call(McpServer& server, const std::string& name, const json& args) {
 }
 } // namespace
 
+TEST_CASE("Corpus MCP comparison, evolution and template answers carry every documented field",
+          "[mcp][corpus]") {
+    auto session = std::make_shared<CorpusSession>();
+    for (const std::uint64_t id : {1, 2})
+        session->corpus.composers[id] = create_composer_profile(ComposerProfileId{id}, "Composer");
+    auto& first = session->corpus.composers[1];
+    SignaturePattern cadence;
+    cadence.id = SignaturePatternId{3};
+    cadence.domain = PatternDomain::Harmonic;
+    cadence.pattern_data = std::vector<std::string>{"V", "I"};
+
+    PeriodProfile late, early;
+    late.label = "Late";
+    late.year_start = 1820;
+    late.year_end = 1827;
+    early.label = "Early";
+    early.year_start = 1795;
+    early.year_end = 1800;
+    first.period_profiles = {late, early};
+
+    for (const std::uint64_t id : {1, 2}) {
+        IngestedWork work;
+        work.id = IngestedWorkId{id};
+        work.analysis_complete = true;
+        auto& formal = work.analysis.formal_analysis;
+        // Only work 1 is a rondo, so only its tonal plan is relevant.
+        formal.form_type = id == 1 ? FormClassification::Rondo : FormClassification::SonataAllegro;
+        formal.proportions = {{"Refrain", 0.25f, 0.0f}};
+        session->corpus.works[id] = work;
+        REQUIRE(assign_work_to_composer(session->corpus, IngestedWorkId{id}, ComposerProfileId{1}));
+    }
+    // Assignment clears signatures, so the supplied one follows it.
+    first.style_profile.signature_patterns = {cadence};
+    McpServer server;
+    register_corpus_tools(server, session);
+
+    const auto compared =
+        corpus_call(server, "compare_composers", {{"composer_a", 1}, {"composer_b", 2}});
+    INFO(compared.dump());
+    CHECK(compared.at("unavailable_dimensions").size() == 4);
+    CHECK(compared.at("shared_patterns").empty());
+    REQUIRE(compared.at("distinctive_to_a").size() == 1);
+    CHECK(compared.at("distinctive_to_a")[0].at("id") == 3);
+    CHECK(compared.at("distinctive_to_b").empty());
+
+    const auto evolved = corpus_call(server, "analyze_evolution", {{"composer_id", 1}});
+    INFO(evolved.dump());
+    REQUIRE(evolved.at("periods").size() == 2);
+    CHECK(evolved.at("periods")[0].at("label") == "Early");
+    CHECK(evolved.at("periods")[1].at("year_start") == 1820);
+
+    const auto form = corpus_call(
+        server,
+        "get_formal_template",
+        {{"composer_id", 1}, {"form_type", static_cast<int>(FormClassification::Rondo)}});
+    INFO(form.dump());
+    CHECK(form.at("work_count") == 1);
+    REQUIRE(form.at("tonal_plans").size() == 1);
+    CHECK(form.at("tonal_plans")[0].at("work_id") == 1);
+    CHECK(form.at("section_proportions").at("Refrain").get<double>() == Catch::Approx(0.25));
+}
+
 TEST_CASE("Corpus MCP inspection reports complete records and domain qualification",
           "[mcp][corpus][evidence]") {
     auto session = std::make_shared<CorpusSession>();

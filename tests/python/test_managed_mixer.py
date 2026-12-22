@@ -203,6 +203,15 @@ def test_approval_rechecks_exact_current_handles_and_state_before_setters(
     assert result["native_mutation_started"] is False and state.volume.writes == []
 
 
+@pytest.mark.parametrize("name", ("arm", "implicit_arm", "is_frozen"))
+def test_mixer_preview_needs_an_unarmed_unfrozen_track(state: Any, name: str) -> None:
+    """A Track armed or frozen since it was bound is refused before any setter."""
+    state.track._injected = {name: True}
+    with pytest.raises(RuntimeError, match="preserve user edits|armed/frozen"):
+        state.registry.dispatch(PREVIEW_METHOD, [preview_request(state)])
+    assert state.volume.writes == []
+
+
 @pytest.mark.parametrize("fault", ("envelope", "automation", "split_pan", "grouped", "audio_role"))
 def test_native_selected_preconditions_decline_without_setters(state: Any, fault: str) -> None:
     """Existing target automation/role/mode failures never clear or normalize anything."""

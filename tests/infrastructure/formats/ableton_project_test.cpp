@@ -2476,6 +2476,68 @@ TEST_CASE("project apply rejects changed output-routing provenance before mutati
     CHECK(target.entries().empty());
 }
 
+TEST_CASE("project planning needs a snapshot and an unused first Scene",
+          "[ableton][project][plan][precondition]") {
+    auto score = make_score();
+    auto first = make_profile(1, score.parts[0].id);
+    auto second = make_profile(2, score.parts[1].id);
+    const std::vector<const TimbreProfile*> profiles{&first, &second};
+    auto mix = create_mix_graph(MixGraphId{1}, {score.parts[0].id, score.parts[1].id});
+    const ProjectView project{score, profiles, mix};
+
+    struct NoSnapshot final : LomTransport {
+        unsigned sends = 0;
+        LomResponse send(const LomRequest&) override {
+            ++sends;
+            return {true, std::nullopt, std::nullopt};
+        }
+        LomResponse send_notes(const LomPath&, const std::vector<LomNoteData>&) override {
+            ++sends;
+            return {true, std::nullopt, std::nullopt};
+        }
+        [[nodiscard]] bool is_connected() const override { return true; }
+        [[nodiscard]] bool records_without_execution() const noexcept override { return true; }
+        [[nodiscard]] Result<std::optional<AbletonTargetProfile>> target_profile() override {
+            return std::optional<AbletonTargetProfile>{};
+        }
+        [[nodiscard]] Result<std::optional<AbletonTargetSnapshot>> target_snapshot() override {
+            return std::optional<AbletonTargetSnapshot>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> scene_count() override {
+            return std::optional<std::uint32_t>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> return_track_count() override {
+            return std::optional<std::uint32_t>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> device_count(const LomPath&) override {
+            return std::optional<std::uint32_t>{};
+        }
+    } missing;
+    const auto unobserved = plan_project_to_ableton(project, missing);
+    REQUIRE_FALSE(unobserved.has_value());
+    CHECK(static_cast<int>(unobserved.error()) == 9005);
+    CHECK(missing.sends == 0);
+
+    CommandBuffer target;
+    const auto original = target.target_snapshot();
+    REQUIRE(original.has_value());
+    REQUIRE(original->has_value());
+    REQUIRE_FALSE(original->value().song_state.at("scenes").empty());
+    const auto plan_with = [&](const char* field, const nlohmann::json& value) {
+        auto snapshot = original->value();
+        snapshot.song_state["scenes"][0][field] = value;
+        target.set_target_snapshot(std::move(snapshot));
+        const auto plan = plan_project_to_ableton(project, target);
+        CHECK(target.entries().empty());
+        return plan.has_value() ? 0 : static_cast<int>(plan.error());
+    };
+    CHECK(plan_with("name", "Verse idea") == 9007);
+    CHECK(plan_with("tempo_enabled", true) == 9007);
+    CHECK(plan_with("time_signature_enabled", true) == 9007);
+    CHECK(plan_with("name", "") == 0);
+    CHECK(plan_with("name", score.metadata.title) == 0);
+}
+
 TEST_CASE("project command guard declines a divergent plan before the wrong mutation",
           "[ableton][project][plan][guard]") {
     auto score = make_score();
