@@ -23,6 +23,7 @@
 #include <sunny/infrastructure/mcp/score_tools.hpp>
 #include <sunny/infrastructure/mcp/timbre_tools.hpp>
 #include <sunny/infrastructure/mcp/workspace_state.hpp>
+#include <vector>
 
 using namespace sunny::core;
 using namespace sunny::infrastructure;
@@ -31,9 +32,31 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// A Windows workspace writer pins its parent directory until the owning session
+// releases it, and tests often declare that session before their Directory, so
+// the directory can outlive its scope. Retry each one once every test-local
+// object, including those unwound by a failed REQUIRE, has closed its handles.
+struct Leftovers {
+    std::vector<fs::path> paths;
+    void sweep() {
+        std::erase_if(paths, [](const fs::path& path) {
+            std::error_code error;
+            fs::remove_all(path, error);
+            return !error && !fs::exists(path, error) && !error;
+        });
+    }
+    ~Leftovers() { sweep(); }
+};
+
+Leftovers& leftovers() {
+    static Leftovers registry;
+    return registry;
+}
+
 struct Directory {
     fs::path path;
     Directory() {
+        leftovers();
         static std::atomic<unsigned> nonce{0};
         path = fs::temp_directory_path() /
                ("sunny-workspace-test-" +
@@ -41,9 +64,12 @@ struct Directory {
                 std::to_string(nonce.fetch_add(1)));
         REQUIRE(fs::create_directory(path));
     }
+    Directory(const Directory&) = delete;
+    Directory& operator=(const Directory&) = delete;
     ~Directory() {
-        std::error_code ignored;
-        fs::remove_all(path, ignored);
+        std::error_code error;
+        fs::remove_all(path, error);
+        if (error || fs::exists(path, error)) leftovers().paths.push_back(path);
     }
 };
 
@@ -995,6 +1021,18 @@ TEST_CASE("Windows workspace writer keeps its parent directory pinned until rele
 }
 #endif
 
+TEST_CASE("Test directories are removed after a session that outlives them releases its writer",
+          "[mcp][workspace][writer][persistence]") {
+    fs::path path;
+    {
+        Fixture fixture;
+        Directory directory;
+        path = directory.path;
+        REQUIRE(save_workspace(fixture.session, path / "workspace.json").success);
+    }
+    leftovers().sweep();
+    CHECK_FALSE(fs::exists(path));
+}
 TEST_CASE("Writer lock replacement before atomic publication preserves the main file",
           "[mcp][workspace][writer][persistence]") {
     Directory directory;

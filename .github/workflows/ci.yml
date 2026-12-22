@@ -409,10 +409,20 @@ jobs:
               "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
+          # vcvars64 does not add the bundled Clang, so a standalone LLVM on PATH
+          # would pair an older clang-cl with this Visual Studio's newer STL.
+          $llvm = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $llvm 'clang-cl.exe') -PathType Leaf)) { throw "No bundled clang-cl in $llvm." }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "SUNNY_VS_LLVM=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Check the toolchain
         run: |
           (Get-Command clang-cl, cmake, ninja, dumpbin -ErrorAction Stop).Source
+          if (-not $env:SUNNY_VS_LLVM) { throw 'The developer environment step did not record its bundled Clang.' }
+          $clang = [IO.Path]::GetFullPath((Get-Command clang-cl -ErrorAction Stop).Source)
+          $bundled = [IO.Path]::GetFullPath((Join-Path $env:SUNNY_VS_LLVM 'clang-cl.exe'))
+          if ($clang -ine $bundled) { throw "clang-cl must be the one bundled with the vcvars64 Visual Studio ($bundled), not $clang." }
           $version = clang-cl --version | Select-Object -First 1
           $version
           if ($version -notmatch 'clang version (\d+)\.' -or [int]$Matches[1] -lt 19) { throw 'clang-cl 19 or later is required.' }

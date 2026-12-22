@@ -8,6 +8,10 @@ $fixturePhase='fixture_setup';$fixturePrimaryPhase=$null;$fixtureFailure=$null
 function Check([bool]$Value,[string]$Message){if(-not$Value){throw $Message}}
 function Fails($Run,[string]$Pattern){$failed=$false;try{&$Run|Out-Null}catch{if($_.Exception.Message-notmatch$Pattern){throw};$failed=$true};Check $failed ('Expected refusal: '+$Pattern)}
 function Text([string]$Path,[string]$Value){[IO.File]::WriteAllText($Path,$Value,[Text.UTF8Encoding]::new($false))}
+# A terminated process can stay listed until its last handle closes; under CPU
+# stress Get-Process returned the exact exited peer (HasExited, same start).
+# Only a listed, unexited process with the recorded start time is running.
+function PeerRunning([int]$Id,[string]$Started){$p=Get-Process -Id $Id -ErrorAction SilentlyContinue;if($null-eq$p){return $false};try{if($p.HasExited){return $false};return (-not$Started-or$p.StartTime.ToUniversalTime().Ticks.ToString()-ceq$Started)}finally{$p.Dispose()}}
 function FixtureFailureJson($Failure,[string]$Phase,[string]$Kind){
  # PositionMessage's first line and ScriptStackTrace contain locations, not
  # invocation source/arguments. No child output or project contents are logged.
@@ -30,6 +34,7 @@ try{
  $actualRemove=(Get-Command Remove-SunnyClientContainers).ScriptBlock
  Initialize-SunnyDoctorTypes
  $shell=Join-Path $PSHOME 'powershell.exe'
+ $self=Get-Process -Id $PID;Check (PeerRunning $PID $self.StartTime.ToUniversalTime().Ticks.ToString()) 'Liveness witness cannot see a running process';$self.Dispose()
  $release=@{bridge=@{source_sha256=('a'*64);contract=@{bridge_protocol_version=47}}}
  $peer=Join-Path $root 'literal peer.ps1'
  Text $peer @'
@@ -163,7 +168,7 @@ exit 0
   $context=if($Mode-eq'docker_orphan'){'desktop-linux'}else{'fixture'}
   $report=Invoke-SunnyDoctorExchange $shell $args $root $release $context $Seconds 12 $path $state $Polling $Interval $Messages
   $journal=ConvertFrom-SunnyDoctorJson (Read-SunnyDoctorFile $marker 4096)
-  Check ($null-eq(Get-Process -Id $journal.parent_pid -ErrorAction SilentlyContinue)) ('Owned peer remains: '+$Mode)
+  Check (-not(PeerRunning $journal.parent_pid $journal.parent_started)) ('Owned peer remains: '+$Mode)
   Check $report.cleanup.owned_job_absent ('Owned job absence unconfirmed: '+$Mode)
   return @{report=$report;state=$state;directory=$directory;marker=$marker;journal=$journal}
  }
@@ -182,7 +187,12 @@ exit 0
  $passed.Add('honest_offline_evidence_and_semantic_structured_content')
  foreach($mode in @('late_noise','late_stderr','bad_exit')){$run=Run $mode;Check (-not$run.report.success-and$run.report.cleanup.success) ('Invalid close accepted: '+$mode)}
  $passed.Add('normal_exit_and_trailing_output_are_part_of_readiness')
- foreach($mode in @('timeout','overflow_err','overflow_out')){$watch=[Diagnostics.Stopwatch]::StartNew();$run=Run $mode 2;Check (-not$run.report.success-and$watch.Elapsed.TotalSeconds-lt11) ('Unbounded failed peer: '+$mode)}
+ # Each peer must record its identity before the deadline: launch to marker took
+ # 1.8-2.5 s under 20 busy processes on 16 threads, so 2 s raced it. The 6 s
+ # deadline plus the 5 s close/terminate/drain cap and 4 s of launch and job
+ # teardown margin bounds the whole failed exchange.
+ $peerDeadline=6
+ foreach($mode in @('timeout','overflow_err','overflow_out')){$watch=[Diagnostics.Stopwatch]::StartNew();$run=Run $mode $peerDeadline;Check (-not$run.report.success-and$watch.Elapsed.TotalSeconds-lt($peerDeadline+9)) ('Unbounded failed peer: '+$mode)}
  # Exercise the exact diagnostic writer with a real owned helper timeout. Keep
  # its stderr private to this control; the successful fixture emits only JSON.
  $fixturePhase='forced_owned_process_timeout';$forcedFailure=$null
@@ -192,7 +202,7 @@ exit 0
   [Console]::SetError($diagnosticSink)
   $forcedOriginal=$null
   try{
-   try{$null=Invoke-SunnyBoundedProcess $shell @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$peer,'-Mode','timeout','-Marker',$forcedMarker) '' 2}
+   try{$null=Invoke-SunnyBoundedProcess $shell @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$peer,'-Mode','timeout','-Marker',$forcedMarker) '' $peerDeadline}
    catch{$forcedOriginal=$_;WriteFixtureFailure $_ $fixturePhase 'operation_failure';throw}
    finally{
     # An independent literal cleanup refusal cannot replace the real timeout.
@@ -213,7 +223,7 @@ exit 0
  Check ($context.exception-match'deadline expired'-and$context.position_message-match'SunnyRemote.ps1'-and$context.script_stack_trace-match'Invoke-SunnyBoundedProcess') 'Failure context lost the actual exception or source stack'
  $forcedPeer=ConvertFrom-SunnyDoctorJson (Read-SunnyDoctorFile $forcedMarker 4096)
  Check (($forcedPeer.parent_pid-is[int]-or$forcedPeer.parent_pid-is[long])-and$forcedPeer.parent_pid-gt0-and$forcedPeer.parent_pid-ne$PID-and$forcedPeer.parent_started-cmatch'^[0-9]{1,19}$') 'Forced timeout lacks its actual positive owned process identity'
- Check ($null-eq(Get-Process -Id $forcedPeer.parent_pid -ErrorAction SilentlyContinue)) 'Forced timeout retained its actual owned child'
+ Check (-not(PeerRunning $forcedPeer.parent_pid $forcedPeer.parent_started)) 'Forced timeout retained its actual owned child'
  foreach($privateMessage in @('Remote input pipe failed; outcome unknown; child stderr=SUNNY_PRIVATE_CHILD; input error=SUNNY_PRIVATE_ARGUMENT','Unknown SUNNY_PRIVATE_CHILD SUNNY_PRIVATE_ARGUMENT')){
   $privateFailure=[Management.Automation.ErrorRecord]::new([IO.IOException]::new($privateMessage),'private-fixture',[Management.Automation.ErrorCategory]::NotSpecified,$null)
   $safeContext=FixtureFailureJson $privateFailure 'private_message_control' 'operation_failure'
@@ -223,7 +233,7 @@ exit 0
  $passed.Add('deadline_and_stdout_stderr_bounds_reap_actual_owned_process')
  $descendant=Run 'descendant'
  $childId=[int][IO.File]::ReadAllText($descendant.marker+'.descendant')
- Check ($null-eq(Get-Process -Id $childId -ErrorAction SilentlyContinue)) 'Owned descendant survived job closure'
+ Check (-not(PeerRunning $childId '')) 'Owned descendant survived job closure'
  $passed.Add('actual_descendant_cannot_escape_suspended_owned_job')
  $admission=Join-Path $root 'must not execute before durable identity.json'
  $data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($admission))
@@ -456,7 +466,9 @@ if($WorkspaceVolume-eq'bad_exit'){exit 9};exit 0
  # removed. An independent foreign owner and its container remain untouched.
  $docker=(Get-Command docker.exe -ErrorAction Stop).Source;$dockerWitness=$false
  $fixturePhase='docker_busybox_availability'
- $available=Invoke-SunnyBoundedProcess $docker @('--context','desktop-linux','image','inspect','busybox:1.36') '' 5
+ # The CLI took 1.4-15.5 s for this read under 20 busy processes; a probe
+ # timeout must not fail the suite before the optional witness is selected.
+ $available=Invoke-SunnyBoundedProcess $docker @('--context','desktop-linux','image','inspect','busybox:1.36') '' 30
  if($available.exit_code-eq0){
   $fixtureVolume='sunny-doctor-fixture-'+[Guid]::NewGuid().ToString('N')
   $fixturePhase='docker_volume_create'
@@ -486,7 +498,7 @@ if($WorkspaceVolume-eq'bad_exit'){exit 9};exit 0
     $fixturePhase='expired_doctor_pid_peer'
     $identity=Invoke-SunnyBoundedProcess $shell @('-NoProfile','-NonInteractive','-Command','@{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()}|ConvertTo-Json -Compress') '' 5
     $expired=ConvertFrom-SunnyDoctorJson ([Text.Encoding]::UTF8.GetBytes($identity.stdout.Trim()))
-    Check ($identity.exit_code-eq0-and$null-eq(Get-Process -Id $expired.pid -ErrorAction SilentlyContinue)) 'Independent former doctor process did not exit'
+    Check ($identity.exit_code-eq0-and-not(PeerRunning $expired.pid $expired.started)) 'Independent former doctor process did not exit'
     $recoverDirectory=Join-Path $root ('Sunny-doctor-'+[Guid]::NewGuid().ToString('N'));$null=[IO.Directory]::CreateDirectory($recoverDirectory)
     foreach($name in $captured.sources.Keys){[IO.File]::WriteAllBytes((Join-Path $recoverDirectory $name),$captured.sources[$name])}
     $recoverState=@{schema_version=1;owner_sid=Get-SunnyOwner;owner=[IO.Path]::GetFileName($recoverDirectory).Substring(13);parent_pid=$expired.pid;parent_started=$expired.started;child_pid=$orphan.journal.parent_pid;child_started=$orphan.journal.parent_started;client_scope=$orphan.state.client_scope;cleanup_confirmed=$false;manifest_sha256=$hash;operator_sources=$captured.identities}

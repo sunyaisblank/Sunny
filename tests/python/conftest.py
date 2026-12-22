@@ -48,6 +48,14 @@ if configured_build is not None:
     ):
         raise pytest.UsageError(f"sunny_native is not importable from selected build {BUILD_DIR}")
 
+# PowerShell 7 rewrites PSModulePath for native children whose output it does
+# not hand straight to the console, even after `Remove-Item Env:PSModulePath`.
+# Windows PowerShell 5.1 children then load PowerShell 7 module paths and lose
+# core cmdlets such as Get-FileHash. Without the variable each edition of
+# PowerShell computes its own default module path.
+if os.name == "nt":
+    os.environ.pop("PSModulePath", None)
+
 # Add both Python packages to the import path.
 sys.path.insert(0, str(PROJECT_ROOT / "python"))
 sys.path.insert(0, str(PROJECT_ROOT / "remote_script"))
