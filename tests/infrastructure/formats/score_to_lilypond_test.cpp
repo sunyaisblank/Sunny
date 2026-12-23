@@ -436,16 +436,12 @@ TEST_CASE("two voices produce polyphony syntax", "[lilypond][compiler]") {
     auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
 
-    // Replaces a check that any `\\` appeared, which also passed when the
-    // separator only wrapped annotations. Exactly one separator divides the
-    // two genuine voices; the annotation spacer joins the first voice without.
+    // Each Voice keeps one context of its own. The `\\\\` separator would make
+    // new ones in this bar and cut every tie, slur and hairpin at its barlines.
     const std::string& ly = result->ly;
-    CHECK(ly.find("<<") != std::string::npos);
-    std::size_t separators = 0;
-    for (auto at = ly.find("\\\\"); at != std::string::npos; at = ly.find("\\\\", at + 2))
-        ++separators;
-    CHECK(separators == 1);
-    CHECK(ly.find("\\\\ { e'1") != std::string::npos);
+    CHECK(ly.find("\\\\") == std::string::npos);
+    CHECK(ly.find("\\voiceOne << { c'1 }") != std::string::npos);
+    CHECK(ly.find("\\new Voice { \\voiceTwo e'1 | s1 |") != std::string::npos);
 }
 
 // =============================================================================
@@ -921,6 +917,22 @@ TEST_CASE("grace chords retain grace type and structural allocation",
     CHECK(result->ly.find("\\slashedGrace { <c' e'>4 } s4") != std::string::npos);
 }
 
+TEST_CASE("a grace without a single written value is written as tied graces",
+          "[lilypond][compiler][grace]") {
+    auto score = make_test_score(1);
+    Note note;
+    note.pitch = SpelledPitch{0, 0, 4};
+    note.velocity = {};
+    note.grace = GraceType::Appoggiatura;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8200031}, Beat::zero(), NoteGroup{{note}, Beat{5, 32}}},
+        Event{EventId{8200032}, Beat{5, 32}, RestEvent{Beat{27, 32}, true}}};
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result.has_value());
+    INFO(result->ly);
+    CHECK(result->ly.find("\\grace { c'8~ c'32 } s1*5/32") != std::string::npos);
+}
+
 TEST_CASE("LilyPond draws only the slurs a grace NoteGroup stores",
           "[lilypond][compiler][grace][span-endpoint]") {
     const auto [type, command] = GENERATE(table<GraceType, std::string>({
@@ -980,7 +992,10 @@ TEST_CASE("a glissando from a grace reaches its principal in LilyPond",
     const auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
     INFO(result->ly);
-    CHECK(result->ly.find("\\slashedGrace { d'16\\glissando } s16  c'8 ") != std::string::npos);
+    // The reserved length keeps the line visible between close heads.
+    CHECK(result->ly.find("#ly:spanner::set-spacing-rods d'16\\glissando } s16  c'8 ") !=
+          std::string::npos);
+    CHECK(result->ly.find("Glissando.minimum-length") != std::string::npos);
 }
 
 TEST_CASE("ornament technical lyric and cue metadata reach LilyPond",
@@ -1137,7 +1152,7 @@ TEST_CASE("point metadata uses an exact parallel spacer timeline", "[lilypond][c
     const auto start = ly.find("<>\\<");
     const auto direction = ly.find("<>^\"dolce\"");
     const auto harmony = ly.find("Cmaj7/G [Imaj7] #11");
-    const auto tempo = ly.find("\\tempo 8 = #(/ 181 2)");
+    const auto tempo = ly.find("'tempo-unit #{ 8 #} 'metronome-count 181/2");
     const auto stop = ly.find("<>\\!");
     const auto target = ly.find("<>\\f", stop);
     REQUIRE(start != std::string::npos);
@@ -1351,6 +1366,20 @@ TEST_CASE("LilyPond keeps time per staff when a bar has its own length",
 TEST_CASE("LilyPond refuses a pitch it has no name for", "[lilypond][compiler][regression]") {
     auto score = make_test_score(1);
     insert_note_at(score, SpelledPitch{0, 3, 4}, Beat{1, 4});
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE_FALSE(compiled);
+    CHECK(compiled.error() == ErrorCode::TargetValueUnrepresentable);
+}
+
+TEST_CASE("LilyPond refuses a pitch that transposition leaves without a name",
+          "[lilypond][compiler][transposition][regression]") {
+    // B double sharp on a B-flat clarinet is written C triple sharp, which
+    // LilyPond prints without its accidental and with only a warning.
+    auto score = make_test_score(1);
+    insert_note_at(score, SpelledPitch{6, 2, 4}, Beat{1, 4});
+    CHECK(compile_score_to_lilypond(score).has_value());
+    score.parts[0].definition.transposition = -2;
     REQUIRE(is_compilable(score));
     const auto compiled = compile_score_to_lilypond(score);
     REQUIRE_FALSE(compiled);

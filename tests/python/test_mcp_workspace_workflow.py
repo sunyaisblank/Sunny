@@ -188,7 +188,8 @@ def test_lilypond_parser_preserves_written_tied_tuplet(workspace_process, tmp_pa
     )
     command = [token.format(workspace_dir=str(tmp_path)) for token in shlex.split(configured)]
     parsed = subprocess.run(
-        [*command, "--output=phrase", "phrase.ly"],
+        # LilyPond's default MIDI extension differs between Windows and Linux.
+        [*command, "-dmidi-extension=midi", "--output=phrase", "phrase.ly"],
         cwd=tmp_path,
         capture_output=True,
         text=True,

@@ -1900,38 +1900,43 @@ Voice `ChordSymbol` events remain distinct from the global harmonic-analysis lay
 | Arbitrary positive `Beat` | Notes and visible rests use the longest writable tied values (an inferred `\tuplet` when the duration implies one); a duration with no written form keeps an exact `*N/M` multiplier and is reported. Spacers and whole-measure rests keep exact multipliers |
 | `RestEvent.visible=false` | Spacer rest `s`, never printed `r`/`R` |
 | Hierarchical SectionMap and document analysis layers | Location-aware compilation residuals; no partial engraving flattening is claimed |
-| Per-note chord tie/articulation/fingering/string/notehead | Attachment inside the `< … >` chord construct |
-| Dynamic / sforzando / forzando-piano | Chord-level dynamic post-event; conflicting per-note ownership is diagnosed; a Hairpin target is emitted at its exact endpoint |
-| Grace NoteGroup | Whole note or chord in `\slashedGrace` (`Acciaccatura`) or `\grace` (`Appoggiatura`), followed by an exact spacer for Sunny's structural allocation. `\acciaccatura` and `\appoggiatura` are not used, because they draw a slur of their own whether or not the Score stores one |
+| Per-note chord tie/articulation/fingering/string/notehead | Attachment inside the `< … >` chord construct; text, which LilyPond refuses there, follows the chord |
+| Dynamic / sforzando / forzando-piano | One chord-level dynamic post-event at an onset; other distinct dynamics there stay visible as `\dynamic` text and are diagnosed; a Hairpin target is emitted at its exact endpoint unless the note there already states it |
+| Hairpin | `\<` or `\>` and `\!` at the exact endpoints; the length reserves room for the dynamics at both ends |
+| GlissandoStart / GlissandoEnd | `\glissando` from the last tied head of the starting note; `glissandoMap` names the two chord notes, `glissando-skip` passes every event between them, and a reserved length keeps the line visible |
+| Grace NoteGroup | The note or chord, tied where its duration has no single value, in `\slashedGrace` (`Acciaccatura`) or `\grace` (`Appoggiatura`), followed by an exact spacer for Sunny's structural allocation. `\acciaccatura` and `\appoggiatura` are not used, because they draw a slur of their own whether or not the Score stores one. LilyPond synchronises grace time across the whole Score, so every other Voice of the Score enters a bar that opens with a grace through an equal `\grace` spacer |
 | Native NoteHead | Per-note `\tweak style`; `Cue` is a sounding `font-size #-2` note |
 | Square NoteHead | Ordinary sounding head plus visible `square notehead` marker and diagnostic because 2.24 has no standard square style |
 | Ornament | Native trill/mordent/turn/reverse-turn/shake/arpeggio where the model is sufficient |
-| TechnicalDirection | Native fingering, string number, rational-cent `\bendAfter`, breath, or caesura; otherwise visible note text plus diagnostic |
+| TechnicalDirection | Native fingering, string number, rational-cent `\bendAfter` on a single note, breath, or caesura; otherwise visible note text plus diagnostic |
 | LyricSyllable | One named `NullVoice` alignment lane plus native `Lyrics \lyricsto` context per verse; `--`, `_`, and `__` project word, skip, and melisma state exactly |
 | BeamGroup | Exact explicit primary `[` / `]` manual beam; S14 rejects secondary-break state that would require per-stem left/right beam counts |
 | Nested TupletContext | Nested `\tuplet actual/normal { ... }` blocks; notes, rests and spacers use their sounding allocation multiplied by every enclosing `actual/normal` ratio |
 | PartDirective | Exact-time italic start text and explicit `end …` text in the Part's annotation layer |
 | ChordSymbol | Exact-time bold display text at the Part's written pitch retaining root, quality, bass, Roman text, and extensions; structured numeral/key/inversion/degree state remains source-owned and produces a chordmode-semantic residual |
-| TempoMap | Exact stored beat unit and rational rate; a Linear label is placed at the previous event and its exact target mark at the destination; metric units remain visible; target curve limits are diagnosed |
+| TempoMap, `TempoText` | One mark per time for the whole Score, which is all LilyPond admits, holding the words and the exact stored beat unit and rational rate; a fractional rate, which `\tempo` cannot read, is stored in the `TempoChangeEvent` directly; a Linear label is placed at the previous event and its exact target mark at the destination; metric units remain visible; target curve limits are diagnosed |
 | KeySignature | Native major/minor and seven church-mode commands; other scales set the exact traditional signature, at the Part's written pitch, through `Staff.keyAlterations` and diagnose the target-external analytical tonic/scale |
 | Unequal TimeSignature groups | `\compoundMeter` with the stored group sequence |
 | `Measure.local_time` | `\time` in the owning Staff; the layout then moves `Timing_translator` from Score to Staff, so each Staff keeps its own bar lines |
 | Part staff topology | One `PianoStaff` containing ordered `Staff` contexts with their effective initial clefs |
 | Transposition | `\transpose` whose pitch is spelled from the diatonic written-to-sounding interval |
-| Voice staff ownership | Voice music and point annotations are emitted only in the owning `Staff`; a staff with no Voice receives an exact spacer timeline |
+| Voice staff ownership | Each Voice is one `Voice` context for the whole Part, created in its first `Staff` and moved by `\change Staff`; point annotations are emitted only in the owning `Staff`, except that a `PedalUp` follows its `PedalDown`; a staff with no Voice of its own receives an exact spacer timeline |
+| Repeat barlines | `.\|:` and `:\|.`; where a repeat ends and another starts, the joint `:\|.\|:`, because LilyPond draws one barline at a time |
 
 LilyPond note/chord music and zero-duration metadata use separate synchronized layers. The measured
 voice contains only NoteGroups and Rests. A parallel spacer sequence, joined to the first voice
-with `<< { … } { … } >>` and no `\\` separator, visits the sorted union of
+that never leaves the Staff with `<< { … } { … } >>`, visits the sorted union of
 Direction, ChordSymbol, TempoMap, RehearsalMark, KeySignature, and Hairpin boundary offsets, emits
 the target command at that exact point, and fills the remaining measure duration with exact
 spacers. This preserves a direction inside a sustained note/rest instead of moving it to the
-span's end. The separator would create new voices with forced stems and break ties at the
-barline, so only genuine polyphony uses it. Global tempo/rehearsal events appear only on the first Staff; Part hairpins and
+span's end. The `\\` separator is never used: it creates new voices, which would end every tie, slur,
+glissando and hairpin at the barline. Voices that share a Staff in a bar take `\voiceOne`,
+`\voiceTwo`, and so on in index order there, and return to `\oneVoice` when alone. Global
+tempo/rehearsal events appear only once in the Score; Part hairpins and
 voice-owned point events appear once in their owning Staff.
 
 LilyPond's note names end at double sharps and double flats. A note or key tonic with a wider
-accidental returns `TargetValueUnrepresentable`. A key or time signature is stated once, at the
+accidental, at concert or at written pitch, returns `TargetValueUnrepresentable`. A key or time signature is stated once, at the
 position where it takes effect.
 
 LilyPond permits partial chord ties and per-note articulations inside a chord but requires dynamics
