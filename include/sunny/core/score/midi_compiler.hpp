@@ -163,6 +163,7 @@ struct CompiledMidi {
     std::vector<MidiTempoData> tempos;
     std::vector<MidiTimeSigData> time_signatures;
     std::vector<MidiKeySigData> key_signatures;
+    std::int64_t end_tick = 0; ///< Score end, which silence may separate from the last event
 };
 
 /**

@@ -3,7 +3,10 @@
 %% -dinclude-settings reads this file before the untouched export. One Score
 %% engraver sees every grob, and writes one tab-separated line for each kind
 %% the test asks about once the bounds of all spanners are settled:
-%% name, staff, voice, start, start grace, end, end grace, details.
+%% name, staff, voice, start, start grace, end, end grace, details, identity.
+%%
+%% The SVG backend writes that identity on each grob it draws. LilyPond keeps a
+%% grob that no line of music holds, and says nothing when it draws none of it.
 
 \version "2.24.0"
 
@@ -120,7 +123,10 @@
      (TimeSignature . ,(lambda (grob)
                          (let ((fraction (ly:grob-property grob 'fraction)))
                            (format #f "~a/~a" (car fraction) (cdr fraction)))))
-     (BarLine . ,(lambda (grob) (format #f "~a" (ly:grob-property grob 'glyph))))
+     (BarLine . ,(lambda (grob)
+                   ;; The glyph drawn here, which differs from 'glyph at a line's ends.
+                   (let ((name (ly:grob-property grob 'glyph-name)))
+                     (if (string? name) name (ly:grob-property grob 'glyph)))))
      (MetronomeMark . ,(lambda (grob)
                          (let ((unit (listener-event grob 'tempo-unit))
                                (text (listener-event grob 'text)))
@@ -144,7 +150,8 @@
 #(define (Listener_engraver context)
    (let ((grobs '())
          (staves '())
-         (lyrics '()))
+         (lyrics '())
+         (count 0))
      (define (index-of item items)
        (let ((tail (memq item items))) (if tail (1- (length tail)) "-")))
      (make-engraver
@@ -159,7 +166,10 @@
               (set! lyrics (cons owner lyrics)))
           (if (and (assq name listener-details)
                    (not (eq? (ly:context-name owner) 'NullVoice)))
-              (set! grobs (cons (list grob name owner staff) grobs))))))
+              (let ((identity (format #f "listened-~a" count)))
+                (set! count (1+ count))
+                (ly:grob-set-property! grob 'output-attributes `((id . ,identity)))
+                (set! grobs (cons (list grob name owner staff identity) grobs)))))))
       ((finalize engraver)
        (let ((port (open-output-file "engraved.tsv")))
          (set-port-encoding! port "UTF-8")
@@ -170,7 +180,7 @@
                    (owner (third entry))
                    (spanner (ly:spanner? grob)))
               (if (grob::is-live? grob)
-                  (format port "~a\t~a\t~a\t~a\t~a\t~a\n"
+                  (format port "~a\t~a\t~a\t~a\t~a\t~a\t~a\n"
                           name
                           (index-of (fourth entry) staves)
                           (if (eq? (ly:context-name owner) 'Lyrics)
@@ -180,7 +190,8 @@
                            (listener-moment (if spanner (ly:spanner-bound grob LEFT) grob)))
                           (listener-when
                            (listener-moment (if spanner (ly:spanner-bound grob RIGHT) grob)))
-                          ((assq-ref listener-details name) grob)))))
+                          ((assq-ref listener-details name) grob)
+                          (fifth entry)))))
           (reverse grobs))
          (close-port port))))))
 
@@ -194,10 +205,42 @@
                                                           X)))
      (close-port port)))
 
+#(define (listener-end-mark grob)
+   ;; Name each mark in a barline's column that reaches past the barline.
+   (let* ((system (ly:grob-system grob))
+          (right (lambda (other) (cdr (ly:grob-extent other system X))))
+          (barlines (filter (lambda (other) (eq? (grob::name other) 'BarLine))
+                            (ly:grob-array->list (ly:grob-object system 'all-elements))))
+          (port (open-file "overlaps.tsv" "a")))
+     (if (and (eq? #t (ly:grob-property grob 'non-musical))
+              (> (right grob) (+ 0.01 (apply max (map right barlines)))))
+         (format port "~a\n" (grob::name grob)))
+     (close-port port)))
+
+#(define (listener-hairpin grob)
+   ;; Name each dynamic that the drawn hairpin runs through.
+   (ly:spanner::kill-zero-spanned-time grob)
+   (let* ((line (and (grob::is-live? grob) (ly:grob-parent grob Y)))
+          (elements (and (ly:grob? line) (ly:grob-object line 'elements #f)))
+          (port (open-file "overlaps.tsv" "a")))
+     (for-each
+      (lambda (other)
+        (let* ((common (ly:grob-common-refpoint grob other X))
+               (shared (interval-intersection (ly:grob-extent grob common X)
+                                              (ly:grob-extent other common X))))
+          (if (and (eq? (grob::name other) 'DynamicText)
+                   (> (interval-length shared) 0))
+              (format port "~a\n" (listener-text other)))))
+      (if elements (ly:grob-array->list elements) '()))
+     (close-port port)))
+
 \layout {
   \context {
     \Score
     \consists #Listener_engraver
     \override Glissando.after-line-breaking = #listener-drawn
+    \override Hairpin.after-line-breaking = #listener-hairpin
+    \override TextScript.after-line-breaking = #listener-end-mark
+    \override DynamicText.after-line-breaking = #listener-end-mark
   }
 }

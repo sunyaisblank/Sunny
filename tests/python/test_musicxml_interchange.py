@@ -1314,6 +1314,21 @@ def test_mido_reads_a_pedal_release_at_the_score_end(tmp_path, monkeypatch):
     assert (tick, message.type) == (end, "end_of_track")
 
 
+@pytest.mark.parametrize("sounding", [Fraction(1, 4), None])
+def test_mido_reads_the_silence_that_ends_the_score(tmp_path, monkeypatch, sounding):
+    """The track lasts to the Score end, however early the last note stops."""
+    notes = [_group(sounding, "C5"), _rest(Fraction(3, 4))] if sounding else [_rest(1)]
+    exporter = ScoreExporter(tmp_path, monkeypatch)
+    parts = [_part("Violin", VIOLIN, _voice(*notes), _voice(_rest(1)))]
+    _, exported = exporter.export("score_export_midi", parts)
+    midi = mido.MidiFile(file=io.BytesIO(base64.b64decode(exported["midi_base64"])))
+    assert sum(message.time for message in midi.tracks[0]) == 8 * midi.ticks_per_beat
+    with exporter.process.start() as client:
+        _call(client, "workspace_open", path=exporter.process.path)
+        events = _call(client, "score_compile_to_midi", score_id=1, ppq=96)
+    assert events["end_tick"] == 8 * 96
+
+
 # --- Edits -----------------------------------------------------------------------------
 
 

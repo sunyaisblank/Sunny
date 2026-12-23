@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string_view>
 #include <sunny/core/score/document.hpp>
+#include <sunny/core/score/time.hpp>
 #include <sunny/core/score/tuplets.hpp>
 #include <sunny/core/score/validation.hpp>
 #include <sunny/core/score/written_duration.hpp>
@@ -1102,16 +1103,32 @@ void emit_rest(std::ostringstream& out,
     out << inferred_tuplet_close(*written);
 }
 
-/// LilyPond draws nothing in the musical column after the last note, so a pedal
-/// release at the end of the music stands in the barline's column. The line that
-/// aligns it must then begin and end there.
+/// LilyPond draws nothing in the musical column after the last note, so whatever
+/// it would put there at the end of the music stands in the barline's column.
+/// Texts and dynamics end at the barline, which keeps them off the margin.
+constexpr std::string_view TEXT_AT_BARLINE =
+    "\\once \\override TextScript.non-musical = ##t "
+    "\\once \\override TextScript.self-alignment-X = #RIGHT ";
+constexpr std::string_view DYNAMIC_AT_BARLINE =
+    "\\once \\override DynamicText.non-musical = ##t "
+    "\\once \\override DynamicText.self-alignment-X = #RIGHT ";
+
+/// The line that aligns a pedal release must also begin and end there.
 constexpr std::string_view RELEASE_AT_BARLINE =
     "\\once \\override Staff.SustainPedal.non-musical = ##t "
     "\\once \\override Staff.SustainPedalLineSpanner.before-line-breaking = "
     "#(lambda (line) (ly:spanner-set-bound! line LEFT (ly:spanner-bound line RIGHT))) ";
 
+/// LilyPond hides breathing signs at the start of a line, and no line ends
+/// before the first onset.
+constexpr std::string_view SIGN_AT_SCORE_START =
+    "\\once \\override Staff.BreathingSign.break-visibility = #all-visible ";
+
 /// Emit a ScoreDirection as a LilyPond directive.
-void emit_direction(std::ostringstream& out, const ScoreDirection& dir, bool at_score_end) {
+void emit_direction(std::ostringstream& out,
+                    const ScoreDirection& dir,
+                    bool at_score_start,
+                    bool at_score_end) {
     switch (dir.type) {
     case DirectionType::Text:
         if (dir.text) out << "<>^\"" << ly_escape(*dir.text) << "\" ";
@@ -1128,17 +1145,10 @@ void emit_direction(std::ostringstream& out, const ScoreDirection& dir, bool at_
         out << "<>\\segno ";
         break;
     case DirectionType::DoubleBarline:
-        out << "\\bar \"||\" ";
-        break;
     case DirectionType::FinalBarline:
-        out << "\\bar \"|.\" ";
-        break;
     case DirectionType::RepeatStart:
-        out << "\\bar \".|:\" ";
-        break;
     case DirectionType::RepeatEnd:
-        out << "\\bar \":|.\" ";
-        break;
+        break; // emit_barline draws all that stand at one time.
     case DirectionType::OttavaStart:
         if (dir.ottava_shift > 0) {
             out << "\\ottava #" << (dir.ottava_shift / 12) << " ";
@@ -1157,9 +1167,11 @@ void emit_direction(std::ostringstream& out, const ScoreDirection& dir, bool at_
         out << "<>\\sustainOff ";
         break;
     case DirectionType::BreathMark:
+        if (at_score_start) out << SIGN_AT_SCORE_START;
         out << "\\breathe ";
         break;
     case DirectionType::Caesura:
+        if (at_score_start) out << SIGN_AT_SCORE_START;
         out << "\\caesura ";
         break;
     }
@@ -1305,9 +1317,23 @@ void emit_linear_tempo_start(std::ostringstream& out,
         part_id);
 }
 
-/// Whether a repeat starts and whether one ends, by Part and time. LilyPond
-/// draws one barline at a time, so where both do it needs their joint glyph.
-using RepeatTimes = std::map<std::pair<std::size_t, Beat>, std::pair<bool, bool>>;
+/// The barlines stored at each time, by Part. LilyPond draws one at a time.
+using BarlineTimes = std::map<std::pair<std::size_t, Beat>, std::set<DirectionType>>;
+
+bool is_barline(DirectionType type) {
+    using enum DirectionType;
+    return type == DoubleBarline || type == FinalBarline || type == RepeatStart ||
+           type == RepeatEnd;
+}
+
+/// The glyph for all barlines at one time. A repeat sign already has the
+/// strokes of a final or double bar.
+std::string_view barline_glyph(const std::set<DirectionType>& barlines) {
+    using enum DirectionType;
+    if (barlines.contains(RepeatEnd)) return barlines.contains(RepeatStart) ? ":|.|:" : ":|.";
+    if (barlines.contains(RepeatStart)) return ".|:";
+    return barlines.contains(FinalBarline) ? "|." : "||";
+}
 
 bool has_local_time(const Score& score) {
     return std::ranges::any_of(score.parts, [](const Part& part) {
@@ -1316,22 +1342,19 @@ bool has_local_time(const Score& score) {
     });
 }
 
-Result<RepeatTimes>
-collect_repeats(const Score& score, const ScoreTimeline& timeline, bool per_part) {
-    RepeatTimes result;
+Result<BarlineTimes>
+collect_barlines(const Score& score, const ScoreTimeline& timeline, bool per_part) {
+    BarlineTimes result;
     for (std::size_t part_index = 0; part_index < score.parts.size(); ++part_index) {
         for (const auto& measure : score.parts[part_index].measures) {
             for (const auto& voice : measure.voices) {
                 for (const auto& event : voice.events) {
                     const auto* direction = std::get_if<ScoreDirection>(&event.payload);
-                    if (!direction || (direction->type != DirectionType::RepeatStart &&
-                                       direction->type != DirectionType::RepeatEnd))
-                        continue;
+                    if (!direction || !is_barline(direction->type)) continue;
                     const auto time =
                         timeline.time(part_index, ScoreTime{measure.bar_number, event.offset});
                     if (!time) return std::unexpected(time.error());
-                    auto& [starts, ends] = result[{per_part ? part_index : 0, *time}];
-                    (direction->type == DirectionType::RepeatStart ? starts : ends) = true;
+                    result[{per_part ? part_index : 0, *time}].insert(direction->type);
                 }
             }
         }
@@ -1377,8 +1400,8 @@ std::map<EventId, std::uint8_t> pedal_release_staves(const Part& part) {
 struct AnnotationPlan {
     ScoreTimeline timeline;
     std::vector<TempoMark> tempo_marks;
-    RepeatTimes repeats;
-    bool repeats_by_part = false;                              ///< Each Part keeps its own bars
+    BarlineTimes barlines;
+    bool barlines_by_part = false;                             ///< Each Part keeps its own bars
     std::vector<std::map<EventId, std::uint8_t>> pedal_staves; ///< By Part
 };
 
@@ -1390,10 +1413,10 @@ Result<AnnotationPlan> plan_annotations(const Score& score) {
     auto tempo_marks = collect_tempo_marks(score, plan.timeline);
     if (!tempo_marks) return std::unexpected(tempo_marks.error());
     plan.tempo_marks = std::move(*tempo_marks);
-    plan.repeats_by_part = has_local_time(score);
-    auto repeats = collect_repeats(score, plan.timeline, plan.repeats_by_part);
-    if (!repeats) return std::unexpected(repeats.error());
-    plan.repeats = std::move(*repeats);
+    plan.barlines_by_part = has_local_time(score);
+    auto barlines = collect_barlines(score, plan.timeline, plan.barlines_by_part);
+    if (!barlines) return std::unexpected(barlines.error());
+    plan.barlines = std::move(*barlines);
     for (const auto& part : score.parts)
         plan.pedal_staves.push_back(pedal_release_staves(part));
     return plan;
@@ -1410,7 +1433,8 @@ std::string directive_label(const PartDirective& directive) {
     return label;
 }
 
-void emit_directive_text(std::ostringstream& out, const std::string& text) {
+void emit_directive_text(std::ostringstream& out, const std::string& text, bool at_score_end) {
+    if (at_score_end) out << TEXT_AT_BARLINE;
     out << "<>^\\markup { \\italic \"" << ly_escape(text) << "\" } ";
 }
 
@@ -1436,8 +1460,10 @@ stated_dynamics(const Part& part, std::optional<std::uint8_t> voice_index, Score
 /// a different one there leaves the target visible as text.
 void emit_hairpin_target(std::ostringstream& out,
                          DynamicLevel target,
-                         const std::vector<std::string_view>& stated) {
+                         const std::vector<std::string_view>& stated,
+                         bool at_score_end) {
     const auto name = std::string_view{ly_dynamic(target)}.substr(1);
+    if (at_score_end) out << DYNAMIC_AT_BARLINE;
     if (stated.empty())
         out << "<>\\" << name << " ";
     else if (std::ranges::find(stated, name) == stated.end()) {
@@ -1452,7 +1478,8 @@ void emit_hairpin_target(std::ostringstream& out,
 void emit_hairpin_start(std::ostringstream& out,
                         const Part& part,
                         const Hairpin& hairpin,
-                        std::optional<std::uint8_t> lead_voice) {
+                        std::optional<std::uint8_t> lead_voice,
+                        ScoreTime score_end) {
     const auto letters = [&](ScoreTime position) {
         const auto stated = stated_dynamics(part, lead_voice, position);
         if (!stated.empty()) return stated.front().size();
@@ -1464,20 +1491,28 @@ void emit_hairpin_start(std::ostringstream& out,
     constexpr std::size_t default_length = 2;
     if (const auto reserved = letters(hairpin.start) + letters(hairpin.end))
         out << "\\once \\override Hairpin.minimum-length = #" << default_length + reserved << " ";
+    // A hairpin that ran to the last barline would run through its target there.
+    if (hairpin.target && hairpin.end == score_end)
+        out << "\\once \\override Hairpin.to-barline = ##f ";
     out << (hairpin.type == HairpinType::Crescendo ? "<>\\< " : "<>\\> ");
 }
 
-/// Whether a repeat barline stands where the opposite repeat does.
-bool joins_repeats(const AnnotationPlan& plan,
-                   const ScoreDirection& direction,
-                   std::size_t part_index,
-                   ScoreTime position) {
-    if (direction.type != DirectionType::RepeatStart && direction.type != DirectionType::RepeatEnd)
-        return false;
+/// Draw the one barline for all that stand at a time.
+void emit_barline(std::ostringstream& out,
+                  const AnnotationPlan& plan,
+                  std::size_t part_index,
+                  ScoreTime position) {
     const auto time = plan.timeline.time(part_index, position);
-    if (!time) return false;
-    const auto found = plan.repeats.find({plan.repeats_by_part ? part_index : 0, *time});
-    return found != plan.repeats.end() && found->second.first && found->second.second;
+    if (!time) return; // Collecting the barlines already converted it.
+    const auto& barlines = plan.barlines.at({plan.barlines_by_part ? part_index : 0, *time});
+    const auto glyph = barline_glyph(barlines);
+    // At the start of a line LilyPond draws only what opens the music after it.
+    if (position == SCORE_START && std::ranges::any_of(barlines, is_closing_direction)) {
+        const std::string_view context = plan.barlines_by_part ? "Staff" : "Score";
+        out << "\\once \\override " << context << ".BarLine.break-visibility = #all-visible "
+            << "\\once \\override " << context << ".BarLine.glyph-name = \"" << glyph << "\" ";
+    }
+    out << "\\bar \"" << glyph << "\" ";
 }
 
 /// Emit a parallel spacer voice for point metadata. This avoids moving a direction,
@@ -1593,7 +1628,8 @@ void emit_annotation_layer(std::ostringstream& out,
                     hairpin.target)
                     emit_hairpin_target(out,
                                         *hairpin.target,
-                                        stated_dynamics(part, lead_voice, ScoreTime{bar, offset}));
+                                        stated_dynamics(part, lead_voice, ScoreTime{bar, offset}),
+                                        terminal_score_endpoint);
             }
             for (const auto& directive : part.part_directives) {
                 const bool terminal_score_endpoint =
@@ -1601,28 +1637,37 @@ void emit_annotation_layer(std::ostringstream& out,
                     directive.end.beat == Beat::zero() && offset == measure_duration;
                 if ((directive.end.bar == bar && directive.end.beat == offset) ||
                     terminal_score_endpoint)
-                    emit_directive_text(out, "end " + directive_label(directive));
+                    emit_directive_text(
+                        out, "end " + directive_label(directive), terminal_score_endpoint);
             }
             for (const auto& hairpin : part.hairpins) {
                 if (hairpin.start.bar == bar && hairpin.start.beat == offset)
-                    emit_hairpin_start(out, part, hairpin, lead_voice);
+                    emit_hairpin_start(out,
+                                       part,
+                                       hairpin,
+                                       lead_voice,
+                                       ScoreTime{score.metadata.total_bars + 1, Beat::zero()});
             }
             for (const auto& directive : part.part_directives) {
                 if (directive.start.bar == bar && directive.start.beat == offset)
-                    emit_directive_text(out, directive_label(directive));
+                    emit_directive_text(out, directive_label(directive), false);
             }
         }
 
-        bool repeat_drawn = false;
+        bool barline_drawn = false;
         for (const auto& voice : measure.voices) {
             for (const auto& event : voice.events) {
                 if (event.offset != offset || event_staff(voice, event) != staff_index) continue;
                 if (const auto* direction = std::get_if<ScoreDirection>(&event.payload)) {
-                    if (joins_repeats(plan, *direction, part_index, ScoreTime{bar, offset})) {
-                        if (!repeat_drawn) out << "\\bar \":|.|:\" ";
-                        repeat_drawn = true;
+                    if (is_barline(direction->type)) {
+                        if (!barline_drawn)
+                            emit_barline(out, plan, part_index, ScoreTime{bar, offset});
+                        barline_drawn = true;
                     } else {
-                        emit_direction(out, *direction, offset == measure_duration);
+                        emit_direction(out,
+                                       *direction,
+                                       ScoreTime{bar, offset} == SCORE_START,
+                                       offset == measure_duration);
                     }
                 } else if (const auto* symbol = std::get_if<ChordSymbolEvent>(&event.payload)) {
                     out << "<>^\\markup { \\bold \""

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -256,6 +257,7 @@ class Engraver(ScoreExporter):
                 *self.command,
                 "--loglevel=WARNING",
                 f"-dinclude-settings={LISTENER.name}",
+                "--svg",
                 "--output=score",
                 "score.ly",
             ],
@@ -266,8 +268,11 @@ class Engraver(ScoreExporter):
             check=False,
         )
         assert (read.returncode, read.stderr) == (0, ""), read.stderr
-        assert (self.directory / "score.pdf").is_file()
-        return score, Engraved(self.directory)
+        engraved = Engraved(self.directory)
+        assert engraved.undrawn() == []
+        overlaps = self.directory / "overlaps.tsv"
+        assert not overlaps.exists() or overlaps.read_text() == "", "marks are misplaced"
+        return score, engraved
 
 
 @pytest.fixture
@@ -288,8 +293,10 @@ class Engraved:
     def __init__(self, directory):
         """Read the lines written by the Score engraver."""
         self.rows = defaultdict(list)
+        pages = [page.read_text(encoding="utf-8") for page in directory.glob("score*.svg")]
+        drawn = {found for page in pages for found in re.findall(r'id="(listened-\d+)"', page)}
         for line in (directory / "engraved.tsv").read_text(encoding="utf-8").splitlines():
-            name, staff, lane, *times, details = line.split("\t")
+            name, staff, lane, *times, details, identity = line.split("\t")
             start, grace, end, end_grace = (None if t == "-" else Fraction(t) for t in times)
             self.rows[name].append(
                 {
@@ -298,12 +305,22 @@ class Engraved:
                     "start": (start, grace),
                     "end": (end, end_grace),
                     "details": details,
+                    "drawn": identity in drawn,
                 }
             )
-        drawn = directory / "drawn.tsv"
+        lengths = directory / "drawn.tsv"
         self.glissando_lengths = (
-            [float(line) for line in drawn.read_text().split()] if drawn.exists() else []
+            [float(line) for line in lengths.read_text().split()] if lengths.exists() else []
         )
+
+    def undrawn(self):
+        """Return what LilyPond kept but put on no page, except unchanged staff state."""
+        return [
+            (name, row["staff"], row["start"], row["details"])
+            for name, rows in self.rows.items()
+            for row in rows
+            if not row["drawn"] and name not in ("Clef", "KeySignature", "TimeSignature")
+        ]
 
     def items(self, name):
         """Return the time and details of each item."""
@@ -319,9 +336,12 @@ class Engraved:
         """Return an item that restates staff state only where the state changes."""
         result = []
         current = {}
-        for staff, start, details in sorted(self.items(name), key=lambda row: (row[0], row[1])):
+        for row in sorted(self.rows[name], key=lambda row: (row["staff"], row["start"])):
+            staff, details = row["staff"], row["details"]
             if current.get(staff, "") != details:
-                result.append((staff, start, details))
+                # A signature without accidentals prints as naturals alone.
+                assert row["drawn"] or not details, (name, staff, row["start"])
+                result.append((staff, row["start"], details))
             current[staff] = details
         return result
 
@@ -1331,6 +1351,121 @@ def test_marks_at_the_end_of_local_metres_close_their_own_staff(engraver):
     assert closing == [(0, (ends[0], 0), "|."), (1, (ends[1], 0), ":|.")]
     releases = [row for row in engraved.items("SustainPedal") if row[2] == "*"]
     assert releases == [(0, (ends[0], 0), "*"), (1, (ends[1], 0), "*")]
+
+
+def part_ends_score(target, unit=1):
+    """Return one bar in which every kind of Part span ends at the Score end.
+
+    The bar is unit long. The piano also closes an ottava, a pedal and a repeat
+    there; the violin has a hairpin without a target.
+    """
+    half = Fraction(unit) / 2
+    whole = {"start": _time(1), "end": _time(2)}
+    piano = _part(
+        "Piano",
+        PIANO,
+        [
+            _voice(
+                _direction("ottava_start", ottava_shift=12),
+                _group(half, "D5"),
+                _group(half, "E5"),
+                _direction("ottava_end"),
+                _direction("repeat_end"),
+                _direction("final_bar"),
+                _direction("pedal_up"),
+            ),
+            _voice(_direction("pedal_down"), _group(half * 2, "E3"), index=1, staff=1),
+        ],
+        definition={"staff_count": 2, "staff_clefs": [TREBLE, BASS]},
+        hairpins=[{"start": _time(1, half), "end": _time(2), "type": 0, "target": target}],
+        part_directives=[
+            {**whole, "directive": 14},
+            {**whole, "directive": 6, "divisi_count": 2},
+        ],
+    )
+    violin = _part(
+        "Violin",
+        VIOLIN,
+        _voice(_group(half * 2, "G4")),
+        hairpins=[{**whole, "type": 1}],
+        part_directives=[{**whole, "directive": 6, "divisi_count": 3}],
+    )
+    beat = Fraction(unit) / 4
+    return [piano, violin], {"time_map": [_metre(1, [beat.numerator] * 4, beat.denominator)]}
+
+
+@pytest.mark.parametrize("target", range(len(DYNAMICS)), ids=DYNAMICS)
+def test_targets_and_directives_are_drawn_at_the_score_end(engraver, target):
+    """What closes a Part span at the Score end is on the page with every other mark there."""
+    unit = Fraction(1, 8) if target % 2 else Fraction(1)
+    parts, changes = part_ends_score(target, unit)
+    score, engraved = engraver.engrave(parts, **changes)
+    _check_notes(Expected(score), engraved)
+    start, end = (Fraction(0), 0), (unit, 0)
+    assert engraved.items("DynamicText") == [(0, end, DYNAMICS[target])]
+    assert engraved.spanners("Hairpin") == [
+        (0, (unit / 2, 0), end, "1"),
+        (2, start, end, "-1"),
+    ]
+    assert engraved.items("TextScript") == sorted(
+        [
+            (0, start, "una corda"),
+            (0, start, "divisi a 2"),
+            (0, end, "end una corda"),
+            (0, end, "end divisi a 2"),
+            (2, start, "divisi a 3"),
+            (2, end, "end divisi a 3"),
+        ]
+    )
+    assert engraved.items("SustainPedal") == [(1, start, "Ped."), (1, end, "*")]
+    assert engraved.spanners("OttavaBracket") == [(0, start, (unit / 2, 0), "8")]
+    assert engraved.items("BarLine") == [(staff, end, ":|.") for staff in range(3)]
+
+
+def test_part_spans_end_with_their_own_staff_in_local_metres(engraver):
+    """The shorter Part's targets and directives stand at its own last barline."""
+    parts, changes = local_metres_score()
+    for part, target in zip(parts, (6, 3), strict=True):
+        whole = {"start": _time(1), "end": _time(3)}
+        part["fields"]["hairpins"] = [{**whole, "type": 0, "target": target}]
+        part["fields"]["part_directives"] = [{**whole, "directive": 14}]
+    score, engraved = engraver.engrave(parts, **changes)
+    ends = [(starts[-1], 0) for starts in Expected(score).bar_starts]
+    assert engraved.items("DynamicText") == [(0, ends[0], "f"), (1, ends[1], "p")]
+    texts = [row for row in engraved.items("TextScript") if row[2].startswith("end")]
+    assert texts == [(staff, end, "end una corda") for staff, end in enumerate(ends)]
+
+
+@pytest.mark.parametrize(
+    ("barlines", "glyph", "signs"),
+    [
+        (["double_bar"], "||", ["breath"]),
+        (["final_bar", "double_bar"], "|.", ["caesura"]),
+        (["repeat_end", "final_bar"], ":|.", ["breath", "caesura"]),
+        (["repeat_start"], ".|:", ["breath"]),
+        (["repeat_start", "repeat_end"], ":|.|:", ["caesura"]),
+    ],
+)
+@pytest.mark.parametrize("local", [False, True])
+def test_marks_before_the_first_note_are_drawn(engraver, barlines, glyph, signs, local):
+    """Breathing signs and closing barlines are visible where no line of music ends."""
+    marks = map(_direction, [*barlines, *signs])
+    grace = _grace(Fraction(1, 16), ACCIACCATURA, "A4")
+    violin = _part("Violin", VIOLIN, _voice(*marks, grace, _group(Fraction(11, 16), "C5")))
+    if local:
+        cello = _part(
+            "Cello", CELLO, _voice(_direction("repeat_start"), _group(Fraction(3, 8), "C3"))
+        )
+        cello["measures"][0]["local_time"] = {"groups": [1] * 3, "denominator": 8}
+    else:
+        cello = _part("Cello", CELLO, _voice(_group(2 * Fraction(3, 8), "C3")))
+    score, engraved = engraver.engrave([violin, cello], time_map=[_metre(1, [1] * 3, 4)])
+    start = Expected(score).state_moment(Fraction(0))
+    glyphs = (glyph, ".|:" if local else glyph)  # Bars of their own length have their own.
+    first = [row for row in engraved.items("BarLine") if row[1] == start]
+    assert first == [(staff, start, drawn) for staff, drawn in enumerate(glyphs)]
+    events = {"breath": "breathing-event", "caesura": "caesura-event"}
+    assert engraved.items("BreathingSign") == [(0, start, events[sign]) for sign in signs]
 
 
 def _lyric(text, verse=1, syllabic=0, extend=False):

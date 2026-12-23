@@ -581,6 +581,10 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
     report.diagnostics.insert(
         report.diagnostics.end(), local_key_residuals.begin(), local_key_residuals.end());
     midi.ppq = static_cast<std::uint16_t>(ppq);
+    const auto score_end = score_time_to_absolute_beat(
+        ScoreTime{score.metadata.total_bars + 1, Beat::zero()}, score.time_map);
+    if (!score_end) return std::unexpected(score_end.error());
+    midi.end_tick = absolute_beat_to_tick(*score_end, ppq);
 
     // --- Tempo meta events ---
     // SMF Set Tempo is a step function with a 24-bit microseconds-per-quarter

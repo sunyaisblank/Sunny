@@ -2715,6 +2715,254 @@ TEST_CASE("views keep the marks of the Score end they contain", "[score-ir][view
     }
 }
 
+namespace {
+
+/// Four bars for two staves. At the barline after bar 2 an ottava, the pedal
+/// and its PartDirective, a hairpin and another directive all end, two closing
+/// barlines stand, and a repeat and a text open bar 3. Notes fill every bar, tied
+/// within bar 2 and across that barline.
+Score make_barline_marked_score() {
+    auto score = make_valid_score(4);
+    auto& part = score.parts[0];
+    part.definition.staff_count = 2;
+    part.definition.staff_clefs = {Clef::Treble, Clef::Bass};
+    const auto note = [](std::uint64_t id, Beat offset, bool tied) {
+        NoteGroup group;
+        group.duration = Beat{1, 2};
+        group.notes = {Note{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}}};
+        group.notes[0].tie_forward = tied;
+        return Event{EventId{id}, offset, group};
+    };
+    const auto mark = [](std::uint64_t id, Beat offset, DirectionType type) {
+        ScoreDirection direction;
+        direction.type = type;
+        if (type == DirectionType::OttavaStart) direction.ottava_shift = 12;
+        if (type == DirectionType::Text) direction.text = "next";
+        return Event{EventId{id}, offset, direction};
+    };
+    for (auto& measure : part.measures) {
+        const std::uint64_t base = measure.bar_number * 1000;
+        const bool tied = measure.bar_number == 2;
+        measure.voices[0].events = {note(base + 1, Beat::zero(), tied),
+                                    note(base + 2, Beat{1, 2}, tied)};
+        Voice lower{1, {Event{EventId{base + 3}, Beat::zero(), RestEvent{Beat{1, 1}, true}}}, {}};
+        lower.staff_index = 1;
+        measure.voices.push_back(lower);
+    }
+    using enum DirectionType;
+    auto& upper = part.measures[1].voices[0].events;
+    upper.insert(upper.begin(), mark(11, Beat::zero(), OttavaStart));
+    auto& pedalled = part.measures[0].voices[1].events;
+    pedalled.push_back(mark(12, Beat{1, 2}, PedalDown));
+    auto& next = part.measures[2].voices[0].events;
+    next.insert(next.begin(),
+                {mark(21, Beat::zero(), OttavaEnd),
+                 mark(22, Beat::zero(), DoubleBarline),
+                 mark(23, Beat::zero(), RepeatEnd),
+                 mark(24, Beat::zero(), RepeatStart),
+                 mark(25, Beat::zero(), Text)});
+    auto& released = part.measures[2].voices[1].events;
+    released.insert(released.begin(), mark(26, Beat::zero(), PedalUp));
+    const ScoreTime cut{3, Beat::zero()};
+    part.part_directives = {PartDirective{{1, Beat{1, 2}}, cut, DirectiveType::SustainingPedal, 0},
+                            PartDirective{{2, Beat::zero()}, cut, DirectiveType::UnaCorda, 0}};
+    part.hairpins = {Hairpin{{2, Beat::zero()}, cut, HairpinType::Crescendo, DynamicLevel::ff},
+                     Hairpin{cut, {4, Beat::zero()}, HairpinType::Diminuendo, DynamicLevel::p}};
+    return score;
+}
+
+} // namespace
+
+TEST_CASE("a view keeps what closes its last bar and leaves out what closed the bar before it",
+          "[score-ir][view][score-end]") {
+    const auto score = make_barline_marked_score();
+    REQUIRE(is_compilable(score));
+    const auto bars = [&](std::uint32_t first, ScoreTime end) {
+        auto view = region_view(score, ScoreId{2}, ScoreRegion{{first, Beat::zero()}, end, {}});
+        REQUIRE(view);
+        CHECK(is_compilable(*view));
+        return *view;
+    };
+    const auto tied = [](const Score& view, std::size_t bar) {
+        std::vector<bool> result;
+        for (const auto& event : view.parts[0].measures[bar - 1].voices[0].events)
+            if (const auto* group = event.as_note_group())
+                result.push_back(group->notes[0].tie_forward);
+        return result;
+    };
+
+    SECTION("the cut follows the bar, wherever in it the region ends") {
+        const auto end = GENERATE(ScoreTime{3, Beat::zero()}, ScoreTime{2, Beat{1, 8}});
+        const auto view = bars(1, end);
+        CHECK(placed_marks(view) == std::vector<PlacedMark>{{12, 1, Beat{1, 2}, 1, 1},
+                                                            {11, 2, Beat::zero(), 0, 0},
+                                                            {21, 2, Beat{1, 1}, 0, 0},
+                                                            {22, 2, Beat{1, 1}, 0, 0},
+                                                            {23, 2, Beat{1, 1}, 0, 0},
+                                                            {26, 2, Beat{1, 1}, 1, 1}});
+        CHECK(tied(view, 2) == std::vector<bool>{true, false});
+        const auto& part = view.parts[0];
+        REQUIRE(part.hairpins.size() == 1);
+        CHECK(part.hairpins[0].end == ScoreTime{3, Beat::zero()});
+        CHECK(part.hairpins[0].target == DynamicLevel::ff);
+        REQUIRE(part.part_directives.size() == 2);
+        CHECK(part.part_directives[0].end == ScoreTime{3, Beat::zero()});
+        CHECK(part.part_directives[1].end == ScoreTime{3, Beat::zero()});
+        const auto midi = compile_to_midi(view, 480);
+        REQUIRE(midi);
+        CHECK(midi->midi.control_changes.back().tick == 3840);
+        CHECK(midi->midi.control_changes.back().value == 0);
+    }
+    SECTION("a pedal taken before the view is taken again and released at its end") {
+        const auto marks = placed_marks(bars(2, {3, Beat::zero()}));
+        REQUIRE(marks.size() == 6);
+        for (const auto& measure : score.parts[0].measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    CHECK(event.id.value != std::get<0>(marks[0]));
+        CHECK(std::get<1>(marks[0]) == 1);
+        CHECK(std::get<2>(marks[0]) == Beat::zero());
+        CHECK(marks[1] == PlacedMark{11, 1, Beat::zero(), 0, 0});
+        CHECK(marks[2] == PlacedMark{21, 1, Beat{1, 1}, 0, 0});
+        CHECK(marks[5] == PlacedMark{26, 1, Beat{1, 1}, 1, 1});
+    }
+    SECTION("pedal Directions and directives are cut alike") {
+        const std::uint32_t first = GENERATE(1U, 2U);
+        const std::uint32_t end = GENERATE(3U, 4U, 5U);
+        const auto view = bars(first, {end, Beat::zero()});
+        const auto& directives = view.parts[0].part_directives;
+        REQUIRE(directives.size() == 2);
+        CHECK(directives[0].start ==
+              (first == 1 ? ScoreTime{1, Beat{1, 2}} : ScoreTime{1, Beat::zero()}));
+        CHECK(directives[0].end == ScoreTime{4 - first, Beat::zero()});
+    }
+    SECTION("a view after one pedal keeps the next") {
+        auto two = score;
+        auto& part = two.parts[0];
+        ScoreDirection pedal;
+        pedal.type = DirectionType::PedalDown;
+        auto& voice = part.measures[2].voices[1].events;
+        voice.push_back(Event{EventId{31}, Beat{1, 4}, pedal});
+        pedal.type = DirectionType::PedalUp;
+        voice.push_back(Event{EventId{32}, Beat{1, 2}, pedal});
+        if (GENERATE(false, true)) { // The first pedal ends before the barline.
+            auto release = voice.front();
+            voice.erase(voice.begin());
+            release.offset = Beat{1, 2};
+            part.measures[1].voices[1].events.push_back(release);
+            part.part_directives[0].end = ScoreTime{2, Beat{1, 2}};
+        }
+        part.part_directives.push_back(
+            PartDirective{{3, Beat{1, 4}}, {3, Beat{1, 2}}, DirectiveType::SustainingPedal, 0});
+        REQUIRE(is_compilable(two));
+        const auto view =
+            region_view(two, ScoreId{2}, ScoreRegion{{3, Beat::zero()}, {4, Beat::zero()}, {}});
+        REQUIRE(view);
+        CHECK(is_compilable(*view));
+        REQUIRE(view->parts[0].part_directives.size() == 1);
+        CHECK(view->parts[0].part_directives[0].start == ScoreTime{1, Beat{1, 4}});
+    }
+    SECTION("the next view starts with what opens its first bar") {
+        const auto view = bars(3, {5, Beat::zero()});
+        CHECK(placed_marks(view) ==
+              std::vector<PlacedMark>{{24, 1, Beat::zero(), 0, 0}, {25, 1, Beat::zero(), 0, 0}});
+        REQUIRE(view.parts[0].hairpins.size() == 1);
+        CHECK(view.parts[0].hairpins[0].start == SCORE_START);
+        CHECK(view.parts[0].part_directives.empty());
+    }
+    SECTION("a cut elsewhere still drops the ottava that crosses it") {
+        CHECK(placed_marks(bars(1, {2, Beat::zero()})) ==
+              std::vector<PlacedMark>{{12, 1, Beat{1, 2}, 1, 1}});
+        const auto across = placed_marks(bars(2, {4, Beat::zero()}));
+        CHECK(std::ranges::count(
+                  across, 21U, [](const PlacedMark& mark) { return std::get<0>(mark); }) == 1);
+    }
+}
+
+TEST_CASE("a view places closing Directions by Voice, Staff and local length",
+          "[score-ir][view][score-end]") {
+    auto score = make_barline_marked_score();
+    auto& part = score.parts[0];
+    const auto view_of_two = [&] {
+        REQUIRE(is_compilable(score));
+        auto view = region_view(
+            score, ScoreId{2}, ScoreRegion{SCORE_START, ScoreTime{3, Beat::zero()}, {}});
+        REQUIRE(view);
+        CHECK(is_compilable(*view));
+        return placed_marks(*view);
+    };
+    SECTION("the pedal release moves to a Voice that is there") {
+        part.measures[1].voices.pop_back();
+        CHECK(view_of_two().back() == PlacedMark{26, 2, Beat{1, 1}, 0, 0});
+    }
+    SECTION("an ottava whose Staff has no Voice there cannot end and goes") {
+        for (const std::size_t bar : {0U, 1U, 2U})
+            part.measures[bar].voices[0].staff_index = 1;
+        part.measures[0].voices[0].events.insert(part.measures[0].voices[0].events.begin(),
+                                                 part.measures[1].voices[0].events.front());
+        auto& second = part.measures[1].voices;
+        second[0].events.erase(second[0].events.begin());
+        second[0].staff_index = 0;
+        second.pop_back();
+        const auto marks = view_of_two();
+        CHECK(marks.size() == 4);
+        CHECK(std::ranges::none_of(marks, [](const PlacedMark& mark) {
+            return std::get<0>(mark) == 11 || std::get<0>(mark) == 21;
+        }));
+    }
+    SECTION("the end is that of the bar's own metre") {
+        part.measures[1].local_time = make_time_signature(5, 4).value();
+        for (auto& voice : part.measures[1].voices)
+            voice.events.push_back(
+                Event{EventId{90U + voice.voice_index}, Beat{1, 1}, RestEvent{Beat{1, 4}, true}});
+        std::get<NoteGroup>(part.measures[1].voices[0].events[2].payload).notes[0].tie_forward =
+            false;
+        const auto marks = view_of_two();
+        CHECK(std::get<2>(marks.back()) == Beat{5, 4});
+    }
+}
+
+TEST_CASE("a view of bar 1 keeps a closing barline stored before the first note",
+          "[score-ir][view][score-end]") {
+    auto score = make_valid_score(2);
+    ScoreDirection barline;
+    barline.type = DirectionType::DoubleBarline;
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.insert(events.begin(), Event{EventId{9}, Beat::zero(), barline});
+    const auto view =
+        region_view(score, ScoreId{2}, ScoreRegion{SCORE_START, ScoreTime{2, Beat::zero()}, {}});
+    REQUIRE(view);
+    CHECK(placed_marks(*view) == std::vector<PlacedMark>{{9, 1, Beat::zero(), 0, 0}});
+}
+
+TEST_CASE("region edits select a closing Direction by its stored position",
+          "[score-ir][mutation][score-end]") {
+    auto score = make_barline_marked_score();
+    const ScoreTime barline{3, Beat::zero()};
+    SECTION("deleting the bars before it keeps its barlines") {
+        REQUIRE(delete_region(score, ScoreRegion{SCORE_START, barline, {}}));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{22, 3, Beat::zero(), 0, 0},
+                                                             {23, 3, Beat::zero(), 0, 0},
+                                                             {24, 3, Beat::zero(), 0, 0},
+                                                             {25, 3, Beat::zero(), 0, 0}});
+    }
+    SECTION("deleting the bars after it removes it") {
+        REQUIRE(delete_region(score, ScoreRegion{barline, {5, Beat::zero()}, {}}));
+        CHECK(placed_marks(score).empty());
+    }
+    SECTION("a copy carries notes alone and clears the tie that leaves it") {
+        const auto before = placed_marks(score);
+        REQUIRE(delete_region(score, ScoreRegion{{4, Beat::zero()}, {5, Beat::zero()}, {}}));
+        REQUIRE(copy_region(score, ScoreRegion{{2, Beat::zero()}, barline, {}}, {4, Beat::zero()}));
+        CHECK(placed_marks(score) == before);
+        const auto& copied = score.parts[0].measures[3].voices[0].events;
+        REQUIRE(copied.size() == 2);
+        CHECK(copied[0].as_note_group()->notes[0].tie_forward);
+        CHECK_FALSE(copied[1].as_note_group()->notes[0].tie_forward);
+    }
+    CHECK(is_compilable(score));
+}
+
 TEST_CASE("marks at the Score end survive the document encoding",
           "[score-ir][serialization][score-end]") {
     const auto score = make_end_marked_score();

@@ -197,14 +197,28 @@ std::vector<DirectionEndpoint> direction_endpoints(const Part& part) {
     return result;
 }
 
+/// The length that the measured events of a bar fill.
+Beat filled_length(const Measure& measure) {
+    Beat length = Beat::zero();
+    for (const auto& voice : measure.voices)
+        for (const auto& event : voice.events)
+            length = std::max(length, event.offset + event.duration());
+    return length;
+}
+
 /// Reduce the bars of a Part outside [first, last] to rests of the same length.
 /// A pedal held into the first bar is taken again there; one held past the last
 /// bar stays down to its end. An ottava that crosses either boundary is dropped.
+/// A closing Direction at the start of a bar belongs to the bar before it, so
+/// one after the last bar moves to its end and one at the first bar is dropped.
 VoidResult blank_bars_outside(Part& part,
                               std::uint32_t first,
                               std::uint32_t last,
                               detail::FreshIdAllocator<EventId>& event_ids) {
+    if (part.measures.size() < last) return std::unexpected(ErrorCode::InvariantViolation);
     const ScoreTime origin{first, Beat::zero()};
+    const Measure* const next = last < part.measures.size() ? &part.measures[last] : nullptr;
+    auto& final_bar = part.measures[last - 1];
     bool pedal_held = false;
     bool pedal_changes_at_origin = false;
     std::set<std::uint64_t> dropped;
@@ -223,8 +237,31 @@ VoidResult blank_bars_outside(Part& part,
             dropped.insert(endpoint.id.value);
         }
     }
+
+    std::vector<detail::EndMark> end_marks;
+    if (next)
+        for (const auto& voice : next->voices)
+            for (const auto& event : voice.events) {
+                const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+                if (!direction || event.offset != Beat::zero() ||
+                    !is_closing_direction(direction->type))
+                    continue;
+                if (direction->type == DirectionType::OttavaEnd &&
+                    (std::ranges::find(final_bar.voices, voice.staff_index, &Voice::staff_index) ==
+                         final_bar.voices.end() ||
+                     open_ottavas.erase(voice.staff_index) == 0))
+                    continue;
+                end_marks.push_back({voice.voice_index, voice.staff_index, event});
+            }
     for (const auto& [staff, id] : open_ottavas)
         dropped.insert(id.value);
+    if (first > 1)
+        for (const auto& voice : part.measures[first - 1].voices)
+            for (const auto& event : voice.events)
+                if (const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+                    direction && event.offset == Beat::zero() &&
+                    is_closing_direction(direction->type))
+                    dropped.insert(event.id.value);
 
     for (auto& measure : part.measures) {
         const bool inside = measure.bar_number >= first && measure.bar_number <= last;
@@ -238,6 +275,9 @@ VoidResult blank_bars_outside(Part& part,
             for (const auto& event : voice.events)
                 length = std::max(length, event.offset + event.duration());
             voice.beam_groups.clear();
+            // The rest takes over a measured event: a moved mark keeps its own identity.
+            std::erase_if(voice.events,
+                          [](const Event& event) { return event.duration() == Beat::zero(); });
             voice.events.resize(1);
             voice.events[0].offset = Beat::zero();
             voice.events[0].payload = RestEvent{length, true};
@@ -251,6 +291,11 @@ VoidResult blank_bars_outside(Part& part,
             events.insert(events.begin(), Event{*id, Beat::zero(), pedal});
         }
     }
+    // Pedal Directions and directives must agree before either cut is made.
+    for (auto& directive : part.part_directives)
+        directive.start = std::max(directive.start, origin);
+    if (!end_marks.empty())
+        detail::place_end_marks(final_bar, filled_length(final_bar), std::move(end_marks));
     return {};
 }
 

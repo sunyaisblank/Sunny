@@ -857,6 +857,10 @@ same point is offset zero of the next bar, its one form. The mark moves with the
 - A region is half-open and never contains it, so deleting a region up to the Score end keeps the mark.
   `DeleteEvent` removes it.
 
+Region mutations select every event by its stored position: a closing Direction at the region's start
+is inside it, and one at the region's end is not. `RegionView` instead keeps it with the music it
+closes (§8.2.5).
+
 It keeps its event identity and its Voice; where the new last bar has no such Voice on its Staff, it
 takes the first Voice on that Staff, or, for a mark other than `OttavaEnd`, the first Voice of the bar.
 
@@ -1299,6 +1303,20 @@ sustain pedal held across the start is taken again at the first bar, and one hel
 stays down to the end. A lyric word that is cut is closed around the syllables present. A linear
 tempo transition whose destination lies outside the region is not represented.
 
+What ends exactly at a boundary does not cross it:
+
+- A closing Direction (§4.7) at offset zero of a bar belongs to the bar before it. One at the bar
+  after the last retained bar moves to the end of the view, under the placement rule of §4.7; its
+  ottava or pedal is therefore complete. One at the first retained bar closes omitted music and is
+  left out, unless that is bar 1 of the source.
+- An ottava whose Staff has no Voice in the last retained bar is removed, because its end has no place
+  there.
+- A hairpin or PartDirective that ends at the end boundary keeps its end and target; one that ends at
+  the start boundary is left out.
+- A tie, slur, or glissando reaches its next note, so one that joins the last retained bar to the bar
+  after it crosses the boundary.
+- Any other Direction at the end boundary, `RepeatStart` included, belongs to the bar after it.
+
 This is useful for focused work on a single section, and for comparing parallel passages (e.g., the exposition and recapitulation of a sonata).
 
 ---
@@ -1652,8 +1670,10 @@ its JSON projection. No handler-local duplicate field list is an independent sch
 
 The infrastructure converter makes the channel basis explicit: `CompiledMidi` uses the
 human-facing range 1–16 and SMF channel bytes use 0–15. It emits metadata first, then program
-changes, control changes, same-tick note-offs, keyswitch note-ons, and musical note-ons. The SMF
-reader/writer round-trips tempo, time signature, key signature, notes, CC, and program changes.
+changes, control changes, same-tick note-offs, keyswitch note-ons, and musical note-ons. The
+End-of-Track event stands at `end_tick`, the Score end, or at the last event where one is later, so
+silence that ends the Score keeps its length. The SMF reader/writer round-trips tempo, time signature,
+key signature, notes, CC, and program changes.
 
 **Limitation**: MIDI does not preserve enharmonic spelling, source `PartId`, or the semantic name
 of an articulation. A parsed note cannot be reclassified as a keyswitch without Score IR context.

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <deque>
 #include <limits>
@@ -468,6 +469,23 @@ TEST_CASE("compiled MIDI conversion makes channel basis and keyswitch ordering e
     CHECK(program_at < cc_at);
     CHECK(cc_at < keyswitch_at);
     CHECK(keyswitch_at < musical_at);
+}
+
+TEST_CASE("compiled MIDI conversion ends the track at the Score end or a later note",
+          "[midi][format][score-end]") {
+    const auto [score_end, track_end] =
+        GENERATE(std::pair{1920, 1920U}, std::pair{480, 480U}, std::pair{240, 480U});
+    CompiledMidi compiled;
+    compiled.ppq = 480;
+    compiled.end_tick = score_end;
+    compiled.notes.push_back({0, 480, 1, 60, 80, PartId{1}});
+    const auto file = compiled_midi_to_file(compiled);
+    REQUIRE(file);
+    const auto bytes = write_midi(*file);
+    REQUIRE(bytes);
+    const auto parsed = parse_midi(*bytes);
+    REQUIRE(parsed);
+    CHECK(parsed->track_end_ticks == std::vector<std::uint32_t>{track_end});
 }
 
 TEST_CASE("compiled MIDI conversion rejects invalid human-facing channels",

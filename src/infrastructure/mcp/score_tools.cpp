@@ -1702,6 +1702,7 @@ void register_score_tools(McpServer& server, std::shared_ptr<ScoreSession> sessi
                     {{"tick", ks.tick}, {"accidentals", ks.accidentals}, {"minor", ks.minor}});
 
             return {{"ppq", result->midi.ppq},
+                    {"end_tick", result->midi.end_tick},
                     {"notes", notes},
                     {"keyswitches", keyswitches},
                     {"control_changes", control_changes},
