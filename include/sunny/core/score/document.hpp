@@ -17,7 +17,7 @@
  * - Every Voice's events fill exactly the measure duration
  * - Events within a Voice are non-overlapping and ordered by offset
  * - All Note pitches are concert (sounding), never written
- * - Event offset in [0, measure_duration)
+ * - Event offset in [0, measure_duration); a closing Direction may stand at the Score end
  */
 
 #pragma once
@@ -620,7 +620,8 @@ using EventPayload = std::variant<NoteGroup, RestEvent, ChordSymbolEvent, ScoreD
  * @brief Atomic unit of musical content within a voice
  *
  * offset is relative to the start of the enclosing measure.
- * Invariant: offset in [Beat(0,1), measure_duration)
+ * Invariant: offset in [Beat(0,1), measure_duration), except as
+ * admits_event_offset() allows a closing Direction at the end of the last bar.
  */
 struct Event {
     EventId id{};

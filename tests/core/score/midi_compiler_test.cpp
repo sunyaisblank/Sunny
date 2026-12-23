@@ -1331,6 +1331,36 @@ TEST_CASE("pedal Directions and an equivalent PartDirective share one MIDI CC64 
     CHECK(result->midi.control_changes[1].value == 0);
 }
 
+TEST_CASE("a PedalUp at the Score end releases CC64 at the end tick",
+          "[score][midi][direction][pedal][score-end]") {
+    auto score = make_compilable_score(2);
+    score.time_map.push_back(TimeSignatureEntry{2, make_time_signature(3, 4).value()});
+    auto& last = score.parts[0].measures[1].voices[0].events;
+    last = {Event{EventId{8600}, Beat::zero(), RestEvent{Beat{3, 4}, true}}};
+    ScoreDirection down;
+    down.type = DirectionType::PedalDown;
+    ScoreDirection up;
+    up.type = DirectionType::PedalUp;
+    score.parts[0].measures[0].voices[0].events.push_back(Event{EventId{8601}, Beat{3, 4}, down});
+    last.push_back(Event{EventId{8602}, Beat{3, 4}, up});
+    const bool with_directive = GENERATE(false, true);
+    if (with_directive)
+        score.parts[0].part_directives.push_back(PartDirective{ScoreTime{1, Beat{3, 4}},
+                                                               ScoreTime{3, Beat::zero()},
+                                                               DirectiveType::SustainingPedal,
+                                                               0});
+
+    const auto result = compile_to_midi(score, 480);
+    REQUIRE(result.has_value());
+    REQUIRE(result->midi.control_changes.size() == 2);
+    CHECK(result->midi.control_changes[0].tick == 1440);
+    CHECK(result->midi.control_changes[0].value == 127);
+    CHECK(result->midi.control_changes[1].tick == 1920 + 1440);
+    CHECK(result->midi.control_changes[1].controller == 64);
+    CHECK(result->midi.control_changes[1].value == 0);
+    CHECK(result->report.diagnostics.empty());
+}
+
 TEST_CASE("terminal PedalDown is safely released at the MIDI score endpoint",
           "[score][midi][direction][pedal]") {
     auto score = make_compilable_score(1);

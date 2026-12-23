@@ -11,6 +11,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <sunny/core/score/time.hpp>
 #include <sunny/core/score/validation.hpp>
 #include <sunny/core/score/workflows.hpp>
 #include <vector>
@@ -561,4 +562,86 @@ TEST_CASE("Score error codes lie in the range of their category", "[score-ir][va
     CHECK_FALSE(rendering.empty());
     CHECK(std::ranges::all_of(musical, has_score_error_code));
     CHECK(std::ranges::all_of(rendering, has_score_error_code));
+}
+
+TEST_CASE("only a closing Direction may stand at the Score end, and exactly there",
+          "[score-ir][validation][score-end]") {
+    using enum DirectionType;
+    const auto has_error = [](const Score& score, std::string_view rule) {
+        return std::ranges::any_of(validate_score(score), [&](const Diagnostic& diagnostic) {
+            return diagnostic.rule == rule && diagnostic.severity == ValidationSeverity::Error;
+        });
+    };
+    // The last bar has 3/4 of its own or the global 4/4.
+    for (const bool local : {false, true}) {
+        const Beat length = local ? Beat{3, 4} : Beat{1, 1};
+        const auto with = [&](DirectionType type, std::size_t bar, Beat offset) {
+            auto score = make_base_score();
+            if (local) {
+                for (auto& measure : score.parts[0].measures)
+                    measure.local_time = make_time_signature(3, 4).value();
+                voice_of(score).events.pop_back();
+                voice_of(score, 2).events[0].payload = RestEvent{length, true};
+            }
+            ScoreDirection start;
+            start.type = type == OttavaEnd ? OttavaStart : PedalDown;
+            start.ottava_shift = type == OttavaEnd ? 12 : 0;
+            auto& first = voice_of(score).events;
+            if (type == OttavaEnd || type == PedalUp)
+                first.insert(first.begin(), Event{EventId{300}, Beat::zero(), start});
+            ScoreDirection direction;
+            direction.type = type;
+            direction.text = "text";
+            direction.new_clef = Clef::Bass;
+            direction.ottava_shift = type == OttavaStart ? 12 : 0;
+            voice_of(score, bar).events.push_back(Event{EventId{301}, offset, direction});
+            return score;
+        };
+        for (std::uint8_t value = 0; value <= static_cast<std::uint8_t>(Caesura); ++value) {
+            const auto type = static_cast<DirectionType>(value);
+            const bool closes = type == DoubleBarline || type == FinalBarline ||
+                                type == RepeatEnd || type == OttavaEnd || type == PedalUp;
+            CAPTURE(local, value);
+            CHECK(is_closing_direction(type) == closes);
+            CHECK(is_compilable(with(type, 2, length)) == closes);
+            CHECK(has_error(with(type, 2, length), "S2") == !closes);
+            CHECK(has_error(with(type, 1, length), "S2"));
+            CHECK(has_error(with(type, 2, length + Beat{1, 1920}), "S2"));
+            if (closes) CHECK(is_compilable(with(type, 2, length - Beat{1, 1920})));
+        }
+        auto symbol = with(FinalBarline, 2, length);
+        voice_of(symbol, 2).events.back().payload =
+            ChordSymbolEvent{SpelledPitch{0, 0, 4}, "major"};
+        CHECK(has_error(symbol, "S2"));
+        for (const EventPayload& payload :
+             {EventPayload{RestEvent{Beat{1, 4}, true}}, EventPayload{group_of(symbol, 0)}}) {
+            voice_of(symbol, 2).events.back().payload = payload;
+            CHECK(has_error(symbol, "S2"));
+        }
+    }
+
+    // The order of S3 holds there too, and a span must not be empty.
+    auto unordered = make_base_score();
+    ScoreDirection final_bar;
+    final_bar.type = FinalBarline;
+    auto& events = voice_of(unordered, 2).events;
+    events.insert(events.begin(), Event{EventId{301}, Beat{1, 1}, final_bar});
+    CHECK(has_error(unordered, "S3"));
+
+    auto twice = make_base_score();
+    add_direction(twice, 301, Beat::zero(), PedalDown);
+    add_direction(twice, 302, Beat{1, 1}, PedalUp);
+    CHECK(is_compilable(twice));
+    add_direction(twice, 303, Beat{1, 1}, PedalUp);
+    CHECK(has_error(twice, "S23"));
+
+    // A PartDirective that reaches the end states the same range.
+    auto agreed = make_base_score();
+    add_direction(agreed, 301, Beat::zero(), PedalDown);
+    add_direction(agreed, 302, Beat{1, 1}, PedalUp);
+    agreed.parts[0].part_directives = {
+        PartDirective{{2, Beat::zero()}, {3, Beat::zero()}, DirectiveType::SustainingPedal, 0}};
+    CHECK(is_compilable(agreed));
+    agreed.parts[0].part_directives[0].end = {2, Beat{3, 4}};
+    CHECK(has_error(agreed, "S23"));
 }

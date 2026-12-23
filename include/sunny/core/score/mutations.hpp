@@ -257,7 +257,8 @@ insert_hairpin(Score& score,
 /**
  * @brief Insert empty measures after a given bar in all parts
  *
- * Updates global maps (tempo, key, time signature) accordingly.
+ * Updates global maps (tempo, key, time signature) accordingly. Closing
+ * Directions at the Score end move with it.
  */
 [[nodiscard]] Result<MutationResult> insert_measures(Score& score,
                                                      std::uint32_t after_bar,
@@ -267,7 +268,8 @@ insert_hairpin(Score& score,
 /**
  * @brief Delete measures from all parts
  *
- * Updates global maps accordingly.
+ * Updates global maps accordingly. Closing Directions at the Score end move
+ * with it; an OttavaEnd whose Staff has no Voice in the new last bar is rejected.
  */
 [[nodiscard]] Result<MutationResult>
 delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack* undo = nullptr);
@@ -454,7 +456,8 @@ set_articulation_mapping(Score& score,
  * @brief Replace measured content in a region with rests and remove point events
  *
  * Any paired-notation endpoint deleted at the boundary atomically repairs its
- * mate, so a valid input cannot be left with an orphan S23 span.
+ * mate, so a valid input cannot be left with an orphan S23 span. A closing
+ * Direction at the Score end is outside every region.
  */
 [[nodiscard]] Result<MutationResult>
 delete_region(Score& score, const ScoreRegion& region, UndoStack* undo = nullptr);

@@ -810,7 +810,7 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
                     if (!direction || (direction->type != DirectionType::PedalDown &&
                                        direction->type != DirectionType::PedalUp))
                         continue;
-                    pedal_points.emplace_back(ScoreTime{measure.bar_number, event.offset},
+                    pedal_points.emplace_back(event_position(score, measure, event),
                                               direction->type);
                 }
             }

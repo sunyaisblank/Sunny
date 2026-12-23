@@ -1417,6 +1417,30 @@ TEST_CASE("standard pedal CC requests remain explicit at the Ableton capability 
         }));
 }
 
+TEST_CASE("marks at the Score end leave the Ableton clip length and pedal requests unchanged",
+          "[ableton][compiler][direction][pedal][score-end]") {
+    auto open = make_test_score(1);
+    ScoreDirection down;
+    down.type = DirectionType::PedalDown;
+    open.parts[0].measures[0].voices[0].events.push_back(Event{EventId{9300001}, Beat{1, 4}, down});
+    auto closed = open;
+    for (const auto type : {DirectionType::PedalUp, DirectionType::FinalBarline}) {
+        ScoreDirection mark;
+        mark.type = type;
+        closed.parts[0].measures[0].voices[0].events.push_back(
+            Event{EventId{9300002 + static_cast<std::uint64_t>(type)}, Beat{1, 1}, mark});
+    }
+    CommandBuffer open_buffer;
+    CommandBuffer closed_buffer;
+    const auto open_result = compile_to_ableton(open, open_buffer);
+    const auto closed_result = compile_to_ableton(closed, closed_buffer);
+    REQUIRE(open_result.has_value());
+    REQUIRE(closed_result.has_value());
+    CHECK(closed_result->articulation_control_events_requested == 2);
+    CHECK(closed_result->warnings == open_result->warnings);
+    CHECK(closed_buffer.entries().size() == open_buffer.entries().size());
+}
+
 TEST_CASE("invalid Ableton PPQ is declined", "[ableton][compiler]") {
     auto score = make_test_score(4);
     CommandBuffer buf;

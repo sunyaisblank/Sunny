@@ -152,6 +152,33 @@ Result<ScoreTime> absolute_beat_to_score_time(Beat absolute,
 }
 
 // =============================================================================
+// Event placement (SS-IR §4.3)
+// =============================================================================
+
+bool admits_event_offset(const Event& event, Beat measure_duration, bool last_bar) noexcept {
+    if (event.offset < Beat::zero()) return false;
+    if (event.offset < measure_duration) return true;
+    const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+    return last_bar && event.offset == measure_duration && direction &&
+           is_closing_direction(direction->type);
+}
+
+ScoreTime event_position(const Score& score, const Measure& measure, const Event& event) {
+    const ScoreTime position{measure.bar_number, event.offset};
+    const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+    if (!direction || !is_closing_direction(direction->type) ||
+        measure.bar_number != score.metadata.total_bars ||
+        measure.bar_number == std::numeric_limits<std::uint32_t>::max())
+        return position;
+    const auto* global = find_time_signature(score.time_map, measure.bar_number);
+    if (!measure.local_time && !global) return position;
+    const auto duration =
+        checked_measure_duration(measure.local_time ? *measure.local_time : global->time_signature);
+    if (!duration || event.offset != *duration) return position;
+    return ScoreTime{measure.bar_number + 1, Beat::zero()};
+}
+
+// =============================================================================
 // RealTime (SS-IR §5.3)
 // =============================================================================
 

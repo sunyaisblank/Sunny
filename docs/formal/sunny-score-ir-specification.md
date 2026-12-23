@@ -601,7 +601,7 @@ All event types carry a common header:
 | `id` | `Id<Event>` | Unique event identifier |
 | `offset` | `Beat` | Start time relative to measure start (Beat(0,1) = downbeat) |
 
-**Invariant**: For any event in a measure with active time signature producing whole-note duration *D* (per §2.5): offset ∈ [Beat(0,1), *D*). An event's span (offset + duration for NoteGroup/Rest) must not exceed *D*.
+**Invariant**: For any event in a measure with active time signature producing whole-note duration *D* (per §2.5): offset ∈ [Beat(0,1), *D*), except that a closing Direction may stand at offset *D* of the last bar (§4.7). *D* is the measure's own length where it has a `local_time`. An event's span (offset + duration for NoteGroup/Rest) must not exceed *D*.
 
 ### 4.4 NoteGroup
 
@@ -842,6 +842,24 @@ The programmed Direction payload is closed:
 | `new_clef` | `Option<Clef>` | Required for `ClefChange` |
 | `ottava_shift` | `i8` semitones | Required as exactly `+12`, `-12`, `+24`, or `-24` for `OttavaStart`; zero otherwise |
 
+**The Score end.** `DoubleBarline`, `FinalBarline`, `RepeatEnd`, `OttavaEnd` and `PedalUp` close the
+music before them. These closing Directions alone may stand at an offset equal to the measure's
+length, and only in the last bar. Such a mark stands at the Score end, `ScoreTime(total_bars + 1, 0)`,
+which is also where a hairpin or PartDirective that reaches the end stops. After any earlier bar the
+same point is offset zero of the next bar, its one form. The mark moves with the Score end:
+
+- Bars appended after the last bar go before it. A mark that belongs to an earlier barline is stored
+  at offset zero of the bar after that barline.
+- Deleting the last bars leaves it at the end of the new last bar. A pair whose start is deleted goes
+  as a whole. An `OttavaEnd` whose Staff has no Voice in the new last bar rejects the deletion.
+- A metre change of the last bar moves it to the bar's new length. A closing Direction already stored
+  exactly there becomes a mark at the Score end; one beyond it rejects the change.
+- A region is half-open and never contains it, so deleting a region up to the Score end keeps the mark.
+  `DeleteEvent` removes it.
+
+It keeps its event identity and its Voice; where the new last bar has no such Voice on its Staff, it
+takes the first Voice on that Staff, or, for a mark other than `OttavaEnd`, the first Voice of the bar.
+
 Missing required payload is an S19 Error. Populating one of these fields on another variant is an
 S19 Warning: the document remains compilable, but the irrelevant value is not part of that
 Direction's semantics.
@@ -852,7 +870,8 @@ S23 permits at most one active ottava per Staff and one active sustain-pedal sta
 requires every ottava to stop, and rejects orphan stops, overlap, empty spans, or same-time
 endpoints whose order or pedal-change meaning is not stored. A final unmatched `PedalDown` is the
 one deliberate exception: it means sustain through the final bar line, matching LilyPond's
-documented omission of the terminal `\sustainOff`. If both Direction points and a
+documented omission of the terminal `\sustainOff`. A `PedalUp` at the Score end has the same range and
+sound, and also draws the release. If both Direction points and a
 `SustainingPedal` PartDirective encode the pedal, their inferred ranges must agree exactly.
 
 ### 4.8 ChordSymbol
@@ -1536,7 +1555,8 @@ The implemented Score-to-MIDI behaviours are:
 7. **Pedals, Part directives, and markers**: Paired PedalDown/PedalUp Directions and
    SustainingPedal PartDirectives compile to the same exact CC64 switch ranges; duplicate exact
    representations are deduplicated, while S23 blocks disagreement. A terminal PedalDown is closed
-   with CC64 off at the score endpoint so state cannot leak beyond playback. UnaCorda compiles to
+   with CC64 off at the score endpoint so state cannot leak beyond playback; a PedalUp at the Score end
+   is that same event. UnaCorda compiles to
    CC67. Other directives remain semantic Score IR data with compilation diagnostics. Markers are
    not emitted by the current MIDI event compiler.
 
@@ -1808,7 +1828,7 @@ where a lower-numbered Voice of the same measure stores the stop.
 
 A barline Direction at the start of a measure stands between two measures. What closes the earlier
 music (`repeat_end`, `final_bar`, `double_bar`) becomes the right barline of the previous measure
-and its last element; `repeat_start` becomes the left barline of its own measure and its first
+and its last element, and at the Score end that of the last measure; `repeat_start` becomes the left barline of its own measure and its first
 element. Inside a measure both are `location="middle"`. Voices that state the same barline produce
 one, and a repeat sign replaces a final or double bar at the same point.
 
@@ -1947,6 +1967,7 @@ Voice `ChordSymbol` events remain distinct from the global harmonic-analysis lay
 | Transposition | `\transpose` whose pitch is spelled from the diatonic written-to-sounding interval |
 | Voice staff ownership | Each Voice is one `Voice` context for the whole Part, created in its first `Staff` and moved by `\change Staff`; point annotations are emitted only in the owning `Staff`, except that a `PedalUp` follows its `PedalDown`; a staff with no Voice of its own receives an exact spacer timeline |
 | Repeat barlines | `.\|:` and `:\|.`; where a repeat ends and another starts, the joint `:\|.\|:`, because LilyPond draws one barline at a time |
+| `PedalUp` at the Score end | `\sustainOff` in the column of the last barline, because LilyPond draws nothing in the musical column after the last note |
 
 LilyPond note/chord music and zero-duration metadata use separate synchronized layers. The measured
 voice contains only NoteGroups and Rests. A parallel spacer sequence, joined to the first voice
@@ -1997,7 +2018,7 @@ Validation produces a list of diagnostics, each classified by severity:
 |------|----------|-------------|
 | S0/S0b | Error | A score has at least one Part and every Measure has at least one Voice |
 | S1 | Error | Every part has exactly `total_bars` measures |
-| S2 | Error | Positive-duration NoteGroup/Rest events tile `[0, measure_duration)` exactly; every event offset is in range and no measured span crosses the boundary |
+| S2 | Error | Positive-duration NoteGroup/Rest events tile `[0, measure_duration)` exactly; every event offset is in range (§4.3) and no measured span crosses the boundary |
 | S3 | Error | Events are ordered by offset and positive-duration NoteGroup/Rest spans do not overlap; point events may occur within a measured span |
 | S4 | Error | TempoMap begins exactly at `ScoreTime(1, 0)`; every entry is an in-score, in-meter point; entries are strictly ordered |
 | S5 | Error | TimeSignatureMap begins at bar 1 and its entries are in-score and ordered; group positivity/numerator representability/power-of-two denominator are `TimeSignature` construction and parser invariants, so validation emits no diagnostic for an impossible malformed value |
@@ -2120,9 +2141,9 @@ transition; only an available traversal then applies the exhaustion check.
 
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
-| `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans and recomputes exact incoming ramp durations |
-| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo |
-| `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; clipping musical/point content rejects atomically |
+| `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans, moves marks at the Score end with it (§4.7) and recomputes exact incoming ramp durations |
+| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end with it (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo |
+| `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; marks at the Score end move with it (§4.7), and clipping other musical/point content rejects atomically |
 | `SetKeySignature` | position, key_signature | Updates an in-score/in-meter key point and rejects an invalid resulting key identity |
 | `AddVoice` | part, bar | Adds a new voice to a measure |
 | `RemoveVoice` | part, bar, voice_index | Removes a non-final Voice and repairs any notation span or tie crossing its boundary |
@@ -2144,7 +2165,7 @@ transition; only an available traversal then applies the exhaustion check.
 | `TransposeRegion` | region, interval | Transposes all notes in the region by a diatonic interval; one note outside the SpelledPitch or MIDI domain rejects the whole operation |
 | `CopyRegion` | source_region, target_position | Copies NoteGroups into exact rest coverage, keeping every onset's exact distance from the region start across barlines and metre changes; an event that would cross a barline rejects the operation. Ties leading out of the region are cleared; complete slur/glissando pairs survive, boundary-crossing endpoints are stripped, and source-local BeamGroup references are removed with `MUT1` |
 | `MoveRegion` | source_region, target_position | Moves the NoteGroups by the same rule after removing them from the source, so that the destination may overlap it; rests, directions, and chord symbols stay. Source and destination become stale, removing source/destination beam identity with `MUT1` |
-| `DeleteRegion` | region | Replaces all content in the region with rests, with the same repairs as DeleteEvent |
+| `DeleteRegion` | region | Replaces all content in the region with rests, keeping marks at the Score end (§4.7), with the same repairs as DeleteEvent |
 | `SetDynamicRegion` | region, dynamic_level | Applies a dynamic to all parts in the region |
 | `ScaleVelocityRegion` | region, factor | Multiplies each explicit velocity in the region by a non-negative finite factor, rounds to the nearest integer, and clamps to 1–127; the unresolved value zero is unchanged |
 | `RetrogradeRegion` | region | Reverses measured payloads within each affected measure, repacks unequal durations, keeps point times, and removes touched slur/glissando spans and BeamGroups with `MUT1` |
@@ -2566,7 +2587,8 @@ This section states the full normative document ideal. The current validator enf
 8. Child sections are contained within parent sections.
 9. Tied notes have matching pitch at adjacent temporal positions.
 10. Tuplet events sum to their declared span.
-11. Event offsets are within [0, measure_duration) and event spans do not exceed the measure boundary.
+11. Event offsets are within [0, measure_duration), or equal to measure_duration for a closing
+    Direction in the last bar (§4.7), and event spans do not exceed the measure boundary.
 12. A BeamGroup is one explicit primary beam with globally unique identity, at least two ordered
     contiguous measured members of eligible written duration, and exact NoteGroup back-references;
     under-specified secondary-beam metadata is not compilable.

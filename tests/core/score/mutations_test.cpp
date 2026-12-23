@@ -12,6 +12,7 @@
 #include "../../../src/core/score/id_allocator.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <limits>
 #include <map>
 #include <random>
@@ -2413,4 +2414,312 @@ TEST_CASE("Every view of a valid document is a valid document with the content i
             if (source) CHECK(source->roman_numeral == shown->roman_numeral);
         }
     }
+}
+
+// =============================================================================
+// Closing Directions at the Score end
+// =============================================================================
+
+namespace {
+
+/// Two bars for two staves. An ottava over the upper staff and the pedal, which
+/// a PartDirective repeats, last from bar 1 to the Score end, where a final
+/// barline stands.
+Score make_end_marked_score() {
+    auto score = make_valid_score(2);
+    auto& part = score.parts[0];
+    part.definition.staff_count = 2;
+    part.definition.staff_clefs = {Clef::Treble, Clef::Bass};
+    for (auto& measure : part.measures) {
+        Voice lower{1,
+                    {Event{EventId{measure.bar_number * 1000 + 1},
+                           Beat::zero(),
+                           RestEvent{Beat{1, 1}, true}}},
+                    {}};
+        lower.staff_index = 1;
+        measure.voices.push_back(lower);
+    }
+    const auto mark =
+        [&](std::size_t bar, std::size_t voice, std::uint64_t id, Beat offset, DirectionType type) {
+            ScoreDirection direction;
+            direction.type = type;
+            if (type == DirectionType::OttavaStart) direction.ottava_shift = 12;
+            part.measures[bar - 1].voices[voice].events.push_back(
+                Event{EventId{id}, offset, direction});
+        };
+    mark(1, 0, 11, Beat{1, 4}, DirectionType::OttavaStart);
+    mark(1, 1, 12, Beat{1, 2}, DirectionType::PedalDown);
+    mark(2, 0, 21, Beat{1, 1}, DirectionType::OttavaEnd);
+    mark(2, 0, 22, Beat{1, 1}, DirectionType::FinalBarline);
+    mark(2, 1, 23, Beat{1, 1}, DirectionType::PedalUp);
+    part.part_directives = {
+        PartDirective{{1, Beat{1, 2}}, {3, Beat::zero()}, DirectiveType::SustainingPedal, 0}};
+    return score;
+}
+
+/// Identity, bar, offset, voice and staff of every Direction, in document order.
+using PlacedMark = std::tuple<std::uint64_t, std::uint32_t, Beat, int, int>;
+
+std::vector<PlacedMark> placed_marks(const Score& score) {
+    std::vector<PlacedMark> result;
+    for (const auto& part : score.parts)
+        for (const auto& measure : part.measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    if (event.is_direction())
+                        result.emplace_back(event.id.value,
+                                            measure.bar_number,
+                                            event.offset,
+                                            voice.voice_index,
+                                            voice.staff_index);
+    return result;
+}
+
+std::vector<PlacedMark> end_marks_at(std::uint32_t bar, Beat offset) {
+    return {{11, 1, Beat{1, 4}, 0, 0},
+            {12, 1, Beat{1, 2}, 1, 1},
+            {21, bar, offset, 0, 0},
+            {22, bar, offset, 0, 0},
+            {23, bar, offset, 1, 1}};
+}
+
+/// Undo restores the exact document; redo brings back the exact edit.
+void check_undo(Score score, UndoStack& stack, const Score& before) {
+    const auto content = [](Score value) {
+        value.version = 1;
+        value.identity_reservations = {};
+        return score_to_json(value);
+    };
+    const auto after = content(score);
+    REQUIRE(undo(score, stack));
+    CHECK(content(score) == content(before));
+    REQUIRE(redo(score, stack));
+    CHECK(content(score) == after);
+}
+
+} // namespace
+
+TEST_CASE("marks at the Score end move with it when bars are appended",
+          "[score-ir][mutation][score-end]") {
+    auto score = make_end_marked_score();
+    REQUIRE(is_compilable(score));
+    const auto before = score;
+    UndoStack stack;
+
+    SECTION("after the last bar") {
+        REQUIRE(insert_measures(score, 2, 2, &stack));
+        CHECK(placed_marks(score) == end_marks_at(4, Beat{1, 1}));
+        CHECK(score.parts[0].part_directives[0].end == ScoreTime{5, Beat::zero()});
+    }
+    SECTION("before the last bar") {
+        REQUIRE(insert_measures(score, 1, 2, &stack));
+        CHECK(placed_marks(score) == end_marks_at(4, Beat{1, 1}));
+    }
+    CHECK(is_compilable(score));
+    check_undo(score, stack, before);
+}
+
+TEST_CASE("an appended bar takes marks from a last bar with its own metre",
+          "[score-ir][mutation][score-end][local-meter]") {
+    auto score = make_valid_score(1);
+    auto& measure = score.parts[0].measures[0];
+    measure.local_time = make_time_signature(3, 4).value();
+    ScoreDirection close;
+    close.type = DirectionType::RepeatEnd;
+    measure.voices[0].voice_index = 5;
+    measure.voices[0].events = {Event{EventId{1}, Beat::zero(), RestEvent{Beat{3, 4}, true}},
+                                Event{EventId{2}, Beat{3, 4}, close}};
+    REQUIRE(is_compilable(score));
+
+    // The global metre is not this bar's, so neither is the end it moves.
+    auto changed = score;
+    REQUIRE(set_time_signature(changed, 1, make_time_signature(5, 4).value()));
+    CHECK(placed_marks(changed) == std::vector<PlacedMark>{{2, 1, Beat{3, 4}, 5, 0}});
+
+    REQUIRE(insert_measures(score, 1, 1));
+    CHECK(placed_marks(score) == std::vector<PlacedMark>{{2, 2, Beat{1, 1}, 0, 0}});
+    CHECK(is_compilable(score));
+
+    // It returns to the end of a bar that has its own length.
+    REQUIRE(delete_measures(score, 2, 1));
+    CHECK(placed_marks(score) == std::vector<PlacedMark>{{2, 1, Beat{3, 4}, 5, 0}});
+    CHECK(is_compilable(score));
+}
+
+TEST_CASE("marks at the Score end close the new last bar when the last bars are deleted",
+          "[score-ir][mutation][score-end]") {
+    auto score = make_end_marked_score();
+    UndoStack stack;
+
+    SECTION("spans that began earlier end there") {
+        const auto before = score;
+        REQUIRE(delete_measures(score, 2, 1, &stack));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{11, 1, Beat{1, 4}, 0, 0},
+                                                             {21, 1, Beat{1, 1}, 0, 0},
+                                                             {22, 1, Beat{1, 1}, 0, 0},
+                                                             {12, 1, Beat{1, 2}, 1, 1},
+                                                             {23, 1, Beat{1, 1}, 1, 1}});
+        CHECK(score.parts[0].part_directives[0].end == ScoreTime{2, Beat::zero()});
+        CHECK(is_compilable(score));
+        check_undo(score, stack, before);
+    }
+    SECTION("a span that began in a deleted bar goes as a whole") {
+        REQUIRE(insert_measures(score, 2, 1));
+        auto& measures = score.parts[0].measures;
+        for (const std::size_t voice : {0U, 1U}) {
+            auto& from = measures[0].voices[voice].events;
+            auto moved = from.back();
+            from.pop_back();
+            auto& to = measures[1].voices[voice].events;
+            to.push_back(moved);
+        }
+        score.parts[0].part_directives[0].start.bar = 2;
+        REQUIRE(is_compilable(score));
+        const auto before = score;
+        REQUIRE(delete_measures(score, 2, 2, &stack));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{22, 1, Beat{1, 1}, 0, 0}});
+        CHECK(score.parts[0].part_directives.empty());
+        CHECK(is_compilable(score));
+        check_undo(score, stack, before);
+    }
+    SECTION("deleting an earlier bar leaves them at the end") {
+        REQUIRE(insert_measures(score, 1, 1));
+        REQUIRE(delete_measures(score, 2, 1, &stack));
+        CHECK(placed_marks(score) == end_marks_at(2, Beat{1, 1}));
+        CHECK(is_compilable(score));
+    }
+    SECTION("only an ottava needs its Staff in the new last bar") {
+        REQUIRE(insert_measures(score, 1, 1));
+        auto& middle = score.parts[0].measures[1].voices;
+        middle.erase(middle.begin());
+        REQUIRE(is_compilable(score));
+        const auto before = placed_marks(score);
+        const auto rejected = delete_measures(score, 3, 1);
+        REQUIRE_FALSE(rejected);
+        CHECK(rejected.error() == ErrorCode::InvalidMutation);
+        CHECK(placed_marks(score) == before);
+
+        REQUIRE(delete_event(score, EventId{21}));
+        REQUIRE(delete_measures(score, 3, 1));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{12, 1, Beat{1, 2}, 1, 1},
+                                                             {22, 2, Beat{1, 1}, 1, 1},
+                                                             {23, 2, Beat{1, 1}, 1, 1}});
+        CHECK(is_compilable(score));
+    }
+}
+
+TEST_CASE("marks at the Score end follow the metre of the last bar",
+          "[score-ir][mutation][score-end]") {
+    auto score = make_end_marked_score();
+    UndoStack stack;
+    const auto metre = GENERATE(std::pair{3, 4}, std::pair{5, 4}, std::pair{4, 4});
+    const auto before = score;
+    const auto signature = make_time_signature(metre.first, metre.second).value();
+    const std::uint32_t from = GENERATE(1U, 2U);
+    REQUIRE(set_time_signature(score, from, signature, &stack));
+    CHECK(placed_marks(score) == end_marks_at(2, signature.measure_duration()));
+    CHECK(score.parts[0].part_directives[0].end == ScoreTime{3, Beat::zero()});
+    CHECK(is_compilable(score));
+    check_undo(score, stack, before);
+}
+
+TEST_CASE("a shorter last bar may end on a closing Direction and cut nothing else",
+          "[score-ir][mutation][score-end]") {
+    const auto shorten = [](std::uint32_t bar, Beat offset, DirectionType type) {
+        auto score = make_valid_score(2);
+        ScoreDirection direction;
+        direction.type = type;
+        score.parts[0].measures[bar - 1].voices[0].events.push_back(
+            Event{EventId{9}, offset, direction});
+        REQUIRE(is_compilable(score));
+        const auto result = set_time_signature(score, 1, make_time_signature(3, 4).value());
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{9, bar, offset, 0, 0}});
+        CHECK(is_compilable(score));
+        return result.has_value();
+    };
+    CHECK(shorten(2, Beat{3, 4}, DirectionType::RepeatEnd));
+    CHECK_FALSE(shorten(1, Beat{3, 4}, DirectionType::RepeatEnd));
+    CHECK_FALSE(shorten(2, Beat{7, 8}, DirectionType::RepeatEnd));
+    CHECK_FALSE(shorten(2, Beat{3, 4}, DirectionType::RepeatStart));
+}
+
+TEST_CASE("no region contains a mark at the Score end", "[score-ir][mutation][score-end]") {
+    auto score = make_end_marked_score();
+    UndoStack stack;
+    SECTION("deleting the last bar's content keeps it") {
+        place_note_in_bar(score, 2, SpelledPitch{0, 0, 4}, Beat{1, 1});
+        const auto before = score;
+        REQUIRE(
+            delete_region(score, ScoreRegion{{2, Beat::zero()}, {3, Beat::zero()}, {}}, &stack));
+        CHECK(score.parts[0].measures[1].voices[0].events[0].is_rest());
+        CHECK(placed_marks(score) == end_marks_at(2, Beat{1, 1}));
+        check_undo(score, stack, before);
+    }
+    SECTION("deleting its start removes the pair") {
+        REQUIRE(delete_region(score, ScoreRegion{SCORE_START, {3, Beat::zero()}, {}}));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{22, 2, Beat{1, 1}, 0, 0}});
+        CHECK(score.parts[0].part_directives.empty());
+    }
+    SECTION("DeleteEvent removes it with its start and directive") {
+        REQUIRE(delete_event(score, EventId{23}));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{11, 1, Beat{1, 4}, 0, 0},
+                                                             {21, 2, Beat{1, 1}, 0, 0},
+                                                             {22, 2, Beat{1, 1}, 0, 0}});
+        CHECK(score.parts[0].part_directives.empty());
+    }
+    SECTION("note edits in the last bar keep it last") {
+        REQUIRE(insert_note(score,
+                            PartId{100},
+                            2,
+                            0,
+                            Beat{1, 4},
+                            Note{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}},
+                            Beat{1, 4}));
+        const ScoreRegion last{{2, Beat::zero()}, {3, Beat::zero()}, {}};
+        REQUIRE(retrograde_region(score, last));
+        REQUIRE(copy_region(score, last, SCORE_START));
+        CHECK(placed_marks(score) == end_marks_at(2, Beat{1, 1}));
+    }
+    CHECK(is_compilable(score));
+}
+
+TEST_CASE("views keep the marks of the Score end they contain", "[score-ir][view][score-end]") {
+    const auto score = make_end_marked_score();
+    const auto bars = [&](std::uint32_t first, std::uint32_t end) {
+        auto view = region_view(
+            score, ScoreId{2}, ScoreRegion{{first, Beat::zero()}, {end, Beat::zero()}, {}});
+        REQUIRE(view);
+        CHECK(is_compilable(*view));
+        return placed_marks(*view);
+    };
+    CHECK(bars(1, 3) == placed_marks(score));
+    // The pedal stays down past a cut and is taken again after one.
+    CHECK(bars(1, 2) == std::vector<PlacedMark>{{12, 1, Beat{1, 2}, 1, 1}});
+    const auto tail = bars(2, 3);
+    REQUIRE(tail.size() == 3);
+    CHECK(std::get<2>(tail[0]) == Beat::zero());
+    CHECK(tail[1] == PlacedMark{22, 1, Beat{1, 1}, 0, 0});
+    CHECK(tail[2] == PlacedMark{23, 1, Beat{1, 1}, 1, 1});
+
+    const auto extracted = part_extract(score, ScoreId{2}, PartId{100}, 1);
+    REQUIRE(extracted);
+    CHECK(placed_marks(*extracted) == placed_marks(score));
+    CHECK(is_compilable(*extracted));
+    CHECK(placed_marks(harmonic_skeleton(score, ScoreId{2})) == placed_marks(score));
+    // Reductions carry no Directions.
+    for (const auto& reduced :
+         {piano_reduction(score, ScoreId{2}), short_score(score, ScoreId{2})}) {
+        REQUIRE(reduced);
+        CHECK(placed_marks(*reduced).empty());
+        CHECK(is_compilable(*reduced));
+    }
+}
+
+TEST_CASE("marks at the Score end survive the document encoding",
+          "[score-ir][serialization][score-end]") {
+    const auto score = make_end_marked_score();
+    const auto decoded = score_from_json(score_to_json(score));
+    REQUIRE(decoded);
+    CHECK(placed_marks(*decoded) == placed_marks(score));
+    CHECK(is_compilable(*decoded));
 }

@@ -922,7 +922,7 @@ bool is_barline(sunny::core::DirectionType type) {
            type == RepeatEnd;
 }
 
-BarlineTimes collect_barlines(const sunny::core::Part& part) {
+BarlineTimes collect_barlines(const sunny::core::Score& score, const sunny::core::Part& part) {
     BarlineTimes result;
     for (const auto& measure : part.measures)
         for (const auto& voice : measure.voices)
@@ -930,7 +930,8 @@ BarlineTimes collect_barlines(const sunny::core::Part& part) {
                 if (const auto* direction =
                         std::get_if<sunny::core::ScoreDirection>(&event.payload);
                     direction && is_barline(direction->type))
-                    result[{measure.bar_number, event.offset}].insert(direction->type);
+                    result[sunny::core::event_position(score, measure, event)].insert(
+                        direction->type);
     return result;
 }
 
@@ -2014,7 +2015,7 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
         part_node.append_attribute("id") = part_id_str.c_str();
 
         const bool unpitched = is_unpitched(part);
-        auto barlines = collect_barlines(part);
+        auto barlines = collect_barlines(score, part);
         const auto span_starts = pair_point_spans(part);
         std::set<sunny::core::EventId> opened_spans;
         SpanNumbers slurs;
@@ -2535,9 +2536,12 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                         const auto start = span_starts.find(event.id);
                         if (is_barline(sd->type)) {
                             // Voices may state one barline together; it is drawn once.
-                            const auto barline = barlines.extract(event_location);
-                            if (event.offset == sunny::core::Beat::zero() || barline.empty())
-                                continue;
+                            const auto position =
+                                sunny::core::event_position(score, measure, event);
+                            if (position.beat == sunny::core::Beat::zero())
+                                continue; // It is drawn at the edge of a measure.
+                            const auto barline = barlines.extract(position);
+                            if (barline.empty()) continue;
                             emit_cursor_move(m, relative_units, voice_number, staff_number);
                             emit_closing_barline(m, barline.mapped(), "middle");
                             emit_opening_barline(m, barline.mapped(), "middle");

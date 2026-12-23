@@ -52,6 +52,7 @@ from test_lilypond_engraving import (
     _time,
     _tuplet,
     _voice,
+    end_marks_score,
     grace_score,
     lines_score,
     local_metres_score,
@@ -59,6 +60,7 @@ from test_lilypond_engraving import (
     marks_score,
     staves_score,
 )
+from test_mcp_workspace_workflow import _call
 
 # https://github.com/w3c/musicxml at 799e2defb2ece0ae7bafe08dcbcac25b2c631d53 (v4.0), schema/.
 SCHEMA_FILES = {
@@ -930,6 +932,43 @@ def test_barlines_and_repeats_stand_between_the_right_bars(reader):
     ]
 
 
+@pytest.mark.parametrize(
+    ("barline", "style", "repeat", "music21_type"),
+    [
+        ("final_bar", "light-heavy", None, "final"),
+        ("repeat_end", "light-heavy", "backward", "final"),
+        ("double_bar", "light-light", None, "double"),
+    ],
+)
+def test_marks_at_the_score_end_close_the_last_measure(
+    reader, barline, style, repeat, music21_type
+):
+    """The last measure ends with its barline, and spans stop at its end."""
+    parts, changes = end_marks_score(barline)
+    expected, read = reader.read(parts, **changes)
+    _check_notes(expected, read)
+    end = Fraction(7, 4)
+    measures = read.root.find("part").findall("measure")
+    assert len(measures) == 2
+    last = measures[-1][-1]
+    assert (last.tag, last.get("location"), last.findtext("bar-style")) == (
+        "barline",
+        "right",
+        style,
+    )
+    sign = last.find("repeat")
+    assert (None if sign is None else sign.get("direction")) == repeat
+    assert [time for _, time, node in read.points if node.tag == "barline"] == [end]
+    assert _point_spans(read, "octave-shift") == [(0, Fraction(1), end, "down 8", "stop 8")]
+    assert _point_spans(read, "pedal") == [(1, HALF, end, "start", "stop")]
+    assert read.messages == []
+    right = read.staves[0].getElementsByClass("Measure").last().rightBarline
+    assert (right.type, getattr(right, "direction", None)) == (
+        music21_type,
+        "end" if repeat else None,
+    )
+
+
 def test_measure_local_metres_and_keys_keep_their_own_part(reader):
     """Each Part states the metre and key of its own bars."""
     parts, changes = local_metres_score()
@@ -1255,3 +1294,62 @@ def test_mido_reads_the_stored_music_from_the_midi_export(tmp_path, monkeypatch)
         (bars[4], 0, 67, 127),
         (bars[5], 0, 67, 0),
     ]
+
+
+def test_mido_reads_a_pedal_release_at_the_score_end(tmp_path, monkeypatch):
+    """The release stands on the last tick of the music, before the track ends."""
+    parts, changes = end_marks_score("final_bar")
+    _, exported = ScoreExporter(tmp_path, monkeypatch).export("score_export_midi", parts, **changes)
+    midi = mido.MidiFile(file=io.BytesIO(base64.b64decode(exported["midi_base64"])))
+    tick, pedal, note_ends = 0, [], []
+    for message in midi.tracks[0]:
+        tick += message.time
+        if message.type == "control_change":
+            pedal.append((tick, message.control, message.value))
+        elif message.type == "note_off":
+            note_ends.append(tick)
+    end = 7 * midi.ticks_per_beat
+    assert pedal == [(2 * midi.ticks_per_beat, 64, 127), (end, 64, 0)]
+    assert max(note_ends) == end
+    assert (tick, message.type) == (end, "end_of_track")
+
+
+# --- Edits -----------------------------------------------------------------------------
+
+
+def test_marks_at_the_score_end_follow_edits_through_the_server(tmp_path, monkeypatch):
+    """Bars added, deleted and resized over MCP move the marks, and undo puts them back."""
+    exporter = ScoreExporter(tmp_path, monkeypatch)
+    parts, changes = end_marks_score("final_bar")
+    exporter.export("score_compile_to_lilypond", parts, **changes)
+
+    def marks(client):
+        score = _call(client, "score_get_json", score_id=1)
+        return [
+            (measure["bar_number"], _fraction(event["offset"]), event["direction_type"])
+            for measure in score["parts"][0]["measures"]
+            for voice in measure["voices"]
+            for event in voice["events"]
+            if event.get("direction_type") in (6, 10, 12)
+        ]
+
+    def at(bar, offset):
+        return [(bar, offset, kind) for kind in (10, 6, 12)]
+
+    stored = at(2, Fraction(3, 4))
+    with exporter.process.start() as client:
+        _call(client, "workspace_open", path=exporter.process.path)
+        assert marks(client) == stored
+        for tool, arguments, moved in (
+            ("score_insert_measures", {"after_bar": 2, "count": 2}, at(4, Fraction(3, 4))),
+            ("score_delete_measures", {"bar": 2, "count": 1}, at(1, Fraction(1))[1:]),
+        ):
+            _call(client, tool, score_id=1, **arguments)
+            assert marks(client) == moved
+            _call(client, "score_undo", score_id=1)
+            assert marks(client) == stored
+        _call(client, "score_insert_measures", score_id=1, after_bar=2, count=1)
+        _call(client, "workspace_save", path=exporter.process.path)
+    with exporter.process.start() as client:
+        _call(client, "workspace_open", path=exporter.process.path)
+        assert marks(client) == at(3, Fraction(3, 4))

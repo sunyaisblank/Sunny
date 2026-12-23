@@ -12,6 +12,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <sunny/core/corpus/analysis.hpp>
 #include <sunny/core/corpus/serialization.hpp>
 #include <sunny/core/corpus/workflows.hpp>
 #include <sunny/core/score/midi_compiler.hpp>
@@ -20,6 +21,7 @@
 #include <sunny/infrastructure/corpus/ingestion.hpp>
 #include <sunny/infrastructure/formats/midi_file.hpp>
 #include <sunny/infrastructure/formats/musicxml.hpp>
+#include <sunny/infrastructure/formats/score_to_musicxml.hpp>
 
 using namespace sunny::core;
 using namespace sunny::infrastructure;
@@ -860,6 +862,41 @@ TEST_CASE("MusicXML ingestion produces valid Score", "[corpus-ir][ingestion]") {
     CHECK(result->metadata.source_format == "musicxml");
     CHECK(result->ingestion_confidence.key_confidence == 1.0f);
     CHECK(result->ingestion_confidence.spelling_confidence == 1.0f);
+}
+
+TEST_CASE("marks at the Score end change neither re-ingested music nor its analysis",
+          "[corpus-ir][ingestion][score-end]") {
+    const auto ingest = [](const Score& score) {
+        const auto exported = compile_score_to_musicxml(score);
+        REQUIRE(exported);
+        auto work = ingest_musicxml(exported->xml, IngestedWorkId{6}, IngestionOptions{});
+        REQUIRE(work);
+        return ingested_work_to_json(*work);
+    };
+    const auto source =
+        ingest_musicxml(make_simple_musicxml(), IngestedWorkId{6}, IngestionOptions{});
+    REQUIRE(source);
+    REQUIRE(source->score);
+    const auto& plain = *source->score;
+    auto marked = plain;
+    auto& last = marked.parts[0].measures.back().voices[0].events;
+    const Beat end = last.back().offset + last.back().duration();
+    ScoreDirection pedal;
+    pedal.type = DirectionType::PedalDown;
+    last.insert(last.begin(), Event{EventId{900001}, Beat::zero(), pedal});
+    for (const auto type : {DirectionType::PedalUp, DirectionType::RepeatEnd}) {
+        ScoreDirection mark;
+        mark.type = type;
+        last.push_back(Event{EventId{900002 + static_cast<std::uint64_t>(type)}, end, mark});
+    }
+    REQUIRE(is_compilable(marked));
+    CHECK(ingest(marked) == ingest(plain));
+
+    const auto analysed = analyze_score(marked);
+    const auto expected = analyze_score(plain);
+    REQUIRE(analysed);
+    REQUIRE(expected);
+    CHECK(work_analysis_to_json(*analysed) == work_analysis_to_json(*expected));
 }
 
 TEST_CASE("MusicXML ingestion retains an explicit church-mode key identity",

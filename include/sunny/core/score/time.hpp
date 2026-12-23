@@ -65,6 +65,37 @@ constexpr int DEFAULT_PPQ = 480;
                                                             std::uint32_t total_bars);
 
 // =============================================================================
+// Event placement (SS-IR §4.3)
+// =============================================================================
+
+/// Whether a Direction closes the music before it. Only these may stand at the Score end.
+[[nodiscard]] constexpr bool is_closing_direction(DirectionType type) noexcept {
+    using enum DirectionType;
+    return type == DoubleBarline || type == FinalBarline || type == RepeatEnd ||
+           type == OttavaEnd || type == PedalUp;
+}
+
+/**
+ * @brief Whether an Event may stand at its offset
+ *
+ * Offsets lie in [0, measure_duration). A closing Direction may also stand
+ * exactly at the end of the last bar; after any earlier bar its one form is
+ * offset zero of the next bar.
+ */
+[[nodiscard]] bool
+admits_event_offset(const Event& event, Beat measure_duration, bool last_bar) noexcept;
+
+/**
+ * @brief Where an Event stands in its Part
+ *
+ * A closing Direction at the end of the last bar stands at the Score end,
+ * (total_bars + 1, 0), where spans that reach the end also stop. Regions are
+ * half-open, so none contains it.
+ */
+[[nodiscard]] ScoreTime
+event_position(const Score& score, const Measure& measure, const Event& event);
+
+// =============================================================================
 // RealTime (SS-IR §5.3)
 // =============================================================================
 

@@ -208,7 +208,7 @@ void for_each_event_in_region(Score& score, const ScoreRegion& region, Fn&& fn) 
             if (measure_start >= region.end) break;
             for (auto& voice : measure.voices) {
                 for (auto& event : voice.events) {
-                    ScoreTime event_time{measure.bar_number, event.offset};
+                    const ScoreTime event_time = event_position(score, measure, event);
                     if (event_time < region.start || event_time >= region.end) continue;
                     fn(part, measure, voice, event);
                 }
@@ -698,7 +698,7 @@ DirectionSpanPairs collect_direction_span_pairs(const Score& score) {
                     const auto& event = voice.events[order];
                     const auto* direction = std::get_if<ScoreDirection>(&event.payload);
                     if (!direction) continue;
-                    Endpoint endpoint{ScoreTime{measure.bar_number, event.offset},
+                    Endpoint endpoint{event_position(score, measure, event),
                                       voice.voice_index,
                                       order,
                                       voice.staff_index,
@@ -990,6 +990,7 @@ Result<void> insert_group_replacing_rests(Voice& voice,
 
 Result<void> retile_voice_to_measure_duration(Voice& voice,
                                               Beat measure_duration,
+                                              bool last_bar,
                                               detail::FreshIdAllocator<EventId>& event_ids) {
     if (measure_duration <= Beat::zero()) return std::unexpected(ErrorCode::InvalidTimeSignature);
 
@@ -997,7 +998,7 @@ Result<void> retile_voice_to_measure_duration(Voice& voice,
     replacement.reserve(voice.events.size() + 1);
     for (const auto& event : voice.events) {
         if (event.duration() == Beat::zero()) {
-            if (event.offset < Beat::zero() || event.offset >= measure_duration)
+            if (!admits_event_offset(event, measure_duration, last_bar))
                 return std::unexpected(ErrorCode::InvalidMutation);
             replacement.push_back(event);
             continue;
@@ -1051,6 +1052,44 @@ Result<void> retile_voice_to_measure_duration(Voice& voice,
                      [](const Event& lhs, const Event& rhs) { return lhs.offset < rhs.offset; });
     voice.events = std::move(replacement);
     return {};
+}
+
+/// A closing Direction at the Score end, with the Voice that states it.
+struct EndMark {
+    std::uint8_t voice_index;
+    std::uint8_t staff_index;
+    Event event;
+};
+
+/// Take the marks at the Score end out of the last bar of a Part.
+std::vector<EndMark> take_end_marks(const Score& score, Measure& last) {
+    std::vector<EndMark> marks;
+    for (auto& voice : last.voices)
+        std::erase_if(voice.events, [&](const Event& event) {
+            if (event_position(score, last, event).bar == last.bar_number) return false;
+            marks.push_back({voice.voice_index, voice.staff_index, event});
+            return true;
+        });
+    return marks;
+}
+
+/// Put marks at the end of a new last bar. Each keeps its Voice if that is on
+/// its Staff there, or takes the first Voice on its Staff, or the first Voice.
+/// Validation then rejects an ottava that has left its Staff.
+void place_end_marks(Measure& last, Beat duration, std::vector<EndMark> marks) {
+    if (last.voices.empty()) return; // Validation rejects such a bar.
+    for (auto& mark : marks) {
+        const auto on_staff = [&](const Voice& voice) {
+            return voice.staff_index == mark.staff_index;
+        };
+        auto voice = std::ranges::find_if(last.voices, [&](const Voice& candidate) {
+            return on_staff(candidate) && candidate.voice_index == mark.voice_index;
+        });
+        if (voice == last.voices.end()) voice = std::ranges::find_if(last.voices, on_staff);
+        if (voice == last.voices.end()) voice = last.voices.begin();
+        mark.event.offset = duration;
+        voice->events.push_back(std::move(mark.event));
+    }
 }
 
 bool strip_voice_span_metadata(NoteGroup& group) {
@@ -1755,6 +1794,10 @@ insert_measures(Score& score, std::uint32_t after_bar, std::uint32_t count, Undo
 
     // Insert empty measures into each part
     for (auto& part : candidate.parts) {
+        // Like every position at the Score end, a mark there moves with it.
+        std::vector<EndMark> end_marks;
+        if (after_bar == candidate.metadata.total_bars)
+            end_marks = take_end_marks(candidate, part.measures.back());
         for (std::uint32_t i = 0; i < count; ++i) {
             std::uint32_t new_bar = after_bar + i + 1;
             auto empty = make_empty_measure(new_bar, ts, event_ids, part.definition.staff_count);
@@ -1768,6 +1811,7 @@ insert_measures(Score& score, std::uint32_t after_bar, std::uint32_t count, Undo
         for (std::size_t m = after_bar + count; m < part.measures.size(); ++m) {
             part.measures[m].bar_number = static_cast<std::uint32_t>(m + 1);
         }
+        place_end_marks(part.measures.back(), ts.measure_duration(), std::move(end_marks));
     }
 
     // Update global map positions
@@ -1872,20 +1916,30 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
         splice_time = query_time_signature_at(candidate, source_splice_bar);
     }
 
+    // A mark at the Score end is in no bar, so it survives and closes the new last bar.
     std::vector<EventId> removed_events;
     for (const auto& part : candidate.parts)
-        for (std::uint32_t source_bar = bar; source_bar < bar + count; ++source_bar)
-            for (const auto& voice : part.measures[source_bar - 1].voices)
+        for (std::uint32_t source_bar = bar; source_bar < bar + count; ++source_bar) {
+            const auto& measure = part.measures[source_bar - 1];
+            for (const auto& voice : measure.voices)
                 for (const auto& event : voice.events)
-                    removed_events.push_back(event.id);
+                    if (event_position(candidate, measure, event).bar == source_bar)
+                        removed_events.push_back(event.id);
+        }
     for (const auto id : removed_events)
         delete_event_content_and_repair_spans(candidate, id);
 
     for (auto& part : candidate.parts) {
+        std::vector<EndMark> end_marks;
+        if (!retains_following_bar) end_marks = take_end_marks(candidate, part.measures.back());
         part.measures.erase(part.measures.begin() + first, part.measures.begin() + first + count);
         for (std::size_t m = first; m < part.measures.size(); ++m) {
             part.measures[m].bar_number = static_cast<std::uint32_t>(m + 1);
         }
+        if (end_marks.empty()) continue;
+        const auto duration = part_measure_duration(candidate, part.measures.back());
+        if (!duration) return std::unexpected(duration.error());
+        place_end_marks(part.measures.back(), *duration, std::move(end_marks));
     }
 
     const ScoreTime source_splice{source_splice_bar, Beat::zero()};
@@ -2198,11 +2252,15 @@ Result<MutationResult> set_time_signature(Score& score,
         for (std::uint32_t affected = bar;; ++affected) {
             auto& measure = part.measures[affected - 1];
             if (!measure.local_time) {
+                // Marks at the Score end follow it to the bar's new length.
+                const bool last_bar = affected == candidate.metadata.total_bars;
+                auto end_marks = take_end_marks(score, measure);
                 for (auto& voice : measure.voices) {
-                    auto retiled =
-                        retile_voice_to_measure_duration(voice, *requested_duration, event_ids);
+                    auto retiled = retile_voice_to_measure_duration(
+                        voice, *requested_duration, last_bar, event_ids);
                     if (!retiled) return std::unexpected(retiled.error());
                 }
+                place_end_marks(measure, *requested_duration, std::move(end_marks));
             }
             if (affected == final_affected_bar) break;
         }

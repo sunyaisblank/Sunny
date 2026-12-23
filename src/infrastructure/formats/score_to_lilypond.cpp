@@ -1102,8 +1102,16 @@ void emit_rest(std::ostringstream& out,
     out << inferred_tuplet_close(*written);
 }
 
+/// LilyPond draws nothing in the musical column after the last note, so a pedal
+/// release at the end of the music stands in the barline's column. The line that
+/// aligns it must then begin and end there.
+constexpr std::string_view RELEASE_AT_BARLINE =
+    "\\once \\override Staff.SustainPedal.non-musical = ##t "
+    "\\once \\override Staff.SustainPedalLineSpanner.before-line-breaking = "
+    "#(lambda (line) (ly:spanner-set-bound! line LEFT (ly:spanner-bound line RIGHT))) ";
+
 /// Emit a ScoreDirection as a LilyPond directive.
-void emit_direction(std::ostringstream& out, const ScoreDirection& dir) {
+void emit_direction(std::ostringstream& out, const ScoreDirection& dir, bool at_score_end) {
     switch (dir.type) {
     case DirectionType::Text:
         if (dir.text) out << "<>^\"" << ly_escape(*dir.text) << "\" ";
@@ -1145,6 +1153,7 @@ void emit_direction(std::ostringstream& out, const ScoreDirection& dir) {
         out << "<>\\sustainOn ";
         break;
     case DirectionType::PedalUp:
+        if (at_score_end) out << RELEASE_AT_BARLINE;
         out << "<>\\sustainOff ";
         break;
     case DirectionType::BreathMark:
@@ -1613,7 +1622,7 @@ void emit_annotation_layer(std::ostringstream& out,
                         if (!repeat_drawn) out << "\\bar \":|.|:\" ";
                         repeat_drawn = true;
                     } else {
-                        emit_direction(out, *direction);
+                        emit_direction(out, *direction, offset == measure_duration);
                     }
                 } else if (const auto* symbol = std::get_if<ChordSymbolEvent>(&event.payload)) {
                     out << "<>^\\markup { \\bold \""

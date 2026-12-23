@@ -1260,6 +1260,79 @@ def test_measure_local_metres_keep_their_own_barlines(engraver):
     assert engraved.changes("KeySignature") == [(1, (half, 0), "0:1,3:1")]
 
 
+def end_marks_score(barline):
+    """Return an ottava, a pedal and a barline that all stand at the Score end.
+
+    The pedal is released in the upper staff and pressed in the lower. The
+    violin has no marks; the barline is the whole Score's.
+    """
+    quarter, half = Fraction(1, 4), Fraction(1, 2)
+    piano = _part(
+        "Piano",
+        PIANO,
+        [
+            _voice(_group(1, "C5")),
+            _voice(
+                _group(half, "C3"), _direction("pedal_down"), _group(half, "D3"), index=1, staff=1
+            ),
+        ],
+        [
+            _voice(
+                _direction("ottava_start", ottava_shift=12),
+                _group(half, "D5"),
+                _group(quarter, "E5"),
+                _direction("ottava_end"),
+                _direction(barline),
+                _direction("pedal_up"),
+            ),
+            _voice(_group(Fraction(3, 4), "E3"), index=1, staff=1),
+        ],
+        definition={"staff_count": 2, "staff_clefs": [TREBLE, BASS]},
+    )
+    violin = _part("Violin", VIOLIN, _voice(_group(1, "G4")), _voice(_group(Fraction(3, 4), "A4")))
+    return [piano, violin], {"time_map": [_metre(1, [1] * 4, 4), _metre(2, [1] * 3, 4)]}
+
+
+@pytest.mark.parametrize(
+    ("barline", "glyph"), [("final_bar", "|."), ("repeat_end", ":|."), ("double_bar", "||")]
+)
+def test_marks_at_the_score_end_are_engraved_there(engraver, barline, glyph):
+    """The last barline, the pedal release and the end of an ottava close the last bar."""
+    parts, changes = end_marks_score(barline)
+    score, engraved = engraver.engrave(parts, **changes)
+    expected = Expected(score)
+    _check_notes(expected, engraved)
+    end = (Fraction(7, 4), 0)
+    assert end[0] == expected.bar_starts[0][-1]
+    assert [row for row in engraved.items("BarLine") if row[1] == end] == [
+        (staff, end, glyph) for staff in range(3)
+    ]
+    assert engraved.items("SustainPedal") == [
+        (1, (Fraction(1, 2), 0), "Ped."),
+        (1, end, "*"),
+    ]
+    # A bracket ends on the last head it covers.
+    assert engraved.spanners("OttavaBracket") == [(0, (Fraction(1), 0), (Fraction(3, 2), 0), "8")]
+
+
+def test_marks_at_the_end_of_local_metres_close_their_own_staff(engraver):
+    """A Part whose last bar has its own length ends at that length."""
+    parts, changes = local_metres_score()
+    for part, barline in zip(parts, ("final_bar", "repeat_end"), strict=True):
+        voice = part["measures"][-1]["voices"][0]
+        length = voice["events"][-1]["duration"]
+        voice["events"].insert(0, {**_direction("pedal_down"), "offset": _beat(0)})
+        for mark in (barline, "pedal_up"):
+            voice["events"].append({**_direction(mark), "offset": length})
+    score, engraved = engraver.engrave(parts, **changes)
+    ends = [starts[-1] for starts in Expected(score).bar_starts]
+    assert ends == [Fraction(3, 2), Fraction(1)]
+    closing = [row for row in engraved.items("BarLine") if row[2] != "|"]
+    assert closing == [(0, (ends[0], 0), "|."), (1, (ends[1], 0), ":|.")]
+    releases = [row for row in engraved.items("SustainPedal") if row[2] == "*"]
+    assert releases == [(0, (ends[0], 0), "*"), (1, (ends[1], 0), "*")]
+
+
 def _lyric(text, verse=1, syllabic=0, extend=False):
     return {"text": text, "verse": verse, "syllabic": syllabic, "extend": extend}
 

@@ -168,7 +168,8 @@ void validate_s2(const Score& score, std::vector<Diagnostic>& out) {
             for (const auto& voice : measure.voices) {
                 Beat cursor = Beat::zero();
                 for (const auto& event : voice.events) {
-                    if (event.offset < Beat::zero() || event.offset >= expected) {
+                    if (!admits_event_offset(
+                            event, expected, measure.bar_number == score.metadata.total_bars)) {
                         out.push_back(
                             make_diagnostic(ValidationSeverity::Error,
                                             "S2",
@@ -2532,7 +2533,7 @@ void validate_s23(const Score& score, std::vector<Diagnostic>& out) {
                 for (std::size_t event_order = 0; event_order < voice.events.size();
                      ++event_order) {
                     const auto& event = voice.events[event_order];
-                    const ScoreTime location{measure.bar_number, event.offset};
+                    const ScoreTime location = event_position(score, measure, event);
 
                     if (const auto* group = event.as_note_group()) {
                         // Incoming endpoints precede outgoing endpoints at one
