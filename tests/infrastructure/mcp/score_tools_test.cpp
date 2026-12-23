@@ -492,6 +492,33 @@ TEST_CASE("MCP undo restores the prior document and redo reapplies it",
     CHECK(fixture.call("score_undo", {{"score_id", score_id}}).contains("error"));
 }
 
+TEST_CASE("MCP undo and redo step only the history of the named Score",
+          "[mcp][score][undo][regression]") {
+    ScoreFixture fixture;
+    const json request{{"total_bars", 1},
+                       {"parts", json::array({{{"name", "Pno"}, {"instrument_type", 47}}})}};
+    const auto first = fixture.call("score_create", request);
+    const auto second = fixture.call("score_create", request);
+    for (const auto& created : {first, second})
+        REQUIRE(insert_quarter(
+                    fixture, created["score_id"], created["part_ids"][0], 1, 0, pitch("E", 0, 4))
+                    .contains("ok"));
+    const auto notes = [&](const json& created) {
+        return stored_notes(fixture.call("score_get_json", {{"score_id", created["score_id"]}}), 0)
+            .size();
+    };
+
+    REQUIRE(fixture.call("score_undo", {{"score_id", second["score_id"]}}).contains("ok"));
+    CHECK(notes(first) == 1);
+    CHECK(notes(second) == 0);
+    CHECK(fixture.call("score_redo", {{"score_id", first["score_id"]}}).contains("error"));
+
+    REQUIRE(fixture.call("score_undo", {{"score_id", first["score_id"]}}).contains("ok"));
+    REQUIRE(fixture.call("score_redo", {{"score_id", second["score_id"]}}).contains("ok"));
+    CHECK(notes(first) == 0);
+    CHECK(notes(second) == 1);
+}
+
 TEST_CASE("the Score tools are exactly those that Score IR 12.2 lists", "[mcp][score][tools]") {
     const std::set<std::string> documented{
         "score_create",

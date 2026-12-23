@@ -175,30 +175,37 @@ TEST_CASE("Clock adapter pause record and stop preserve the declared local state
 
 TEST_CASE("Clock adapter serializes concurrent publishers into its bounded stream",
           "[max][clock][render][thread]") {
-    ClockAdapter adapter;
-    REQUIRE(adapter.configure_dsp(48'000.0, MAX_CONTROL_QUEUE_CAPACITY));
+    // One brief overlap rarely exposes a missing lock, so release the threads together, repeatedly.
+    for (int round = 0; round < 200; ++round) {
+        ClockAdapter adapter;
+        REQUIRE(adapter.configure_dsp(48'000.0, MAX_CONTROL_QUEUE_CAPACITY));
 
-    std::atomic<int> failures{0};
-    std::vector<std::thread> publishers;
-    publishers.reserve(8);
-    for (int thread = 0; thread < 8; ++thread) {
-        publishers.emplace_back([&adapter, &failures] {
-            for (int command = 0; command < 8; ++command)
-                if (!adapter.publish_play()) failures.fetch_add(1, std::memory_order_relaxed);
-        });
+        std::atomic<int> failures{0};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> publishers;
+        publishers.reserve(8);
+        for (int thread = 0; thread < 8; ++thread) {
+            publishers.emplace_back([&adapter, &failures, &start] {
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int command = 0; command < 8; ++command)
+                    if (!adapter.publish_play()) failures.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& publisher : publishers)
+            publisher.join();
+        REQUIRE(failures.load(std::memory_order_relaxed) == 0);
+
+        std::vector<double> samples(MAX_CONTROL_QUEUE_CAPACITY, -1.0);
+        double* outputs[1]{samples.data()};
+        REQUIRE(adapter.process(static_cast<std::int64_t>(samples.size()), 0, nullptr, 1, outputs));
+
+        const auto status = adapter.status();
+        CHECK(status.controls_enqueued == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(status.controls_applied == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(status.controls_rejected == 0);
     }
-    for (auto& publisher : publishers)
-        publisher.join();
-    REQUIRE(failures.load(std::memory_order_relaxed) == 0);
-
-    std::vector<double> samples(MAX_CONTROL_QUEUE_CAPACITY, -1.0);
-    double* outputs[1]{samples.data()};
-    REQUIRE(adapter.process(static_cast<std::int64_t>(samples.size()), 0, nullptr, 1, outputs));
-
-    const auto status = adapter.status();
-    CHECK(status.controls_enqueued == MAX_CONTROL_QUEUE_CAPACITY);
-    CHECK(status.controls_applied == MAX_CONTROL_QUEUE_CAPACITY);
-    CHECK(status.controls_rejected == 0);
 }
 
 TEST_CASE("Clock adapter reports an unrepresentable endpoint after applying valid edge controls",

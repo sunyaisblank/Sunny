@@ -403,31 +403,39 @@ TEST_CASE("ITM host-effect evidence requires the corresponding action callbacks"
 
 TEST_CASE("ITM event publishers are serialized before the one scheduler consumer",
           "[max][itm][event][thread]") {
-    ItmEventAdapter adapter;
-    std::atomic<int> failures{0};
-    WakeEvidence wake;
-    std::vector<std::thread> publishers;
-    publishers.reserve(8);
-    for (int thread = 0; thread < 8; ++thread) {
-        publishers.emplace_back([&adapter, &failures, &wake, thread] {
-            for (int event = 0; event < 8; ++event) {
-                if (!adapter.publish_event(100 + thread * 8 + event, 60, 100, &wake, record_wake))
-                    failures.fetch_add(1, std::memory_order_relaxed);
-            }
-        });
-    }
-    for (auto& publisher : publishers)
-        publisher.join();
-    REQUIRE(failures.load(std::memory_order_relaxed) == 0);
-    CHECK(wake.calls.load(std::memory_order_relaxed) == MAX_CONTROL_QUEUE_CAPACITY);
-    CHECK(wake.maximum_active.load(std::memory_order_relaxed) == 1);
+    // One brief overlap rarely exposes a missing lock, so release the threads together, repeatedly.
+    for (int round = 0; round < 200; ++round) {
+        ItmEventAdapter adapter;
+        std::atomic<int> failures{0};
+        WakeEvidence wake;
+        std::atomic<bool> start{false};
+        std::vector<std::thread> publishers;
+        publishers.reserve(8);
+        for (int thread = 0; thread < 8; ++thread) {
+            publishers.emplace_back([&adapter, &failures, &start, &wake, thread] {
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int event = 0; event < 8; ++event) {
+                    if (!adapter.publish_event(
+                            100 + thread * 8 + event, 60, 100, &wake, record_wake))
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& publisher : publishers)
+            publisher.join();
+        REQUIRE(failures.load(std::memory_order_relaxed) == 0);
+        CHECK(wake.calls.load(std::memory_order_relaxed) == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(wake.maximum_active.load(std::memory_order_relaxed) == 1);
 
-    SlotActions actions;
-    const auto report = apply(adapter, actions);
-    CHECK(report.commands_applied == MAX_CONTROL_QUEUE_CAPACITY);
-    CHECK(report.commands_rejected == 0);
-    CHECK(actions.scheduled_count == MAX_CONTROL_QUEUE_CAPACITY);
-    CHECK(adapter.status().events_reserved == MAX_CONTROL_QUEUE_CAPACITY);
+        SlotActions actions;
+        const auto report = apply(adapter, actions);
+        CHECK(report.commands_applied == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(report.commands_rejected == 0);
+        CHECK(actions.scheduled_count == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(adapter.status().events_reserved == MAX_CONTROL_QUEUE_CAPACITY);
+    }
 }
 
 TEST_CASE("Relative ITM targets are the first tick the host places after its position",

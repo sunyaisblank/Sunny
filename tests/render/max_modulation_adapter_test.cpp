@@ -213,25 +213,32 @@ TEST_CASE("Max control transfer is bounded and reports overflow without mutation
 
 TEST_CASE("Max producer serialization admits multiple control threads without audio locking",
           "[max-adapter][queue][threading]") {
-    LfoAdapter adapter;
-    REQUIRE(adapter.configure_dsp(48'000.0, 1));
-    std::atomic<bool> succeeded{true};
-    std::vector<std::thread> producers;
-    for (int producer = 0; producer < 4; ++producer) {
-        producers.emplace_back([&] {
-            for (int command = 0; command < 8; ++command)
-                if (!adapter.publish_reset()) succeeded.store(false, std::memory_order_relaxed);
-        });
-    }
-    for (auto& producer : producers)
-        producer.join();
+    // One brief overlap rarely exposes a missing lock, so release the threads together, repeatedly.
+    for (int round = 0; round < 1000; ++round) {
+        LfoAdapter adapter;
+        REQUIRE(adapter.configure_dsp(48'000.0, 1));
+        std::atomic<bool> succeeded{true};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> producers;
+        for (int producer = 0; producer < 8; ++producer) {
+            producers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int command = 0; command < 8; ++command)
+                    if (!adapter.publish_reset()) succeeded.store(false, std::memory_order_relaxed);
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& producer : producers)
+            producer.join();
 
-    REQUIRE(succeeded.load(std::memory_order_relaxed));
-    REQUIRE(adapter.process(0, 0, nullptr, 1, nullptr));
-    const auto status = adapter.status();
-    CHECK(status.controls_enqueued == 32);
-    CHECK(status.controls_applied == 32);
-    CHECK(status.controls_rejected == 0);
+        REQUIRE(succeeded.load(std::memory_order_relaxed));
+        REQUIRE(adapter.process(0, 0, nullptr, 1, nullptr));
+        const auto status = adapter.status();
+        CHECK(status.controls_enqueued == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(status.controls_applied == MAX_CONTROL_QUEUE_CAPACITY);
+        CHECK(status.controls_rejected == 0);
+    }
 }
 
 TEST_CASE("Max producers and audio owner exchange controls concurrently within the fixed bound",
