@@ -115,6 +115,26 @@ jobs:
         if: matrix.python-version == '3.12'
         run: sudo apt-get update && sudo apt-get install -y lilypond
 
+      # The digests are checked again by the test that loads the files.
+      - name: Install independent MusicXML readers and the W3C schema
+        if: matrix.python-version == '3.12'
+        env:
+          REVISION: 799e2defb2ece0ae7bafe08dcbcac25b2c631d53
+        run: |
+          uv sync --all-extras --group musicxml
+          mkdir "$RUNNER_TEMP/musicxml-schema"
+          cd "$RUNNER_TEMP/musicxml-schema"
+          for file in musicxml.xsd xlink.xsd xml.xsd; do
+            curl -fsSL --retry 3 -o "$file" \
+              "https://raw.githubusercontent.com/w3c/musicxml/$REVISION/schema/$file"
+          done
+          sha256sum -c <<'EOF'
+          bfe37ed25a9ec00e6f2591d53df260b84efe12aed209ba3ac0a76f9287665a99  musicxml.xsd
+          6e601f8eeb41618b50e4c7f944dff754e57ea43b602755470dda24c9c2f6df92  xlink.xsd
+          616a3077df5cfc954ac74a75abe9697b95eef7a85dbe09367d995a483e840eb5  xml.xsd
+          EOF
+          echo "SUNNY_MUSICXML_SCHEMA=$PWD" >> "$GITHUB_ENV"
+
       # sunny-mcp drives the end-to-end tests against the offline Live model.
       - name: Build native module and MCP server for this Python
         run: |
@@ -131,7 +151,7 @@ jobs:
           PYTHONPATH=python:remote_script:.bin-python/python \
           SUNNY_NATIVE_BUILD_DIR=.bin-python/python \
           SUNNY_MCP_BINARY=.bin-python/sunny-mcp \
-          uv run pytest tests/python/ -v --tb=short
+          uv run --no-sync pytest tests/python/ -v --tb=short
 
       - name: Verify native runtime against type stub
         run: >-

@@ -1725,7 +1725,12 @@ tuning definition and a compilation diagnostic while notation pitch remains pres
 The current notation profile also has no admitted release-velocity carrier. Every non-default
 Score value therefore remains visible as a location-aware compilation diagnostic; it is not
 reinterpreted as MusicXML playback metadata.
-Both coherent semantic-dynamic carriers compile to the same `<dynamics>` direction. A numeric-only
+MusicXML numbers octaves 0 to 9. A Score with a written pitch outside them returns
+`TargetValueUnrepresentable`.
+Characters that XML 1.0 cannot carry (most C0 controls, U+FFFE and U+FFFF) become U+FFFD in the
+exported text, with a diagnostic.
+Both coherent semantic-dynamic carriers compile to the same `<dynamics>` direction, once for each
+distinct level in a NoteGroup. A numeric-only
 attack velocity remains a location-aware residual: MusicXML's documented `dynamics` sound
 suggestion is a percentage of the standard forte velocity 90, not an exact MIDI-byte field, so the
 admitted notation profile neither drops the byte silently nor substitutes an approximate percent.
@@ -1754,13 +1759,14 @@ are rejected rather than flattened.
 
 | Score IR | MusicXML |
 |----------|----------|
-| Score | `<score-partwise>` |
-| Part | `<part>` |
+| Score | `<score-partwise>`; title, opus, subtitle, composer and arranger become `<work-title>`, `<work-number>`, `<movement-title>` and `<creator>` elements |
+| Part | `<part>`, with `<part-name>` and `<part-abbreviation>` |
 | Measure | `<measure>` |
 | Voice | `<voice>` elements within a measure |
 | NoteGroup (single note) | `<note>` |
 | NoteGroup (chord) | First `<note>`, subsequent `<note>` with `<chord/>` |
-| Rest | `<note>` with `<rest/>`; `visible=false` sets `note@print-object="no"` |
+| Rest | `<note>` with `<rest/>`; `visible=false` sets `note@print-object="no"`; a rest that fills its measure is `<rest measure="yes"/>` with no `<type>` |
+| Unpitched percussion Part | `<unpitched>` with the pitch's step and octave as its display position; each MIDI key struck has its own `<score-instrument>` and `<midi-unpitched>`, named by the note's `<instrument>` |
 | SpelledPitch | `<pitch>` with `<step>`, `<alter>`, `<octave>` at written pitch: the concert pitch moved by the inverse of the Part's written-to-sounding interval |
 | Duration (Beat) | Exact integer `<duration>`; a duration with no single note value is written as tied notes (or consecutive rests), each with its `<type>`, dots, and any time modification; a duration with no written form keeps its exact `<duration>` and is reported |
 | GraceType | `<grace slash="yes|no">`; no MusicXML duration |
@@ -1771,27 +1777,43 @@ are rejected rather than flattened.
 | LyricSyllable | Numbered `<lyric>` with native `<syllabic>`, `<text>`, and derived `<extend type="start|continue|stop">` state on the first chord note |
 | Semantic dynamic (`Note.dynamic` or `VelocityValue.written`) | `<dynamics>` within `<direction>` |
 | Numeric-only attack velocity | Location-aware residual; no exact admitted carrier |
-| Hairpin | `<wedge>` within `<direction>` |
+| Hairpin | `<wedge>` within `<direction>`; its target Dynamic follows unless a note at that point already states it |
 | Tie | `<tie>` and `<tied>`, with inferred stop and stored forward-start endpoints |
-| Slur | `<slur>` within `<notations>` |
-| TupletContext | Numbered `<tuplet type="start|stop">` boundaries at every nesting level + cumulative `<time-modification>` on each member; written `<type>` comes from its sounding allocation multiplied by every enclosing `actual/normal` ratio |
+| Slur | Numbered `<slur>` within `<notations>` |
+| Ottava | `<octave-shift>` whose two ends carry the same number and size |
+| Barline directions | `<barline>`; see below |
+| Breath and caesura Directions | `<other-direction>` plus a diagnostic, because MusicXML attaches these marks to notes |
+| TupletContext | Numbered `<tuplet type="start|stop">` boundaries at every nesting level + cumulative `<time-modification>` on each member (a single tuplet states its own counts, unreduced); written `<type>` comes from its sounding allocation multiplied by every enclosing `actual/normal` ratio |
 | BeamGroup | Exact primary `<beam number="1">begin|continue|end</beam>` sequence; S14 rejects under-specified secondary-break state before projection |
 | KeySignature | Stored `accidentals` as `<fifths>` plus native major/minor/church `<mode>` within `<attributes>`; a transposing Part receives the written key |
 | TimeSignature | `<time>` within `<attributes>`; unequal stored groups use additive `<beats>` text such as `3+2` |
 | Clef | `<clef>` within `<attributes>` |
 | Part staff topology | `<staves>` plus numbered initial `<clef>` elements; 0-based Sunny staff order becomes MusicXML's 1-based top-to-bottom numbering |
 | Voice staff ownership | `<staff>` on notes, rests, forwards, harmonies, and Voice-scoped directions in multi-staff Parts |
-| TempoMap entry | Structured `<metronome>` preserving stored beat unit/rational rate plus point-valued effective-quarter `<sound tempo="...">` |
+| TempoMap entry | Structured `<metronome>` preserving stored beat unit/rational rate (decimal text where three places are exact, otherwise the fraction) plus point-valued effective-quarter `<sound tempo="...">` |
 | Linear tempo transition | Explicit words at the previous event (the transition start), structured endpoint metronome mark, and a diagnostic that standard MusicXML sound tempo does not encode the continuous curve |
-| MetricModulation | Exact old/new `<beat-unit>` relationship with `<metronome-relation>equals</metronome-relation>` plus the structured target rate |
+| MetricModulation | `<metronome>` holding the old and new `<beat-unit>`, which MusicXML reads as an equation, plus the structured target rate |
 | RehearsalMark | `<rehearsal>` within `<direction>` |
 | PartDirective | Exact start text and explicit `end …` text within `<direction>` |
 | Hierarchical SectionMap | Location-aware residual; no partial bookmark/rehearsal flattening is claimed |
 | Transposition | `<transpose>` in `<attributes>` with both `<diatonic>` and `<chromatic>` written-to-sounding components |
 
 For a chained slur on one NoteGroup, MusicXML's required musical-score order is emitted as
-`type="stop"` followed by `type="start"`. S23 makes the omitted `number` safe by proving that no
-concurrent slur/glissando/ottava identity needs disambiguation.
+`type="stop"` followed by `type="start"`. S23 admits one open slur, glissando and ottava in each
+Voice or Staff, but MusicXML joins a stop to its start by `number` in document order, where Voices
+and Staves interleave. The compiler therefore gives every slur, glissando and ottava open in a Part
+a different number from 1 to 16; a chained slur takes a new number. A span beyond sixteen is omitted
+and reported. An ottava or pedal stop is written on its start's Staff, and after its start even
+where a lower-numbered Voice of the same measure stores the stop.
+
+A barline Direction at the start of a measure stands between two measures. What closes the earlier
+music (`repeat_end`, `final_bar`, `double_bar`) becomes the right barline of the previous measure
+and its last element; `repeat_start` becomes the left barline of its own measure and its first
+element. Inside a measure both are `location="middle"`. Voices that state the same barline produce
+one, and a repeat sign replaces a final or double bar at the same point.
+
+On a note written as several tied heads, a glissando start, breath mark or caesura stands on the
+last head, because it belongs to the end of the note. Other marks stand on the first.
 
 Hairpin wedges are emitted in time order, each stop before a start at the same position. In a
 transposing Part the root and bass of a `<harmony>` and its `<numeral-fifths>` are at written pitch,
@@ -1799,7 +1821,8 @@ like the notes beneath them.
 
 When both `Articulation.Trill` and the richer `Ornament.Trill` occur on one Note, only the Ornament
 is emitted. Its half-step, whole-step, or unison interval is encoded as MusicXML `trill-step`, and
-its accidental is encoded as `accidental-mark` when MusicXML has an exact accidental value.
+its accidental, moved to written pitch in a transposing Part, is encoded as `accidental-mark` when
+MusicXML has an exact accidental value.
 Unsupported interval or accidental values retain the visible trill and produce a compilation
 diagnostic rather than being silently narrowed. The other first-class Ornament variants map to
 their native MusicXML 4.0 elements; arpeggio direction maps to the `arpeggiate` direction
@@ -1850,13 +1873,15 @@ MusicXML fields. A structured numeral selects MusicXML's mutually exclusive `num
 place of `root`: it emits the one-based numeral root, optional integer alteration, and required
 `numeral-key` fifths/mode. Optional `roman` becomes only the numeral-root display spelling; it does
 not replace the typed semantics. Ordered degrees emit required value, alteration, and
-add/alter/subtract type children. A structured symbol without free-form extensions therefore
-produces no harmony-loss diagnostic.
+add/alter/subtract type children. A structured symbol whose quality has a MusicXML
+kind and which has no free-form extensions therefore produces no harmony-loss diagnostic.
 
 Without `numeral`, legacy `roman` remains visible together with `extensions` in `kind` display text
 and produces a compilation diagnostic. Free-form extensions likewise remain a diagnosed display
-residual even when a numeral exists; callers use `degrees` for semantic target alignment. Unknown
-qualities retain their original spelling as display text with MusicXML kind `other`.
+residual even when a numeral exists; callers use `degrees` for semantic target alignment.
+Every registered quality that one MusicXML kind states exactly uses that kind. The rest, such as
+`add9` or `7alt`, and unknown qualities retain their spelling as display text with MusicXML kind
+`other` and produce a diagnostic.
 
 The validated `KeySignature.accidentals` field is authoritative for MusicXML `fifths`; the
 compiler does not independently reinterpret it from the tonic. S21 has already proved coherence

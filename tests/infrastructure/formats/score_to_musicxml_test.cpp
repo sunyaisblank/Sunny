@@ -980,6 +980,52 @@ TEST_CASE("OttavaStart translates semitone intent to MusicXML octave-shift size 
     }
 }
 
+TEST_CASE("MusicXML barlines at a bar start close the previous measure",
+          "[musicxml][format][direction]") {
+    auto score = make_test_score(2);
+    auto& events = score.parts[0].measures[1].voices[0].events;
+    std::uint64_t id = 9000140;
+    for (const auto type : {DirectionType::RepeatStart, DirectionType::RepeatEnd}) {
+        ScoreDirection barline;
+        barline.type = type;
+        events.insert(events.begin(), Event{EventId{id++}, Beat::zero(), barline});
+    }
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(count_occurrences(xml, "<barline ") == 2);
+    const auto right = xml.find("<barline location=\"right\"");
+    const auto second = xml.find("<measure number=\"2\"");
+    const auto left = xml.find("<barline location=\"left\"");
+    REQUIRE(left != std::string::npos);
+    CHECK(xml.find("<repeat direction=\"backward\"", right) < second);
+    CHECK(right < second);
+    CHECK(second < left);
+}
+
+TEST_CASE("MusicXML refuses unnumbered octaves and replaces characters XML cannot carry",
+          "[musicxml][format][trust-boundary]") {
+    auto score = make_test_score(1);
+    score.metadata.title = "a\x01"
+                           "b";
+    insert_c4_quarter(score);
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    CHECK(compiled->xml.find("<work-title>a\xEF\xBF\xBD"
+                             "b</work-title>") != std::string::npos);
+    CHECK(compiled->report.diagnostics.size() == 1);
+
+    auto& range = score.parts[0].definition.range;
+    range.absolute_low = range.comfortable_low = SpelledPitch{0, 0, -1};
+    std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload)
+        .notes[0]
+        .pitch.octave = -1;
+    const auto refused = compile_score_to_musicxml(score);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == ErrorCode::TargetValueUnrepresentable);
+}
+
 TEST_CASE("chained slur emits incoming stop before outgoing start",
           "[musicxml][format][span-endpoint]") {
     auto score = make_test_score(1);
@@ -1059,9 +1105,11 @@ TEST_CASE("tempo transition ownership is explicit in MusicXML",
 
         auto compiled = compile_score_to_musicxml(score);
         REQUIRE(compiled.has_value());
-        CHECK(compiled->xml.find("<metronome-relation>equals</metronome-relation>") !=
-              std::string::npos);
-        CHECK(compiled->xml.find("<beat-unit>half</beat-unit>") != std::string::npos);
+        // The schema admits <metronome-relation> only between metronome notes.
+        CHECK(compiled->xml.find("metronome-relation") == std::string::npos);
+        const auto old_unit = compiled->xml.find("<beat-unit>quarter</beat-unit>\n"
+                                                 "            <beat-unit>half</beat-unit>");
+        CHECK(old_unit != std::string::npos);
         CHECK(compiled->xml.find("<sound tempo=\"240\"") != std::string::npos);
         CHECK(compiled->report.diagnostics.empty());
     }

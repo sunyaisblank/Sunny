@@ -9,6 +9,7 @@
 #include <cmath>
 #include <map>
 #include <pugixml.hpp>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <sunny/core/score/document.hpp>
@@ -208,19 +209,66 @@ bool ornament_supersedes_articulation(const sunny::core::Ornament& ornament,
 // Chord quality to MusicXML <kind>
 // -----------------------------------------------------------------------------
 
+/// Every registered chord quality that one MusicXML kind states exactly, with
+/// the MusicXML spellings a Score may also store.
+constexpr std::pair<std::string_view, const char*> CHORD_KINDS[] = {
+    {"major", "major"},
+    {"maj", "major"},
+    {"M", "major"},
+    {"minor", "minor"},
+    {"min", "minor"},
+    {"m", "minor"},
+    {"augmented", "augmented"},
+    {"aug", "augmented"},
+    {"+", "augmented"},
+    {"diminished", "diminished"},
+    {"dim", "diminished"},
+    {"o", "diminished"},
+    {"\u00B0", "diminished"},
+    {"sus2", "suspended-second"},
+    {"sus4", "suspended-fourth"},
+    {"sus", "suspended-fourth"},
+    {"5", "power"},
+    {"7", "dominant"},
+    {"dom", "dominant"},
+    {"dom7", "dominant"},
+    {"dominant7", "dominant"},
+    {"maj7", "major-seventh"},
+    {"major7", "major-seventh"},
+    {"M7", "major-seventh"},
+    {"\u03947", "major-seventh"},
+    {"m7", "minor-seventh"},
+    {"min7", "minor-seventh"},
+    {"minor7", "minor-seventh"},
+    {"-7", "minor-seventh"},
+    {"dim7", "diminished-seventh"},
+    {"diminished7", "diminished-seventh"},
+    {"\u00B07", "diminished-seventh"},
+    {"m7b5", "half-diminished"},
+    {"m7\u266D5", "half-diminished"},
+    {"\u00F87", "half-diminished"},
+    {"aug7", "augmented-seventh"},
+    {"+7", "augmented-seventh"},
+    {"mM7", "major-minor"},
+    {"minMaj7", "major-minor"},
+    {"m(maj7)", "major-minor"},
+    {"m\u03947", "major-minor"},
+    {"6", "major-sixth"},
+    {"m6", "minor-sixth"},
+    {"9", "dominant-ninth"},
+    {"maj9", "major-ninth"},
+    {"m9", "minor-ninth"},
+    {"11", "dominant-11th"},
+    {"maj11", "major-11th"},
+    {"m11", "minor-11th"},
+    {"13", "dominant-13th"},
+    {"maj13", "major-13th"},
+    {"m13", "minor-13th"},
+};
+
 const char* quality_to_mxml_kind(const std::string& quality) {
-    if (quality == "major" || quality == "maj" || quality == "M") return "major";
-    if (quality == "minor" || quality == "min" || quality == "m") return "minor";
-    if (quality == "augmented" || quality == "aug" || quality == "+") return "augmented";
-    if (quality == "diminished" || quality == "dim" || quality == "o") return "diminished";
-    if (quality == "dominant" || quality == "dom" || quality == "7") return "dominant";
-    if (quality == "major-seventh" || quality == "maj7" || quality == "M7") return "major-seventh";
-    if (quality == "minor-seventh" || quality == "m7" || quality == "min7") return "minor-seventh";
-    if (quality == "diminished-seventh" || quality == "dim7") return "diminished-seventh";
-    if (quality == "half-diminished" || quality == "m7b5") return "half-diminished";
-    if (quality == "augmented-seventh" || quality == "aug7") return "augmented-seventh";
-    if (quality == "suspended-second" || quality == "sus2") return "suspended-second";
-    if (quality == "suspended-fourth" || quality == "sus4") return "suspended-fourth";
+    for (const auto& [name, kind] : CHORD_KINDS)
+        if (quality == name || quality == kind) return kind;
     return "other";
 }
 
@@ -504,9 +552,17 @@ void append_metronome_unit(pugi::xml_node metronome, sunny::core::BeatUnit unit)
     if (mapped.dotted) metronome.append_child("beat-unit-dot");
 }
 
+/// The rate as readers expect it, a decimal number, where that is exact with
+/// three places or fewer; otherwise the stored fraction as descriptive text.
 std::string exact_tempo_rate(const sunny::core::PositiveRational& rate) {
-    if (rate.denominator() == 1) return std::to_string(rate.numerator());
-    return std::to_string(rate.numerator()) + "/" + std::to_string(rate.denominator());
+    const auto whole = std::to_string(rate.numerator() / rate.denominator());
+    const auto remainder = rate.numerator() % rate.denominator();
+    if (remainder == 0) return whole;
+    if (1000 % rate.denominator() != 0)
+        return std::to_string(rate.numerator()) + "/" + std::to_string(rate.denominator());
+    auto places = std::to_string(1000 + remainder * (1000 / rate.denominator())).substr(1);
+    places.erase(places.find_last_not_of('0') + 1);
+    return whole + "." + places;
 }
 
 void emit_tempo_direction(pugi::xml_node parent,
@@ -520,7 +576,6 @@ void emit_tempo_direction(pugi::xml_node parent,
         auto relation_type = dir.append_child("direction-type");
         auto relation = relation_type.append_child("metronome");
         append_metronome_unit(relation, event.old_unit);
-        relation.append_child("metronome-relation").text().set("equals");
         append_metronome_unit(relation, event.new_unit);
     }
 
@@ -607,16 +662,30 @@ void emit_part_directive(pugi::xml_node parent, const std::string& text, int off
 // Emit a ScoreDirection event as <direction> element
 // -----------------------------------------------------------------------------
 
+/// The span one octave-shift endpoint belongs to.
+struct OttavaMark {
+    int number = 1;
+    int semitones = 0;
+};
+
 void emit_score_direction(pugi::xml_node parent,
                           const sunny::core::ScoreDirection& sd,
                           int offset_units,
                           int voice_number,
                           int staff_number,
+                          const std::optional<OttavaMark>& ottava,
                           sunny::core::CompilationReport& report,
                           std::optional<sunny::core::ScoreTime> location,
                           std::optional<sunny::core::PartId> part_id) {
     using DT = sunny::core::DirectionType;
     pugi::xml_node dir;
+    const auto report_free_mark = [&](std::string_view mark) {
+        report.diagnostics.push_back({"MusicXML attaches a " + std::string{mark} +
+                                          " only to a note; emitted the free-standing Direction "
+                                          "as <other-direction>",
+                                      location,
+                                      part_id});
+    };
 
     switch (sd.type) {
     case DT::TempoText: {
@@ -647,44 +716,28 @@ void emit_score_direction(pugi::xml_node parent,
         pedal.append_attribute("type") = "stop";
         break;
     }
-    case DT::OttavaStart: {
-        dir = parent.append_child("direction");
-        auto dir_type = dir.append_child("direction-type");
-        const int semitones = std::abs(static_cast<int>(sd.ottava_shift));
-        if ((semitones == 12 || semitones == 24) && sd.ottava_shift != 0) {
-            auto shift = dir_type.append_child("octave-shift");
-            shift.append_attribute("type") = sd.ottava_shift > 0 ? "down" : "up";
-            shift.append_attribute("size") = semitones == 12 ? 8 : 15;
-        } else {
-            dir_type.append_child("other-direction")
-                .text()
-                .set(("ottava " + std::to_string(static_cast<int>(sd.ottava_shift)) + " semitones")
-                         .c_str());
-            report.diagnostics.push_back(
-                {"MusicXML octave-shift supports Sunny's documented ±12/±24-semitone "
-                 "OttavaStart values; preserved nonstandard shift as other-direction",
-                 location,
-                 part_id});
-        }
-        break;
-    }
+    case DT::OttavaStart:
     case DT::OttavaEnd: {
         dir = parent.append_child("direction");
-        auto dir_type = dir.append_child("direction-type");
-        auto shift = dir_type.append_child("octave-shift");
-        shift.append_attribute("type") = "stop";
+        auto shift = dir.append_child("direction-type").append_child("octave-shift");
+        const bool start = sd.type == DT::OttavaStart;
+        shift.append_attribute("type") = !start ? "stop" : ottava->semitones > 0 ? "down" : "up";
+        shift.append_attribute("size") = std::abs(ottava->semitones) == 12 ? 8 : 15;
+        shift.append_attribute("number") = ottava->number;
         break;
     }
     case DT::BreathMark: {
         dir = parent.append_child("direction");
         auto dir_type = dir.append_child("direction-type");
         dir_type.append_child("other-direction").text().set("breath-mark");
+        report_free_mark("breath mark");
         break;
     }
     case DT::Caesura: {
         dir = parent.append_child("direction");
         auto dir_type = dir.append_child("direction-type");
         dir_type.append_child("other-direction").text().set("caesura");
+        report_free_mark("caesura");
         break;
     }
     case DT::Coda: {
@@ -766,6 +819,7 @@ void emit_chord_symbol(pugi::xml_node parent,
     kind.text().set(musicxml_kind.data());
     if (!cs.numeral && (cs.roman || !cs.extensions.empty())) {
         std::string display = cs.roman.value_or(cs.quality);
+        if (cs.roman && musicxml_kind == "other") display += " " + cs.quality;
         for (const auto& extension : cs.extensions) {
             if (!display.empty()) display += " ";
             display += extension;
@@ -795,6 +849,12 @@ void emit_chord_symbol(pugi::xml_node parent,
         }
     } else if (musicxml_kind == "other") {
         kind.append_attribute("text") = cs.quality.c_str();
+    }
+    if (musicxml_kind == "other" && cs.extensions.empty() && (cs.numeral || !cs.roman)) {
+        report.diagnostics.push_back({"MusicXML has no harmony kind for the ChordSymbol quality '" +
+                                          cs.quality + "'; preserved it as kind display text",
+                                      location,
+                                      part_id});
     }
 
     if (cs.inversion) {
@@ -838,6 +898,12 @@ void emit_forward(pugi::xml_node parent,
     if (staff_number > 0) forward.append_child("staff").text().set(staff_number);
 }
 
+/// Move the cursor by a signed amount.
+void emit_cursor_move(pugi::xml_node parent, int units, int voice_number, int staff_number) {
+    emit_backup(parent, -units);
+    emit_forward(parent, units, voice_number, staff_number);
+}
+
 void emit_clef_change(pugi::xml_node parent, sunny::core::Clef clef, int staff_number) {
     auto attributes = parent.append_child("attributes");
     auto clef_node = attributes.append_child("clef");
@@ -847,38 +913,191 @@ void emit_clef_change(pugi::xml_node parent, sunny::core::Clef clef, int staff_n
     if (mapping.line > 0) clef_node.append_child("line").text().set(mapping.line);
 }
 
-void emit_barline_direction(pugi::xml_node parent,
-                            sunny::core::DirectionType type,
-                            bool at_measure_start) {
+/// The barlines a Part stores at each time, once each whichever Voices state them.
+using BarlineTimes = std::map<sunny::core::ScoreTime, std::set<sunny::core::DirectionType>>;
+
+bool is_barline(sunny::core::DirectionType type) {
+    using enum sunny::core::DirectionType;
+    return type == DoubleBarline || type == FinalBarline || type == RepeatStart ||
+           type == RepeatEnd;
+}
+
+BarlineTimes collect_barlines(const sunny::core::Part& part) {
+    BarlineTimes result;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            for (const auto& event : voice.events)
+                if (const auto* direction =
+                        std::get_if<sunny::core::ScoreDirection>(&event.payload);
+                    direction && is_barline(direction->type))
+                    result[{measure.bar_number, event.offset}].insert(direction->type);
+    return result;
+}
+
+void emit_barline(pugi::xml_node parent,
+                  const char* location,
+                  const char* style,
+                  const char* repeat_direction = nullptr) {
     auto barline = parent.append_child("barline");
-    barline.append_attribute("location") = at_measure_start ? "left" : "middle";
-    switch (type) {
-    case sunny::core::DirectionType::DoubleBarline:
-        barline.append_child("bar-style").text().set("light-light");
-        break;
-    case sunny::core::DirectionType::FinalBarline:
-        barline.append_child("bar-style").text().set("light-heavy");
-        break;
-    case sunny::core::DirectionType::RepeatStart: {
-        barline.append_child("bar-style").text().set("heavy-light");
-        auto repeat = barline.append_child("repeat");
-        repeat.append_attribute("direction") = "forward";
-        break;
+    barline.append_attribute("location") = location;
+    barline.append_child("bar-style").text().set(style);
+    if (repeat_direction)
+        barline.append_child("repeat").append_attribute("direction") = repeat_direction;
+}
+
+/// Draw what closes the music before a time. One barline stands there, and a
+/// repeat sign already has the strokes of a final or double bar.
+void emit_closing_barline(pugi::xml_node parent,
+                          const std::set<sunny::core::DirectionType>& barlines,
+                          const char* location) {
+    using enum sunny::core::DirectionType;
+    if (barlines.contains(RepeatEnd))
+        emit_barline(parent, location, "light-heavy", "backward");
+    else if (barlines.contains(FinalBarline))
+        emit_barline(parent, location, "light-heavy");
+    else if (barlines.contains(DoubleBarline))
+        emit_barline(parent, location, "light-light");
+}
+
+void emit_opening_barline(pugi::xml_node parent,
+                          const std::set<sunny::core::DirectionType>& barlines,
+                          const char* location) {
+    if (barlines.contains(sunny::core::DirectionType::RepeatStart))
+        emit_barline(parent, location, "heavy-light", "forward");
+}
+
+// -----------------------------------------------------------------------------
+// Span numbers and endpoints
+// -----------------------------------------------------------------------------
+
+/// The numbers of the open spans of one kind in a Part. MusicXML joins a stop to
+/// its start by number in document order, where Voices and Staves interleave.
+class SpanNumbers {
+  public:
+    struct Ends {
+        std::optional<int> stop;
+        std::optional<int> start;
+    };
+
+    /// Close and open the spans of one owner at one note or point. A span that
+    /// opens where another closes takes a different number, so either may come first.
+    Ends pass(std::uint64_t owner, bool stops, bool starts) {
+        Ends ends;
+        if (starts)
+            for (int number = 1; number <= 16 && !ends.start; ++number)
+                if (std::ranges::none_of(open_,
+                                         [&](const auto& span) { return span.second == number; }))
+                    ends.start = number;
+        if (stops)
+            if (const auto span = open_.find(owner); span != open_.end()) {
+                ends.stop = span->second;
+                open_.erase(span);
+            }
+        if (ends.start) open_[owner] = *ends.start;
+        return ends;
     }
-    case sunny::core::DirectionType::RepeatEnd: {
-        barline.append_child("bar-style").text().set("light-heavy");
-        auto repeat = barline.append_child("repeat");
-        repeat.append_attribute("direction") = "backward";
-        break;
+
+  private:
+    std::map<std::uint64_t, int> open_;
+};
+
+void report_unnumbered_span(sunny::core::CompilationReport& report,
+                            std::string_view element,
+                            sunny::core::ScoreTime location,
+                            sunny::core::PartId part_id) {
+    report.diagnostics.push_back({"MusicXML numbers at most 16 concurrent spans in a Part; <" +
+                                      std::string{element} + "> was not emitted",
+                                  location,
+                                  part_id});
+}
+
+/// The start of the ottava or pedal that a stop closes.
+struct PointSpanStart {
+    sunny::core::EventId event;
+    std::uint8_t staff_index = 0;
+    int semitones = 0;
+};
+
+/// Pair every OttavaEnd with its Staff's start and every PedalUp with its Part's.
+/// The two ends may lie in different Voices, in either document order.
+std::map<sunny::core::EventId, PointSpanStart> pair_point_spans(const sunny::core::Part& part) {
+    using enum sunny::core::DirectionType;
+    struct Endpoint {
+        sunny::core::ScoreTime position;
+        const sunny::core::ScoreDirection* direction;
+        PointSpanStart start;
+    };
+    std::vector<Endpoint> endpoints;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            for (const auto& event : voice.events)
+                if (const auto* direction =
+                        std::get_if<sunny::core::ScoreDirection>(&event.payload))
+                    endpoints.push_back({{measure.bar_number, event.offset},
+                                         direction,
+                                         {event.id, voice.staff_index, direction->ottava_shift}});
+    std::ranges::stable_sort(endpoints, {}, &Endpoint::position);
+
+    std::map<sunny::core::EventId, PointSpanStart> result;
+    std::map<std::uint8_t, PointSpanStart> ottavas;
+    PointSpanStart pedal;
+    for (const auto& [position, direction, endpoint] : endpoints) {
+        if (direction->type == OttavaStart) ottavas[endpoint.staff_index] = endpoint;
+        if (direction->type == OttavaEnd) result[endpoint.event] = ottavas[endpoint.staff_index];
+        if (direction->type == PedalDown) pedal = endpoint;
+        if (direction->type == PedalUp) result[endpoint.event] = pedal;
     }
-    default:
-        break;
-    }
+    return result;
 }
 
 // -----------------------------------------------------------------------------
 // Emit pitch, duration, voice, type, dot, and notehead metadata for a note/rest
 // -----------------------------------------------------------------------------
+
+/// Whether the notes of a Part name struck instruments rather than pitches.
+bool is_unpitched(const sunny::core::Part& part) {
+    return sunny::core::instrument_subfamily(part.definition.instrument_type) ==
+           sunny::core::InstrumentSubfamily::UnpitchedPercussion;
+}
+
+/// The MusicXML instrument one MIDI key of an unpitched Part plays.
+std::string unpitched_instrument_id(const std::string& part_id, int midi_key) {
+    return part_id + "-K" + std::to_string(midi_key);
+}
+
+/// Declare one instrument for each key an unpitched Part strikes: <unpitched>
+/// states only a staff position, so <midi-unpitched> keeps the sound.
+void emit_unpitched_instruments(pugi::xml_node score_part,
+                                const sunny::core::Part& part,
+                                const std::string& part_id) {
+    std::set<int> keys;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            for (const auto& event : voice.events)
+                if (const auto* group = event.as_note_group())
+                    for (const auto& note : group->notes)
+                        keys.insert(sunny::core::midi_value(note.pitch));
+    for (const int key : keys) {
+        auto instrument = score_part.append_child("score-instrument");
+        instrument.append_attribute("id") = unpitched_instrument_id(part_id, key).c_str();
+        instrument.append_child("instrument-name").text().set(part.definition.name.c_str());
+    }
+    for (const int key : keys) {
+        auto instrument = score_part.append_child("midi-instrument");
+        instrument.append_attribute("id") = unpitched_instrument_id(part_id, key).c_str();
+        instrument.append_child("midi-channel")
+            .text()
+            .set(static_cast<int>(part.definition.rendering.midi_channel));
+        instrument.append_child("midi-unpitched").text().set(key + 1); // MusicXML counts from 1
+    }
+}
+
+void emit_unpitched(pugi::xml_node note_node, const sunny::core::SpelledPitch& pitch) {
+    auto unpitched = note_node.append_child("unpitched");
+    const std::string step(1, STEP_CHARS[pitch.letter < 7 ? pitch.letter : 0]);
+    unpitched.append_child("display-step").text().set(step.c_str());
+    unpitched.append_child("display-octave").text().set(static_cast<int>(pitch.octave));
+}
 
 void emit_note_pitch(pugi::xml_node note_node, const sunny::core::SpelledPitch& pitch) {
     auto pitch_node = note_node.append_child("pitch");
@@ -1000,30 +1219,33 @@ void emit_tuplet_boundaries(pugi::xml_node notations,
     }
 }
 
+/// The numbered span ends one written note carries.
+struct NoteSpans {
+    SpanNumbers::Ends slur;
+    SpanNumbers::Ends glissando;
+};
+
+/// The accidental of a trill's upper note where the Part is written.
+int written_trill_accidental(const sunny::core::SpelledPitch& concert_pitch,
+                             std::int8_t accidental,
+                             sunny::core::DiatonicInterval concert_to_written) {
+    auto auxiliary =
+        sunny::core::apply_interval(concert_pitch, sunny::core::DiatonicInterval{2, 1});
+    auxiliary.accidental = accidental;
+    return sunny::core::apply_interval(auxiliary, concert_to_written).accidental;
+}
+
 void emit_note_notations(pugi::xml_node note_node,
                          const sunny::core::Note& note,
-                         const sunny::core::NoteGroup& ng,
+                         const NoteSpans& spans,
                          bool is_first_note,
                          bool tie_stop,
                          const std::vector<TupletBoundary>& tuplet_starts,
                          const std::vector<TupletBoundary>& tuplet_stops,
+                         sunny::core::DiatonicInterval concert_to_written,
                          sunny::core::CompilationReport& report,
                          std::optional<sunny::core::ScoreTime> location,
                          std::optional<sunny::core::PartId> part_id) {
-    // Determine whether we need a <notations> element at all
-    bool need_notations = false;
-
-    if (tie_stop || note.tie_forward) need_notations = true;
-    if (is_first_note && (ng.slur_start || ng.slur_end)) need_notations = true;
-    if (is_first_note && (!tuplet_starts.empty() || !tuplet_stops.empty())) need_notations = true;
-    if (note.ornament || !note.technical.empty()) need_notations = true;
-    if (note.articulation) {
-        auto* entry = find_articulation_entry(*note.articulation);
-        if (entry) need_notations = true;
-    }
-
-    if (!need_notations) return;
-
     auto notations = note_node.append_child("notations");
 
     // Tied notation
@@ -1036,17 +1258,19 @@ void emit_note_notations(pugi::xml_node note_node,
         tied.append_attribute("type") = "start";
     }
 
-    // Slur
-    if (is_first_note && ng.slur_end) {
-        auto slur = notations.append_child("slur");
-        slur.append_attribute("type") = "stop";
-    }
-    if (is_first_note && ng.slur_start) {
-        auto slur = notations.append_child("slur");
-        slur.append_attribute("type") = "start";
-    }
+    const auto emit_span_end =
+        [&](const char* element, const char* type, std::optional<int> number) {
+            if (!number) return;
+            auto span = notations.append_child(element);
+            span.append_attribute("type") = type;
+            span.append_attribute("number") = *number;
+        };
 
-    if (is_first_note) emit_tuplet_boundaries(notations, tuplet_starts, tuplet_stops);
+    if (is_first_note) {
+        emit_span_end("slur", "stop", spans.slur.stop);
+        emit_span_end("slur", "start", spans.slur.start);
+        emit_tuplet_boundaries(notations, tuplet_starts, tuplet_stops);
+    }
 
     // Articulations by category
     const bool richer_ornament_precedes_articulation =
@@ -1086,12 +1310,11 @@ void emit_note_notations(pugi::xml_node note_node,
                 break;
             }
             case ArticulationCategory::GlissandoStart:
-            case ArticulationCategory::GlissandoStop: {
-                auto glissando = notations.append_child("glissando");
-                glissando.append_attribute("type") =
-                    entry->category == ArticulationCategory::GlissandoStart ? "start" : "stop";
+                emit_span_end("glissando", "start", spans.glissando.start);
                 break;
-            }
+            case ArticulationCategory::GlissandoStop:
+                emit_span_end("glissando", "stop", spans.glissando.stop);
+                break;
             case ArticulationCategory::OtherTechnical: {
                 auto tech = notations.append_child("technical");
                 tech.append_child("other-technical").text().set(entry->element_name);
@@ -1158,7 +1381,9 @@ void emit_note_notations(pugi::xml_node note_node,
 
             if (ornament.type == sunny::core::OrnamentType::Trill && ornament.accidental) {
                 const char* accidental = nullptr;
-                switch (*ornament.accidental) {
+                const int written_accidental =
+                    written_trill_accidental(note.pitch, *ornament.accidental, concert_to_written);
+                switch (written_accidental) {
                 case -2:
                     accidental = "flat-flat";
                     break;
@@ -1177,7 +1402,7 @@ void emit_note_notations(pugi::xml_node note_node,
                 default:
                     report.diagnostics.push_back(
                         {"MusicXML accidental-mark cannot represent Ornament accidental " +
-                             std::to_string(*ornament.accidental),
+                             std::to_string(written_accidental),
                          location,
                          part_id});
                     break;
@@ -1294,6 +1519,14 @@ void emit_note_notations(pugi::xml_node note_node,
             break;
         }
     }
+
+    if (!notations.first_child()) note_node.remove_child(notations);
+}
+
+/// Whether a mark belongs to the end of a note, and so to its last tied head.
+bool follows_note(const sunny::core::TechnicalDirection& direction) {
+    using Type = sunny::core::TechnicalDirection::Type;
+    return direction.type == Type::BreathMark || direction.type == Type::Caesura;
 }
 
 // -----------------------------------------------------------------------------
@@ -1374,13 +1607,13 @@ void emit_tuplet_time_modification(pugi::xml_node note,
     const std::int64_t inferred_actual = written ? written->inferred_actual : 1;
     const std::int64_t inferred_normal = written ? written->inferred_normal : 1;
     if (projection.chain.empty() && inferred_actual == inferred_normal) return;
+    // A single tuplet states its own counts: 6:4 is not the 3:2 it reduces to.
+    const auto* only = projection.chain.size() == 1 ? projection.chain.front() : nullptr;
+    const std::int64_t actual = only ? only->actual : projection.cumulative_ratio.numerator();
+    const std::int64_t normal = only ? only->normal : projection.cumulative_ratio.denominator();
     auto tm = note.append_child("time-modification");
-    tm.append_child("actual-notes")
-        .text()
-        .set(static_cast<long long>(projection.cumulative_ratio.numerator() * inferred_actual));
-    tm.append_child("normal-notes")
-        .text()
-        .set(static_cast<long long>(projection.cumulative_ratio.denominator() * inferred_normal));
+    tm.append_child("actual-notes").text().set(static_cast<long long>(actual * inferred_actual));
+    tm.append_child("normal-notes").text().set(static_cast<long long>(normal * inferred_normal));
     if (!projection.chain.empty()) {
         const auto outer_type = projection.chain.front()->normal_type;
         if (const auto graphic = musicxml_graphic_duration(outer_type)) {
@@ -1548,6 +1781,63 @@ void emit_projected_lyrics(pugi::xml_node note, const std::vector<ProjectedLyric
     }
 }
 
+/// Whether every written pitch lies in the octaves 0 to 9 that MusicXML numbers.
+bool has_musicxml_octaves(const sunny::core::Score& score) {
+    for (const auto& part : score.parts) {
+        const auto to_written = sunny::core::interval_negate(
+            sunny::core::written_to_sounding_interval(part.definition));
+        for (const auto& measure : part.measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    if (const auto* group = event.as_note_group())
+                        for (const auto& note : group->notes) {
+                            const int octave =
+                                sunny::core::apply_interval(note.pitch, to_written).octave;
+                            if (octave < 0 || octave > 9) return false;
+                        }
+    }
+    return true;
+}
+
+/// Replace the characters that XML 1.0 cannot carry, even as references; report whether any
+/// were present.
+bool replace_non_xml_characters(pugi::xml_node node) {
+    bool replaced = false;
+    const auto clean = [&replaced](std::string text) {
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const auto byte = static_cast<unsigned char>(text[i]);
+            const bool control =
+                byte < 0x20 && text[i] != '\t' && text[i] != '\n' && text[i] != '\r';
+            const bool noncharacter =
+                text.compare(i, 3, "\xEF\xBF\xBE") == 0 || text.compare(i, 3, "\xEF\xBF\xBF") == 0;
+            if (!control && !noncharacter) continue;
+            text.replace(i, control ? 1 : 3, "\xEF\xBF\xBD");
+            i += 2;
+            replaced = true;
+        }
+        return text;
+    };
+    if (node.type() == pugi::node_pcdata) node.set_value(clean(node.value()).c_str());
+    for (auto attribute : node.attributes())
+        attribute.set_value(clean(attribute.value()).c_str());
+    for (auto child : node.children())
+        replaced |= replace_non_xml_characters(child);
+    return replaced;
+}
+
+/// Whether a note of the Part at this time already states the dynamic.
+bool states_dynamic(const sunny::core::Part& part,
+                    sunny::core::ScoreTime position,
+                    sunny::core::DynamicLevel level) {
+    if (position.bar == 0 || position.bar > part.measures.size()) return false;
+    for (const auto& voice : part.measures[position.bar - 1].voices)
+        for (const auto& event : voice.events)
+            if (const auto* group = event.as_note_group(); group && event.offset == position.beat)
+                for (const auto& note : group->notes)
+                    if (semantic_dynamic(note) == level) return true;
+    return false;
+}
+
 } // anonymous namespace
 
 // =============================================================================
@@ -1561,6 +1851,9 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
     }
     if (auto valid = sunny::core::validate_tuplet_written_durations(score); !valid)
         return std::unexpected(valid.error());
+
+    if (!has_musicxml_octaves(score))
+        return std::unexpected(sunny::core::ErrorCode::TargetValueUnrepresentable);
 
     sunny::core::CompilationReport report;
     report.tuning_definitions_requested = 1;
@@ -1666,10 +1959,29 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
     auto score_node = doc.append_child("score-partwise");
     score_node.append_attribute("version") = "4.0";
 
-    // Work title
-    if (!score.metadata.title.empty()) {
+    const auto& metadata = score.metadata;
+    const auto stated = [](const std::optional<std::string>& text) {
+        return text && !text->empty();
+    };
+    if (!metadata.title.empty() || stated(metadata.opus)) {
         auto work = score_node.append_child("work");
-        work.append_child("work-title").text().set(score.metadata.title.c_str());
+        if (stated(metadata.opus))
+            work.append_child("work-number").text().set(metadata.opus->c_str());
+        if (!metadata.title.empty())
+            work.append_child("work-title").text().set(metadata.title.c_str());
+    }
+    if (stated(metadata.subtitle))
+        score_node.append_child("movement-title").text().set(metadata.subtitle->c_str());
+    if (stated(metadata.composer) || stated(metadata.arranger)) {
+        auto identification = score_node.append_child("identification");
+        const auto emit_creator = [&](const char* type, const std::optional<std::string>& name) {
+            if (!stated(name)) return;
+            auto creator = identification.append_child("creator");
+            creator.append_attribute("type") = type;
+            creator.text().set(name->c_str());
+        };
+        emit_creator("composer", metadata.composer);
+        emit_creator("arranger", metadata.arranger);
     }
 
     // Part list
@@ -1680,6 +1992,9 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
         std::string part_id_str = "P" + std::to_string(pi + 1);
         sp.append_attribute("id") = part_id_str.c_str();
         sp.append_child("part-name").text().set(part.definition.name.c_str());
+        if (!part.definition.abbreviation.empty())
+            sp.append_child("part-abbreviation").text().set(part.definition.abbreviation.c_str());
+        if (is_unpitched(part)) emit_unpitched_instruments(sp, part, part_id_str);
     }
 
     // Track previous key/time per part to detect changes
@@ -1698,6 +2013,14 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
         auto part_node = score_node.append_child("part");
         part_node.append_attribute("id") = part_id_str.c_str();
 
+        const bool unpitched = is_unpitched(part);
+        auto barlines = collect_barlines(part);
+        const auto span_starts = pair_point_spans(part);
+        std::set<sunny::core::EventId> opened_spans;
+        SpanNumbers slurs;
+        SpanNumbers glissandi;
+        SpanNumbers ottavas;
+
         std::optional<sunny::core::KeySignature> previous_key;
         std::optional<sunny::core::TimeSignature> previous_time;
 
@@ -1706,6 +2029,12 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
             m.append_attribute("number") = static_cast<int>(measure.bar_number);
 
             std::uint32_t bar = measure.bar_number;
+
+            // A left barline is the measure's first element. What closes the
+            // previous bar is that bar's right barline, except before bar 1.
+            const auto& opening = barlines[{bar, sunny::core::Beat::zero()}];
+            if (bar == 1) emit_closing_barline(m, opening, "left");
+            emit_opening_barline(m, opening, "left");
 
             // Determine active key and time for this bar
             const sunny::core::KeySignature* active_key = nullptr;
@@ -1805,7 +2134,8 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                               : hp.end.beat;
                     const int endpoint_units = beat_to_mxml_duration(endpoint, divisions);
                     emit_hairpin_stop(m, endpoint_units);
-                    if (hp.target) emit_dynamic_direction(m, *hp.target, 1, endpoint_units);
+                    if (hp.target && !states_dynamic(part, hp.end, *hp.target))
+                        emit_dynamic_direction(m, *hp.target, 1, endpoint_units);
                 }
             }
 
@@ -1836,8 +2166,9 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
             // cursor before emitting measured voices.
             for (const auto& key_entry : score.key_map) {
                 if (key_entry.position.bar != bar ||
-                    key_entry.position.beat == sunny::core::Beat::zero())
-                    continue;
+                    key_entry.position.beat == sunny::core::Beat::zero() ||
+                    (active_time && key_entry.position.beat >= active_time->measure_duration()))
+                    continue; // The next bar of a shorter local metre opens in the new key.
                 const int offset_units = beat_to_mxml_duration(key_entry.position.beat, divisions);
                 emit_forward(m, offset_units, 1);
                 const auto written_change = written_key(key_entry.key, concert_to_written);
@@ -1856,6 +2187,50 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                 previous_key = key_entry.key;
             }
 
+            // One octave-shift or pedal point. A stop takes its start's staff and
+            // number, so it waits until its start has been emitted.
+            const auto emit_direction = [&](const sunny::core::Event& event,
+                                            const sunny::core::ScoreDirection& direction,
+                                            int offset_units,
+                                            int voice_number,
+                                            int staff_number) {
+                const sunny::core::ScoreTime location{bar, event.offset};
+                std::optional<OttavaMark> ottava;
+                const auto start = span_starts.find(event.id);
+                if (start != span_starts.end() && staff_number > 0)
+                    staff_number = static_cast<int>(start->second.staff_index) + 1;
+                if (direction.type == sunny::core::DirectionType::OttavaStart) {
+                    const auto number = ottavas.pass(event.id.value, false, true).start;
+                    if (!number) {
+                        report_unnumbered_span(report, "octave-shift", location, part.id);
+                        return;
+                    }
+                    ottava = OttavaMark{*number, direction.ottava_shift};
+                } else if (direction.type == sunny::core::DirectionType::OttavaEnd) {
+                    const auto number = ottavas.pass(start->second.event.value, true, false).stop;
+                    if (!number) return; // Its start was reported.
+                    ottava = OttavaMark{*number, start->second.semitones};
+                }
+                emit_score_direction(m,
+                                     direction,
+                                     offset_units,
+                                     voice_number,
+                                     staff_number,
+                                     ottava,
+                                     report,
+                                     location,
+                                     part.id);
+                opened_spans.insert(event.id);
+            };
+            struct WaitingStop {
+                const sunny::core::Event* event;
+                const sunny::core::ScoreDirection* direction;
+                int voice_number;
+                int staff_number;
+            };
+            std::vector<WaitingStop> waiting_stops;
+            int cursor_units = 0;
+
             // Emit events voice by voice
             for (std::size_t vi = 0; vi < measure.voices.size(); ++vi) {
                 const auto& voice = measure.voices[vi];
@@ -1873,7 +2248,7 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                         backup.append_child("duration").text().set(backup_dur);
                     }
                 }
-                int cursor_units = 0;
+                cursor_units = 0;
 
                 auto& voice_incoming_ties = incoming_ties[voice.voice_index];
                 for (std::size_t event_index = 0; event_index < voice.events.size();
@@ -1886,14 +2261,30 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                         const auto tuplets =
                             project_event_tuplets(voice, event_index, tuplet_contexts);
                         const auto beam_projection = primary_beam_for(voice, event.id);
-                        // Emit one onset-scoped direction for the first semantic
-                        // dynamic, regardless of which coherent Score carrier owns it.
-                        for (const auto& note : ng->notes) {
-                            if (const auto dynamic = semantic_dynamic(note)) {
+                        // Every distinct dynamic of the column, once each.
+                        std::set<sunny::core::DynamicLevel> dynamics;
+                        for (const auto& note : ng->notes)
+                            if (const auto dynamic = semantic_dynamic(note);
+                                dynamic && dynamics.insert(*dynamic).second)
                                 emit_dynamic_direction(m, *dynamic, voice_number, 0, staff_number);
-                                break; // one dynamic per NoteGroup
-                            }
-                        }
+
+                        NoteSpans spans;
+                        const auto has_note = [&](sunny::core::ArticulationType type) {
+                            return std::ranges::any_of(ng->notes, [&](const auto& note) {
+                                return note.articulation == type;
+                            });
+                        };
+                        const bool glissando_start =
+                            has_note(sunny::core::ArticulationType::GlissandoStart);
+                        spans.slur = slurs.pass(voice.voice_index, ng->slur_end, ng->slur_start);
+                        spans.glissando =
+                            glissandi.pass(voice.voice_index,
+                                           has_note(sunny::core::ArticulationType::GlissandoEnd),
+                                           glissando_start);
+                        if (ng->slur_start && !spans.slur.start)
+                            report_unnumbered_span(report, "slur", event_location, part.id);
+                        if (glissando_start && !spans.glissando.start)
+                            report_unnumbered_span(report, "glissando", event_location, part.id);
 
                         // Every written note needs a value and dots (Gould). A
                         // duration with no single glyph is written as tied
@@ -1919,9 +2310,9 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                             const bool last_piece = piece + 1 == piece_count;
                             const auto piece_duration =
                                 written ? written->pieces[piece].sounding : ng->duration;
-                            sunny::core::NoteGroup piece_group = *ng;
-                            piece_group.slur_start = ng->slur_start && first_piece;
-                            piece_group.slur_end = ng->slur_end && last_piece;
+                            NoteSpans piece_spans = spans;
+                            if (!first_piece) piece_spans.slur.start.reset();
+                            if (!last_piece) piece_spans.slur.stop.reset();
 
                             for (std::size_t ni = 0; ni < ng->notes.size(); ++ni) {
                                 const auto& source_note = ng->notes[ni];
@@ -1934,15 +2325,19 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                     std::ranges::any_of(voice_incoming_ties, [&](const auto& tied) {
                                         return tied == source_note.pitch;
                                     });
-                                // Marks belong to the attack; later pieces carry
-                                // only the tie that continues the sound.
+                                // Marks belong to the attack, except those that
+                                // follow the note: they stand on its last head.
                                 sunny::core::Note note = source_note;
                                 note.tie_forward = !last_piece || source_note.tie_forward;
-                                if (!first_piece) {
+                                const bool leaves_note =
+                                    note.articulation ==
+                                    sunny::core::ArticulationType::GlissandoStart;
+                                if (!(leaves_note ? last_piece : first_piece))
                                     note.articulation.reset();
-                                    note.ornament.reset();
-                                    note.technical.clear();
-                                }
+                                if (!first_piece) note.ornament.reset();
+                                std::erase_if(note.technical, [&](const auto& direction) {
+                                    return !(follows_note(direction) ? last_piece : first_piece);
+                                });
 
                                 auto n = m.append_child("note");
 
@@ -1959,9 +2354,12 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                     n.append_child("chord");
                                 }
 
-                                // Pitch
-                                emit_note_pitch(
-                                    n, sunny::core::apply_interval(note.pitch, concert_to_written));
+                                const auto written_pitch =
+                                    sunny::core::apply_interval(note.pitch, concert_to_written);
+                                if (unpitched)
+                                    emit_unpitched(n, written_pitch);
+                                else
+                                    emit_note_pitch(n, written_pitch);
 
                                 // Duration (omitted for grace notes)
                                 if (!note.grace) {
@@ -1978,6 +2376,12 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                     tie.append_attribute("type") = "start";
                                 }
 
+                                if (unpitched)
+                                    n.append_child("instrument").append_attribute("id") =
+                                        unpitched_instrument_id(part_id_str,
+                                                                sunny::core::midi_value(note.pitch))
+                                            .c_str();
+
                                 const bool cue_size =
                                     note.notation_head == sunny::core::NoteHeadType::Cue;
                                 bool graphic_duration_emitted = true;
@@ -1991,6 +2395,13 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                             .value();
                                     graphic_duration_emitted = emit_note_voice_type_and_dot(
                                         n, written_type_duration, voice_number, cue_size);
+                                }
+                                if (note.grace && !graphic_duration_emitted) {
+                                    report.diagnostics.push_back(
+                                        {"MusicXML has no written note value for this grace "
+                                         "note; emitted it without a <type>",
+                                         event_location,
+                                         part.id});
                                 }
                                 if (cue_size && !graphic_duration_emitted) {
                                     report.diagnostics.push_back(
@@ -2022,11 +2433,12 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                 // slurs, tuplets)
                                 emit_note_notations(n,
                                                     note,
-                                                    piece_group,
+                                                    piece_spans,
                                                     is_first_in_chord,
                                                     tie_stop,
                                                     first_piece ? tuplets.starts : no_boundaries,
                                                     last_piece ? tuplets.stops : no_boundaries,
+                                                    concert_to_written,
                                                     report,
                                                     event_location,
                                                     part.id);
@@ -2054,14 +2466,14 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                             project_event_tuplets(voice, event_index, tuplet_contexts);
                         const auto beam_projection = primary_beam_for(voice, event.id);
                         // A whole-measure rest is one symbol whatever the metre
-                        // (MusicXML <rest measure="yes"/>); other rests are
-                        // written as consecutive rest values.
+                        // (MusicXML <rest measure="yes"/>), so it has no <type>;
+                        // other rests are written as consecutive rest values.
                         const bool whole_measure =
                             tuplets.chain.empty() && active_time &&
                             rest->duration == active_time->measure_duration();
                         auto written = sunny::core::project_written_duration(
                             rest->duration, tuplets.cumulative_ratio);
-                        if (whole_measure && written && written->pieces.size() > 1) written.reset();
+                        if (whole_measure) written.reset();
                         if (!whole_measure && !written) {
                             report.diagnostics.push_back(
                                 {"MusicXML has no written rest value for this duration; emitted "
@@ -2120,48 +2532,54 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                    std::get_if<sunny::core::ScoreDirection>(&event.payload)) {
                         const int event_units = beat_to_mxml_duration(event.offset, divisions);
                         const int relative_units = event_units - cursor_units;
-                        const bool cursor_bound =
-                            sd->type == sunny::core::DirectionType::ClefChange ||
-                            sd->type == sunny::core::DirectionType::DoubleBarline ||
-                            sd->type == sunny::core::DirectionType::FinalBarline ||
-                            sd->type == sunny::core::DirectionType::RepeatStart ||
-                            sd->type == sunny::core::DirectionType::RepeatEnd;
-                        if (!cursor_bound) {
-                            emit_score_direction(m,
-                                                 *sd,
-                                                 relative_units,
-                                                 voice_number,
-                                                 staff_number,
-                                                 report,
-                                                 event_location,
-                                                 part.id);
-                        } else {
-                            if (relative_units < 0)
-                                emit_backup(m, -relative_units);
-                            else
-                                emit_forward(m, relative_units, voice_number, staff_number);
-
-                            if (sd->type == sunny::core::DirectionType::ClefChange) {
-                                if (sd->new_clef)
-                                    emit_clef_change(m, *sd->new_clef, staff_number);
-                                else
-                                    report.diagnostics.push_back(
-                                        {"ClefChange has no target clef", event_location, part.id});
-                            } else {
-                                emit_barline_direction(
-                                    m, sd->type, event.offset == sunny::core::Beat::zero());
+                        const auto start = span_starts.find(event.id);
+                        if (is_barline(sd->type)) {
+                            // Voices may state one barline together; it is drawn once.
+                            const auto barline = barlines.extract(event_location);
+                            if (event.offset == sunny::core::Beat::zero() || barline.empty())
+                                continue;
+                            emit_cursor_move(m, relative_units, voice_number, staff_number);
+                            emit_closing_barline(m, barline.mapped(), "middle");
+                            emit_opening_barline(m, barline.mapped(), "middle");
+                            emit_cursor_move(m, -relative_units, voice_number, staff_number);
+                        } else if (sd->type == sunny::core::DirectionType::ClefChange) {
+                            if (!sd->new_clef) {
+                                report.diagnostics.push_back(
+                                    {"ClefChange has no target clef", event_location, part.id});
+                                continue;
                             }
-
-                            if (relative_units < 0)
-                                emit_forward(m, -relative_units, voice_number, staff_number);
-                            else
-                                emit_backup(m, relative_units);
+                            emit_cursor_move(m, relative_units, voice_number, staff_number);
+                            emit_clef_change(m, *sd->new_clef, staff_number);
+                            emit_cursor_move(m, -relative_units, voice_number, staff_number);
+                        } else if (start != span_starts.end() &&
+                                   !opened_spans.contains(start->second.event)) {
+                            waiting_stops.push_back({&event, sd, voice_number, staff_number});
+                        } else {
+                            emit_direction(event, *sd, relative_units, voice_number, staff_number);
                         }
                     }
                 }
             }
+
+            for (const auto& stop : waiting_stops)
+                emit_direction(*stop.event,
+                               *stop.direction,
+                               beat_to_mxml_duration(stop.event->offset, divisions) - cursor_units,
+                               stop.voice_number,
+                               stop.staff_number);
+
+            // A right barline is the measure's last element.
+            const auto closing =
+                barlines.find(sunny::core::ScoreTime{bar + 1, sunny::core::Beat::zero()});
+            if (closing != barlines.end()) emit_closing_barline(m, closing->second, "right");
         }
     }
+
+    if (replace_non_xml_characters(doc))
+        report.diagnostics.push_back(
+            {"XML 1.0 admits no such control characters; each became U+FFFD in the exported text",
+             std::nullopt,
+             std::nullopt});
 
     // Serialise the DOM to string
     std::ostringstream oss;

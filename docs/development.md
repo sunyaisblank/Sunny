@@ -168,6 +168,13 @@ in temporary roots; `test_windows_installed_server.py` drives the installed serv
 through its MCP client entry against the modelled Live; `test_windows_native_qualification.py`
 runs the packaged qualification kit against the installed server. All three need PowerShell 7.
 
+Two groups of notation tests need outside tools and skip without them.
+`SUNNY_LILYPOND_COMMAND` names a LilyPond 2.24 command. `SUNNY_MUSICXML_SCHEMA` names a
+directory holding `musicxml.xsd`, `xlink.xsd` and `xml.xsd` from `schema/` of
+[w3c/musicxml](https://github.com/w3c/musicxml) at commit
+`799e2defb2ece0ae7bafe08dcbcac25b2c631d53`; the tests check their SHA-256, and
+`uv sync --all-extras --group musicxml` installs the readers. CI runs both on Python 3.12.
+
 The explicit native directory must contain the extension; pytest and the stub
 checker refuse a different installed copy. Without that selector, pytest honours
 an extension on `PYTHONPATH`, then falls back to `.bin/python`.

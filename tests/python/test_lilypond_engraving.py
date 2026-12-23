@@ -28,6 +28,8 @@ ACCIACCATURA, APPOGGIATURA = range(2)
 GLISSANDO_START, GLISSANDO_END = 16, 17
 LETTERS = "CDEFGAB"
 SEMITONES = (0, 2, 4, 5, 7, 9, 11)
+# By written-to-sounding transposition: the letter steps and semitones up to written pitch.
+WRITTEN = {0: (0, 0), -2: (1, 2), -7: (4, 7), -9: (5, 9), -12: (7, 12), 12: (-7, -12)}
 
 # The clef glyph and the staff position LilyPond gives each stored Clef.
 CLEFS = {
@@ -165,14 +167,11 @@ def _bars(*bars):
     ]
 
 
-class Engraver:
-    """Author a complete Score document, export it and have LilyPond read the export."""
+class ScoreExporter:
+    """Author a complete Score document and export it."""
 
-    def __init__(self, command, directory, monkeypatch):
-        """Keep one workspace and one LilyPond working directory."""
-        self.command = [
-            token.format(workspace_dir=str(directory)) for token in shlex.split(command)
-        ]
+    def __init__(self, directory, monkeypatch):
+        """Keep one workspace."""
         self.directory = directory
         self.process = WorkspaceProcess(directory, monkeypatch)
 
@@ -209,8 +208,8 @@ class Engraver:
             "tuplets": sorted(tuplets),
         }
 
-    def engrave(self, parts, **changes):
-        """Return the stored Score and the facts LilyPond reports about its export."""
+    def export(self, tool, parts, **changes):
+        """Store the authored Score and return it with the result of one compile tool."""
         with self.process.start() as client:
             _call(
                 client,
@@ -230,10 +229,26 @@ class Engraver:
             self.process.main.write_text(json.dumps(workspace), encoding="utf-8")
             _call(client, "workspace_open", path=self.process.path)
             score = _call(client, "score_get_json", score_id=1)
-            exported = _call(client, "score_compile_to_lilypond", score_id=1)
+            exported = _call(client, tool, score_id=1)
         assert [part["measures"] for part in score["parts"]] == [
             part["measures"] for part in document["parts"]
         ]
+        return score, exported
+
+
+class Engraver(ScoreExporter):
+    """Have LilyPond read the export."""
+
+    def __init__(self, command, directory, monkeypatch):
+        """Keep one workspace and one LilyPond working directory."""
+        super().__init__(directory, monkeypatch)
+        self.command = [
+            token.format(workspace_dir=str(directory)) for token in shlex.split(command)
+        ]
+
+    def engrave(self, parts, **changes):
+        """Return the stored Score and the facts LilyPond reports about its export."""
+        score, exported = self.export("score_compile_to_lilypond", parts, **changes)
         (self.directory / "score.ly").write_text(exported["ly"], encoding="utf-8")
         shutil.copyfile(LISTENER, self.directory / LISTENER.name)
         read = subprocess.run(
@@ -450,12 +465,10 @@ class Expected:
         letter, accidental, octave = (
             note["pitch"][field] for field in ("letter", "accidental", "octave")
         )
-        if event["shift"] == -2:  # A written D sounds as C on a B-flat instrument.
-            sounding = SEMITONES[letter] + accidental + 12 * octave
-            octave, letter = octave + (letter + 1) // 7, (letter + 1) % 7
-            accidental = sounding + 2 - SEMITONES[letter] - 12 * octave
-        else:
-            assert event["shift"] == 0
+        steps, semitones = WRITTEN[event["shift"]]
+        written = SEMITONES[letter] + accidental + 12 * octave + semitones
+        octave, letter = divmod(7 * octave + letter + steps, 7)
+        accidental = written - SEMITONES[letter] - 12 * octave
         return f"{letter}:{accidental}:{octave}"
 
     def pitches(self, event):
@@ -799,8 +812,8 @@ def test_grace_notes_keep_their_type_slurs_and_glissandi(engraver):
     ]
 
 
-def test_lines_and_rhythms_survive_barlines_and_voice_changes(engraver):
-    """Ties, slurs, glissandi, hairpins and tuplets keep both stored ends."""
+def lines_score():
+    """Return lines that cross barlines and voice changes, tuplets, and lengths that need ties."""
     quarter, eighth, half = Fraction(1, 4), Fraction(1, 8), Fraction(1, 2)
     outer = _tuplet(1, 3, 2, quarter)
     inner = _tuplet(2, 3, 2, eighth, nested_in=1)
@@ -861,9 +874,14 @@ def test_lines_and_rhythms_survive_barlines_and_voice_changes(engraver):
             {"start": _time(9, 1), "end": _time(10), "type": 1},
         ],
     )
-    score, engraved = engraver.engrave(
-        [violin], time_map=[_metre(1, [1] * 4, 4), _metre(9, [1] * 8, 4)]
-    )
+    return [violin], {"time_map": [_metre(1, [1] * 4, 4), _metre(9, [1] * 8, 4)]}
+
+
+def test_lines_and_rhythms_survive_barlines_and_voice_changes(engraver):
+    """Ties, slurs, glissandi, hairpins and tuplets keep both stored ends."""
+    eighth, half = Fraction(1, 8), Fraction(1, 2)
+    parts, changes = lines_score()
+    score, engraved = engraver.engrave(parts, **changes)
     expected = Expected(score)
     _check_notes(expected, engraved)
     assert len(expected.ties()) == 3 and len(expected.slurs()) == 2
@@ -947,8 +965,8 @@ def _mark_bars():
     return single, chords
 
 
-def test_every_note_mark_reaches_its_note_or_column(engraver):
-    """Scripts, digits, dynamics, texts and heads belong to the stored note, singly or in chords."""
+def marks_score():
+    """Return every per-note mark, and marks that compete for one place."""
     single, chords = _mark_bars()
     combined = [  # Marks that compete for one place at one onset.
         _group(
@@ -976,11 +994,17 @@ def test_every_note_mark_reaches_its_note_or_column(engraver):
     while len(groups) % 4:
         groups.append(_rest(Fraction(1, 4)))
     bars = [_voice(*groups[start : start + 4]) for start in range(0, len(groups), 4)]
-    score, engraved = engraver.engrave([_part("Violin", VIOLIN, *bars)])
+    return [_part("Violin", VIOLIN, *bars)], {}
+
+
+def test_every_note_mark_reaches_its_note_or_column(engraver):
+    """Scripts, digits, dynamics, texts and heads belong to the stored note, singly or in chords."""
+    parts, changes = marks_score()
+    score, engraved = engraver.engrave(parts, **changes)
     expected = Expected(score)
     _check_notes(expected, engraved)
     _check_marks(expected, engraved)
-    first = Fraction(len(single) + len(chords) + 2, 4)
+    first = Fraction(sum(map(len, _mark_bars())) + 2, 4)
     assert engraved.items("Arpeggio") == [
         (0, (first + index * Fraction(1, 4), 0), direction)
         for index, direction in enumerate(("1", "-1", "0"))
@@ -1014,8 +1038,8 @@ def _tempo(position, rate, unit, transition=0, **fields):
     }
 
 
-def test_staves_keep_clefs_keys_metres_tempos_and_spans(engraver):
-    """Staff state, Score marks and spans reach every staff they belong to at their exact time."""
+def staves_score():
+    """Return every staff state, Score mark and span on three Parts."""
     quarter, half = Fraction(1, 4), Fraction(1, 2)
     allegro = _direction("tempo_text", text="Allegro")
     piano = _part(
@@ -1115,23 +1139,29 @@ def test_staves_keep_clefs_keys_metres_tempos_and_spans(engraver):
         (_time(3), _key("E", 0, 1, [0, 1, 4, 5, 7, 8, 11])),
         (_time(4, half), D_MAJOR),
     ]
-    score, engraved = engraver.engrave(
-        [piano, clarinet, snare],
-        time_map=[
+    return [piano, clarinet, snare], {
+        "time_map": [
             _metre(1, [1] * 4, 4),
             _metre(2, [1] * 3, 4),
             _metre(3, [3, 2], 8),
             _metre(4, [2, 2], 4),
         ],
-        key_map=[{"position": position, "key": key} for position, key in keys],
-        tempo_map=[
+        "key_map": [{"position": position, "key": key} for position, key in keys],
+        "tempo_map": [
             _tempo(_time(1), 120, 3),
             _tempo(_time(2), Fraction(185, 2), 4),
             _tempo(_time(4), 60, 3, 1, linear_duration=_beat(Fraction(11, 8))),
             _tempo(_time(4, half), 120, 3, 2, old_unit=5),
         ],
-        rehearsal_marks=[{"position": _time(2), "label": "A"}],
-    )
+        "rehearsal_marks": [{"position": _time(2), "label": "A"}],
+    }
+
+
+def test_staves_keep_clefs_keys_metres_tempos_and_spans(engraver):
+    """Staff state, Score marks and spans reach every staff they belong to at their exact time."""
+    half = Fraction(1, 2)
+    parts, changes = staves_score()
+    score, engraved = engraver.engrave(parts, **changes)
     expected = Expected(score)
     _check_notes(expected, engraved)
     bars = [(start, Fraction(0)) for start in expected.bar_starts[0]]
@@ -1204,15 +1234,22 @@ def test_staves_keep_clefs_keys_metres_tempos_and_spans(engraver):
     assert [row[:2] for row in engraved.items("MultiMeasureRest")] == [(1, bars[4])]
 
 
-def test_measure_local_metres_keep_their_own_barlines(engraver):
-    """Each staff keeps the metre and barlines of its own bars."""
+def local_metres_score():
+    """Return two Parts whose bars differ in length."""
     half = Fraction(1, 2)
     violin = _part("Violin", VIOLIN, *(_voice(_group(Fraction(3, 4), n)) for n in ("C5", "D5")))
     cello = _part("Cello", CELLO, *(_voice(_group(half, name)) for name in ("C3", "D3")))
     for measure in cello["measures"]:
         measure["local_time"] = {"groups": [1, 1], "denominator": 4}
     cello["measures"][1]["local_key"] = D_MAJOR
-    score, engraved = engraver.engrave([violin, cello], time_map=[_metre(1, [1] * 3, 4)])
+    return [violin, cello], {"time_map": [_metre(1, [1] * 3, 4)]}
+
+
+def test_measure_local_metres_keep_their_own_barlines(engraver):
+    """Each staff keeps the metre and barlines of its own bars."""
+    half = Fraction(1, 2)
+    parts, changes = local_metres_score()
+    score, engraved = engraver.engrave(parts, **changes)
     expected = Expected(score)
     _check_notes(expected, engraved)
     for staff, starts in enumerate(expected.bar_starts):
@@ -1227,8 +1264,8 @@ def _lyric(text, verse=1, syllabic=0, extend=False):
     return {"text": text, "verse": verse, "syllabic": syllabic, "extend": extend}
 
 
-def test_lyrics_align_every_verse_hyphen_and_extender(engraver):
-    """Each verse keeps its syllables on their notes, across skips, graces and melismas."""
+def lyrics_score():
+    """Return two verses with words, melismas, a grace and a tie."""
     quarter, half = Fraction(1, 4), Fraction(1, 2)
     single, begin, middle, end = range(4)
     soprano = _part(
@@ -1257,7 +1294,14 @@ def test_lyrics_align_every_verse_hyphen_and_extender(engraver):
             _group(half, "D5"),
         ),
     )
-    score, engraved = engraver.engrave([soprano])
+    return [soprano], {}
+
+
+def test_lyrics_align_every_verse_hyphen_and_extender(engraver):
+    """Each verse keeps its syllables on their notes, across skips, graces and melismas."""
+    begin, middle = 1, 2
+    parts, changes = lyrics_score()
+    score, engraved = engraver.engrave(parts, **changes)
     expected = Expected(score)
     _check_notes(expected, engraved)
     syllables, hyphens, extenders = [], [], []
