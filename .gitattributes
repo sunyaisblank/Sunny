@@ -1,0 +1,3 @@
+# Check out the committed LF bytes on every platform. Build identities such as
+# the bridge source hash and the release input lock hash working-tree files.
+* text=auto eol=lf

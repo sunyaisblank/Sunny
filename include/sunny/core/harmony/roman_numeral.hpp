@@ -98,7 +98,7 @@ struct SpelledDegree {
  * altered form optionally preceded by 7); any other remainder, such as the
  * "t+" of "It+6", is InvalidRomanNumeral rather than being ignored. Applied
  * numerals ("V/V") are not single numerals and are refused here; see
- * generate_chord_from_numeral.
+ * generate_chord_from_numeral. The letters of a numeral share one case.
  *
  * @param numeral Roman numeral string
  * @return ParsedNumeral or error
@@ -115,6 +115,10 @@ struct SpelledDegree {
  * Y is realised in the host key, and X is built on Y's root in the major
  * scale if Y is major or augmented, or the harmonic minor if Y is minor. A
  * diminished target is refused. Applied numerals nest: V/V/V is V of V/V.
+ *
+ * A combination that names no registered quality is refused: °, ø or + with
+ * an extension above the seventh, ° or ø with a major seventh, and a
+ * lowercase numeral with an altered or major-seventh-based extension.
  *
  * @param numeral Roman numeral (e.g., "I", "bVII", "V7", "ii65", "N", "V7/V")
  * @param key_root Key root pitch class
@@ -146,7 +150,10 @@ generate_chord(PitchClass root, std::string_view quality, int octave = 4);
 /**
  * @brief Get chord intervals for a quality
  *
- * @param quality Chord quality (major, minor, dim, aug, 7, maj7, etc.)
+ * Letter case is ignored except after a leading capital M: M7 is the major seventh, and M9, which
+ * Appendix B does not list, is unknown rather than read as m9.
+ *
+ * @param quality Chord quality name or Appendix B symbol
  * @return Intervals from root or UnknownChordQuality error
  */
 [[nodiscard]] Result<std::vector<Interval>> chord_quality_intervals(std::string_view quality);
@@ -156,7 +163,9 @@ generate_chord(PitchClass root, std::string_view quality, int octave = 4);
  *
  * Key-independent chord identification. For each candidate root,
  * computes intervals above root and matches against the chord
- * quality registry.
+ * quality registry. A set that two qualities share is read as the stacked
+ * thirds: {0,4,7,9} is an m7 on 9, not a "6" on 0. For a set that maps to
+ * itself under transposition the lowest root is returned.
  *
  * @param pcs Pitch class set
  * @return (root, quality_name) or ChordNotRecognised error
@@ -166,8 +175,10 @@ generate_chord(PitchClass root, std::string_view quality, int octave = 4);
 /**
  * @brief Generate roman numeral string from chord in a key (§16.1.6)
  *
- * Reverse of parse_roman_numeral: given a chord root, quality,
- * and key context, produces a canonical roman numeral string.
+ * Reverse of generate_chord_from_numeral: given a chord root, quality and key
+ * context, produces a canonical roman numeral string. The §6.2 grammar has no
+ * suffix for suspended, added-tone, sixth and power chords; those are labelled
+ * by degree and case alone. An unregistered quality is an error.
  *
  * @param chord_root Chord root pitch class
  * @param quality Chord quality string

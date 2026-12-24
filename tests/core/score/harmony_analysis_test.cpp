@@ -181,6 +181,15 @@ TEST_CASE("derive_harmonic_layer: minor key progression", "[score-ir][harmonic]"
     // V in minor — the G# makes this a major V
     CHECK(layer[2].roman_numeral == "V");
     CHECK(layer[3].roman_numeral == "i");
+
+    // The submediant is predominant in minor, not the tonic substitute it is in major.
+    auto submediant = make_score_with_key(4, A4, 0, true);
+    place_chord(submediant, 0, 0, {F4, A4, C5});
+    const auto analysed = derive_harmonic_layer(submediant);
+    REQUIRE(analysed.has_value());
+    REQUIRE_FALSE(analysed->empty());
+    CHECK(analysed->front().roman_numeral == "VI");
+    CHECK(analysed->front().function == ScoreHarmonicFunction::Predominant);
 }
 
 TEST_CASE("derive_harmonic_layer: cadence detection at score end", "[score-ir][harmonic]") {

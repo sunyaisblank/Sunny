@@ -179,7 +179,8 @@ double Lfo::process_unchecked(double sample_rate) noexcept {
     const double phase_increment = frequency_ / sample_rate;
     phase_ += phase_increment;
     if (phase_ >= 1.0) {
-        phase_ -= 1.0;
+        // The sum of a phase just below one and a full cycle rounds to two.
+        phase_ -= std::floor(phase_);
         if (waveform_ == LfoWaveform::Random) last_random_ = next_random(rng_);
     }
 

@@ -225,3 +225,48 @@ TEST_CASE("transition_type_to_string", "[harmony][state][core]") {
     REQUIRE(transition_type_to_string(TransitionType::Modulatory) == "Modulatory");
     REQUIRE(transition_type_to_string(TransitionType::Chromatic) == "Chromatic");
 }
+
+TEST_CASE("Harmonic function in a minor key follows the minor table", "[harmony][state][core]") {
+    const HarmonicKey c_minor = {0, true};
+    const std::pair<int, HarmonicFunction> table[] = {
+        {0, HarmonicFunction::Tonic},       // i
+        {2, HarmonicFunction::Subdominant}, // ii°
+        {3, HarmonicFunction::Tonic},       // III
+        {5, HarmonicFunction::Subdominant}, // iv
+        {7, HarmonicFunction::Dominant},    // v and V
+        {8, HarmonicFunction::Subdominant}, // VI
+        {10, HarmonicFunction::Dominant},   // VII
+        {11, HarmonicFunction::Dominant},   // vii°
+    };
+    for (const auto& [root, function] : table) {
+        INFO("root " << root);
+        CHECK(make_harmonic_state(c_minor, PitchClass::wrapped(root), "major").function ==
+              function);
+    }
+}
+
+TEST_CASE("Transitions borrow whole chords and tonicise only stable triads",
+          "[harmony][state][core]") {
+    struct Case {
+        HarmonicKey key;
+        int root;
+        std::string_view quality;
+        TransitionType expected;
+    };
+    const Case cases[] = {
+        {{0, false}, 2, "diminished", TransitionType::ModalInterchange}, // ii° of C minor
+        {{0, false}, 2, "m7b5", TransitionType::ModalInterchange},       // iiø7 of C minor
+        {{0, false}, 5, "m7", TransitionType::ModalInterchange},         // iv7 of C minor
+        {{0, false}, 10, "7", TransitionType::ModalInterchange},         // bVII7 of C minor
+        {{0, true}, 7, "7", TransitionType::ModalInterchange},           // V7 of C major
+        {{0, false}, 6, "major", TransitionType::Chromatic},             // V of vii°
+        {{0, true}, 9, "7", TransitionType::Chromatic},                  // V7 of ii°
+        {{0, true}, 5, "7", TransitionType::Applied},                    // V7 of VII
+        {{0, false}, 8, "m7b5", TransitionType::Applied},                // viiø7 of vi
+    };
+    for (const auto& c : cases) {
+        INFO("root " << c.root << " " << c.quality << (c.key.is_minor ? " minor" : " major"));
+        const auto state = make_harmonic_state(c.key, c.key.root, "major");
+        CHECK(classify_transition(state, PitchClass::wrapped(c.root), c.quality) == c.expected);
+    }
+}

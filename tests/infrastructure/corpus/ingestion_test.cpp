@@ -12,6 +12,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <sunny/core/corpus/analysis.hpp>
 #include <sunny/core/corpus/serialization.hpp>
 #include <sunny/core/corpus/workflows.hpp>
 #include <sunny/core/score/midi_compiler.hpp>
@@ -20,6 +21,7 @@
 #include <sunny/infrastructure/corpus/ingestion.hpp>
 #include <sunny/infrastructure/formats/midi_file.hpp>
 #include <sunny/infrastructure/formats/musicxml.hpp>
+#include <sunny/infrastructure/formats/score_to_musicxml.hpp>
 
 using namespace sunny::core;
 using namespace sunny::infrastructure;
@@ -150,7 +152,10 @@ TEST_CASE("C major scale MIDI → key estimate C major", "[corpus-ir][ingestion]
 
     CHECK(result->ingestion_confidence.key_confidence > 0.6f);
     CHECK(result->analysis_complete);
-    CHECK(result->score.has_value());
+    REQUIRE(result->score.has_value());
+    const auto& key = result->score->key_map.front().key;
+    CHECK(pc(key.root) == pc(SpelledPitch{0, 0, 4}));
+    CHECK(key.mode.name == "major");
 }
 
 TEST_CASE("A minor MIDI → key estimate A minor", "[corpus-ir][ingestion]") {
@@ -163,6 +168,10 @@ TEST_CASE("A minor MIDI → key estimate A minor", "[corpus-ir][ingestion]") {
     auto result = ingest_midi(midi_data, IngestedWorkId{2}, opts);
     REQUIRE(result.has_value());
     CHECK(result->ingestion_confidence.key_confidence > 0.5f);
+    REQUIRE(result->score.has_value());
+    const auto& key = result->score->key_map.front().key;
+    CHECK(pc(key.root) == pc(SpelledPitch{5, 0, 4}));
+    CHECK(key.mode.name == "minor");
 }
 
 // =============================================================================
@@ -207,6 +216,27 @@ TEST_CASE("MIDI quantisation reports duration loss separately from onset loss",
         REQUIRE(compiled.has_value());
         REQUIRE(compiled->midi.notes.size() == 1);
         CHECK(compiled->midi.notes[0].tick == 0);
+        CHECK(compiled->midi.notes[0].duration_ticks == 120);
+    }
+
+    SECTION("a duration that would round to zero is raised to one grid step") {
+        MidiFile midi;
+        midi.ppq = 480;
+        midi.notes.push_back({0, 30, 0, 60, 80});
+        const auto bytes = write_midi(midi);
+        REQUIRE(bytes.has_value());
+
+        IngestionOptions options;
+        options.quantise_grid = 16;
+        const auto ingested = ingest_midi(*bytes, IngestedWorkId{226}, options);
+        REQUIRE(ingested.has_value());
+        REQUIRE(ingested->score.has_value());
+        // 30 of 1920 ticks is 1/64 of a whole note; the grid step is 4/64.
+        CHECK(ingested->ingestion_confidence.duration_quantisation_residual ==
+              Catch::Approx(3.0f / 64.0f));
+        const auto compiled = compile_to_midi(*ingested->score, 480);
+        REQUIRE(compiled.has_value());
+        REQUIRE(compiled->midi.notes.size() == 1);
         CHECK(compiled->midi.notes[0].duration_ticks == 120);
     }
 
@@ -273,6 +303,14 @@ TEST_CASE("MIDI ingestion creates every required polyphonic voice without droppi
         for (const auto& event : voice.events)
             if (const auto* group = event.as_note_group()) pitch_count += group->notes.size();
     CHECK(pitch_count == 3);
+    // The highest note takes the first voice.
+    for (const auto& [voice, pitch] : {std::pair{0U, 67}, std::pair{1U, 64}, std::pair{2U, 60}}) {
+        const auto* group = measure.voices[voice].events.front().as_note_group();
+        REQUIRE(group);
+        CHECK(midi_value(group->notes[0].pitch) == pitch);
+    }
+    // One complex onset of one: 1 - 1/1 is raised to the 0.3 floor.
+    CHECK(ingested->ingestion_confidence.voice_separation_confidence == Catch::Approx(0.3f));
     CHECK(is_compilable(*ingested->score));
 }
 
@@ -409,6 +447,16 @@ TEST_CASE("MIDI ingestion rejects a time-signature change outside Score's bar-bo
     const auto ingested = ingest_midi(*bytes, IngestedWorkId{210}, IngestionOptions{});
     REQUIRE_FALSE(ingested.has_value());
     CHECK(ingested.error() == ErrorCode::IngestionFailed);
+
+    // One beat into the second bar lies inside a bar as well.
+    midi.time_signatures.back().tick = 2400;
+    const auto later = write_midi(midi);
+    REQUIRE(later.has_value());
+    CHECK_FALSE(ingest_midi(*later, IngestedWorkId{210}, IngestionOptions{}).has_value());
+    midi.time_signatures.back().tick = 1920;
+    const auto aligned = write_midi(midi);
+    REQUIRE(aligned.has_value());
+    CHECK(ingest_midi(*aligned, IngestedWorkId{210}, IngestionOptions{}).has_value());
 }
 
 TEST_CASE("MIDI ingestion keeps metronome clicks distinct from Score grouping",
@@ -538,8 +586,15 @@ TEST_CASE("MIDI ingestion produces Score with bars and notes", "[corpus-ir][inge
     REQUIRE(result->score.has_value());
 
     const auto& score = *result->score;
-    CHECK(score.metadata.total_bars > 0);
-    CHECK_FALSE(score.parts.empty());
+    CHECK(score.metadata.total_bars == 2);
+    REQUIRE(score.parts.size() == 1);
+    std::vector<int> pitches;
+    for (const auto& measure : score.parts[0].measures)
+        for (const auto& event : measure.voices[0].events)
+            if (const auto* group = event.as_note_group())
+                for (const auto& note : group->notes)
+                    pitches.push_back(midi_value(note.pitch));
+    CHECK(pitches == std::vector<int>{60, 62, 64, 65, 67, 69, 71, 72});
     CHECK(result->metadata.source_format == "midi");
 }
 
@@ -807,6 +862,41 @@ TEST_CASE("MusicXML ingestion produces valid Score", "[corpus-ir][ingestion]") {
     CHECK(result->metadata.source_format == "musicxml");
     CHECK(result->ingestion_confidence.key_confidence == 1.0f);
     CHECK(result->ingestion_confidence.spelling_confidence == 1.0f);
+}
+
+TEST_CASE("marks at the Score end change neither re-ingested music nor its analysis",
+          "[corpus-ir][ingestion][score-end]") {
+    const auto ingest = [](const Score& score) {
+        const auto exported = compile_score_to_musicxml(score);
+        REQUIRE(exported);
+        auto work = ingest_musicxml(exported->xml, IngestedWorkId{6}, IngestionOptions{});
+        REQUIRE(work);
+        return ingested_work_to_json(*work);
+    };
+    const auto source =
+        ingest_musicxml(make_simple_musicxml(), IngestedWorkId{6}, IngestionOptions{});
+    REQUIRE(source);
+    REQUIRE(source->score);
+    const auto& plain = *source->score;
+    auto marked = plain;
+    auto& last = marked.parts[0].measures.back().voices[0].events;
+    const Beat end = last.back().offset + last.back().duration();
+    ScoreDirection pedal;
+    pedal.type = DirectionType::PedalDown;
+    last.insert(last.begin(), Event{EventId{900001}, Beat::zero(), pedal});
+    for (const auto type : {DirectionType::PedalUp, DirectionType::RepeatEnd}) {
+        ScoreDirection mark;
+        mark.type = type;
+        last.push_back(Event{EventId{900002 + static_cast<std::uint64_t>(type)}, end, mark});
+    }
+    REQUIRE(is_compilable(marked));
+    CHECK(ingest(marked) == ingest(plain));
+
+    const auto analysed = analyze_score(marked);
+    const auto expected = analyze_score(plain);
+    REQUIRE(analysed);
+    REQUIRE(expected);
+    CHECK(work_analysis_to_json(*analysed) == work_analysis_to_json(*expected));
 }
 
 TEST_CASE("MusicXML ingestion retains an explicit church-mode key identity",
@@ -1266,4 +1356,41 @@ TEST_CASE("a corpus holding a freshly ingested sparsely harmonised work reloads"
     const auto reloaded = corpus_from_json(encoded);
     REQUIRE(reloaded.has_value());
     CHECK(corpus_to_json(*reloaded) == encoded);
+}
+
+TEST_CASE("MIDI ingestion spells notes at their own pitch by the selected policy",
+          "[corpus-ir][ingestion][spelling]") {
+    const auto spelled = [](std::vector<std::uint8_t> pitches,
+                            std::int8_t accidentals,
+                            sunny::core::SpellingPolicy policy) {
+        MidiFile midi;
+        midi.ppq = 480;
+        midi.time_signatures.push_back({0, 4, 4});
+        midi.key_signatures.push_back({0, accidentals, false});
+        for (std::size_t i = 0; i < pitches.size(); ++i) {
+            midi.notes.push_back({static_cast<std::uint32_t>(480 * i), 480, 0, pitches[i], 80});
+            midi.notes.push_back({static_cast<std::uint32_t>(480 * i), 480, 0, 36, 80});
+        }
+        const auto bytes = write_midi(midi);
+        REQUIRE(bytes.has_value());
+        IngestionOptions options;
+        options.spelling = policy;
+        const auto work = ingest_midi(*bytes, IngestedWorkId{901}, options);
+        REQUIRE(work.has_value());
+        std::string names;
+        for (const auto& measure : work->score->parts[0].measures)
+            for (const auto& event : measure.voices[0].events)
+                if (const auto* group = event.as_note_group())
+                    names += *to_spn(group->notes[0].pitch) + " ";
+        return names;
+    };
+    using enum sunny::core::SpellingPolicy;
+    CHECK(spelled({59}, -6, LineOfFifths) == "Cb4 ");
+    CHECK(spelled({60}, 7, LineOfFifths) == "B#3 ");
+    // The repeated bass is a second voice; it is not what follows a melody note.
+    CHECK(spelled({67, 68, 69, 67}, 0, LineOfFifths) == "G4 Ab4 A4 G4 ");
+    CHECK(spelled({67, 68, 69, 67}, 0, MelodicRule) == "G4 G#4 A4 G4 ");
+    CHECK(spelled({62, 61, 60}, 0, MelodicRule) == "D4 Db4 C4 ");
+    // C flat belongs to the G flat major collection.
+    CHECK(spelled({59}, -6, MelodicRule) == "Cb4 ");
 }

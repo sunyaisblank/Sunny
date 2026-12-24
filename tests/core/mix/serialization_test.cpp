@@ -113,7 +113,8 @@ MixGraph make_full_graph() {
 
     graph.channels[0].sends.push_back({aux.id, -6.0f, false, true});
 
-    // Master bus
+    // Master bus; every meter flag differs from its default.
+    graph.master_bus.metering = MeteringConfig{false, false, true, false, true, true};
     graph.master_bus.target_loudness =
         LoudnessTarget{-16.0f, -1.0f, 8.0f, LoudnessStandard::StreamingDynamic};
     graph.master_bus.dithering = DitheringConfig{16, DitherAlgorithm::NoiseShaping, 5, 2, true};
@@ -202,6 +203,9 @@ TEST_CASE("full MixGraph round-trip preserves all fields", "[mix-ir][serialisati
     CHECK(rt.channels[0].intent->frequency_space.fundamental_low == Catch::Approx(82.0f));
     REQUIRE(rt.channels[0].intent->frequency_space.avoid_low.has_value());
     CHECK(*rt.channels[0].intent->frequency_space.avoid_low == Catch::Approx(200.0f));
+    REQUIRE(rt.channels[0].intent->processing_rationale.size() == 1);
+    CHECK(rt.channels[0].intent->processing_rationale[0].effect_id == MixEffectId{10});
+    CHECK(rt.channels[0].intent->processing_rationale[0].purpose == "Remove low-end rumble");
 
     // Effect chain
     REQUIRE(rt.channels[0].insert_chain.effects.size() == 2);
@@ -259,6 +263,12 @@ TEST_CASE("full MixGraph round-trip preserves all fields", "[mix-ir][serialisati
     CHECK(rt_delay.stereo_mode == MixDelayMode::PingPong);
 
     // Master bus
+    CHECK_FALSE(rt.master_bus.metering.lufs);
+    CHECK_FALSE(rt.master_bus.metering.true_peak);
+    CHECK(rt.master_bus.metering.rms);
+    CHECK_FALSE(rt.master_bus.metering.correlation);
+    CHECK(rt.master_bus.metering.spectrum);
+    CHECK(rt.master_bus.metering.dynamics);
     REQUIRE(rt.master_bus.target_loudness.has_value());
     CHECK(rt.master_bus.target_loudness->integrated_lufs == Catch::Approx(-16.0f));
     CHECK(rt.master_bus.target_loudness->standard == LoudnessStandard::StreamingDynamic);
@@ -496,4 +506,17 @@ TEST_CASE("MixMultibandDynamics round-trip", "[mix-ir][serialisation]") {
     CHECK(rt_mb.bands.size() == 4);
     REQUIRE(rt_mb.bands[0].compressor.has_value());
     CHECK(rt_mb.bands[0].gain == Catch::Approx(2.0f));
+}
+
+TEST_CASE("Mix parser opens a graph that only breaks rule X14", "[mix-ir][serialization]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}});
+    graph.channels[0].spatial.width = 2.0f;
+    AuxBus aux;
+    aux.id = AuxBusId{1};
+    aux.output = {AuxOutputType::Group, GroupBusId{7}};
+    graph.aux_buses.push_back(aux);
+    const auto loaded = mix_from_json(mix_to_json(graph));
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->channels[0].spatial.width == 2.0f);
+    CHECK(loaded->aux_buses[0].output.group_id == GroupBusId{7});
 }

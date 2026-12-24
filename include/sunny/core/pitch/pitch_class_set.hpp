@@ -132,28 +132,26 @@ using PitchClassSet = std::unordered_set<PitchClass>;
 [[nodiscard]] bool similarity_R0(const PitchClassSet& a, const PitchClassSet& b);
 
 /**
- * @brief R1: Minimum dissimilarity
+ * @brief R1: Maximum similarity with interchange
  *
- * True if A and B have the same cardinality and their ICVs
- * differ in exactly one entry, by exactly 1.
+ * True if A and B have the same cardinality, their ICVs agree in exactly
+ * four entries, and the two remaining entries are interchanged.
  */
 [[nodiscard]] bool similarity_R1(const PitchClassSet& a, const PitchClassSet& b);
 
 /**
- * @brief R2: Single-entry difference
+ * @brief R2: Maximum similarity without interchange
  *
- * True if A and B have the same cardinality and their ICVs
- * differ in exactly one entry (by any amount).
+ * True if A and B have the same cardinality, their ICVs agree in exactly
+ * four entries, and the two remaining entries are not interchanged.
  */
 [[nodiscard]] bool similarity_R2(const PitchClassSet& a, const PitchClassSet& b);
 
 /**
  * @brief Rp: Subset embedding
  *
- * True if A and B have the same cardinality and one can be
- * embedded in the other after transposition (inclusion relation).
- * Formally: ∃n such that A ⊂ T_n(B) ∪ {one extra element},
- * or equivalently they share n-1 pitch classes under some T_n.
+ * True if A and B have the same cardinality c ≥ 2 and some transposition
+ * T_n(B) shares at least c-1 pitch classes with A.
  */
 [[nodiscard]] bool similarity_Rp(const PitchClassSet& a, const PitchClassSet& b);
 

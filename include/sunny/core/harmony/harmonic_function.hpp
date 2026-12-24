@@ -18,9 +18,9 @@ namespace sunny::core {
  * @brief Harmonic function categories
  */
 enum class HarmonicFunction {
-    Tonic,       ///< T: I, vi, iii
-    Subdominant, ///< S: IV, ii
-    Dominant     ///< D: V, vii°
+    Tonic,       ///< T: I, iii, vi; in minor i, III
+    Subdominant, ///< Predominant: ii, IV; in minor ii°, iv, VI
+    Dominant     ///< D: V, vii°; in minor also v, VII
 };
 
 /**
@@ -45,6 +45,15 @@ struct ChordAnalysis {
  */
 [[nodiscard]] ChordAnalysis
 analyze_chord_function(const PitchClassSet& chord_pcs, PitchClass key_root, bool is_minor = false);
+
+/**
+ * @brief Harmonic function carried by a chord root in a major or minor key (§6.1)
+ *
+ * The single authority for the function tables. A lowered degree of a major
+ * key takes its function in the parallel minor, from which it is borrowed.
+ */
+[[nodiscard]] HarmonicFunction
+harmonic_function_of_root(PitchClass chord_root, PitchClass key_root, bool is_minor);
 
 /**
  * @brief Get Roman numeral for scale degree

@@ -19,6 +19,29 @@ using json = nlohmann::json;
 
 namespace {
 
+template <typename Identifier> json reserved_ids_to_json(const std::set<Identifier>& ids) {
+    auto values = json::array();
+    for (const auto id : ids)
+        values.push_back(id.value);
+    return values;
+}
+
+template <typename Identifier> std::set<Identifier> reserved_ids_from_json(const json& values) {
+    if (!values.is_array())
+        throw json::other_error::create(604, "identity reservations must be arrays", &values);
+    std::set<Identifier> result;
+    std::optional<std::uint64_t> previous;
+    for (const auto& value : values) {
+        const auto id = detail::checked_integer<std::uint64_t>(value, "reserved Score identity");
+        if (previous && id <= *previous)
+            throw json::other_error::create(
+                604, "identity reservations must be strictly ordered without duplicates", &values);
+        result.insert(Identifier{id});
+        previous = id;
+    }
+    return result;
+}
+
 template <typename EnumT>
 EnumT check_enum_range(const json& value, EnumT max_val, const char* name, const json& j) {
     const auto val = detail::checked_integer<int>(value, name);
@@ -76,7 +99,8 @@ json ornament_to_json(const Ornament& o) {
 Ornament ornament_from_json(const json& j) {
     Ornament o;
     o.type = check_enum_range(j.at("type"), OrnamentType::Arpeggio, "OrnamentType", j);
-    o.trill_interval = j.value("trill_interval", static_cast<Interval>(0));
+    o.trill_interval =
+        detail::checked_integer_or<Interval>(j, "trill_interval", 0, "trill interval");
     if (j.contains("accidental"))
         o.accidental =
             detail::checked_integer<std::int8_t>(j.at("accidental"), "ornament accidental");
@@ -497,6 +521,13 @@ KeySignature key_signature_from_json(const json& j, int schema_version) {
     return ks;
 }
 
+std::vector<int> time_signature_groups_from_json(const json& values) {
+    std::vector<int> groups;
+    for (const auto& value : values)
+        groups.push_back(detail::checked_integer<int>(value, "time-signature group"));
+    return groups;
+}
+
 json measure_to_json(const Measure& measure) {
     json j;
     j["bar_number"] = measure.bar_number;
@@ -527,7 +558,7 @@ Measure measure_from_json(const json& j, int schema_version) {
     if (j.contains("local_time")) {
         const auto& encoded = j.at("local_time");
         auto time_signature = TimeSignature::from_groups(
-            encoded.at("groups").get<std::vector<int>>(),
+            time_signature_groups_from_json(encoded.at("groups")),
             detail::checked_integer<int>(encoded.at("denominator"), "time-signature denominator"));
         if (!time_signature)
             throw json::other_error::create(604, "Invalid local time signature", &encoded);
@@ -670,7 +701,8 @@ PartDefinition part_definition_from_json(const json& j) {
     def.abbreviation = j.at("abbreviation").get<std::string>();
     def.instrument_type =
         check_enum_range(j.at("instrument_type"), InstrumentType::Custom, "InstrumentType", j);
-    def.transposition = j.value("transposition", static_cast<Interval>(0));
+    def.transposition =
+        detail::checked_integer_or<Interval>(j, "transposition", 0, "part transposition");
     def.clef =
         j.contains("clef") ? check_enum_range(j.at("clef"), Clef::Tab, "Clef", j) : Clef::Treble;
     def.staff_count = detail::checked_integer_or<std::uint8_t>(j, "staff_count", 1, "staff count");
@@ -992,7 +1024,9 @@ json tone_row_to_json(const ToneRow& tr) {
 
 ToneRow tone_row_from_json(const json& arr) {
     ToneRow tr;
-    for (std::size_t i = 0; i < 12 && i < arr.size(); ++i) {
+    if (!arr.is_array() || arr.size() != tr.elements.size())
+        throw json::other_error::create(604, "tone_row requires exactly 12 pitch classes", &arr);
+    for (std::size_t i = 0; i < tr.elements.size(); ++i) {
         auto pc =
             PitchClass::from_int(detail::checked_integer<int>(arr[i], "tone-row pitch class"));
         if (!pc) throw json::other_error::create(604, "PitchClass out of range [0,11]", &arr);
@@ -1098,7 +1132,7 @@ TimeSignatureMap time_map_from_json(const json& arr) {
     TimeSignatureMap tm;
     for (const auto& j : arr) {
         auto time_signature = TimeSignature::from_groups(
-            j.at("groups").get<std::vector<int>>(),
+            time_signature_groups_from_json(j.at("groups")),
             detail::checked_integer<int>(j.at("denominator"), "time-signature denominator"));
         if (!time_signature)
             throw json::other_error::create(604, "Invalid global time signature", &j);
@@ -1184,6 +1218,12 @@ nlohmann::json score_to_json(const Score& score) {
     j["schema_version"] = SCORE_IR_SCHEMA_VERSION;
     j["id"] = score.id.value;
     j["version"] = score.version;
+    const auto ids = collect_score_identities(score);
+    j["identity_reservations"] = {{"events", reserved_ids_to_json(ids.events)},
+                                  {"parts", reserved_ids_to_json(ids.parts)},
+                                  {"sections", reserved_ids_to_json(ids.sections)},
+                                  {"tuplets", reserved_ids_to_json(ids.tuplets)},
+                                  {"beams", reserved_ids_to_json(ids.beams)}};
 
     json tuning;
     tuning["name"] = score.tuning.name;
@@ -1287,6 +1327,17 @@ Result<Score> score_from_json(const nlohmann::json& j) {
         Score score;
         score.id = ScoreId{detail::checked_integer<std::uint64_t>(j.at("id"), "score id")};
         score.version = detail::checked_integer_or<std::uint64_t>(j, "version", 1, "score version");
+        if (version >= 9 || j.contains("identity_reservations")) {
+            const auto& ids = j.at("identity_reservations");
+            score.identity_reservations.events = reserved_ids_from_json<EventId>(ids.at("events"));
+            score.identity_reservations.parts = reserved_ids_from_json<PartId>(ids.at("parts"));
+            score.identity_reservations.sections =
+                reserved_ids_from_json<SectionId>(ids.at("sections"));
+            score.identity_reservations.tuplets =
+                reserved_ids_from_json<TupletId>(ids.at("tuplets"));
+            score.identity_reservations.beams =
+                reserved_ids_from_json<BeamGroupId>(ids.at("beams"));
+        }
         if (j.contains("state")) {
             if (version >= 5) {
                 throw json::other_error::create(
@@ -1385,6 +1436,14 @@ Result<Score> score_from_json(const nlohmann::json& j) {
             for (const auto& sj : j.at("stale_orchestration_regions")) {
                 score.stale_orchestration_regions.push_back(score_region_from_json(sj));
             }
+        }
+
+        // Old documents can reveal only their actual represented identities.
+        // Never infer that every hole below an imported maximum was used.
+        if (version < 9) {
+            retain_score_identities(score, ScoreIdentityReservations{});
+        } else if (collect_score_identities(score) != score.identity_reservations) {
+            return std::unexpected(ErrorCode::FormatError);
         }
 
         // Full validation on load (§13.3). Structural and rendering-domain

@@ -256,6 +256,36 @@ TEST_CASE("AbsoluteBeat to TickTime", "[score-ir][temporal]") {
     }
 }
 
+TEST_CASE("Time conversions never go backwards and a tick is within half of its beat",
+          "[score-ir][temporal]") {
+    // Score IR invariants 17 to 19: ScoreTime to AbsoluteBeat increases, AbsoluteBeat to TickTime
+    // never decreases, and |tick - 1920 n/d| <= 1/2, that is |2 (tick d - 1920 n)| <= d.
+    auto score = make_test_score(4);
+    auto seven_eight = make_time_signature(7, 8);
+    REQUIRE(seven_eight.has_value());
+    score.time_map.push_back(TimeSignatureEntry{.bar = 3, .time_signature = *seven_eight});
+
+    Beat previous_beat{-1, 1};
+    std::int64_t previous_tick = -1;
+    for (std::uint32_t bar = 1; bar <= 4; ++bar) {
+        const std::int64_t steps = bar < 3 ? 77 * 8 : 77 * 7; // 1/616 of a whole note each
+        for (std::int64_t step = 0; step < steps; ++step) {
+            const auto absolute =
+                score_time_to_absolute_beat(ScoreTime{bar, Beat{step, 616}}, score.time_map);
+            REQUIRE(absolute.has_value());
+            CHECK(*absolute > previous_beat);
+            const auto tick = absolute_beat_to_tick(*absolute);
+            CHECK(tick >= previous_tick);
+            const auto twice_error =
+                2 * (tick * absolute->denominator() - 1920 * absolute->numerator());
+            CHECK(twice_error <= absolute->denominator());
+            CHECK(twice_error >= -absolute->denominator());
+            previous_beat = *absolute;
+            previous_tick = tick;
+        }
+    }
+}
+
 // =============================================================================
 // tick_to_absolute_beat (inverse)
 // =============================================================================

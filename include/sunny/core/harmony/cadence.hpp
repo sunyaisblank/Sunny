@@ -7,12 +7,12 @@
  * harmonic function of consecutive chord pairs.
  *
  * Invariants:
- * - PAC: V→I, root position, soprano on tonic
+ * - PAC: V→I, both in root position, soprano on tonic
  * - IAC: V→I, but not satisfying PAC conditions
  * - Half: *→V
  * - Plagal: IV→I
  * - Deceptive: V→vi
- * - Phrygian half: iv6→V in minor
+ * - Phrygian half: iv6→V in minor, V in root position
  */
 
 #pragma once
@@ -36,7 +36,12 @@ enum class CadenceType {
     Plagal,       ///< Plagal Cadence: IV→I
     Deceptive,    ///< Deceptive Cadence: V→vi
     PhrygianHalf, ///< Phrygian Half Cadence: iv6→V (minor)
-    None          ///< No cadence detected
+    None,         ///< No cadence detected
+    // Traditional phrase-analysis spellings share the same cadence contract.
+    HC = Half,
+    PC = Plagal,
+    DC = Deceptive,
+    Phrygian = PhrygianHalf
 };
 
 /**

@@ -9,9 +9,9 @@
  *
  * Functions:
  * - piano_reduction: collapse all parts to 2-staff piano
- * - short_score: reduce to 4 SATB voices
+ * - short_score: collapse Parts by instrument family
  * - part_extract: single-part score
- * - harmonic_skeleton: strip ornamentation, keep chord tones
+ * - harmonic_skeleton: strip ornamentation and non-chord tones
  * - region_view: extract a region as standalone score
  *
  * Invariants:
@@ -29,14 +29,19 @@ namespace sunny::core {
 /**
  * @brief Collapse all parts into a two-staff piano reduction
  *
- * Treble staff receives notes above middle C (MIDI 60);
- * bass staff receives notes at or below.
+ * The treble staff receives notes at or above middle C (MIDI 60);
+ * the bass staff receives the rest.
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score
- * @return New score with one Piano part and two voices per measure
+ * @return New score with one Piano part; two primary staff voices and any
+ *         additional voices required by grace notes or overlapping unisons.
+ *         Invalid source topology/arithmetic or more than 256 derived voices
+ *         returns an error. Structural allocations are retained exactly;
+ *         split ordinary notes use ties and durations are respelled.
+ *         Notes keep their velocities; hairpins are omitted (SS-IR §8.2.1).
  */
-[[nodiscard]] Score piano_reduction(const Score& score, ScoreId result_id);
+[[nodiscard]] Result<Score> piano_reduction(const Score& score, ScoreId result_id);
 
 /**
  * @brief Collapse parts by instrument family into two-staff condensed score
@@ -48,9 +53,10 @@ namespace sunny::core {
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score
- * @return New score with one part per active instrument family
+ * @return New score with one part per active instrument family, or an error
+ *         when source allocations or the 256-voice output domain are invalid.
  */
-[[nodiscard]] Score short_score(const Score& score, ScoreId result_id);
+[[nodiscard]] Result<Score> short_score(const Score& score, ScoreId result_id);
 
 /**
  * @brief Extract a single part as a standalone score
@@ -75,7 +81,8 @@ namespace sunny::core {
  *
  * Removes grace notes, ornaments, and notes marked as non-chord tones
  * in the harmonic annotation layer. Preserves rhythmic structure by
- * converting removed notes to rests where needed.
+ * converting removed notes to rests where needed. The rest keep their
+ * velocities, within 8 in a hairpin whose dynamic is removed (SS-IR §8.2.4).
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score
@@ -86,8 +93,9 @@ namespace sunny::core {
 /**
  * @brief Extract a rectangular region as a standalone score
  *
- * Creates a new score containing only the events within the given
- * region. Bar numbers are renumbered starting from 1.
+ * Creates a new score of the bars that the region intersects, with every layer
+ * clipped to them. Bar numbers are renumbered starting from 1. Notes keep their
+ * velocities, within 8 where a hairpin is cut (SS-IR §8.2.5).
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score

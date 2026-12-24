@@ -242,6 +242,29 @@ TEST_CASE("knet_strongly_isographic fails on non-uniform diff", "[knet][core]") 
     REQUIRE_FALSE(knet_strongly_isographic(a, b));
 }
 
+TEST_CASE("Strong isography is identity of corresponding labels", "[knet][core]") {
+    const std::vector<KNetEdgeSpec> specs = {
+        {0, 1, TILabel::Kind::T},
+        {1, 2, TILabel::Kind::I},
+        {0, 2, TILabel::Kind::I},
+    };
+    const std::vector<PitchClass> nodes = {0, 4, 7};
+    const auto source = knet_from_nodes(nodes, specs).value();
+    // x + y becomes x + y + 2k, which is unchanged only for k = 0 and the tritone.
+    for (int k = 0; k < 12; ++k) {
+        INFO("k = " << k);
+        const std::vector<PitchClass> moved = {
+            PitchClass::wrapped(0 + k), PitchClass::wrapped(4 + k), PitchClass::wrapped(7 + k)};
+        const auto image = knet_from_nodes(moved, specs).value();
+        CHECK(knet_isographic(source, image));
+        CHECK(knet_strongly_isographic(source, image) == (k == 0 || k == 6));
+    }
+    // Every T-label moves by the same nonzero amount.
+    auto shifted = source;
+    shifted.edges[0].label = TILabel::transposition(source.edges[0].label.index + 1);
+    CHECK_FALSE(knet_strongly_isographic(source, shifted));
+}
+
 // =============================================================================
 // Bounds checking
 // =============================================================================
@@ -266,4 +289,21 @@ TEST_CASE("knet_from_nodes valid unchanged", "[knet][core]") {
     REQUIRE(result.has_value());
     REQUIRE(result->nodes.size() == 3);
     REQUIRE(result->edges.size() == 2);
+}
+
+TEST_CASE("a cycle of three inversions is consistent but not well formed", "[knet][core]") {
+    // Each edge maps its nodes correctly (0+4 = 4, 4+7 = 11, 7+0 = 7), yet three inversions
+    // compose to an inversion, never to the identity.
+    const KNet net{{0, 4, 7},
+                   {{0, 1, TILabel::inversion(4)},
+                    {1, 2, TILabel::inversion(11)},
+                    {2, 0, TILabel::inversion(7)}}};
+    CHECK(knet_edges_consistent(net));
+    CHECK_FALSE(knet_well_formed(net));
+    // Two inversions and a transposition close: T9 takes the last node home to the first.
+    const KNet closed{{0, 4, 7},
+                      {{0, 1, TILabel::inversion(4)},
+                       {1, 2, TILabel::inversion(11)},
+                       {2, 0, TILabel::transposition(5)}}};
+    CHECK(knet_well_formed(closed));
 }

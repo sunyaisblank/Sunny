@@ -118,6 +118,7 @@ TEST_CASE("C4 does not report for MusicXML", "[corpus-ir][validation]") {
     IngestedWork work;
     work.id = IngestedWorkId{1};
     work.ingestion_confidence.source_format = "musicxml";
+    work.ingestion_confidence.metre_confidence = 0.8f;
 
     auto diags = validate_ingested_work(work);
     CHECK_FALSE(has_rule(diags, "C4"));
@@ -381,6 +382,7 @@ TEST_CASE("C10 warns for fewer than 5 works", "[corpus-ir][validation]") {
     profile.id = ComposerProfileId{1};
     profile.name = "Test";
     profile.works = {IngestedWorkId{1}, IngestedWorkId{2}};
+    profile.style_profile.sample_size = 2;
 
     auto diags = validate_composer_profile(profile);
     CHECK(has_rule(diags, "C10"));
@@ -396,6 +398,7 @@ TEST_CASE("C11 reports moderate corpus (5-9 works)", "[corpus-ir][validation]") 
     profile.name = "Test";
     for (std::uint64_t i = 1; i <= 7; ++i)
         profile.works.push_back(IngestedWorkId{i});
+    profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
     auto diags = validate_composer_profile(profile);
     CHECK_FALSE(has_rule(diags, "C10"));
@@ -408,6 +411,7 @@ TEST_CASE("No C10/C11 for 10+ works", "[corpus-ir][validation]") {
     profile.name = "Test";
     for (std::uint64_t i = 1; i <= 15; ++i)
         profile.works.push_back(IngestedWorkId{i});
+    profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
     auto diags = validate_composer_profile(profile);
     CHECK_FALSE(has_rule(diags, "C10"));
@@ -424,6 +428,7 @@ TEST_CASE("C12 warns for period with fewer than 3 works", "[corpus-ir][validatio
     profile.name = "Test";
     for (std::uint64_t i = 1; i <= 10; ++i)
         profile.works.push_back(IngestedWorkId{i});
+    profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
     PeriodProfile pp;
     pp.label = "Early";
@@ -444,6 +449,7 @@ TEST_CASE("C13 reports weak signature pattern", "[corpus-ir][validation]") {
     profile.name = "Test";
     for (std::uint64_t i = 1; i <= 10; ++i)
         profile.works.push_back(IngestedWorkId{i});
+    profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
     SignaturePattern pat;
     pat.id = SignaturePatternId{1};
@@ -461,6 +467,7 @@ TEST_CASE("C13 does not report strong signature", "[corpus-ir][validation]") {
     profile.name = "Test";
     for (std::uint64_t i = 1; i <= 10; ++i)
         profile.works.push_back(IngestedWorkId{i});
+    profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
     SignaturePattern pat;
     pat.id = SignaturePatternId{1};
@@ -584,6 +591,52 @@ TEST_CASE("C14 rejects contradictory root, ownership, period, and range referenc
     }));
 }
 
+TEST_CASE("C14 rejects each period reference that disagrees on its own",
+          "[corpus-ir][validation][consistency]") {
+    CorpusDatabase db;
+    db.composers[1] = create_composer_profile(ComposerProfileId{1}, "Composer");
+    db.composers[1].works = {IngestedWorkId{1}};
+    PeriodProfile period;
+    period.label = "Early";
+    period.year_start = 1800;
+    period.year_end = 1810;
+    period.works = {IngestedWorkId{1}};
+    db.composers[1].period_profiles = {period};
+    WorkMetadata metadata;
+    metadata.composer = ComposerProfileId{1};
+    metadata.period = "Early";
+    metadata.source_format = "manual";
+    db.works[1] = create_ingested_work(IngestedWorkId{1}, metadata);
+    REQUIRE_FALSE(has_rule(validate_corpus(db), "C14"));
+    auto& stored = db.composers[1].period_profiles[0];
+
+    SECTION("a period names an absent work") {
+        stored.works.push_back(IngestedWorkId{404});
+    }
+    SECTION("a period names a work twice") {
+        stored.works.push_back(IngestedWorkId{1});
+    }
+    SECTION("a period ends before it starts") {
+        stored.year_end = 1790;
+    }
+    SECTION("the work names another period") {
+        db.works[1].metadata.period = "Late";
+    }
+    SECTION("the period leaves out its work") {
+        stored.works.clear();
+    }
+    SECTION("two periods overlap") {
+        auto late = period;
+        late.label = "Late";
+        late.year_start = 1810;
+        late.year_end = 1820;
+        late.works.clear();
+        db.composers[1].period_profiles.push_back(late);
+    }
+    CHECK(has_rule(validate_corpus(db), "C14"));
+    CHECK_FALSE(is_corpus_valid(db));
+}
+
 TEST_CASE("is_corpus_valid returns false with errors", "[corpus-ir][validation]") {
     CorpusDatabase db;
     IngestedWork work;
@@ -645,7 +698,8 @@ TEST_CASE("empty and single-pitch scores produce empty harmonic analysis",
 
         // create_score fills every measure with whole-measure rests
         auto harmonic = analyze_harmonic(*score_result);
-        CHECK(harmonic.chord_vocabulary.empty());
+        REQUIRE(harmonic);
+        CHECK(harmonic->chord_vocabulary.empty());
     }
 
     SECTION("single pitch per beat is excluded from chord recognition") {
@@ -662,7 +716,8 @@ TEST_CASE("empty and single-pitch scores produce empty harmonic analysis",
         // recognize_chord requires >= 2 pitch classes, so a single
         // pitch produces no chord vocabulary entries
         auto harmonic = analyze_harmonic(score);
-        CHECK(harmonic.chord_vocabulary.empty());
+        REQUIRE(harmonic);
+        CHECK(harmonic->chord_vocabulary.empty());
     }
 }
 
@@ -777,6 +832,7 @@ TEST_CASE("Corpus boundary values at validation thresholds", "[corpus-ir][valida
         profile.name = "Test";
         for (std::uint64_t i = 1; i <= 5; ++i)
             profile.works.push_back(IngestedWorkId{i});
+        profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
         auto diags = validate_composer_profile(profile);
         CHECK_FALSE(has_rule(diags, "C10"));
@@ -788,6 +844,7 @@ TEST_CASE("Corpus boundary values at validation thresholds", "[corpus-ir][valida
         profile.name = "Test";
         for (std::uint64_t i = 1; i <= 10; ++i)
             profile.works.push_back(IngestedWorkId{i});
+        profile.style_profile.sample_size = static_cast<std::uint32_t>(profile.works.size());
 
         SignaturePattern pat;
         pat.id = SignaturePatternId{1};
@@ -798,4 +855,38 @@ TEST_CASE("Corpus boundary values at validation thresholds", "[corpus-ir][valida
         auto diags = validate_composer_profile(profile);
         CHECK_FALSE(has_rule(diags, "C13"));
     }
+}
+
+TEST_CASE("C8 also warns for a work that is too short to repeat a theme",
+          "[corpus-ir][validation]") {
+    IngestedWork work;
+    work.id = IngestedWorkId{1};
+    work.analysis_complete = true;
+    work.analysis.formal_analysis.total_duration_bars = 8;
+    CHECK(has_rule(validate_ingested_work(work), "C8"));
+}
+
+TEST_CASE("C9 reports a work without orchestration analysis", "[corpus-ir][validation]") {
+    IngestedWork work;
+    work.id = IngestedWorkId{1};
+    CHECK_FALSE(has_rule(validate_ingested_work(work), "C9"));
+    work.analysis_complete = true;
+    // One instrument, one voice: the plainest single-instrument work.
+    work.analysis.melodic_analysis.per_voice_analysis.resize(1);
+    CHECK(has_rule(validate_ingested_work(work), "C9"));
+    work.analysis.orchestration_analysis = OrchestrationAnalysisRecord{};
+    CHECK_FALSE(has_rule(validate_ingested_work(work), "C9"));
+}
+
+TEST_CASE("C10 and C11 count the analysed works behind the profile", "[corpus-ir][validation]") {
+    ComposerProfile profile;
+    profile.id = ComposerProfileId{1};
+    for (std::uint64_t i = 1; i <= 12; ++i)
+        profile.works.push_back(IngestedWorkId{i});
+    CHECK(has_rule(validate_composer_profile(profile), "C10"));
+    profile.style_profile.sample_size = 9;
+    CHECK(has_rule(validate_composer_profile(profile), "C11"));
+    profile.style_profile.sample_size = 10;
+    CHECK_FALSE(has_rule(validate_composer_profile(profile), "C10"));
+    CHECK_FALSE(has_rule(validate_composer_profile(profile), "C11"));
 }

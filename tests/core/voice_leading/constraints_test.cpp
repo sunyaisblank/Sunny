@@ -620,3 +620,82 @@ TEST_CASE("check_voice_leading reports mismatched voice counts", "[voiceleading]
         REQUIRE_FALSE(found);
     }
 }
+
+TEST_CASE("Default severities follow the constraint table", "[voiceleading][core]") {
+    const auto severities = default_constraint_config().severities;
+    const std::pair<VLConstraintRule, ConstraintSeverity> table[] = {
+        {VLConstraintRule::NoParallelFifths, ConstraintSeverity::Error},
+        {VLConstraintRule::NoParallelOctaves, ConstraintSeverity::Error},
+        {VLConstraintRule::NoDirectFifthsOctaves, ConstraintSeverity::Warning},
+        {VLConstraintRule::LeadingToneResolution, ConstraintSeverity::Warning},
+        {VLConstraintRule::SeventhResolvesDown, ConstraintSeverity::Warning},
+        {VLConstraintRule::NoVoiceCrossing, ConstraintSeverity::Warning},
+        {VLConstraintRule::NoLargeLeaps, ConstraintSeverity::Preference},
+        {VLConstraintRule::StepwiseAfterLeap, ConstraintSeverity::Preference},
+        {VLConstraintRule::CompleteChords, ConstraintSeverity::Preference},
+        {VLConstraintRule::DoubleTheRoot, ConstraintSeverity::Preference},
+        {VLConstraintRule::NoDoubleLeadingTone, ConstraintSeverity::Error},
+    };
+    CHECK(severities.size() == std::size(table));
+    for (const auto& [rule, severity] : table)
+        CHECK(severities.at(rule) == severity);
+}
+
+TEST_CASE("Leading tone and chordal seventh resolve by their own step", "[voiceleading][core]") {
+    const auto config = default_constraint_config(); // C major
+    const auto broken =
+        [&](const ChordVoicing& from, const ChordVoicing& to, VLConstraintRule rule) {
+            const auto violations = check_voice_leading(from, to, config);
+            return std::any_of(violations.begin(), violations.end(), [&](const auto& violation) {
+                return violation.rule == rule;
+            });
+        };
+    constexpr auto LEADING = VLConstraintRule::LeadingToneResolution;
+    constexpr auto SEVENTH = VLConstraintRule::SeventhResolvesDown;
+    const auto v7 = make_voicing(7, "7", {43, 59, 62, 65});
+
+    // V7 → I: B rises to C, F falls to E.
+    CHECK_FALSE(broken(v7, make_voicing(0, "major", {48, 60, 60, 64}), LEADING));
+    CHECK_FALSE(broken(v7, make_voicing(0, "major", {48, 60, 60, 64}), SEVENTH));
+    // B falling a major seventh to C is not the resolution, nor is F leaping down to C.
+    CHECK(broken(v7, make_voicing(0, "major", {48, 48, 55, 64}), LEADING));
+    CHECK(broken(v7, make_voicing(0, "major", {48, 60, 60, 60}), SEVENTH));
+    // iii → IV and the like: the mediant's fifth is not a leading tone there.
+    CHECK_FALSE(broken(make_voicing(4, "minor", {52, 59, 64, 67}),
+                       make_voicing(5, "major", {53, 57, 65, 69}),
+                       LEADING));
+    // The diminished seventh of vii°7 falls too: A flat to G.
+    const auto vii = make_voicing(11, "dim7", {47, 62, 65, 68});
+    CHECK_FALSE(broken(vii, make_voicing(0, "major", {48, 60, 64, 67}), SEVENTH));
+    CHECK(broken(vii, make_voicing(0, "major", {48, 60, 64, 72}), SEVENTH));
+}
+
+TEST_CASE("Direct fifths, a falling seventh and a doubled leading tone follow the constraint table",
+          "[voiceleading][core]") {
+    const auto broken =
+        [](const ChordVoicing& from, const ChordVoicing& to, VLConstraintRule rule) {
+            const auto violations = check_voice_leading(from, to, test_config());
+            return std::ranges::any_of(violations, [&](const auto& v) { return v.rule == rule; });
+        };
+    constexpr auto DIRECT = VLConstraintRule::NoDirectFifthsOctaves;
+    const auto two = [](PitchClass root, MidiNote bass, MidiNote soprano) {
+        return make_voicing(root, "major", {bass, soprano});
+    };
+    // Both rise into the twelfth F3-C5: a leap in the soprano is a fault, a semitone is not.
+    CHECK(broken(two(0, 48, 64), two(5, 53, 72), DIRECT));
+    CHECK_FALSE(broken(two(0, 48, 71), two(5, 53, 72), DIRECT));
+    CHECK(broken(two(0, 48, 69), two(5, 53, 72), DIRECT));       // a minor third is already a leap
+    CHECK_FALSE(broken(two(5, 53, 64), two(0, 48, 67), DIRECT)); // contrary motion
+
+    // In V7 to i the seventh falls a whole tone, F to E flat.
+    const auto v7 = make_voicing(7, "7", {43, 59, 62, 65});
+    CHECK_FALSE(broken(
+        v7, make_voicing(0, "minor", {48, 60, 60, 63}), VLConstraintRule::SeventhResolvesDown));
+    CHECK(broken(
+        v7, make_voicing(0, "minor", {48, 60, 60, 67}), VLConstraintRule::SeventhResolvesDown));
+
+    constexpr auto DOUBLED = VLConstraintRule::NoDoubleLeadingTone;
+    const auto tonic = make_voicing(0, "major", {48, 60, 67, 72});
+    CHECK(broken(tonic, make_voicing(7, "major", {47, 62, 67, 71}), DOUBLED));
+    CHECK_FALSE(broken(tonic, make_voicing(7, "major", {43, 62, 67, 71}), DOUBLED));
+}

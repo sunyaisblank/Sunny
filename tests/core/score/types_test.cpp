@@ -117,7 +117,47 @@ TEST_CASE("default_velocity ranges", "[score-ir][types]") {
     CHECK(default_velocity(DynamicLevel::mf) == 88);
     CHECK(default_velocity(DynamicLevel::f) == 104);
     CHECK(default_velocity(DynamicLevel::ffff) == 127);
-    CHECK(default_velocity(DynamicLevel::sfz) == 120);
+    CHECK(default_velocity(DynamicLevel::sfz) == 116);
+}
+
+TEST_CASE("every dynamic level lies in its tabulated velocity range", "[score-ir][types]") {
+    // Score IR 4.5.5; fp attacks at f, and sfz and sfp at ff.
+    struct Row {
+        DynamicLevel level;
+        int low;
+        int high;
+    };
+    for (const auto& row : {Row{DynamicLevel::pppp, 8, 15},
+                            Row{DynamicLevel::ppp, 16, 31},
+                            Row{DynamicLevel::pp, 32, 47},
+                            Row{DynamicLevel::p, 48, 63},
+                            Row{DynamicLevel::mp, 64, 79},
+                            Row{DynamicLevel::mf, 80, 95},
+                            Row{DynamicLevel::f, 96, 111},
+                            Row{DynamicLevel::ff, 112, 119},
+                            Row{DynamicLevel::fff, 120, 125},
+                            Row{DynamicLevel::ffff, 126, 127},
+                            Row{DynamicLevel::fp, 96, 111},
+                            Row{DynamicLevel::sfz, 112, 119},
+                            Row{DynamicLevel::sfp, 112, 119}}) {
+        CAPTURE(static_cast<int>(row.level));
+        CHECK(default_velocity(row.level) >= row.low);
+        CHECK(default_velocity(row.level) <= row.high);
+    }
+    CHECK(default_velocity(DynamicLevel::fp) == default_velocity(DynamicLevel::f));
+    CHECK(default_velocity(DynamicLevel::sfz) == default_velocity(DynamicLevel::ff));
+    CHECK(default_velocity(DynamicLevel::sfp) == default_velocity(DynamicLevel::ff));
+}
+
+TEST_CASE("every articulation has its tabulated duration factor", "[score-ir][types]") {
+    // Score IR 9.4.1
+    CHECK(articulation_duration_ratio(ArticulationType::Tenuto) == Beat{1, 1});
+    CHECK(articulation_duration_ratio(ArticulationType::Portato) == Beat{3, 4});
+    CHECK(articulation_duration_ratio(ArticulationType::Staccato) == Beat{1, 2});
+    CHECK(articulation_duration_ratio(ArticulationType::Staccatissimo) == Beat{1, 4});
+    CHECK(articulation_duration_ratio(ArticulationType::Accent) == Beat{1, 1});
+    CHECK(articulation_duration_ratio(ArticulationType::Marcato) == Beat{17, 20});
+    CHECK(articulation_duration_ratio(ArticulationType::Fermata) == Beat{7, 4});
 }
 
 // =============================================================================

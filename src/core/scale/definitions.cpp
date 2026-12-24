@@ -29,7 +29,7 @@ ScaleDefinition make_scale(std::string_view name,
 }
 
 // Built-in scale database
-const std::array<ScaleDefinition, 37> SCALE_DATABASE = {{
+const std::array<ScaleDefinition, 38> SCALE_DATABASE = {{
     // Diatonic modes
     make_scale("major", SCALE_MAJOR, "Ionian mode"),
     make_scale("ionian", SCALE_MAJOR, "Major scale"),
@@ -102,10 +102,11 @@ const std::array<ScaleDefinition, 37> SCALE_DATABASE = {{
     make_scale(
         "prometheus", std::array<Interval, 6>{0, 2, 4, 6, 9, 10}, "Scriabin's mystic chord scale"),
     make_scale("augmented", std::array<Interval, 6>{0, 3, 4, 7, 8, 11}, "Symmetric augmented"),
+    make_scale("tritone", std::array<Interval, 2>{0, 6}, "Tritone cycle"),
 }};
 
 // Scale name list for enumeration
-constexpr std::array<std::string_view, 37> SCALE_NAMES = {{"major",
+constexpr std::array<std::string_view, 38> SCALE_NAMES = {{"major",
                                                            "ionian",
                                                            "minor",
                                                            "aeolian",
@@ -141,7 +142,8 @@ constexpr std::array<std::string_view, 37> SCALE_NAMES = {{"major",
                                                            "bebop_dominant",
                                                            "bebop_minor",
                                                            "prometheus",
-                                                           "augmented"}};
+                                                           "augmented",
+                                                           "tritone"}};
 
 // Case-insensitive string comparison
 bool iequals(std::string_view a, std::string_view b) {

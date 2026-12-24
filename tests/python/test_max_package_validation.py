@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -16,17 +17,50 @@ from types import ModuleType
 import pytest
 
 
-def _validator_module() -> ModuleType:
-    path = Path(__file__).parents[1] / "max_sdk_headers" / "validate_staged_package.py"
-    specification = importlib.util.spec_from_file_location("sunny_staged_max_validator", path)
+def _validator_module(name: str) -> ModuleType:
+    path = Path(__file__).parents[1] / "max_sdk_headers" / f"{name}.py"
+    specification = importlib.util.spec_from_file_location(f"sunny_max_{name}", path)
     assert specification is not None and specification.loader is not None
     module = importlib.util.module_from_spec(specification)
     specification.loader.exec_module(module)
     return module
 
 
-VALIDATOR = _validator_module()
+VALIDATOR = _validator_module("validate_staged_package")
+METADATA = _validator_module("validate_metadata")
 OBJECTS: tuple[str, ...] = VALIDATOR.OBJECTS
+
+
+@pytest.mark.parametrize(
+    ("relative", "original", "changed", "reason"),
+    [
+        (
+            "source/sunny.lfo_tilde/sunny.lfo_tilde.cpp",
+            '"phase", A_FLOAT',
+            '"phase", A_LONG',
+            "phase",
+        ),
+        ("source/sunny.lfo_tilde/sunny.lfo_tilde.cpp", "t_atom_long seed", "long seed", "seed"),
+        ("source/sunny.clock_tilde/sunny.clock_tilde.cpp", '"pause", 0', '"halt", 0', "metadata"),
+        ("docs/sunny.hold~.maxref.xml", 'type="float"', 'type="int"', "metadata mismatch"),
+        ("help/sunny.adsr~.maxhelp", '"trigger"', '"bang"', "omits methods"),
+        ("help/sunny.events.maxhelp", "zl nth 3", "zl nth 2", "xnoteout example"),
+    ],
+)
+def test_max_metadata_describes_the_registered_methods(
+    tmp_path: Path, relative: str, original: str, changed: str, reason: str
+) -> None:
+    """Accept the authored package and reject one drifted schema, handler or example."""
+    package = tmp_path / "max-package"
+    shutil.copytree(Path(__file__).parents[2] / "max-package", package)
+    METADATA.validate_metadata(package)
+
+    path = package / relative
+    text = path.read_text(encoding="utf-8")
+    assert original in text
+    path.write_text(text.replace(original, changed), encoding="utf-8")
+    with pytest.raises(ValueError, match=reason):
+        METADATA.validate_metadata(package)
 
 
 def _stage_authored_package(source: Path, staged: Path, platform: str) -> None:
@@ -190,6 +224,95 @@ def test_max_archive_repeat_is_identical_and_changed_inputs_are_declined(tmp_pat
     assert (archive.read_bytes(), sidecar.read_bytes()) == before
 
 
+def test_max_archive_normalizes_copy_metadata_in_both_zip_headers(tmp_path: Path) -> None:
+    """Explicitly different access times cannot change an immutable package pair."""
+    staged = tmp_path / "package"
+    staged.mkdir()
+    content = staged / "content.txt"
+    content.write_bytes(b"original")
+    archive = tmp_path / "Sunny.zip"
+    sidecar = Path(f"{archive}.sha256")
+    script = Path(__file__).parents[2] / "max-package" / "cmake" / "CreateArchive.cmake"
+    driver = tmp_path / "controlled-copy-metadata.cmake"
+    # Set the actual COPY result's times at the filesystem boundary. No sleep
+    # or guessed clock crossing is required, and the real archiver still runs.
+    driver.write_text(
+        "macro(file)\n"
+        "  _file(${ARGV})\n"
+        '  if("${ARGV0}" STREQUAL "COPY")\n'
+        "    execute_process(COMMAND\n"
+        f'      "{Path(sys.executable).as_posix()}" -c\n'
+        '      "import os,pathlib,sys; root=pathlib.Path(sys.argv[1]); '
+        "t=int(sys.argv[2]); [os.utime(p,(t,t)) for p in [root,*root.rglob('*')]]\"\n"
+        '      "${_work}/Sunny" "${SUNNY_TEST_COPY_TIMESTAMP}"\n'
+        "      RESULT_VARIABLE _metadata_result)\n"
+        "    if(NOT _metadata_result EQUAL 0)\n"
+        '      message(FATAL_ERROR "Controlled copied-file metadata failed")\n'
+        "    endif()\n"
+        "  endif()\n"
+        "endmacro()\n"
+        f'include("{script.as_posix()}")\n',
+        encoding="utf-8",
+    )
+
+    def run(timestamp: int):
+        return subprocess.run(
+            [
+                "cmake",
+                f"-DSUNNY_MAX_STAGED_PACKAGE={staged}",
+                f"-DSUNNY_MAX_ARCHIVE={archive}",
+                f"-DSUNNY_TEST_COPY_TIMESTAMP={timestamp}",
+                "-P",
+                str(driver),
+            ],
+            # The package owns its fixed clock; ambient build settings must
+            # neither override its epoch nor alter the ZIP DOS calendar date.
+            env={**os.environ, "SOURCE_DATE_EPOCH": "0", "TZ": "America/Los_Angeles"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    first = run(946684800)  # 2000, far from the package's declared 1980 epoch.
+    assert first.returncode == 0, first.stderr
+    before = archive.read_bytes(), sidecar.read_bytes()
+    with zipfile.ZipFile(archive) as zipped:
+        assert zipped.read("Sunny/content.txt") == b"original"
+        assert {entry.filename for entry in zipped.infolist()} == {"Sunny/", "Sunny/content.txt"}
+        for entry in zipped.infolist():
+            assert entry.date_time == (1980, 1, 1, 0, 0, 0)
+            name_length, extra_length = struct.unpack_from(
+                "<HH", before[0], entry.header_offset + 26
+            )
+            offset = entry.header_offset + 30 + name_length
+            local_extra = before[0][offset : offset + extra_length]
+            for extra in (local_extra, entry.extra):
+                offset = 0
+                timestamp_fields = 0
+                while offset < len(extra):
+                    identifier, length = struct.unpack_from("<HH", extra, offset)
+                    data = extra[offset + 4 : offset + 4 + length]
+                    assert len(data) == length
+                    if identifier == 0x5455:  # UT: actual ZIP timestamp extra.
+                        assert data[0] & 1 and len(data) >= 5
+                        assert (len(data) - 1) % 4 == 0
+                        for value_offset in range(1, len(data), 4):
+                            assert struct.unpack_from("<I", data, value_offset)[0] == 315532800
+                            timestamp_fields += 1
+                    offset += 4 + length
+                assert offset == len(extra) and timestamp_fields > 0
+
+    second = run(978307200)  # 2001; the original --mtime-only writer differs.
+    assert second.returncode == 0, second.stderr
+    assert "Retained identical" in second.stdout
+    assert (archive.read_bytes(), sidecar.read_bytes()) == before
+    assert not Path(f"{archive}.work").exists()
+    content.write_bytes(b"changed")
+    declined = run(1009843200)
+    assert declined.returncode != 0 and "different bytes" in declined.stderr
+    assert (archive.read_bytes(), sidecar.read_bytes()) == before
+
+
 @pytest.mark.parametrize("occupied", ["archive", "sidecar"])
 def test_max_archive_does_not_replace_an_incomplete_destination(
     tmp_path: Path, occupied: str
@@ -245,10 +368,12 @@ def test_max_archive_checksum_collision_rolls_back_only_its_new_zip(tmp_path: Pa
     # Inject the competing writer at the filesystem rename boundary; all real archive and
     # publication operations still execute through CMake's original file command.
     driver.write_text(
+        # Compare the canonical filename used by file(RENAME), including Windows separators.
+        f'set(_collision "{archive.resolve().as_posix()}.sha256")\n'
         "macro(file)\n"
         '  if("${ARGV0}" STREQUAL "RENAME" AND\n'
-        '     "${ARGV2}" STREQUAL "${SUNNY_MAX_ARCHIVE}.sha256")\n'
-        '    _file(WRITE "${SUNNY_MAX_ARCHIVE}.sha256" "competing checksum")\n'
+        '     "${ARGV2}" STREQUAL "${_collision}")\n'
+        '    _file(WRITE "${_collision}" "competing checksum")\n'
         "  endif()\n"
         "  _file(${ARGV})\n"
         "endmacro()\n"

@@ -13,6 +13,7 @@
 #include <sunny/core/score/score_document.hpp>
 #include <sunny/core/score/workflows.hpp>
 #include <thread>
+#include <type_traits>
 
 using namespace std::chrono_literals;
 using namespace sunny::core;
@@ -51,6 +52,10 @@ TEST_CASE("ScoreDocument rejects an invalid initial value", "[score-ir][concurre
 }
 
 TEST_CASE("ScoreDocument publishes immutable versioned snapshots", "[score-ir][concurrency]") {
+    // No holder of a snapshot can write through it.
+    STATIC_REQUIRE(std::is_const_v<
+                   std::remove_reference_t<decltype(*std::declval<ScoreDocument>().snapshot())>>);
+
     ScoreDocument document = make_document("Before");
     ScoreDocument second_handle = document;
     const auto before = document.snapshot();
@@ -120,6 +125,7 @@ TEST_CASE("ScoreDocument readers retain the old version during candidate work",
 
     std::thread writer([&] {
         writer_result = document.transact([&](Score& candidate) -> Result<void> {
+            candidate.metadata.title = "Half done";
             writer_entered.count_down();
             release_writer.wait();
             candidate.metadata.title = "New commit";
@@ -128,14 +134,20 @@ TEST_CASE("ScoreDocument readers retain the old version during candidate work",
     });
 
     writer_entered.wait();
-    auto reader = std::async(std::launch::async, [&] { return document.snapshot(); });
+    auto reader = std::async(std::launch::async, [&] {
+        auto snapshot = document.snapshot();
+        return std::pair{snapshot, snapshot->metadata.title};
+    });
     const auto reader_status = reader.wait_for(250ms);
     release_writer.count_down();
     writer.join();
 
     REQUIRE(reader_status == std::future_status::ready);
-    const auto during = reader.get();
+    // The reader saw one complete version while the edit was half done, and still holds it.
+    const auto [during, title_when_read] = reader.get();
+    CHECK(title_when_read == "Committed");
     CHECK(during->metadata.title == "Committed");
+    CHECK(during->version == 1);
     REQUIRE(writer_result.has_value());
     REQUIRE(writer_result->has_value());
     CHECK(document.snapshot()->metadata.title == "New commit");
@@ -182,4 +194,54 @@ TEST_CASE("ScoreDocument serializes writers on shared handles", "[score-ir][conc
     REQUIRE(second_result.has_value());
     CHECK(*second_result == **first_result + 1);
     CHECK(document.snapshot()->metadata.title == "Second");
+}
+
+TEST_CASE("ScoreDocument snapshot restoration retains retired identities",
+          "[score-ir][concurrency][identity][reservation]") {
+    auto document = make_document();
+    const auto original = document.snapshot();
+    const auto part = original->parts[0].id;
+    const Note c{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}};
+    REQUIRE(document.transact([&](Score& candidate) {
+        return insert_note(candidate, part, 1, 0, Beat::zero(), c, Beat::one());
+    }));
+    const auto first_note_id = document.snapshot()->parts[0].measures[0].voices[0].events[0].id;
+    REQUIRE(document.transact([&](Score& candidate) -> VoidResult {
+        candidate = *original;
+        return {};
+    }));
+    REQUIRE(document.snapshot()->identity_reservations.events.contains(first_note_id));
+    REQUIRE(document.version() == original->version + 2);
+    REQUIRE(document.transact([&](Score& candidate) {
+        return insert_note(candidate, part, 1, 0, Beat::zero(), c, Beat::one());
+    }));
+    const auto second_note_id = document.snapshot()->parts[0].measures[0].voices[0].events[0].id;
+    REQUIRE(second_note_id != first_note_id);
+    REQUIRE(original->parts[0].measures[0].voices[0].events[0].is_rest());
+}
+
+TEST_CASE("failed ScoreDocument candidate allocation does not consume identities",
+          "[score-ir][concurrency][identity][reservation][atomicity]") {
+    auto document = make_document();
+    const auto before = document.snapshot();
+    const auto part = before->parts[0].id;
+    const Note c{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}};
+    auto failed = document.transact([&](Score& candidate) -> VoidResult {
+        auto inserted = insert_note(candidate, part, 1, 0, Beat::zero(), c, Beat::one());
+        REQUIRE(inserted);
+        return std::unexpected(ErrorCode::InvalidMutation);
+    });
+    REQUIRE_FALSE(failed);
+    REQUIRE(document.snapshot() == before);
+    REQUIRE(document.snapshot()->identity_reservations == before->identity_reservations);
+    auto clean = ScoreDocument::create(*before).value();
+    REQUIRE(document.transact([&](Score& candidate) {
+        return insert_note(candidate, part, 1, 0, Beat::zero(), c, Beat::one());
+    }));
+    REQUIRE(clean.transact([&](Score& candidate) {
+        return insert_note(candidate, part, 1, 0, Beat::zero(), c, Beat::one());
+    }));
+    REQUIRE(document.snapshot()->identity_reservations == clean.snapshot()->identity_reservations);
+    REQUIRE(document.snapshot()->parts[0].measures[0].voices[0].events[0].id ==
+            clean.snapshot()->parts[0].measures[0].voices[0].events[0].id);
 }

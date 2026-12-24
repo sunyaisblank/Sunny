@@ -6,13 +6,30 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sunny/infrastructure/mcp/server.hpp>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace sunny::infrastructure {
 
@@ -23,6 +40,222 @@ constexpr std::string_view LATEST_LEGACY_PROTOCOL_VERSION = "2025-11-25";
 constexpr std::string_view SERVER_NAME = "sunny-mcp";
 constexpr std::string_view SERVER_VERSION = "0.4.0";
 
+class StreamIo final : public McpIo {
+  public:
+    StreamIo(std::istream& input, std::ostream& output) : input_(input), output_(output) {}
+    McpReadResult read(char& byte, const std::atomic<bool>& running) override {
+        if (!running.load()) return McpReadResult::Stopped;
+        const bool read_byte = static_cast<bool>(input_.get(byte));
+        if (!running.load()) return McpReadResult::Stopped;
+        return read_byte ? McpReadResult::Byte : McpReadResult::End;
+    }
+    bool write(std::string_view line,
+               std::chrono::steady_clock::time_point deadline,
+               const std::atomic<bool>& running) override {
+        if (!running.load() || std::chrono::steady_clock::now() >= deadline) return false;
+        output_.write(line.data(), static_cast<std::streamsize>(line.size()));
+        output_.flush();
+        return static_cast<bool>(output_) && std::chrono::steady_clock::now() < deadline;
+    }
+
+  private:
+    std::istream& input_;
+    std::ostream& output_;
+};
+
+#ifndef _WIN32
+/** The process owns stdio. Restore inherited descriptor flags on every exit. */
+class StdioIo final : public McpIo {
+  public:
+    StdioIo() {
+        input_flags_ = ::fcntl(STDIN_FILENO, F_GETFL);
+        output_flags_ = ::fcntl(STDOUT_FILENO, F_GETFL);
+        if (input_flags_ < 0 || output_flags_ < 0)
+            throw std::runtime_error("Cannot inspect MCP stdio descriptors");
+        if (::fcntl(STDIN_FILENO, F_SETFL, input_flags_ | O_NONBLOCK) < 0)
+            throw std::runtime_error("Cannot bound MCP input");
+        if (::fcntl(STDOUT_FILENO, F_SETFL, output_flags_ | O_NONBLOCK) < 0) {
+            ::fcntl(STDIN_FILENO, F_SETFL, input_flags_);
+            throw std::runtime_error("Cannot bound MCP output");
+        }
+        struct sigaction ignore {};
+        ignore.sa_handler = SIG_IGN;
+        (void)sigemptyset(&ignore.sa_mask);
+        if (::sigaction(SIGPIPE, &ignore, &previous_pipe_) < 0) {
+            ::fcntl(STDIN_FILENO, F_SETFL, input_flags_);
+            ::fcntl(STDOUT_FILENO, F_SETFL, output_flags_);
+            throw std::runtime_error("Cannot contain closed MCP output");
+        }
+    }
+    ~StdioIo() override {
+        ::fcntl(STDIN_FILENO, F_SETFL, input_flags_);
+        ::fcntl(STDOUT_FILENO, F_SETFL, output_flags_);
+        ::sigaction(SIGPIPE, &previous_pipe_, nullptr);
+    }
+    McpReadResult read(char& byte, const std::atomic<bool>& running) override {
+        while (running.load()) {
+            if (offset_ < available_) {
+                byte = buffer_[offset_++];
+                return McpReadResult::Byte;
+            }
+            pollfd descriptor{STDIN_FILENO, POLLIN, 0};
+            const auto ready = ::poll(&descriptor, 1, 50);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("MCP input poll failed");
+            }
+            if (ready == 0) continue;
+            const auto count = ::read(STDIN_FILENO, buffer_.data(), buffer_.size());
+            if (count == 0) return McpReadResult::End;
+            if (count < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                throw std::runtime_error("MCP input read failed");
+            }
+            available_ = static_cast<std::size_t>(count);
+            offset_ = 0;
+        }
+        return McpReadResult::Stopped;
+    }
+    bool write(std::string_view line,
+               std::chrono::steady_clock::time_point deadline,
+               const std::atomic<bool>& running) override {
+        std::size_t offset = 0;
+        while (offset < line.size() && running.load()) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (remaining.count() <= 0) return false;
+            pollfd descriptor{STDOUT_FILENO, POLLOUT, 0};
+            const auto ready = ::poll(
+                &descriptor, 1, static_cast<int>(std::min<std::int64_t>(50, remaining.count())));
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (ready == 0) continue;
+            const auto written = ::write(STDOUT_FILENO, line.data() + offset, line.size() - offset);
+            if (written < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return false;
+            }
+            if (written == 0) return false;
+            offset += static_cast<std::size_t>(written);
+        }
+        return offset == line.size();
+    }
+
+  private:
+    int input_flags_ = -1, output_flags_ = -1;
+    struct sigaction previous_pipe_ {};
+    std::array<char, 16384> buffer_{};
+    std::size_t offset_ = 0, available_ = 0;
+};
+#else
+// The standalone Windows server accepts byte pipes only. A console or file
+// cannot supply the same bounded cancellation and output guarantees.
+class StdioIo final : public McpIo {
+    class Pipe {
+      public:
+        explicit Pipe(DWORD stream) : handle_(::GetStdHandle(stream)) {
+            DWORD flags = 0;
+            if (::GetFileType(handle_) != FILE_TYPE_PIPE ||
+                !::GetNamedPipeInfo(handle_, &flags, nullptr, nullptr, nullptr) ||
+                (flags & PIPE_TYPE_MESSAGE) != 0 ||
+                !::GetNamedPipeHandleStateW(
+                    handle_, &previous_, nullptr, nullptr, nullptr, nullptr, 0))
+                throw std::runtime_error("Windows MCP stdio requires byte pipes");
+            DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+            if (!::SetNamedPipeHandleState(handle_, &mode, nullptr, nullptr))
+                throw std::runtime_error("Cannot bound Windows MCP pipe");
+        }
+        Pipe(const Pipe&) = delete;
+        Pipe& operator=(const Pipe&) = delete;
+        ~Pipe() { ::SetNamedPipeHandleState(handle_, &previous_, nullptr, nullptr); }
+        HANDLE get() const noexcept { return handle_; }
+
+      private:
+        HANDLE handle_;
+        DWORD previous_ = 0;
+    };
+
+    // Pipe buffers can be 4 KiB and a Windows sleep can last a 16 ms scheduler
+    // tick. Yield while a transfer is moving so large messages meet the output
+    // deadline; sleep once the peer has been idle.
+    class Pace {
+      public:
+        void progressed() noexcept { last_ = std::chrono::steady_clock::now(); }
+        void wait() const {
+            if (std::chrono::steady_clock::now() - last_ < std::chrono::milliseconds(5))
+                std::this_thread::yield();
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+      private:
+        std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+    };
+
+  public:
+    McpReadResult read(char& byte, const std::atomic<bool>& running) override {
+        while (running.load()) {
+            if (offset_ < available_) {
+                byte = buffer_[offset_++];
+                return McpReadResult::Byte;
+            }
+            DWORD count = 0;
+            if (!::ReadFile(input_.get(),
+                            buffer_.data(),
+                            static_cast<DWORD>(buffer_.size()),
+                            &count,
+                            nullptr)) {
+                const DWORD error = ::GetLastError();
+                if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED)
+                    return McpReadResult::End;
+                if (error != ERROR_NO_DATA) throw std::runtime_error("MCP input read failed");
+            }
+            if (!count) {
+                input_pace_.wait();
+                continue;
+            }
+            input_pace_.progressed();
+            offset_ = 0;
+            available_ = count;
+        }
+        return McpReadResult::Stopped;
+    }
+
+    bool write(std::string_view line,
+               std::chrono::steady_clock::time_point deadline,
+               const std::atomic<bool>& running) override {
+        std::size_t chunk = 4096;
+        Pace pace;
+        while (!line.empty() && running.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            DWORD count = 0;
+            const auto requested = static_cast<DWORD>(std::min(chunk, line.size()));
+            if (!::WriteFile(output_.get(), line.data(), requested, &count, nullptr)) return false;
+            if (count) {
+                line.remove_prefix(count);
+                chunk = 4096;
+                pace.progressed();
+            } else if (requested > 1) {
+                // Some byte pipes accept only writes that fit the current buffer.
+                chunk = requested / 2;
+            } else {
+                pace.wait();
+                chunk = 4096;
+            }
+        }
+        return line.empty();
+    }
+
+  private:
+    Pipe input_{STD_INPUT_HANDLE}, output_{STD_OUTPUT_HANDLE};
+    Pace input_pace_;
+    std::array<char, 16384> buffer_{};
+    std::size_t offset_ = 0, available_ = 0;
+};
+#endif
+
 constexpr std::array<std::string_view, 4> LEGACY_PROTOCOL_VERSIONS = {
     "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"};
 
@@ -30,8 +263,45 @@ bool supported_legacy_version(std::string_view version) {
     return std::ranges::find(LEGACY_PROTOCOL_VERSIONS, version) != LEGACY_PROTOCOL_VERSIONS.end();
 }
 
+/// The legacy version that initialize selects, or nullopt when the request is
+/// not a well-formed initialize.
+std::optional<std::string> negotiated_version(const nlohmann::json& message) {
+    if (!message.is_object() || message.value("method", nlohmann::json()) != "initialize" ||
+        !message.contains("params") || !message["params"].is_object())
+        return std::nullopt;
+    const auto& params = message["params"];
+    if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string())
+        return std::nullopt;
+    const auto requested = params["protocolVersion"].get<std::string>();
+    return supported_legacy_version(requested) ? requested
+                                               : std::string(LATEST_LEGACY_PROTOCOL_VERSION);
+}
+
+/// 2025-03-26 requires batches and 2024-11-05 inherits them from JSON-RPC 2.0.
+/// 2025-06-18 removed them, and a session without a handshake is modern.
+bool admits_batches(const std::optional<std::string>& version) {
+    return version == "2024-11-05" || version == "2025-03-26";
+}
+
+/// Up to 2025-06-18 an error response needs an id, so an unreadable one is the
+/// null of JSON-RPC 2.0 section 5. From 2025-11-25 the member is left out,
+/// because an id may only be a string or a number.
+bool writes_null_ids(const std::optional<std::string>& version) {
+    return admits_batches(version) || version == "2025-06-18";
+}
+
 nlohmann::json server_info() {
     return {{"name", SERVER_NAME}, {"version", SERVER_VERSION}};
+}
+
+/// Newest first: the modern version, then every legacy version.
+nlohmann::json supported_versions() {
+    auto versions = nlohmann::json::array({MODERN_PROTOCOL_VERSION});
+    for (auto version = LEGACY_PROTOCOL_VERSIONS.rbegin();
+         version != LEGACY_PROTOCOL_VERSIONS.rend();
+         ++version)
+        versions.push_back(*version);
+    return versions;
 }
 
 nlohmann::json modern_meta() {
@@ -169,6 +439,20 @@ bool validate_schema_value(nlohmann::json& value,
     }
 
     if (value.is_object()) {
+        // Explicitly closed public contracts reject unadvertised input before
+        // any handler or owning/native state transition.
+        if (schema.contains("additionalProperties") &&
+            schema["additionalProperties"].is_boolean() &&
+            !schema["additionalProperties"].get<bool>()) {
+            const auto properties = schema.value("properties", nlohmann::json::object());
+            for (const auto& [name, child] : value.items()) {
+                static_cast<void>(child);
+                if (!properties.contains(name)) {
+                    error = path + "." + name + " is not an advertised property";
+                    return false;
+                }
+            }
+        }
         if (schema.contains("required") && schema["required"].is_array()) {
             for (const auto& required : schema["required"]) {
                 if (!required.is_string()) continue;
@@ -241,158 +525,507 @@ void McpServer::register_tool(std::string name,
     entry.definition.description = std::move(description);
     entry.definition.input_schema = normalise_input_schema(input_schema);
     entry.handler = std::move(handler);
+    entry.document_domain = registration_domain_;
     tools_[std::move(name)] = std::move(entry);
 }
 
+void McpServer::set_tool_document_domain(const std::string& name, McpDocumentDomain domain) {
+    tools_.at(name).document_domain = domain;
+}
+
+void McpServer::set_tool_executor(McpToolExecutor executor) {
+    tool_executor_ = std::move(executor);
+}
+
 void McpServer::run() {
-    run(std::cin, std::cout);
+    StdioIo io;
+    run(io);
 }
 
 void McpServer::run(std::istream& input, std::ostream& output) {
-    running_.store(true, std::memory_order_relaxed);
-    std::string line;
+    StreamIo io(input, output);
+    run(io);
+}
 
-    constexpr std::size_t MAX_LINE_LENGTH = std::size_t{4} * 1024 * 1024; // 4 MiB
-
-    // Replacement keeps one malformed UTF-8 byte in a tool payload from
-    // aborting the write and, with it, the session.
-    const auto write_line = [&output](const nlohmann::json& message) {
-        output << message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << "\n"
-               << std::flush;
-    };
-
-    // A null result means the message warrants no reply.
-    const auto respond = [this](const nlohmann::json& message) -> nlohmann::json {
-        try {
-            return process_request(message);
-        } catch (const std::exception&) {
-            // process_request validates every field it reads, so reaching this
-            // handler is a server defect. The session survives it; a
-            // notification still receives no reply (JSON-RPC 2.0 section 4.1).
-            if (!message.is_object() || !message.contains("id")) return nullptr;
-            return make_error(request_id_or_null(message), -32603, "Internal error");
-        }
-    };
-
-    while (running_.load(std::memory_order_relaxed) && std::getline(input, line)) {
-        if (line.empty()) continue;
-
-        if (line.size() > MAX_LINE_LENGTH) {
-            write_line(make_error(nullptr, -32600, "Request exceeds size limit"));
-            continue;
-        }
-
+void McpServer::run(McpIo& io) {
+    {
+        std::lock_guard control_lock(control_mutex_);
+        if (running_.load() || !controls_.empty())
+            throw std::logic_error("MCP session already has active requests");
+        session_stopped_ = false;
+        input_revoked_ = false;
+        native_origin_.reset();
+        session_version_.reset();
+        running_.store(true);
+    }
+    struct Entry {
         nlohmann::json message;
-        try {
-            message = nlohmann::json::parse(line);
-        } catch (const nlohmann::json::parse_error&) {
-            write_line(make_error(nullptr, -32700, "Parse error"));
-            continue;
-        }
+        std::shared_ptr<RequestControl> control;
+        nlohmann::json error;
+    };
+    struct Group {
+        bool batch;
+        std::vector<Entry> entries;
+    };
+    struct Output {
+        std::string line;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    constexpr std::size_t MAX_QUEUED_MESSAGES = 16;
+    constexpr std::size_t MAX_BATCH_ENTRIES = 1024;
+    constexpr std::size_t MAX_QUEUED_OUTPUTS = 32;
+    std::mutex queue_mutex, output_mutex;
+    std::condition_variable ready, output_ready;
+    std::deque<Group> queue;
+    std::deque<Output> outputs;
+    std::size_t output_bytes = 0;
+    bool closed = false, output_closed = false;
+    std::atomic<bool> io_failed{false};
+    std::thread worker, writer;
 
-        // JSON-RPC 2.0 section 6: a batch is answered element by element in one
-        // array that omits notifications; an empty batch is itself invalid, and
-        // a batch of only notifications produces no output.
-        if (message.is_array()) {
-            if (message.empty()) {
-                write_line(make_error(nullptr, -32600, "Invalid Request: empty batch"));
+    const auto abort = [&] {
+        io_failed.store(true);
+        stop();
+        ready.notify_all();
+        output_ready.notify_all();
+    };
+    // The reader never writes or waits for a writer. The finite production
+    // adapter makes unread stdout revoke the entire session within five seconds.
+    const auto write_line = [&](const nlohmann::json& message) {
+        auto line = message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+        bool overflow = false;
+        {
+            std::lock_guard output_lock(output_mutex);
+            if (!running_.load()) return;
+            overflow = outputs.size() >= MAX_QUEUED_OUTPUTS ||
+                       line.size() > MCP_MAX_OUTPUT_BYTES - output_bytes;
+            if (!overflow) {
+                output_bytes += line.size();
+                outputs.push_back(
+                    {std::move(line), std::chrono::steady_clock::now() + MCP_OUTPUT_TIMEOUT});
+            }
+        }
+        if (overflow)
+            abort();
+        else
+            output_ready.notify_one();
+    };
+    // Errors join the same FIFO as admitted requests, preserving normal stream
+    // response order. Saturation still rejects immediately without blocking input.
+    const auto enqueue = [&](Group group) {
+        const auto version =
+            group.batch ? std::nullopt : negotiated_version(group.entries.front().message);
+        const bool refused = !group.entries.front().error.is_null();
+        bool full = false;
+        {
+            std::lock_guard queue_lock(queue_mutex);
+            full = queue.size() >= MAX_QUEUED_MESSAGES;
+            if (!full) queue.push_back(std::move(group));
+        }
+        if (full) {
+            auto errors = nlohmann::json::array();
+            for (const auto& entry : group.entries) {
+                retire_request(entry.control);
+                errors.push_back(entry.error.is_null()
+                                     ? make_error(request_id_or_null(entry.message),
+                                                  -32000,
+                                                  "Request queue is full; no tool began")
+                                     : entry.error);
+            }
+            write_line(group.batch ? errors : errors.front());
+        } else {
+            // The reader selects the version here, so the lines after an
+            // initialize follow it even before the worker has answered.
+            if (version && !refused) select_session_version(*version);
+            ready.notify_one();
+        }
+    };
+    const auto input_error = [&](int code, const std::string& error) {
+        enqueue(Group{false, {{nullptr, nullptr, unreadable_error(code, error)}}});
+    };
+    const auto finish = [&] {
+        revoke_native_input();
+        {
+            std::lock_guard queue_lock(queue_mutex);
+            closed = true;
+        }
+        ready.notify_all();
+        if (worker.joinable()) worker.join();
+        {
+            std::lock_guard control_lock(control_mutex_);
+            controls_.clear();
+        }
+        {
+            std::lock_guard output_lock(output_mutex);
+            output_closed = true;
+        }
+        output_ready.notify_all();
+        if (writer.joinable()) writer.join();
+        running_.store(false);
+    };
+    auto on_exit =
+        std::unique_ptr<void, std::function<void(void*)>>(this, [&](void*) { finish(); });
+    try {
+        writer = std::thread([&] {
+            try {
+                for (;;) {
+                    Output output{};
+                    {
+                        std::unique_lock output_lock(output_mutex);
+                        output_ready.wait_for(output_lock, std::chrono::milliseconds(50), [&] {
+                            return output_closed || !running_.load() || !outputs.empty();
+                        });
+                        if (!running_.load() || (outputs.empty() && output_closed)) return;
+                        if (outputs.empty()) continue;
+                        output = std::move(outputs.front());
+                        outputs.pop_front();
+                    }
+                    if (!io.write(output.line, output.deadline, running_)) {
+                        abort();
+                        return;
+                    }
+                    {
+                        std::lock_guard output_lock(output_mutex);
+                        output_bytes -= output.line.size();
+                    }
+                }
+            } catch (...) {
+                abort();
+            }
+        });
+        worker = std::thread([&] {
+            try {
+                for (;;) {
+                    Group group{};
+                    {
+                        std::unique_lock queue_lock(queue_mutex);
+                        ready.wait_for(queue_lock, std::chrono::milliseconds(50), [&] {
+                            return closed || !running_.load() || !queue.empty();
+                        });
+                        if (queue.empty() && (closed || !running_.load())) return;
+                        if (queue.empty()) continue;
+                        group = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                    auto responses = nlohmann::json::array();
+                    for (auto& entry : group.entries) {
+                        RequestControlScope scope(entry.control);
+                        nlohmann::json response;
+                        try {
+                            response = entry.error.is_null() ? process_request(entry.message)
+                                                             : entry.error;
+                        } catch (const std::exception&) {
+                            response = make_error(
+                                request_id_or_null(entry.message), -32603, "Internal error");
+                        }
+                        retire_request(entry.control);
+                        if (!response.is_null()) responses.push_back(std::move(response));
+                    }
+                    if (!responses.empty()) write_line(group.batch ? responses : responses.front());
+                }
+            } catch (...) {
+                abort();
+            }
+        });
+        for (;;) {
+            if (!running_.load()) break;
+            std::string line;
+            bool oversized = false, observed = false;
+            char character;
+            McpReadResult state = McpReadResult::Byte;
+            while ((state = io.read(character, running_)) == McpReadResult::Byte) {
+                observed = true;
+                if (character == '\n') break;
+                if (line.size() < MCP_MAX_INPUT_BYTES)
+                    line.push_back(character);
+                else
+                    oversized = true;
+            }
+            // Revoke before parsing or publishing any final unterminated line.
+            if (state == McpReadResult::End) revoke_native_input();
+            if (state == McpReadResult::Stopped || !running_.load()) break;
+            if (!observed && line.empty()) break;
+            if (oversized) {
+                input_error(-32600, "Request exceeds size limit");
                 continue;
             }
-            auto responses = nlohmann::json::array();
-            for (const auto& element : message) {
-                auto response = respond(element);
-                if (!response.is_null()) responses.push_back(std::move(response));
+            if (line.empty()) continue;
+            nlohmann::json message;
+            try {
+                message = nlohmann::json::parse(line);
+            } catch (const nlohmann::json::parse_error&) {
+                input_error(-32700, "Parse error");
+                continue;
             }
-            if (!responses.empty()) write_line(responses);
-            continue;
+            if (cancel_notification(message)) continue;
+            const bool batch = message.is_array();
+            if (batch && !session_admits_batches()) {
+                input_error(-32600, "Invalid Request: this protocol version has no batches");
+                continue;
+            }
+            if (batch && (message.empty() || message.size() > MAX_BATCH_ENTRIES)) {
+                input_error(-32600, "Invalid Request: empty or excessive batch");
+                continue;
+            }
+            Group group{batch, {}};
+            const auto add = [&](const nlohmann::json& element) {
+                if (cancel_notification(element)) return;
+                Entry entry{element, nullptr, nullptr};
+                if (auto terminal = preflight(element)) {
+                    if (terminal->is_null()) return;
+                    entry.error = std::move(*terminal);
+                } else if (batch && element["method"] == "initialize") {
+                    entry.error =
+                        make_error(element["id"], -32600, "initialize must not be part of a batch");
+                } else {
+                    try {
+                        entry.control = admit_request(element);
+                    } catch (const std::invalid_argument&) {
+                        entry.error = make_error(request_id_or_null(element),
+                                                 -32600,
+                                                 "Request ID is already in progress");
+                    }
+                }
+                group.entries.push_back(std::move(entry));
+            };
+            if (batch)
+                for (const auto& element : message)
+                    add(element);
+            else
+                add(message);
+            if (group.entries.empty()) continue;
+            enqueue(std::move(group));
         }
-        const auto response = respond(message);
-        if (!response.is_null()) write_line(response);
+    } catch (...) {
+        abort();
+        throw;
     }
-
-    running_.store(false, std::memory_order_relaxed);
+    on_exit.reset();
+    if (io_failed.load()) throw std::runtime_error("MCP session could not preserve bounded I/O");
 }
 
 void McpServer::stop() {
-    running_.store(false, std::memory_order_relaxed);
+    std::lock_guard control_lock(control_mutex_);
+    session_stopped_ = true;
+    running_.store(false);
+    for (const auto& [id, control] : controls_) {
+        static_cast<void>(id);
+        control->cancelled.store(true, std::memory_order_release);
+    }
+}
+
+std::shared_ptr<RequestControl> McpServer::admit_request(const nlohmann::json& message) {
+    const auto id = request_id_or_null(message);
+    if (id.is_null() || !message.contains("method") || !message["method"].is_string() ||
+        !message.contains("jsonrpc") || message["jsonrpc"] != "2.0")
+        return nullptr;
+    const auto key = id.dump();
+    std::lock_guard control_lock(control_mutex_);
+    if (controls_.contains(key)) throw std::invalid_argument("Duplicate active request ID");
+    const auto method = message["method"].get<std::string>();
+    std::string tool_name;
+    auto origin = native_origin_;
+    if (method == "tools/call" && message.contains("params") && message["params"].is_object()) {
+        const auto& params = message["params"];
+        if (params.contains("name") && params["name"].is_string())
+            tool_name = params["name"].get<std::string>();
+        if (tool_name == "legacy_ableton_request") {
+            // This closed gateway carries the caller's retained original pair.
+            // Invalid explicit authority cannot fall back to session readiness.
+            origin.reset();
+            if (params.contains("arguments") && params["arguments"].is_object()) {
+                const auto& arguments = params["arguments"];
+                if (arguments.size() == 3 && arguments.contains("command") &&
+                    arguments.contains("bridge_instance") &&
+                    arguments["bridge_instance"].is_string() &&
+                    arguments.contains("document_token") &&
+                    arguments["document_token"].is_string()) {
+                    NativeOrigin explicit_origin{arguments["bridge_instance"].get<std::string>(),
+                                                 arguments["document_token"].get<std::string>()};
+                    if (valid_native_origin(explicit_origin)) origin = std::move(explicit_origin);
+                }
+            }
+        }
+    }
+    auto control =
+        std::make_shared<RequestControl>(key,
+                                         method,
+                                         std::chrono::steady_clock::now() + MCP_REQUEST_TIMEOUT,
+                                         std::move(origin),
+                                         std::move(tool_name));
+    control->cancelled.store(session_stopped_, std::memory_order_release);
+    control->input_closed.store(input_revoked_, std::memory_order_release);
+    controls_.emplace(key, control);
+    return control;
+}
+
+bool McpServer::publish_native_origin(const NativeOrigin& origin) {
+    if (!valid_native_origin(origin)) return false;
+    const auto control = current_request_control();
+    if (!control || control->method != "tools/call" || control->tool_name != "doctor_ableton")
+        return false;
+    std::lock_guard control_lock(control_mutex_);
+    const auto found = controls_.find(control->identity);
+    if (session_stopped_ || input_revoked_ || found == controls_.end() ||
+        found->second != control || control->stop_requested() ||
+        control->input_closed.load(std::memory_order_acquire))
+        return false;
+    native_origin_ = origin;
+    return true;
+}
+
+void McpServer::retire_request(const std::shared_ptr<RequestControl>& control) {
+    if (!control) return;
+    std::lock_guard control_lock(control_mutex_);
+    const auto found = controls_.find(control->identity);
+    if (found != controls_.end() && found->second == control) controls_.erase(found);
+}
+
+bool McpServer::cancel_notification(const nlohmann::json& message) {
+    if (!message.is_object() || !message.contains("jsonrpc") || message["jsonrpc"] != "2.0" ||
+        !message.contains("method") || message["method"] != "notifications/cancelled" ||
+        message.contains("id"))
+        return false;
+    if (!message.contains("params") || !message["params"].is_object()) return true;
+    const auto& params = message["params"];
+    if (!params.contains("requestId") ||
+        !(params["requestId"].is_string() || params["requestId"].is_number_integer()) ||
+        (params.contains("reason") && !params["reason"].is_string()))
+        return true;
+    std::lock_guard control_lock(control_mutex_);
+    const auto found = controls_.find(params["requestId"].dump());
+    if (found != controls_.end() && found->second->method != "initialize")
+        found->second->cancelled.store(true, std::memory_order_release);
+    return true;
+}
+
+void McpServer::revoke_native_input() {
+    std::lock_guard control_lock(control_mutex_);
+    input_revoked_ = true;
+    for (const auto& [id, control] : controls_) {
+        static_cast<void>(id);
+        control->input_closed.store(true, std::memory_order_release);
+    }
+}
+
+void McpServer::select_session_version(const std::string& version) {
+    std::lock_guard control_lock(control_mutex_);
+    session_version_ = version;
+}
+
+bool McpServer::session_admits_batches() {
+    std::lock_guard control_lock(control_mutex_);
+    return admits_batches(session_version_);
+}
+
+nlohmann::json McpServer::unreadable_error(int code, const std::string& message) {
+    auto response = make_error(nullptr, code, message);
+    std::lock_guard control_lock(control_mutex_);
+    if (!writes_null_ids(session_version_)) response.erase("id");
+    return response;
+}
+
+std::optional<nlohmann::json> McpServer::preflight(const nlohmann::json& message) {
+    if (!message.is_object())
+        return unreadable_error(-32600, "Invalid Request: message must be a JSON object");
+    if (!message.contains("method") && (message.contains("result") || message.contains("error")))
+        return nlohmann::json(nullptr);
+    const auto error_id = request_id_or_null(message);
+    const auto invalid = [&](const std::string& reason) {
+        return error_id.is_null() ? unreadable_error(-32600, reason)
+                                  : make_error(error_id, -32600, reason);
+    };
+    if (!message.contains("jsonrpc") || message["jsonrpc"] != "2.0")
+        return invalid("Invalid Request: missing jsonrpc 2.0");
+    if (!message.contains("method") || !message["method"].is_string())
+        return invalid("Invalid Request: missing method");
+    if (!message.contains("id")) return nlohmann::json(nullptr);
+    if (error_id.is_null()) return invalid("Invalid Request: id must be a string or integer");
+    return std::nullopt;
 }
 
 nlohmann::json McpServer::process_request(const nlohmann::json& message) {
+    if (cancel_notification(message)) return nullptr;
+    if (auto terminal = preflight(message)) return *terminal;
+    const bool direct = !current_request_control();
+    auto control = current_request_control();
+    if (direct) {
+        try {
+            control = admit_request(message);
+        } catch (const std::invalid_argument&) {
+            return make_error(
+                request_id_or_null(message), -32600, "Request ID is already in progress");
+        }
+    }
+    auto retire = std::unique_ptr<RequestControl, std::function<void(RequestControl*)>>(
+        control.get(), [this, control, direct](RequestControl*) {
+            if (direct) retire_request(control);
+        });
+    RequestControlScope scope(control);
     std::unique_lock request_lock(request_mutex_);
+    if (control && control->cancelled.load(std::memory_order_acquire)) return nullptr;
+    if (control && control->expired())
+        return make_error(
+            request_id_or_null(message), -32000, "Request deadline expired before dispatch");
 
-    // JSON-RPC 2.0 section 5: when the id cannot be read from an invalid
-    // Request, the error response carries a null id. A non-object message
-    // (array, string, number, null) has no id to read.
-    if (!message.is_object()) {
-        return make_error(nullptr, -32600, "Invalid Request: message must be a JSON object");
-    }
-
-    // A response to a server-initiated request is never answered (section 5).
-    if (!message.contains("method") && (message.contains("result") || message.contains("error"))) {
-        return nullptr;
-    }
-
-    const auto error_id = request_id_or_null(message);
-    if (!message.contains("jsonrpc") || message["jsonrpc"] != "2.0") {
-        return make_error(error_id, -32600, "Invalid Request: missing jsonrpc 2.0");
-    }
-    if (!message.contains("method") || !message["method"].is_string()) {
-        return make_error(error_id, -32600, "Invalid Request: missing method");
-    }
-
-    // A well-formed Request without an id is a notification (section 4.1):
-    // the server must not reply, even when its method or params are invalid.
-    // No notification Sunny receives changes server state.
-    if (!message.contains("id")) return nullptr;
-
-    // MCP narrows JSON-RPC ids to strings and integers; null is excluded.
-    if (error_id.is_null()) {
-        return make_error(nullptr, -32600, "Invalid Request: id must be a string or integer");
-    }
     const auto& id = message["id"];
     const auto method = message["method"].get<std::string>();
     const auto params = message.value("params", nlohmann::json::object());
     if (!params.is_object()) return make_error(id, -32602, "params must be an object");
 
-    bool modern = false;
-    if (params.contains("_meta") && params["_meta"].is_object() &&
-        params["_meta"].contains("io.modelcontextprotocol/protocolVersion")) {
-        const auto& version = params["_meta"]["io.modelcontextprotocol/protocolVersion"];
-        if (!version.is_string() || version != MODERN_PROTOCOL_VERSION) {
+    // Either required key marks a request of 2026-07-28 or later; discovery
+    // exists only there.
+    const auto meta = params.value("_meta", nlohmann::json());
+    const bool modern =
+        method == "server/discover" ||
+        (meta.is_object() && (meta.contains("io.modelcontextprotocol/protocolVersion") ||
+                              meta.contains("io.modelcontextprotocol/clientCapabilities")));
+    if (modern) {
+        if (!meta.is_object() || !meta.contains("io.modelcontextprotocol/protocolVersion") ||
+            !meta["io.modelcontextprotocol/protocolVersion"].is_string())
+            return make_error(id, -32602, "Modern MCP requests require protocolVersion metadata");
+        const auto& version = meta["io.modelcontextprotocol/protocolVersion"];
+        if (version.get_ref<const std::string&>() != MODERN_PROTOCOL_VERSION) {
             return {{"jsonrpc", "2.0"},
                     {"id", id},
                     {"error",
                      {{"code", -32022},
                       {"message", "Unsupported protocol version"},
-                      {"data",
-                       {{"supported", nlohmann::json::array({MODERN_PROTOCOL_VERSION})},
-                        {"requested", version}}}}}};
+                      {"data", {{"supported", supported_versions()}, {"requested", version}}}}}};
         }
-        if (!params["_meta"].contains("io.modelcontextprotocol/clientCapabilities") ||
-            !params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object()) {
+        if (!meta.contains("io.modelcontextprotocol/clientCapabilities") ||
+            !meta["io.modelcontextprotocol/clientCapabilities"].is_object()) {
             return make_error(
                 id, -32602, "Modern MCP requests require clientCapabilities metadata");
         }
-        modern = true;
     }
 
     if (method == "server/discover") return handle_discover(id);
-    if (method == "initialize") return handle_initialize(id, params);
-    if (method == "ping") return make_response(id, nlohmann::json::object());
-    if (method == "tools/list") return handle_tools_list(id, modern);
-    if (method == "tools/call") return handle_tools_call(id, params, modern);
+    if (method == "initialize") {
+        if (const auto version = negotiated_version(message); version && direct)
+            select_session_version(*version);
+        return handle_initialize(id, message);
+    }
+    // 2026-07-28 removed ping.
+    if (method == "ping" && !modern) return make_response(id, nlohmann::json::object());
+    if (method == "tools/list") {
+        // The list is complete in one page, so this server never issues a cursor.
+        if (params.contains("cursor") && !params["cursor"].is_null())
+            return make_error(id, -32602, "Invalid cursor: tools/list returns one complete page");
+        return handle_tools_list(id, modern);
+    }
+    if (method == "tools/call") {
+        auto result = handle_tools_call(id, params, modern);
+        if (control && control->cancelled.load(std::memory_order_acquire)) return nullptr;
+        return result;
+    }
     return make_error(id, -32601, "Method not found: " + method);
 }
 
 nlohmann::json McpServer::handle_discover(const nlohmann::json& id) {
     nlohmann::json result = {
         {"resultType", "complete"},
-        {"supportedVersions",
-         nlohmann::json::array({MODERN_PROTOCOL_VERSION,
-                                LATEST_LEGACY_PROTOCOL_VERSION,
-                                "2025-06-18",
-                                "2025-03-26",
-                                "2024-11-05"})},
+        {"supportedVersions", supported_versions()},
         {"capabilities", {{"tools", {{"listChanged", false}}}}},
         {"_meta", modern_meta()},
         {"instructions",
@@ -403,15 +1036,10 @@ nlohmann::json McpServer::handle_discover(const nlohmann::json& id) {
 }
 
 nlohmann::json McpServer::handle_initialize(const nlohmann::json& id,
-                                            const nlohmann::json& params) {
-    if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string()) {
-        return make_error(id, -32602, "initialize requires a protocolVersion string");
-    }
-    const auto requested = params["protocolVersion"].get<std::string>();
-    const auto selected = supported_legacy_version(requested)
-                              ? requested
-                              : std::string(LATEST_LEGACY_PROTOCOL_VERSION);
-    nlohmann::json result = {{"protocolVersion", selected},
+                                            const nlohmann::json& message) {
+    const auto selected = negotiated_version(message);
+    if (!selected) return make_error(id, -32602, "initialize requires a protocolVersion string");
+    nlohmann::json result = {{"protocolVersion", *selected},
                              {"capabilities", {{"tools", {{"listChanged", false}}}}},
                              {"serverInfo", server_info()}};
     return make_response(id, result);
@@ -458,7 +1086,11 @@ McpServer::handle_tools_call(const nlohmann::json& id, const nlohmann::json& par
     }
 
     try {
-        auto result = it->second.handler(arguments);
+        auto result =
+            tool_executor_ && it->second.document_domain != McpDocumentDomain::None
+                ? tool_executor_(
+                      it->second.document_domain, tool_name, arguments, it->second.handler)
+                : it->second.handler(arguments);
         const bool is_error = (result.is_object() && result.contains("error")) ||
                               (result.is_object() && result.contains("success") &&
                                result["success"].is_boolean() && !result["success"].get<bool>());

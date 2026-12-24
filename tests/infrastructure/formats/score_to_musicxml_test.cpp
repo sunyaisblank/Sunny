@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
 #include <sunny/core/score/mutations.hpp>
 #include <sunny/core/score/workflows.hpp>
@@ -881,6 +882,72 @@ TEST_CASE("grace allocation advances the MusicXML cursor without adding note dur
     CHECK(compiled->xml.find("<duration>1</duration>") != std::string::npos);
 }
 
+TEST_CASE("a slur from a grace starts on the grace Note and stops on its principal",
+          "[musicxml][format][grace][span-endpoint]") {
+    auto score = make_test_score(1);
+    auto& voice = score.parts[0].measures[0].voices[0];
+    Note ornamental;
+    ornamental.pitch = SpelledPitch{1, 0, 4};
+    ornamental.velocity = {};
+    ornamental.grace = GraceType::Acciaccatura;
+    Note main;
+    main.pitch = SpelledPitch{0, 0, 4};
+    main.velocity = {};
+    NoteGroup grace{{ornamental}, Beat{1, 16}};
+    grace.slur_start = true;
+    NoteGroup principal{{main}, Beat{1, 8}};
+    principal.slur_end = true;
+    voice.events = {Event{EventId{9000121}, Beat::zero(), grace},
+                    Event{EventId{9000122}, Beat{1, 16}, principal},
+                    Event{EventId{9000123}, Beat{3, 16}, RestEvent{Beat{13, 16}, true}}};
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(count_occurrences(xml, "<slur ") == 2);
+    const auto grace_note = xml.find("<grace slash=\"yes\"");
+    const auto start = xml.find("<slur type=\"start\"");
+    const auto forward = xml.find("<forward>");
+    const auto principal_step = xml.find("<step>C</step>");
+    const auto stop = xml.find("<slur type=\"stop\"");
+    REQUIRE(stop != std::string::npos);
+    CHECK(grace_note < start);
+    CHECK(start < forward);
+    CHECK(forward < principal_step);
+    CHECK(principal_step < stop);
+}
+
+TEST_CASE("a glissando from a grace starts on the grace Note and stops on its principal",
+          "[musicxml][format][grace][glissando]") {
+    auto score = make_test_score(1);
+    Note ornamental;
+    ornamental.pitch = SpelledPitch{1, 0, 4};
+    ornamental.velocity = {};
+    ornamental.grace = GraceType::Acciaccatura;
+    ornamental.articulation = ArticulationType::GlissandoStart;
+    Note main;
+    main.pitch = SpelledPitch{0, 0, 4};
+    main.velocity = {};
+    main.articulation = ArticulationType::GlissandoEnd;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{9000131}, Beat::zero(), NoteGroup{{ornamental}, Beat{1, 16}}},
+        Event{EventId{9000132}, Beat{1, 16}, NoteGroup{{main}, Beat{1, 8}}},
+        Event{EventId{9000133}, Beat{3, 16}, RestEvent{Beat{13, 16}, true}}};
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(count_occurrences(xml, "<glissando ") == 2);
+    const auto grace_note = xml.find("<grace slash=\"yes\"");
+    const auto start = xml.find("<glissando type=\"start\"");
+    const auto principal_step = xml.find("<step>C</step>");
+    const auto stop = xml.find("<glissando type=\"stop\"");
+    REQUIRE(stop != std::string::npos);
+    CHECK(grace_note < start);
+    CHECK(start < principal_step);
+    CHECK(principal_step < stop);
+}
+
 TEST_CASE("OttavaStart translates semitone intent to MusicXML octave-shift size and direction",
           "[musicxml][format][direction]") {
     struct Case {
@@ -911,6 +978,52 @@ TEST_CASE("OttavaStart translates semitone intent to MusicXML octave-shift size 
         CHECK(compiled->xml.find(test_case.fragment) != std::string::npos);
         CHECK(compiled->report.diagnostics.empty());
     }
+}
+
+TEST_CASE("MusicXML barlines at a bar start close the previous measure",
+          "[musicxml][format][direction]") {
+    auto score = make_test_score(2);
+    auto& events = score.parts[0].measures[1].voices[0].events;
+    std::uint64_t id = 9000140;
+    for (const auto type : {DirectionType::RepeatStart, DirectionType::RepeatEnd}) {
+        ScoreDirection barline;
+        barline.type = type;
+        events.insert(events.begin(), Event{EventId{id++}, Beat::zero(), barline});
+    }
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(count_occurrences(xml, "<barline ") == 2);
+    const auto right = xml.find("<barline location=\"right\"");
+    const auto second = xml.find("<measure number=\"2\"");
+    const auto left = xml.find("<barline location=\"left\"");
+    REQUIRE(left != std::string::npos);
+    CHECK(xml.find("<repeat direction=\"backward\"", right) < second);
+    CHECK(right < second);
+    CHECK(second < left);
+}
+
+TEST_CASE("MusicXML refuses unnumbered octaves and replaces characters XML cannot carry",
+          "[musicxml][format][trust-boundary]") {
+    auto score = make_test_score(1);
+    score.metadata.title = "a\x01"
+                           "b";
+    insert_c4_quarter(score);
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    CHECK(compiled->xml.find("<work-title>a\xEF\xBF\xBD"
+                             "b</work-title>") != std::string::npos);
+    CHECK(compiled->report.diagnostics.size() == 1);
+
+    auto& range = score.parts[0].definition.range;
+    range.absolute_low = range.comfortable_low = SpelledPitch{0, 0, -1};
+    std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload)
+        .notes[0]
+        .pitch.octave = -1;
+    const auto refused = compile_score_to_musicxml(score);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == ErrorCode::TargetValueUnrepresentable);
 }
 
 TEST_CASE("chained slur emits incoming stop before outgoing start",
@@ -992,9 +1105,11 @@ TEST_CASE("tempo transition ownership is explicit in MusicXML",
 
         auto compiled = compile_score_to_musicxml(score);
         REQUIRE(compiled.has_value());
-        CHECK(compiled->xml.find("<metronome-relation>equals</metronome-relation>") !=
-              std::string::npos);
-        CHECK(compiled->xml.find("<beat-unit>half</beat-unit>") != std::string::npos);
+        // The schema admits <metronome-relation> only between metronome notes.
+        CHECK(compiled->xml.find("metronome-relation") == std::string::npos);
+        const auto old_unit = compiled->xml.find("<beat-unit>quarter</beat-unit>\n"
+                                                 "            <beat-unit>half</beat-unit>");
+        CHECK(old_unit != std::string::npos);
         CHECK(compiled->xml.find("<sound tempo=\"240\"") != std::string::npos);
         CHECK(compiled->report.diagnostics.empty());
     }
@@ -1225,6 +1340,57 @@ TEST_CASE("nested tuplets preserve cumulative sound ratio and numbered brackets"
     CHECK(compiled->xml.find("<tuplet type=\"start\" number=\"2\"") != std::string::npos);
     CHECK(compiled->xml.find("<tuplet type=\"stop\" number=\"1\"") != std::string::npos);
     CHECK(compiled->xml.find("<tuplet type=\"stop\" number=\"2\"") != std::string::npos);
+}
+
+TEST_CASE("Mixed triplet durations retain their independent glyph and counting unit",
+          "[musicxml][format][tuplet][regression]") {
+    auto score = make_test_score(1);
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.clear();
+    const TupletContext context{TupletId{3}, 3, 2, Beat{1, 8}, std::nullopt};
+    NoteGroup note;
+    note.notes.push_back(Note{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}});
+    note.duration = Beat{1, 6};
+    note.tuplet_context = context;
+    events.push_back(Event{EventId{8094001}, Beat::zero(), note});
+    note.duration = Beat{1, 12};
+    events.push_back(Event{EventId{8094002}, Beat{1, 6}, note});
+    events.push_back(Event{EventId{8094003}, Beat{1, 4}, RestEvent{Beat{3, 4}, true}});
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled);
+    const auto first_note = compiled->xml.find("<note>");
+    const auto first_end = compiled->xml.find("</note>", first_note);
+    REQUIRE(first_end != std::string::npos);
+    const auto first = compiled->xml.substr(first_note, first_end - first_note);
+    CHECK(first.find("<type>quarter</type>") != std::string::npos);
+    CHECK(first.find("<actual-notes>3</actual-notes>") != std::string::npos);
+    CHECK(first.find("<normal-notes>2</normal-notes>") != std::string::npos);
+    CHECK(first.find("<normal-type>eighth</normal-type>") != std::string::npos);
+}
+
+TEST_CASE("MusicXML tuplet residuals cannot invent the nominal unit as a note glyph",
+          "[musicxml][format][tuplet][regression]") {
+    auto score = make_test_score(1);
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.clear();
+    const TupletContext context{TupletId{3}, 3, 2, Beat{1, 8}, std::nullopt};
+    NoteGroup note;
+    note.notes.push_back(Note{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}});
+    note.duration = Beat{1, 3072};
+    note.tuplet_context = context;
+    events.push_back(Event{EventId{8095001}, Beat::zero(), note});
+    events.push_back(
+        Event{EventId{8095002}, Beat{1, 3072}, RestEvent{Beat{767, 3072}, false, context}});
+    events.push_back(Event{EventId{8095003}, Beat{1, 4}, RestEvent{Beat{3, 4}, true}});
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled);
+    const auto first_note = compiled->xml.find("<note>");
+    const auto first_end = compiled->xml.find("</note>", first_note);
+    REQUIRE(first_end != std::string::npos);
+    const auto first = compiled->xml.substr(first_note, first_end - first_note);
+    CHECK(first.find("<type>") == std::string::npos);
+    CHECK(first.find("<normal-type>eighth</normal-type>") != std::string::npos);
+    CHECK(compiled->report.has_residuals());
 }
 
 TEST_CASE("a Rest can be a first-class tuplet member", "[musicxml][format][tuplet]") {
@@ -1576,4 +1742,80 @@ TEST_CASE("a duration with no written form is reported rather than mislabelled",
     CHECK(std::ranges::any_of(compiled->report.diagnostics, [](const auto& diagnostic) {
         return diagnostic.message.find("written") != std::string::npos;
     }));
+}
+
+TEST_CASE("MusicXML harmony in a transposing part is at written pitch",
+          "[musicxml][compiler][transposition][regression]") {
+    // A B-flat clarinet reads concert B-flat 7/F as C7/G, and a numeral whose
+    // key has two flats as one with none.
+    auto score = make_test_score(1);
+    score.parts[0].definition.transposition = -2;
+    ChordSymbolEvent symbol;
+    symbol.root = SpelledPitch{6, -1, 4};
+    symbol.quality = "7";
+    symbol.bass = SpelledPitch{3, 0, 4};
+    auto numeral = symbol;
+    numeral.numeral = ChordNumeral{1, 0, ChordNumeralKey{-2, ChordNumeralMode::Major}};
+    numeral.bass.reset();
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.insert(events.begin(),
+                  {Event{EventId{9300001}, Beat::zero(), symbol},
+                   Event{EventId{9300002}, Beat::zero(), numeral}});
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled);
+    CHECK(count_occurrences(compiled->xml, "<root-step>C</root-step>") == 1);
+    CHECK(count_occurrences(compiled->xml, "<root-alter>") == 0);
+    CHECK(count_occurrences(compiled->xml, "<bass-step>G</bass-step>") == 1);
+    CHECK(count_occurrences(compiled->xml, "<numeral-fifths>0</numeral-fifths>") == 1);
+}
+
+TEST_CASE("Adjoining MusicXML wedges alternate start and stop whatever their stored order",
+          "[musicxml][compiler][regression]") {
+    auto score = make_test_score(2);
+    const ScoreTime meeting{1, Beat{1, 2}};
+    score.parts[0].hairpins = {
+        Hairpin{meeting, ScoreTime{2, Beat::zero()}, HairpinType::Diminuendo, std::nullopt},
+        Hairpin{SCORE_START, meeting, HairpinType::Crescendo, std::nullopt}};
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled);
+    std::vector<std::string> types;
+    const std::regex wedge{"<wedge type=\"([a-z]*)\""};
+    for (std::sregex_iterator it{compiled->xml.begin(), compiled->xml.end(), wedge}, end; it != end;
+         ++it)
+        types.push_back((*it)[1]);
+    CHECK(types == std::vector<std::string>{"crescendo", "stop", "diminuendo", "stop"});
+}
+
+TEST_CASE("An explicit spelling overrides every spelling policy through edits and export",
+          "[musicxml][format][spelling]") {
+    // E sharp in C major sounds as F, and both policies spell MIDI 65 as F natural there.
+    REQUIRE(spell_midi(65, 0).value() == SpelledPitch{3, 0, 4});
+    REQUIRE(spell_midi(65, SpellingContext{0, 0, 64}, SpellingPolicy::MelodicRule).value() ==
+            SpelledPitch{3, 0, 4});
+
+    auto score = make_test_score(1);
+    const auto part = score.parts[0].id;
+    Note note;
+    note.pitch = SpelledPitch{2, 1, 4}; // E#4
+    REQUIRE(insert_note(score, part, 1, 0, Beat::zero(), note, Beat{1, 2}));
+    note.pitch = SpelledPitch{4, 0, 4}; // G4, respelled below
+    REQUIRE(insert_note(score, part, 1, 0, Beat{1, 2}, note, Beat{1, 2}));
+    const auto second = score.parts[0].measures[0].voices[0].events[1].id;
+    REQUIRE(modify_pitch(score, second, 0, SpelledPitch{5, -2, 4})); // Abb4
+    // A later change of key moves the spelling context, not the notes: F major.
+    auto key = score.key_map[0].key;
+    key.root = SpelledPitch{3, 0, 4};
+    key.accidentals = -1;
+    REQUIRE(set_key_signature(score, SCORE_START, key));
+
+    const auto compiled = compile_score_to_musicxml(score);
+    REQUIRE(compiled.has_value());
+    std::string written;
+    const std::regex pitch{R"(<step>(\w)</step>\s*<alter>(-?\d+)</alter>\s*<octave>(\d)</octave>)"};
+    for (std::sregex_iterator it{compiled->xml.begin(), compiled->xml.end(), pitch}, end; it != end;
+         ++it)
+        written += (*it)[1].str() + (*it)[2].str() + "/" + (*it)[3].str() + " ";
+    CHECK(written == "E1/4 A-2/4 ");
 }

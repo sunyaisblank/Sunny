@@ -278,3 +278,12 @@ TEST_CASE("Chromatic roots carry their accidental and function", "[harmony][core
         CHECK(analysis.function == c.function);
     }
 }
+
+TEST_CASE("the chord root is the tone with the best stack of thirds", "[harmony][core]") {
+    // A C E G stacks completely on A only; on C the A would be an added sixth.
+    const auto minor_seventh = analyze_chord_function({0, 4, 7, 9}, 0, false);
+    CHECK(minor_seventh.root == 9);
+    // B D F A stacks on B; on D the B would be a sixth.
+    CHECK(analyze_chord_function({2, 5, 9, 11}, 0, false).root == 11);
+    CHECK(analyze_chord_function({2, 7, 11}, 0, false).root == 7);
+}

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <deque>
 #include <limits>
@@ -468,6 +469,23 @@ TEST_CASE("compiled MIDI conversion makes channel basis and keyswitch ordering e
     CHECK(program_at < cc_at);
     CHECK(cc_at < keyswitch_at);
     CHECK(keyswitch_at < musical_at);
+}
+
+TEST_CASE("compiled MIDI conversion ends the track at the Score end or a later note",
+          "[midi][format][score-end]") {
+    const auto [score_end, track_end] =
+        GENERATE(std::pair{1920, 1920U}, std::pair{480, 480U}, std::pair{240, 480U});
+    CompiledMidi compiled;
+    compiled.ppq = 480;
+    compiled.end_tick = score_end;
+    compiled.notes.push_back({0, 480, 1, 60, 80, PartId{1}});
+    const auto file = compiled_midi_to_file(compiled);
+    REQUIRE(file);
+    const auto bytes = write_midi(*file);
+    REQUIRE(bytes);
+    const auto parsed = parse_midi(*bytes);
+    REQUIRE(parsed);
+    CHECK(parsed->track_end_ticks == std::vector<std::uint32_t>{track_end});
 }
 
 TEST_CASE("compiled MIDI conversion rejects invalid human-facing channels",
@@ -1075,4 +1093,33 @@ TEST_CASE("septuplet sixteenths on one key write back-to-back SMF notes",
         CHECK(notes[i].start == boundaries[i]);
         CHECK(notes[i].end == boundaries[i + 1]);
     }
+}
+
+TEST_CASE("SMF reader applies running status and reads a silent note-on as a note-off",
+          "[midi][format]") {
+    const auto file = [](std::uint8_t format, std::uint8_t division, std::vector<uint8_t> track) {
+        std::vector<uint8_t> data{'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, format, 0, 1, division, 0x60};
+        track.insert(track.end(), {0x00, 0xFF, 0x2F, 0x00});
+        for (const char c : {'M', 'T', 'r', 'k'})
+            data.push_back(static_cast<uint8_t>(c));
+        data.insert(data.end(), {0, 0, 0, static_cast<uint8_t>(track.size())});
+        data.insert(data.end(), track.begin(), track.end());
+        return data;
+    };
+    // C4 for 96 ticks, then E4 for 48, every message after the first under running status.
+    const std::vector<uint8_t> track{0x00, 0x90, 60, 100, 0x60, 60, 0, 0x00, 64, 90, 0x30, 64, 0};
+    const auto parsed = parse_midi(file(0, 0, track));
+    REQUIRE(parsed);
+    REQUIRE(parsed->notes.size() == 2);
+    CHECK(parsed->ppq == 96);
+    CHECK(parsed->notes[0].note == 60);
+    CHECK(parsed->notes[0].duration_ticks == 96);
+    CHECK(parsed->notes[0].velocity == 100);
+    CHECK(parsed->notes[1].note == 64);
+    CHECK(parsed->notes[1].tick == 96);
+    CHECK(parsed->notes[1].duration_ticks == 48);
+
+    // Independent sequences (format 2) and SMPTE time (high bit of the division) are refused.
+    CHECK(parse_midi(file(2, 0, track)).error() == ErrorCode::InvalidMidiFile);
+    CHECK(parse_midi(file(0, 0xE7, track)).error() == ErrorCode::InvalidMidiPPQ);
 }

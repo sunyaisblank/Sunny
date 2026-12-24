@@ -4,7 +4,9 @@ TCP server using length-prefixed JSON framing.
 Wire protocol:
     [4 bytes big-endian uint32: payload length] [UTF-8 JSON payload]
 
-The server accepts one client at a time (the Sunny C++ orchestrator).
+The server admits one active client (the Sunny C++ orchestrator).
+Additional clients receive a versioned busy frame and are closed without
+dispatching or queueing a request. Closing the active client releases admission.
 Each request is dispatched to the handler callback and the response
 is sent back with the same framing. The connection persists between
 requests for as long as the client keeps it open; only a frame left
@@ -13,15 +15,18 @@ incomplete is subject to a timeout.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable
 
 from .handler import BRIDGE_PROTOCOL_VERSION
+from .native_control import PeerControl, current_peer, peer_scope
 
 logger = logging.getLogger("sunny.remote_script.server")
 
@@ -33,10 +38,20 @@ MAX_PAYLOAD = 16 * 1024 * 1024
 # progress. Waiting between frames is the normal state of the persistent link
 # (the user may pause for any length of time) and has no deadline.
 PARTIAL_FRAME_TIMEOUT_SECONDS = 30.0
+# Total time the accept thread spends on one declined client, reply and drain.
+BUSY_RESPONSE_TIMEOUT_SECONDS = 0.25
+BUSY_ERROR = "bridge_busy: Sunny accepts one active client; close the existing client and retry"
 # An idle receive wakes at this interval to re-check shutdown. Shutting the
 # socket down from another thread wakes it at once where the platform allows;
 # the interval bounds the wait where it does not.
 IDLE_WAKE_SECONDS = 1.0
+# On Windows SO_REUSEADDR would let a second process take an address that is in
+# use. Elsewhere it only allows a restart to rebind past closing connections.
+SINGLE_LISTENER_OPTION = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+# Windows answers EACCES for an address another socket shares or it reserves.
+ADDRESS_TAKEN = {errno.EADDRINUSE} | (
+    {errno.EACCES} if hasattr(socket, "SO_EXCLUSIVEADDRUSE") else set()
+)
 # With no idle deadline, TCP keepalive is what eventually releases a client
 # that vanished without closing (a half-open connection), so that the
 # single-client server can accept its replacement.
@@ -85,6 +100,7 @@ class TcpServer:
         self._handler = handler
         self._server_socket: socket.socket | None = None
         self._client_socket: socket.socket | None = None
+        self._client_thread: threading.Thread | None = None
         self._request_in_progress = False
         self._started = False
         self._lock = threading.Lock()
@@ -112,10 +128,14 @@ class TcpServer:
             self._started = True
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
-                server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server_socket.setsockopt(socket.SOL_SOCKET, SINGLE_LISTENER_OPTION, 1)
                 server_socket.settimeout(1.0)  # Allow periodic shutdown checks
-                server_socket.bind((self._host, self._port))
-                server_socket.listen(1)
+                try:
+                    server_socket.bind((self._host, self._port))
+                    server_socket.listen(1)
+                except OSError as error:
+                    self._log_refused_listener(error)
+                    return
                 with self._lock:
                     if self._stop_requested.is_set():
                         return
@@ -133,25 +153,89 @@ class TcpServer:
                     except OSError:
                         break
 
-                    logger.info("Client connected from %s", addr)
-                    with client:
-                        with self._lock:
-                            if self._stop_requested.is_set():
-                                break
+                    with self._lock:
+                        stopped = self._stop_requested.is_set()
+                        busy = self._client_socket is not None
+                        if not stopped and not busy:
                             self._client_socket = client
-                        try:
-                            self._handle_client(client)
-                        except Exception:
-                            if not self._stop_requested.is_set():
-                                logger.exception("Client request failed")
-                        finally:
-                            with self._lock:
-                                self._client_socket = None
-                    logger.info("Client disconnected")
+                            worker = threading.Thread(
+                                target=self._serve_client,
+                                args=(client, addr),
+                                name="Sunny TCP active client",
+                                daemon=True,
+                            )
+                            self._client_thread = worker
+                    if stopped:
+                        client.close()
+                        break
+                    if busy:
+                        with client:
+                            try:
+                                deadline = time.monotonic() + BUSY_RESPONSE_TIMEOUT_SECONDS
+                                client.settimeout(BUSY_RESPONSE_TIMEOUT_SECONDS)
+                                payload = json.dumps(
+                                    _versioned_response({"success": False, "error": BUSY_ERROR})
+                                ).encode("utf-8")
+                                client.sendall(struct.pack(">I", len(payload)) + payload)
+                                self._drain_rejected(client, deadline)
+                            except OSError:
+                                pass
+                        continue
+                    try:
+                        worker.start()
+                    except RuntimeError:
+                        client.close()
+                        with self._lock:
+                            self._client_socket = None
+                            self._client_thread = None
+                        logger.exception("Could not start the native client worker")
         finally:
             self._ready.clear()
             with self._lock:
+                self._stop_requested.set()
                 self._server_socket = None
+                if self._client_socket and not self._request_in_progress:
+                    self._close_socket(self._client_socket)
+                worker = self._client_thread
+            # An already accepted request retains its definite response across
+            # shutdown. Idle/partial receives are interrupted by shutdown().
+            if worker is not None:
+                worker.join()
+
+    def _log_refused_listener(self, error: OSError) -> None:
+        """Say in Live's log why this Sunny accepts no connections."""
+        if error.errno in ADDRESS_TAKEN:
+            advice = (
+                "Another program or a second Sunny Remote Script uses or reserves this address. "
+                "Close it, or configure another port, then reload this Remote Script"
+            )
+        else:
+            advice = "Correct the configured bridge address, then reload this Remote Script"
+        logger.error(
+            "Sunny is NOT listening on %s:%d: %s. %s", self._host, self._port, error, advice
+        )
+
+    def _serve_client(self, client: socket.socket, addr: tuple) -> None:
+        """Own the only request worker while the listener rejects other clients."""
+        logger.info("Client connected from %s", addr)
+        peer = None
+        try:
+            peer = PeerControl(client)
+            with peer_scope(peer):
+                self._handle_client(client)
+        except Exception:
+            if not self._stop_requested.is_set():
+                logger.exception("Client request failed")
+        finally:
+            if peer is not None:
+                peer.close()
+            # Free admission before the close is visible, so a client that
+            # reconnects on EOF is not declined as busy.
+            with self._lock:
+                if self._client_socket is client:
+                    self._client_socket = None
+            client.close()
+            logger.info("Client disconnected")
 
     def shutdown(self) -> None:
         """Stop receiving work, allowing an accepted request to finish its response."""
@@ -162,6 +246,26 @@ class TcpServer:
                 self._close_socket(self._server_socket)
             if self._client_socket and not self._request_in_progress:
                 self._close_socket(self._client_socket)
+
+    def _drain_rejected(self, client: socket.socket, deadline: float) -> None:
+        """Let a declined client read its reply before the connection closes.
+
+        Closing with unread request bytes resets the connection, and Windows then
+        discards the busy frame the client has not read yet. A client that keeps
+        sending is dropped after one maximum frame. Shutdown ends the drain at the
+        next receive, and no later than the deadline.
+        """
+        client.shutdown(socket.SHUT_WR)
+        unread = HEADER_SIZE + MAX_PAYLOAD
+        while unread > 0 and not self._stop_requested.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            client.settimeout(remaining)
+            received = len(client.recv(65536))
+            if not received:
+                return
+            unread -= received
 
     @staticmethod
     def _close_socket(sock: socket.socket) -> None:
@@ -210,6 +314,9 @@ class TcpServer:
             self._send_frame(client, json.dumps(response))
             return
 
+        peer = current_peer()
+        if peer is not None:
+            peer.phase("native")
         # Dispatch to handler
         if self._handler:
             try:
@@ -222,7 +329,11 @@ class TcpServer:
         response = _versioned_response(response)
 
         # Send response
+        if peer is not None:
+            peer.phase("responding")
         self._send_frame(client, json.dumps(response))
+        if peer is not None:
+            peer.phase("receiving")
 
     @staticmethod
     def _enable_keepalive(client: socket.socket) -> None:
@@ -250,7 +361,11 @@ class TcpServer:
         while not self._stop_requested.is_set():
             try:
                 first = client.recv(1)
-            except socket.timeout:
+            except socket.timeout as exc:
+                # A per-receive wake has no errno; kernel keepalive's
+                # ETIMEDOUT means the owned peer is dead and releases admission.
+                if exc.errno is not None:
+                    return None
                 continue
             except ConnectionResetError:
                 return None
@@ -262,10 +377,10 @@ class TcpServer:
         first = self._await_frame_start(client)
         if first is None:
             return None
-        # From the first byte until the response has been written, every
-        # socket operation must make progress within the partial-frame timeout.
-        client.settimeout(self._partial_frame_timeout)
-        rest = self._recv_exact(client, HEADER_SIZE - 1)
+        # One partial-frame deadline spans header and payload, so a byte trickle
+        # cannot retain admission by refreshing per-recv timeout values.
+        deadline = time.monotonic() + self._partial_frame_timeout
+        rest = self._recv_exact(client, HEADER_SIZE - 1, deadline)
         if rest is None:
             return None
         header = first + rest
@@ -274,7 +389,7 @@ class TcpServer:
         if length > MAX_PAYLOAD:
             raise ValueError(f"Payload too large: {length}")
 
-        payload = self._recv_exact(client, length)
+        payload = self._recv_exact(client, length, deadline)
         if payload is None:
             return None
 
@@ -286,13 +401,20 @@ class TcpServer:
         if len(payload) > MAX_PAYLOAD:
             raise ValueError(f"Response payload too large: {len(payload)}")
         header = struct.pack(">I", len(payload))
+        # The scheduler/Live call has its own lifecycle. Bound only the socket
+        # response write here, independently of time spent executing that call.
+        client.settimeout(self._partial_frame_timeout)
         client.sendall(header + payload)
 
     @staticmethod
-    def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    def _recv_exact(sock: socket.socket, n: int, deadline: float) -> bytes | None:
         """Read exactly n bytes. Returns None on disconnect."""
         buf = bytearray()
         while len(buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(remaining)
             try:
                 chunk = sock.recv(n - len(buf))
             except (socket.timeout, ConnectionResetError):

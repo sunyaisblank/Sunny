@@ -99,7 +99,7 @@ ChannelStrip[] ──→ GroupBus[] ──→ MasterBus ──→ Output
 | `id` | `Id<MixGraph>` | Unique identifier |
 | `channels` | `Vec<ChannelStrip>` | One per Score IR Part |
 | `group_buses` | `Vec<GroupBus>` | Grouping and collective processing |
-| `aux_sends` | `Vec<AuxBus>` | Parallel effects buses |
+| `aux_buses` | `Vec<AuxBus>` | Parallel effects buses |
 | `master_bus` | `MasterBus` | Master output chain |
 | `mix_annotations` | `Vec<MixAnnotation>` | Semantic intent annotations |
 | `reference_profiles` | `Vec<ReferenceProfile>` | Target mix characteristics |
@@ -115,6 +115,9 @@ ChannelStrip[] ──→ GroupBus[] ──→ MasterBus ──→ Output
 - No group bus routes to a group bus that is its own ancestor.
 - Aux sends do not create feedback loops (an aux return does not feed back into the same aux bus's input).
 - Every channel ultimately reaches the master bus through some path.
+
+An aux feedback loop runs through enabled sends only. It is reported as a Warning (rule X14) so
+that a stored graph that contains one can still be opened and corrected.
 
 ---
 
@@ -314,7 +317,7 @@ refuses an unrepresentable enabled send rather than clamping it (§10.1).
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `filter_type` | `EQBandType` | Typically `HighPass` or `BandPass` |
+| `filter_type` | `EQBandType` | Typically `LowCut` or `Peak` |
 | `frequency` | `f32` | Frequency in Hz |
 | `q` | `f32` | Bandwidth |
 
@@ -703,7 +706,9 @@ Each stage is optional; the chain is configured by the agent based on genre and 
 Every value is relative to digital full scale (ITU-R BS.1770, EBU R128), so a positive target is
 unreachable. A LoudnessTarget therefore requires finite `integrated_lufs <= 0`, finite
 `true_peak_dbfs <= 0`, and, when present, a finite non-negative `loudness_range_lu` (rule X13).
-`set_loudness_target` rejects a target outside this domain without mutation.
+`set_loudness_target` rejects a target outside this domain without mutation. A target that names a
+standard other than `Custom` should have that row's integrated loudness and a true peak no higher
+than that row's limit; a difference is a Warning (rule X14).
 
 ### 7.4 DitheringConfig
 
@@ -763,7 +768,7 @@ The *ReferenceProfile* system allows an agent to mix toward the characteristics 
 | Field | Type | Description |
 |-------|------|-------------|
 | `crest_factor` | `f32` | Peak-to-RMS ratio in dB |
-| `loudness_range` | `f32` | LRA in LU (per ITU-R BS.1770) |
+| `loudness_range` | `f32` | LRA in LU (per EBU Tech 3342) |
 | `dynamic_range_dr` | `f32` | DR value (per Pleasurize Music Foundation) |
 | `peak_to_loudness_ratio` | `f32` | PLR in dB |
 
@@ -1102,16 +1107,18 @@ caller-supplied.
 | X1 | Error | Every Score IR Part has a corresponding ChannelStrip |
 | X2 | Error | Signal flow graph is acyclic |
 | X3 | Error | Every channel reaches the master bus through some path |
+| X3b | Error | Group nesting is deeper than the graph's maximum (§15.1(4)) |
 | X4 | Warning | Channel has no insert processing (intentional?) |
-| X5 | Warning | Channel fader is at −∞ (silence) but not muted |
-| X6 | Error | Sidechain source references a non-existent channel or bus |
-| X7 | Error | Any effect variant violates its documented finite numeric/cardinality domain |
+| X5 | Warning | Channel's effective fader level is below −96 dB (treated as −∞, silence) but the channel is not muted |
+| X6 | Error | Sidechain source references a non-existent channel or bus, or a send references a non-existent AuxBus |
+| X7 | Error | Any effect variant violates its documented finite numeric/cardinality domain, or Channel input trim is non-finite/outside [-24,+24] dB |
 | X8 | Error | An effect target mapping has an unresolved path, invalid domain/curve, empty target, or same-effect target alias |
 | X9 | Error | Relative faders contain a missing reference, dependency cycle, non-finite value, invalid loudness target, or derived value above +12 dB |
 | X10 | Error | Channel/group assignments or child/parent group routing do not exactly mirror the corresponding member list, including dangling or duplicate members |
 | X11 | Error | A Channel/Group send level is non-finite or above +12 dB, or the same source contains more than one send record for an AuxBus |
 | X12 | Error | An automation lane has an unresolvable target (§9.2), an undefined interpolation mode, no breakpoint, a non-finite value, a time before bar 1 beat 0, or breakpoint times that are not strictly increasing (§15.3(9)) |
 | X13 | Error | The master loudness target has integrated loudness above 0 LUFS, true peak above 0 dBTP, or a non-finite or negative loudness range (§7.3) |
+| X14 | Warning | A spatial axis or width is outside its range (§6.2), an aux return level is non-finite or above +12 dB, an aux bus returns to a missing group or feeds itself (§1.3), a dither bit depth is neither 16 nor 24 (§7.4), or a loudness target disagrees with its named standard (§7.3) |
 
 X7 uses a deliberately target-independent, tractable source envelope. Device-specific intervals
 remain mapping facts:
@@ -1127,6 +1134,14 @@ remain mapping facts:
 | Saturation | drive/mix `[0,1]`; output `[-120,120]` dB; Tape bias `[-1,1]`; Tube requires a non-empty model identifier |
 | Stereo | width `[0,4]`; mid/side balance `[0,1]`; optional mono-below `[20,20000]` Hz |
 | Delay/Reverb | exact envelopes in §3.7 |
+
+All effect and nested processing enums must identify defined values. Effect additions on Channel,
+Group, Aux and Master owners validate the candidate graph before publication and return an error
+without changing the graph on invalid parameters, identities or references. Replacement changes
+an effect's source parameters and enablement while retaining its stable identity and target
+mappings. Incompatible retained automation/mapping paths reject the replacement. Removal refuses
+automation or processing-rationale references to the removed effect. Exact reordering and removal
+relocate position-addressed automation to preserve the identities of retained effects.
 
 ### 11.2 Audio Quality Validation [E]
 
@@ -1146,8 +1161,8 @@ remain mapping facts:
 |------|----------|-------------|
 | I1 | Info | Channel has no ChannelIntent annotation |
 | I2 | Info | Group has no GroupIntent annotation |
-| I3 | Warning | Channel marked as `Lead` role but fader level is below average |
-| I4 | Warning | Channel marked as `Foundation` but has a high-pass filter removing sub-bass |
+| I3 | Warning | Channel marked as `Lead` role but its effective fader level is below the mean of the unmuted channels |
+| I4 | Warning | Channel marked as `Foundation` but has an enabled low-cut EQ band above 60 Hz, removing sub-bass |
 | I5 | Info | Depth positions are all the same (flat depth staging) |
 
 ---
@@ -1179,7 +1194,14 @@ remain mapping facts:
 | `add_aux_effect` | Add processing to an aux bus |
 | `add_master_effect` | Add processing to the master bus chain |
 | `map_mix_effect_parameter` | Declare and preflight an effect-relative source-to-DeviceParameter mapping |
+| `inspect_mix_effect` | Read one effect's numeric parameters and non-scalar path inventory by stable ID |
+| `replace_mix_effect` | Replace source configuration/enablement using a complete construction configuration; retain identity, mappings and compatible automation |
+| `remove_mix_effect` | Remove an unreferenced effect and relocate later effect lanes atomically |
+| `reorder_mix_effects` | Apply an exact effect-ID permutation to a canonical owner chain; lanes follow effect identities |
+| `remove_mix_parameter_mapping` | Remove one mapping by effect identity and source path |
+| `set_channel_input_trim` | Set the input gain trim in dB, within [-24, +24] |
 | `set_channel_level` | Set an absolute fader value and clear prior relative intent |
+| `set_channel_flags` | Set selected authored mute/solo booleans atomically; preserve other flags and Channels |
 | `set_channel_relative_level` | Set and transactionally preflight a channel relation |
 | `resolve_mix_fader_levels` | Return the complete static solution and measured residuals without contacting Ableton |
 | `set_channel_pan` | Set spatial position |
@@ -1191,6 +1213,7 @@ remain mapping facts:
 | Tool | Description |
 |------|-------------|
 | `add_mix_automation` | Add parameter automation |
+| `remove_mix_automation` | Remove one lane by its zero-based position in `get_mix_json` |
 
 **Analysis and reference tools**:
 
@@ -1259,7 +1282,7 @@ snake_case fields, Beat values as `{"n": ..., "d": ...}`, enumerations as intege
 the current schema). Version 2 added `delay` and `reverb`; version 3 requires every encoded effect
 to carry a `parameter_map` object. The reader migrates version 1 and 2 effects to an empty map,
 without inventing target facts. Unknown effect discriminators or malformed mappings are format
-errors, and the MixGraph-internal rules (X0 and X2–X13) run after parsing. No binary Mix IR codec is implemented or
+errors, and the MixGraph-internal rules (X0 and X2–X14) run after parsing. No binary Mix IR codec is implemented or
 advertised.
 
 ### 13.2 Invariant Re-Validation on Load
@@ -1309,16 +1332,17 @@ The MCP server exposes tools from all four layers in a unified namespace. An age
 
 The deployed MCP server exposes the following registration groups:
 
-| Registration group | Tool count | Examples |
-|--------------------|-----------:|----------|
-| Core and Ableton | 11 | `analyze_harmony`, `create_progression_clip`, `get_ableton_session_state`, `get_ableton_remote_log` |
-| Score IR | 31 | `score_create`, `score_insert_chord_symbol`, `score_compile_to_musicxml` |
-| Timbre IR | 22 | `set_sound_source`, `map_timbre_parameter`, `validate_timbre` |
-| Mix IR | 27 | `set_channel_relative_level`, `resolve_mix_fader_levels`, `validate_mix` |
-| Corpus IR | 22 | `ingest_midi`, `remove_ingested_work`, `query_style_profile` |
-| Project | 4 | `project_validate`, `project_plan_to_ableton`, `project_apply_ableton_plan`, `project_compile_to_ableton` |
+| Registration group | Examples |
+|--------------------|----------|
+| Core and Ableton | `analyze_harmony`, `create_progression_clip`, `get_ableton_session_state`, `get_ableton_remote_log` |
+| Score IR | `score_create`, `score_remove_part`, `score_reorder_parts`, `score_compile_to_musicxml` |
+| Timbre IR | `set_sound_source`, `map_timbre_parameter`, `validate_timbre` |
+| Mix IR | `set_channel_input_trim`, `set_channel_relative_level`, `resolve_mix_fader_levels`, `validate_mix` |
+| Corpus IR | `ingest_midi`, `get_work_analysis`, `query_style_profile` |
+| Project and workspace | `create_project`, `bind_project`, `get_project_json`, `project_plan_to_ableton`, `project_apply_ableton_plan` |
+| Managed native realization | `project_realization_create`, `project_realization_update_geometry`, `project_realization_apply_song_settings`, `project_realization_author_effects`, `project_realization_replace_mix_lane`, `project_realization_reconcile` |
 
-Total: 117 tools. `tools/list` is the runtime authority.
+`tools/list` is the runtime authority for the complete tool inventory.
 
 ---
 

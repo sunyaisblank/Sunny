@@ -110,8 +110,11 @@ template <typename T, std::size_t Capacity> class SerializedSpscQueue {
   private:
     std::array<T, Capacity> entries_{};
     alignas(64) std::atomic<std::size_t> head_{0};
+    std::array<std::byte, 64 - sizeof(std::atomic<std::size_t>)> head_padding_{};
     alignas(64) std::atomic<std::size_t> tail_{0};
+    std::array<std::byte, 64 - sizeof(std::atomic<std::size_t>)> tail_padding_{};
     alignas(64) std::atomic<std::size_t> pending_{0};
+    std::array<std::byte, 64 - sizeof(std::atomic<std::size_t>)> pending_padding_{};
 };
 
 class AdapterStatusState {

@@ -134,9 +134,12 @@ class _RemoteScript:
         self.close()
 
 
+MCP_EXECUTABLE = "sunny-mcp.exe" if os.name == "nt" else "sunny-mcp"
+
+
 def _sunny_mcp_binary() -> Path:
     override = os.environ.get("SUNNY_MCP_BINARY")
-    candidate = Path(override) if override else PROJECT_ROOT / ".bin" / "sunny-mcp"
+    candidate = Path(override) if override else PROJECT_ROOT / ".bin" / MCP_EXECUTABLE
     if not candidate.is_file():
         pytest.skip(f"sunny-mcp not built at {candidate}")
     return candidate

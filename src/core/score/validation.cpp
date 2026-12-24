@@ -5,8 +5,11 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -165,7 +168,8 @@ void validate_s2(const Score& score, std::vector<Diagnostic>& out) {
             for (const auto& voice : measure.voices) {
                 Beat cursor = Beat::zero();
                 for (const auto& event : voice.events) {
-                    if (event.offset < Beat::zero() || event.offset >= expected) {
+                    if (!admits_event_offset(
+                            event, expected, measure.bar_number == score.metadata.total_bars)) {
                         out.push_back(
                             make_diagnostic(ValidationSeverity::Error,
                                             "S2",
@@ -209,7 +213,7 @@ void validate_s2(const Score& score, std::vector<Diagnostic>& out) {
                             make_diagnostic(ValidationSeverity::Error,
                                             "S2",
                                             "Measured event span is arithmetically unrepresentable",
-                                            ErrorCode::ArithmeticOverflow,
+                                            ErrorCode::MeasureFillError,
                                             ScoreTime{measure.bar_number, event.offset},
                                             part.id));
                         continue;
@@ -403,63 +407,72 @@ void validate_s7(const Score& score, std::vector<Diagnostic>& out) {
             const auto& measure = part.measures[mi];
             for (const auto& voice : measure.voices) {
                 for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
-                    const auto* ng = voice.events[ei].as_note_group();
-                    if (!ng) continue;
+                    const auto* group = voice.events[ei].as_note_group();
+                    if (!group || std::none_of(group->notes.begin(),
+                                               group->notes.end(),
+                                               [](const Note& note) { return note.tie_forward; }))
+                        continue;
 
-                    for (std::size_t ni = 0; ni < ng->notes.size(); ++ni) {
-                        if (!ng->notes[ni].tie_forward) continue;
-
-                        // Find the next measured event in this voice. Point
-                        // directions/chord symbols do not interrupt temporal
-                        // adjacency; a Rest or different-pitch NoteGroup does.
-                        const Event* next_measured = nullptr;
-                        for (std::size_t next_index = ei + 1; next_index < voice.events.size();
-                             ++next_index) {
-                            const auto& candidate = voice.events[next_index];
-                            if (candidate.is_note_group() || candidate.is_rest()) {
-                                next_measured = &candidate;
+                    // Find temporal adjacency once per group, within the Part's own measures so
+                    // that a local time signature keeps its length. Point events do not
+                    // interrupt a duration tie; rests and missing voices do.
+                    const Event* next = nullptr;
+                    Beat next_start = Beat::zero();
+                    for (std::size_t j = ei + 1; j < voice.events.size() && !next; ++j) {
+                        const auto& candidate = voice.events[j];
+                        if (!candidate.is_note_group() && !candidate.is_rest()) continue;
+                        next = &candidate;
+                        next_start = candidate.offset;
+                    }
+                    const auto bar_length = scoped_part_measure_duration(
+                        score, part, static_cast<std::uint32_t>(mi + 1));
+                    if (!next && bar_length && mi + 1 < part.measures.size()) {
+                        for (const auto& candidate_voice : part.measures[mi + 1].voices) {
+                            if (candidate_voice.voice_index != voice.voice_index) continue;
+                            for (const auto& candidate : candidate_voice.events) {
+                                if (!candidate.is_note_group() && !candidate.is_rest()) continue;
+                                const auto start = checked_add(*bar_length, candidate.offset);
+                                if (start) {
+                                    next = &candidate;
+                                    next_start = *start;
+                                }
                                 break;
                             }
                         }
-                        for (std::size_t next_measure = mi + 1;
-                             !next_measured && next_measure < part.measures.size();
-                             ++next_measure) {
-                            const Voice* continuation = nullptr;
-                            for (const auto& candidate_voice : part.measures[next_measure].voices) {
-                                if (candidate_voice.voice_index == voice.voice_index) {
-                                    continuation = &candidate_voice;
-                                    break;
-                                }
-                            }
-                            if (!continuation) break;
-                            for (const auto& candidate : continuation->events) {
-                                if (candidate.is_note_group() || candidate.is_rest()) {
-                                    next_measured = &candidate;
-                                    break;
-                                }
-                            }
-                        }
+                    }
 
+                    const NoteGroup* next_group = next ? next->as_note_group() : nullptr;
+                    bool adjacent = false;
+                    const ScoreTime position{measure.bar_number, voice.events[ei].offset};
+                    if (next_group && group->duration > Beat::zero()) {
+                        const auto end = checked_add(voice.events[ei].offset, group->duration);
+                        adjacent = end && *end == next_start;
+                    }
+                    // Each target note can continue at most one incoming tie.
+                    // This mirrors projection's ordered consumption of unisons.
+                    std::vector<bool> consumed(next_group ? next_group->notes.size() : 0, false);
+                    for (std::size_t ni = 0; ni < group->notes.size(); ++ni) {
+                        const auto& note = group->notes[ni];
+                        if (!note.tie_forward) continue;
                         bool found = false;
-                        if (next_measured) {
-                            if (const auto* next_group = next_measured->as_note_group()) {
-                                found = std::any_of(next_group->notes.begin(),
-                                                    next_group->notes.end(),
-                                                    [&](const Note& note) {
-                                                        return !note.grace &&
-                                                               note.pitch == ng->notes[ni].pitch;
-                                                    });
+                        if (adjacent && !note.grace) {
+                            for (std::size_t j = 0; j < next_group->notes.size(); ++j) {
+                                const auto& target = next_group->notes[j];
+                                if (!consumed[j] && !target.grace && target.pitch == note.pitch) {
+                                    consumed[j] = true;
+                                    found = true;
+                                    break;
+                                }
                             }
                         }
-
                         if (!found) {
                             out.push_back(make_diagnostic(
                                 ValidationSeverity::Error,
                                 "S7",
-                                "Tie forward on note with no matching pitch "
-                                "at adjacent position",
+                                "Tie forward on note " + std::to_string(ni) +
+                                    " has no distinct matching spelled pitch at its exact end",
                                 ErrorCode::TieMismatch,
-                                ScoreTime{measure.bar_number, voice.events[ei].offset},
+                                position,
                                 part.id));
                         }
                     }
@@ -512,7 +525,7 @@ void validate_s8(const Score& score, std::vector<Diagnostic>& out) {
                             ValidationSeverity::Error,
                             "S8",
                             "Tuplet actual, normal, and normal_type must all be positive",
-                            ErrorCode::TupletInvalidRatio,
+                            ErrorCode::TupletSpanError,
                             location,
                             part.id));
                         continue;
@@ -549,8 +562,6 @@ void validate_s8(const Score& score, std::vector<Diagnostic>& out) {
                     bool arithmetic_failed = !expected;
                     bool seen_member = false;
                     bool left_membership = false;
-                    std::size_t direct_events = 0;
-                    std::set<TupletId> direct_children;
                     for (const auto& event : voice.events) {
                         if (!event.is_note_group() && !event.is_rest()) continue;
                         const auto* leaf = event_tuplet_context(event);
@@ -579,26 +590,15 @@ void validate_s8(const Score& score, std::vector<Diagnostic>& out) {
                                     arithmetic_failed = true;
                                 else
                                     sum = *next_sum;
-
-                                const auto next = std::next(member);
-                                if (next == event_chain->end())
-                                    ++direct_events;
-                                else
-                                    direct_children.insert((*next)->id);
                             }
                         }
                         if (!is_member && seen_member) left_membership = true;
                     }
 
-                    if (direct_events + direct_children.size() != context.actual) {
-                        out.push_back(make_diagnostic(
-                            ValidationSeverity::Error,
-                            "S8",
-                            "Tuplet direct events and child tuplets do not equal actual count",
-                            ErrorCode::TupletSpanError,
-                            location,
-                            part.id));
-                    }
+                    // actual counts nominal rhythmic units, not events. A
+                    // written quarter plus an eighth is a valid 3:2 eighth
+                    // triplet. The exact allocation is the weighted authority,
+                    // including unequal members and nested child spans.
                     if (arithmetic_failed || !expected || sum != *expected) {
                         out.push_back(make_diagnostic(ValidationSeverity::Error,
                                                       "S8",
@@ -707,7 +707,7 @@ void validate_s28(const Score& score, std::vector<Diagnostic>& out) {
             "Score tuning requires a MIDI-domain reference note, a finite positive reference "
             "frequency, exactly one finite and renderable cent position per MIDI note, and zero "
             "cents at the reference note",
-            ErrorCode::InvalidFrequency));
+            ErrorCode::DocumentStructure));
     }
 }
 
@@ -732,41 +732,19 @@ void validate_s0b(const Score& score, std::vector<Diagnostic>& out) {
 }
 
 // =============================================================================
-// S11: Tone row completeness — every NoteGroup uses all 12 pitch classes
+// S11: The governing tone row is a permutation of the 12 pitch classes
 // =============================================================================
 
 void validate_s11(const Score& score, std::vector<Diagnostic>& out) {
     if (!score.tone_row) return;
-
-    // Collect all pitch classes used across note groups in the score
-    std::set<PitchClass> used_pcs;
-    for (const auto& part : score.parts) {
-        for (const auto& measure : part.measures) {
-            for (const auto& voice : measure.voices) {
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng) continue;
-                    for (const auto& note : ng->notes) {
-                        used_pcs.insert(pc(note.pitch));
-                    }
-                }
-            }
-        }
-    }
-
-    if (used_pcs.size() < 12) {
-        std::string missing;
-        for (int pc = 0; pc < 12; ++pc) {
-            if (!used_pcs.contains(PitchClass::wrapped(pc))) {
-                if (!missing.empty()) missing += ", ";
-                missing += std::to_string(pc);
-            }
-        }
-        out.push_back(make_diagnostic(ValidationSeverity::Error,
-                                      "S11",
-                                      "Tone row set: score is missing pitch classes: " + missing,
-                                      ErrorCode::InvariantViolation));
-    }
+    const std::set<PitchClass> members(score.tone_row->elements.begin(),
+                                       score.tone_row->elements.end());
+    if (members.size() == score.tone_row->elements.size()) return;
+    out.push_back(make_diagnostic(ValidationSeverity::Error,
+                                  "S11",
+                                  "Tone row contains " + std::to_string(members.size()) +
+                                      " distinct pitch classes, not all 12",
+                                  ErrorCode::DocumentStructure));
 }
 
 // =============================================================================
@@ -869,6 +847,43 @@ void validate_m8(const Score& score, std::vector<Diagnostic>& out) {
                                       "M8",
                                       "Score has note content but no harmonic annotations",
                                       ErrorCode::StaleHarmonicLayer));
+    }
+    for (const auto& region : score.stale_harmonic_regions) {
+        out.push_back(make_diagnostic(ValidationSeverity::Warning,
+                                      "M8",
+                                      "Notes changed here since the harmonic analysis",
+                                      ErrorCode::StaleHarmonicLayer,
+                                      region.start));
+    }
+
+    std::map<ScoreTime, const ChordVoicing*> analysed;
+    for (const auto& annotation : score.harmonic_annotations)
+        analysed.emplace(annotation.position, &annotation.chord);
+    for (const auto& part : score.parts) {
+        for (const auto& measure : part.measures) {
+            for (const auto& voice : measure.voices) {
+                for (const auto& event : voice.events) {
+                    const auto* symbol = std::get_if<ChordSymbolEvent>(&event.payload);
+                    if (!symbol) continue;
+                    const ScoreTime position{measure.bar_number, event.offset};
+                    const auto analysis = analysed.find(position);
+                    if (analysis == analysed.end()) continue;
+                    const auto& chord = *analysis->second;
+                    const auto written = chord_quality_intervals(symbol->quality);
+                    const auto heard = chord_quality_intervals(chord.quality);
+                    const bool same_quality =
+                        written && heard ? *written == *heard : symbol->quality == chord.quality;
+                    if (pc(symbol->root) == chord.root && same_quality) continue;
+                    out.push_back(make_diagnostic(ValidationSeverity::Warning,
+                                                  "M8",
+                                                  "Chord symbol and harmonic annotation differ in "
+                                                  "root or quality",
+                                                  ErrorCode::StaleHarmonicLayer,
+                                                  position,
+                                                  part.id));
+                }
+            }
+        }
     }
 }
 
@@ -1009,78 +1024,144 @@ void validate_r7(const Score& score, std::vector<Diagnostic>& out) {
 }
 
 // =============================================================================
+// Melodic order within one Voice, across barlines
+// =============================================================================
+
+struct Attack {
+    ScoreTime position;
+    const NoteGroup* group;
+};
+
+bool sounds(const NoteGroup& group, int midi) {
+    return std::ranges::any_of(group.notes,
+                               [midi](const Note& note) { return midi_value(note.pitch) == midi; });
+}
+
+/** NoteGroups per Voice in score order, without groups that only continue ties. */
+std::map<std::uint8_t, std::vector<Attack>> voice_attacks(const Part& part) {
+    std::map<std::uint8_t, std::vector<Attack>> result;
+    std::map<std::uint8_t, const NoteGroup*> previous;
+    for (const auto& measure : part.measures) {
+        for (const auto& voice : measure.voices) {
+            auto& before = previous[voice.voice_index];
+            for (const auto& event : voice.events) {
+                if (event.is_rest()) before = nullptr;
+                const auto* group = event.as_note_group();
+                if (!group || group->notes.empty()) continue;
+                const bool continues =
+                    before && std::ranges::all_of(group->notes, [&](const Note& note) {
+                        return std::ranges::any_of(before->notes, [&](const Note& tied) {
+                            return tied.tie_forward && tied.pitch == note.pitch;
+                        });
+                    });
+                before = group;
+                if (!continues)
+                    result[voice.voice_index].push_back(
+                        {ScoreTime{measure.bar_number, event.offset}, group});
+            }
+        }
+    }
+    return result;
+}
+
+/** Whether the first later group without this pitch holds one of the given resolutions. */
+bool resolves(const std::vector<Attack>& attacks,
+              std::size_t index,
+              int midi,
+              std::initializer_list<int> resolutions) {
+    for (std::size_t next = index + 1; next < attacks.size(); ++next) {
+        const auto& group = *attacks[next].group;
+        if (sounds(group, midi)) continue;
+        return std::ranges::any_of(resolutions,
+                                   [&](int step) { return sounds(group, midi + step); });
+    }
+    return false;
+}
+
+/** Index of the harmonic annotation sounding at a position. */
+std::optional<std::size_t> annotation_at(const Score& score, ScoreTime position) {
+    const auto& annotations = score.harmonic_annotations;
+    const auto after = std::ranges::upper_bound(
+        annotations, position, std::ranges::less{}, &HarmonicAnnotation::position);
+    if (after == annotations.begin()) return std::nullopt;
+    const auto index = static_cast<std::size_t>(after - annotations.begin()) - 1;
+    const auto start = score_time_to_absolute_beat(annotations[index].position, score.time_map);
+    const auto point = score_time_to_absolute_beat(position, score.time_map);
+    if (!start || !point) return std::nullopt;
+    const auto end = checked_add(*start, annotations[index].duration);
+    if (!end || *point >= *end) return std::nullopt;
+    return index;
+}
+
+// =============================================================================
 // M3: Parallel fifths/octaves (Warning)
 // =============================================================================
 
 void validate_m3(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
-        for (const auto& measure : part.measures) {
-            for (const auto& voice : measure.voices) {
-                // Collect consecutive NoteGroups in this voice
-                std::vector<std::pair<const NoteGroup*, Beat>> note_groups;
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (ng) note_groups.push_back({ng, event.offset});
+        const auto report =
+            [&](const std::array<int, 4>& pitches, ScoreTime position, const std::string& where) {
+                std::array<MidiNote, 4> notes;
+                for (std::size_t i = 0; i < notes.size(); ++i) {
+                    const auto note = MidiNote::from_int(pitches[i]);
+                    if (!note) return;
+                    notes[i] = *note;
                 }
-
-                for (std::size_t idx = 1; idx < note_groups.size(); ++idx) {
-                    const auto& [prev_ng, prev_off] = note_groups[idx - 1];
-                    (void)prev_off;
-                    const auto& [curr_ng, curr_off] = note_groups[idx];
-
-                    // Check each pair of voice indices (i, j) within the NoteGroups
-                    std::size_t min_notes = std::min(prev_ng->notes.size(), curr_ng->notes.size());
-
-                    for (std::size_t i = 0; i < min_notes; ++i) {
-                        for (std::size_t j = i + 1; j < min_notes; ++j) {
-                            // Spellings outside MIDI range cannot form real
-                            // voice pairs; skip them instead of analysing
-                            // truncated values.
-                            auto prev_lo_r =
-                                MidiNote::from_int(midi_value(prev_ng->notes[i].pitch));
-                            auto prev_hi_r =
-                                MidiNote::from_int(midi_value(prev_ng->notes[j].pitch));
-                            auto curr_lo_r =
-                                MidiNote::from_int(midi_value(curr_ng->notes[i].pitch));
-                            auto curr_hi_r =
-                                MidiNote::from_int(midi_value(curr_ng->notes[j].pitch));
-                            if (!prev_lo_r || !prev_hi_r || !curr_lo_r || !curr_hi_r) {
-                                continue;
-                            }
-                            MidiNote prev_lo = *prev_lo_r;
-                            MidiNote prev_hi = *prev_hi_r;
-                            MidiNote curr_lo = *curr_lo_r;
-                            MidiNote curr_hi = *curr_hi_r;
-
-                            // Check parallel fifths (interval class 7)
-                            if (has_parallel_motion(prev_lo, prev_hi, curr_lo, curr_hi, 7)) {
-                                out.push_back(make_diagnostic(
-                                    ValidationSeverity::Warning,
-                                    "M3",
-                                    "Parallel fifth detected in voice " +
-                                        std::to_string(voice.voice_index) + ", bar " +
-                                        std::to_string(measure.bar_number),
-                                    ErrorCode::InvariantViolation,
-                                    ScoreTime{measure.bar_number, curr_off},
-                                    part.id));
-                            }
-
-                            // Check parallel octaves (interval class 0)
-                            if (has_parallel_motion(prev_lo, prev_hi, curr_lo, curr_hi, 0)) {
-                                out.push_back(make_diagnostic(
-                                    ValidationSeverity::Warning,
-                                    "M3",
-                                    "Parallel octave detected in voice " +
-                                        std::to_string(voice.voice_index) + ", bar " +
-                                        std::to_string(measure.bar_number),
-                                    ErrorCode::InvariantViolation,
-                                    ScoreTime{measure.bar_number, curr_off},
-                                    part.id));
-                            }
-                        }
+                for (const auto& [interval, name] :
+                     {std::pair{7, "Parallel fifth"}, std::pair{0, "Parallel octave"}}) {
+                    if (has_parallel_motion(notes[0], notes[1], notes[2], notes[3], interval)) {
+                        out.push_back(make_diagnostic(ValidationSeverity::Warning,
+                                                      "M3",
+                                                      std::string{name} + " detected " + where +
+                                                          ", bar " + std::to_string(position.bar),
+                                                      ErrorCode::InvariantViolation,
+                                                      position,
+                                                      part.id));
+                    }
+                }
+            };
+        const auto voices = voice_attacks(part);
+        for (const auto& [voice_index, attacks] : voices) {
+            for (std::size_t next = 1; next < attacks.size(); ++next) {
+                const auto& before = attacks[next - 1].group->notes;
+                const auto& after = attacks[next].group->notes;
+                const std::size_t shared = std::min(before.size(), after.size());
+                for (std::size_t i = 0; i < shared; ++i) {
+                    for (std::size_t j = i + 1; j < shared; ++j) {
+                        report({midi_value(before[i].pitch),
+                                midi_value(before[j].pitch),
+                                midi_value(after[i].pitch),
+                                midi_value(after[j].pitch)},
+                               attacks[next].position,
+                               "in voice " + std::to_string(voice_index));
                     }
                 }
             }
+        }
+        if (voices.size() < 2) continue;
+
+        // The outer line of each outer Voice, compared where both attack together twice running.
+        struct Outer {
+            std::optional<int> top;
+            std::optional<int> bottom;
+        };
+        std::map<ScoreTime, Outer> onsets;
+        const auto by_pitch = [](const Note& a, const Note& b) {
+            return midi_value(a.pitch) < midi_value(b.pitch);
+        };
+        for (const auto& attack : voices.begin()->second)
+            onsets[attack.position].top =
+                midi_value(std::ranges::max_element(attack.group->notes, by_pitch)->pitch);
+        for (const auto& attack : voices.rbegin()->second)
+            onsets[attack.position].bottom =
+                midi_value(std::ranges::min_element(attack.group->notes, by_pitch)->pitch);
+        const Outer* before = nullptr;
+        for (const auto& [position, after] : onsets) {
+            if (before && before->top && before->bottom && after.top && after.bottom)
+                report({*before->bottom, *before->top, *after.bottom, *after.top},
+                       position,
+                       "between outer voices");
+            before = &after;
         }
     }
 }
@@ -1090,57 +1171,40 @@ void validate_m3(const Score& score, std::vector<Diagnostic>& out) {
 // =============================================================================
 
 void validate_m4(const Score& score, std::vector<Diagnostic>& out) {
+    // Voices are numbered from the top of the staff downwards, as MusicXML and LilyPond read them.
+    const auto crosses = [](const Voice& upper, const Voice& lower) {
+        for (const auto& above : upper.events) {
+            const auto* high = above.as_note_group();
+            if (!high) continue;
+            for (const auto& below : lower.events) {
+                const auto* low = below.as_note_group();
+                if (!low) continue;
+                const auto above_end = checked_add(above.offset, high->duration);
+                const auto below_end = checked_add(below.offset, low->duration);
+                if (!above_end || !below_end || above.offset >= *below_end ||
+                    below.offset >= *above_end)
+                    continue;
+                for (const auto& high_note : high->notes)
+                    for (const auto& low_note : low->notes)
+                        if (midi_value(high_note.pitch) < midi_value(low_note.pitch)) return true;
+            }
+        }
+        return false;
+    };
     for (const auto& part : score.parts) {
         for (const auto& measure : part.measures) {
-            // Voices are ordered by voice_index; consecutive indices should
-            // maintain pitch ordering at each event offset.
-            if (measure.voices.size() < 2) continue;
-
-            // Build per-voice map: offset -> (min_midi, max_midi) for NoteGroups
-            struct VoiceRange {
-                int lo;
-                int hi;
-            };
-            using OffsetMap = std::map<double, VoiceRange>;
-
-            std::vector<OffsetMap> voice_maps(measure.voices.size());
-            for (std::size_t vi = 0; vi < measure.voices.size(); ++vi) {
-                for (const auto& event : measure.voices[vi].events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng) continue;
-                    int lo = 127, hi = 0;
-                    for (const auto& note : ng->notes) {
-                        int mv = midi_value(note.pitch);
-                        if (mv < lo) lo = mv;
-                        if (mv > hi) hi = mv;
-                    }
-                    double off_key = event.offset.to_float();
-                    voice_maps[vi][off_key] = {lo, hi};
-                }
-            }
-
-            // For consecutive voice pairs, check that voice N's highest midi
-            // stays below voice N+1's lowest midi at shared offsets
             for (std::size_t vi = 0; vi + 1 < measure.voices.size(); ++vi) {
-                for (const auto& [off_key, range_n] : voice_maps[vi]) {
-                    auto it = voice_maps[vi + 1].find(off_key);
-                    if (it == voice_maps[vi + 1].end()) continue;
-                    const auto& range_n1 = it->second;
-
-                    if (range_n.hi >= range_n1.lo) {
-                        out.push_back(make_diagnostic(
-                            ValidationSeverity::Warning,
-                            "M4",
-                            "Voice crossing between voice " +
-                                std::to_string(measure.voices[vi].voice_index) + " and voice " +
-                                std::to_string(measure.voices[vi + 1].voice_index) + " in bar " +
-                                std::to_string(measure.bar_number),
-                            ErrorCode::InvariantViolation,
-                            ScoreTime{measure.bar_number, Beat::zero()},
-                            part.id));
-                        break; // One diagnostic per voice pair per measure
-                    }
-                }
+                if (!crosses(measure.voices[vi], measure.voices[vi + 1])) continue;
+                out.push_back(make_diagnostic(
+                    ValidationSeverity::Warning,
+                    "M4",
+                    "Voice crossing between voice " +
+                        std::to_string(measure.voices[vi].voice_index) + " and voice " +
+                        std::to_string(measure.voices[vi + 1].voice_index) + " in bar " +
+                        std::to_string(measure.bar_number),
+                    ErrorCode::InvariantViolation,
+                    ScoreTime{measure.bar_number, Beat::zero()},
+                    part.id));
             }
         }
     }
@@ -1152,110 +1216,57 @@ void validate_m4(const Score& score, std::vector<Diagnostic>& out) {
 
 void validate_m5(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
-        for (const auto& measure : part.measures) {
-            for (const auto& voice : measure.voices) {
-                // Collect consecutive NoteGroups
-                struct NgInfo {
-                    int midi;
-                    Beat offset;
-                };
-                std::vector<NgInfo> pitches;
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng || ng->notes.empty()) continue;
-                    // Use the first note as the representative pitch
-                    pitches.push_back({midi_value(ng->notes[0].pitch), event.offset});
-                }
-
-                for (std::size_t i = 1; i < pitches.size(); ++i) {
-                    int leap = pitches[i].midi - pitches[i - 1].midi;
-                    if (std::abs(leap) > 12) {
-                        // Check if next interval recovers (opposite direction, step)
-                        bool recovered = false;
-                        if (i + 1 < pitches.size()) {
-                            int recovery = pitches[i + 1].midi - pitches[i].midi;
-                            // Opposite direction and step (<=2 semitones)
-                            recovered =
-                                ((leap > 0 && recovery < 0) || (leap < 0 && recovery > 0)) &&
-                                std::abs(recovery) <= 2;
-                        }
-
-                        if (!recovered) {
-                            out.push_back(
-                                make_diagnostic(ValidationSeverity::Warning,
-                                                "M5",
-                                                "Large leap (" + std::to_string(std::abs(leap)) +
-                                                    " semitones) without step recovery in voice " +
-                                                    std::to_string(voice.voice_index) + ", bar " +
-                                                    std::to_string(measure.bar_number),
-                                                ErrorCode::InvariantViolation,
-                                                ScoreTime{measure.bar_number, pitches[i].offset},
-                                                part.id));
-                        }
-                    }
-                }
+        for (const auto& [voice_index, attacks] : voice_attacks(part)) {
+            const auto pitch = [&attacks](std::size_t index) {
+                return midi_value(attacks[index].group->notes.front().pitch);
+            };
+            for (std::size_t i = 1; i < attacks.size(); ++i) {
+                const int leap = pitch(i) - pitch(i - 1);
+                if (std::abs(leap) <= 12) continue;
+                const int recovery = i + 1 < attacks.size() ? pitch(i + 1) - pitch(i) : 0;
+                if (recovery != 0 && std::abs(recovery) <= 2 && (recovery < 0) == (leap > 0))
+                    continue;
+                out.push_back(make_diagnostic(ValidationSeverity::Warning,
+                                              "M5",
+                                              "Large leap (" + std::to_string(std::abs(leap)) +
+                                                  " semitones) without step recovery in voice " +
+                                                  std::to_string(voice_index) + ", bar " +
+                                                  std::to_string(attacks[i].position.bar),
+                                              ErrorCode::InvariantViolation,
+                                              attacks[i].position,
+                                              part.id));
             }
         }
     }
 }
 
 // =============================================================================
-// M6: Unresolved leading tone (Info)
+// M6: Unresolved leading tone in V → I (Info)
 // =============================================================================
 
 void validate_m6(const Score& score, std::vector<Diagnostic>& out) {
+    const auto& annotations = score.harmonic_annotations;
     for (const auto& part : score.parts) {
-        for (const auto& measure : part.measures) {
-            // Find the applicable key for this measure
-            const KeySignatureEntry* key_entry = nullptr;
-            for (const auto& ke : score.key_map) {
-                if (ke.position.bar <= measure.bar_number)
-                    key_entry = &ke;
-                else
-                    break;
-            }
-            if (!key_entry) continue;
-
-            int key_root_pc = pc(key_entry->key.root);
-            int leading_tone_pc = (key_root_pc + 11) % 12;
-
-            for (const auto& voice : measure.voices) {
-                for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
-                    const auto* ng = voice.events[ei].as_note_group();
-                    if (!ng) continue;
-
-                    for (const auto& note : ng->notes) {
-                        int note_pc = pc(note.pitch);
-                        if (note_pc != leading_tone_pc) continue;
-
-                        int note_midi = midi_value(note.pitch);
-
-                        // Find the next note in this voice
-                        const NoteGroup* next_ng = nullptr;
-                        if (ei + 1 < voice.events.size()) {
-                            next_ng = voice.events[ei + 1].as_note_group();
-                        }
-
-                        if (next_ng && !next_ng->notes.empty()) {
-                            int next_midi = midi_value(next_ng->notes[0].pitch);
-                            int interval = next_midi - note_midi;
-                            // Should resolve upward by 1 or 2 semitones to tonic
-                            int next_pc = pc(next_ng->notes[0].pitch);
-                            if (interval > 0 && interval <= 2 && next_pc == key_root_pc) {
-                                continue; // Properly resolved
-                            }
-                        }
-
-                        out.push_back(
-                            make_diagnostic(ValidationSeverity::Info,
-                                            "M6",
-                                            "Unresolved leading tone in voice " +
-                                                std::to_string(voice.voice_index) + ", bar " +
-                                                std::to_string(measure.bar_number),
-                                            ErrorCode::InvariantViolation,
-                                            ScoreTime{measure.bar_number, voice.events[ei].offset},
-                                            part.id));
-                    }
+        for (const auto& [voice_index, attacks] : voice_attacks(part)) {
+            for (std::size_t i = 0; i < attacks.size(); ++i) {
+                const auto dominant = annotation_at(score, attacks[i].position);
+                if (!dominant || *dominant + 1 >= annotations.size()) continue;
+                const int tonic = pc(annotations[*dominant].key_context.root);
+                if (annotations[*dominant].chord.root != PitchClass::wrapped(tonic + 7) ||
+                    annotations[*dominant + 1].chord.root != PitchClass::wrapped(tonic))
+                    continue;
+                for (const auto& note : attacks[i].group->notes) {
+                    if (pc(note.pitch) != PitchClass::wrapped(tonic + 11) ||
+                        resolves(attacks, i, midi_value(note.pitch), {1}))
+                        continue;
+                    out.push_back(make_diagnostic(ValidationSeverity::Info,
+                                                  "M6",
+                                                  "Unresolved leading tone in voice " +
+                                                      std::to_string(voice_index) + ", bar " +
+                                                      std::to_string(attacks[i].position.bar),
+                                                  ErrorCode::InvariantViolation,
+                                                  attacks[i].position,
+                                                  part.id));
                 }
             }
         }
@@ -1266,64 +1277,40 @@ void validate_m6(const Score& score, std::vector<Diagnostic>& out) {
 // M7: Unresolved chordal seventh (Info)
 // =============================================================================
 
+/** Semitones from root to seventh, if the chord has one. */
+std::optional<int> chordal_seventh(const ChordVoicing& chord) {
+    const auto has = [&](int interval) {
+        return std::ranges::any_of(chord.notes, [&](MidiNote note) {
+            return PitchClass::wrapped(note) == PitchClass::wrapped(chord.root + interval);
+        });
+    };
+    if (has(10)) return 10;
+    if (has(11)) return 11;
+    if (has(9) && has(3) && has(6)) return 9;
+    return std::nullopt;
+}
+
 void validate_m7(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
-        for (const auto& measure : part.measures) {
-            for (const auto& voice : measure.voices) {
-                for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
-                    const auto* ng = voice.events[ei].as_note_group();
-                    if (!ng) continue;
-
-                    // Find the applicable harmonic annotation at this position
-                    ScoreTime event_time{measure.bar_number, voice.events[ei].offset};
-                    const HarmonicAnnotation* ha = nullptr;
-                    for (const auto& ann : score.harmonic_annotations) {
-                        if (ann.position <= event_time) {
-                            // Check if event_time is within the annotation span
-                            ha = &ann;
-                        } else {
-                            break;
-                        }
-                    }
-                    if (!ha || ha->chord.empty()) continue;
-
-                    PitchClass chord_root = ha->chord.root;
-
-                    for (const auto& note : ng->notes) {
-                        int note_pc = pc(note.pitch);
-
-                        // Check if this note forms a seventh above the chord root
-                        // (10 or 11 semitones above root = minor 7th or major 7th)
-                        int interval_from_root = (note_pc - chord_root + 12) % 12;
-                        if (interval_from_root != 10 && interval_from_root != 11) continue;
-
-                        int note_midi = midi_value(note.pitch);
-
-                        // Find next note in this voice
-                        const NoteGroup* next_ng = nullptr;
-                        if (ei + 1 < voice.events.size()) {
-                            next_ng = voice.events[ei + 1].as_note_group();
-                        }
-
-                        if (next_ng && !next_ng->notes.empty()) {
-                            int next_midi = midi_value(next_ng->notes[0].pitch);
-                            int motion = next_midi - note_midi;
-                            // Should resolve downward by step (1 or 2 semitones)
-                            if (motion < 0 && std::abs(motion) <= 2) {
-                                continue; // Properly resolved
-                            }
-                        }
-
-                        out.push_back(
-                            make_diagnostic(ValidationSeverity::Info,
-                                            "M7",
-                                            "Unresolved chordal seventh in voice " +
-                                                std::to_string(voice.voice_index) + ", bar " +
-                                                std::to_string(measure.bar_number),
-                                            ErrorCode::InvariantViolation,
-                                            ScoreTime{measure.bar_number, voice.events[ei].offset},
-                                            part.id));
-                    }
+        for (const auto& [voice_index, attacks] : voice_attacks(part)) {
+            for (std::size_t i = 0; i < attacks.size(); ++i) {
+                const auto harmony = annotation_at(score, attacks[i].position);
+                if (!harmony) continue;
+                const auto& chord = score.harmonic_annotations[*harmony].chord;
+                const auto seventh = chordal_seventh(chord);
+                if (!seventh) continue;
+                for (const auto& note : attacks[i].group->notes) {
+                    if (pc(note.pitch) != PitchClass::wrapped(chord.root + *seventh) ||
+                        resolves(attacks, i, midi_value(note.pitch), {-1, -2}))
+                        continue;
+                    out.push_back(make_diagnostic(ValidationSeverity::Info,
+                                                  "M7",
+                                                  "Unresolved chordal seventh in voice " +
+                                                      std::to_string(voice_index) + ", bar " +
+                                                      std::to_string(attacks[i].position.bar),
+                                                  ErrorCode::InvariantViolation,
+                                                  attacks[i].position,
+                                                  part.id));
                 }
             }
         }
@@ -1334,134 +1321,95 @@ void validate_m7(const Score& score, std::vector<Diagnostic>& out) {
 // M9: Missing orchestration annotation (Info)
 // =============================================================================
 
+/** First bars and lengths of the runs of bars absent from a set. */
+std::vector<std::pair<std::uint32_t, std::uint32_t>>
+uncovered_runs(const std::set<std::uint32_t>& covered, std::uint32_t total_bars) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
+    std::uint32_t next = 1;
+    for (const auto bar : covered) {
+        if (bar > total_bars) break;
+        if (bar > next) runs.emplace_back(next, bar - next);
+        next = bar + 1;
+    }
+    if (next <= total_bars) runs.emplace_back(next, total_bars - next + 1);
+    return runs;
+}
+
+std::set<std::uint32_t> sounding_bars(const Part& part) {
+    std::set<std::uint32_t> bars;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            if (std::ranges::any_of(voice.events, &Event::is_note_group))
+                bars.insert(measure.bar_number);
+    return bars;
+}
+
 void validate_m9(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
-        // Check if this part has any orchestration annotations at all
-        bool has_any_orch = false;
-        for (const auto& ann : score.orchestration_annotations) {
-            if (ann.part_id == part.id) {
-                has_any_orch = true;
-                break;
-            }
-        }
-        if (!has_any_orch) continue;
-
-        // Build a set of bars covered by orchestration annotations
         std::set<std::uint32_t> covered_bars;
         for (const auto& ann : score.orchestration_annotations) {
             if (ann.part_id != part.id) continue;
-            for (std::uint32_t b = ann.start.bar; b < ann.end.bar; ++b) {
+            for (std::uint32_t b = ann.start.bar; b < ann.end.bar; ++b)
                 covered_bars.insert(b);
-            }
-            // Include end bar if beat > 0
-            if (ann.end.beat > Beat::zero()) {
-                covered_bars.insert(ann.end.bar);
-            }
+            if (ann.end.beat > Beat::zero()) covered_bars.insert(ann.end.bar);
         }
+        // A Part without any annotation has no orchestration analysis to complete.
+        if (covered_bars.empty()) continue;
 
-        // Scan for gaps of > 8 consecutive bars
-        std::uint32_t gap_start = 0;
-        std::uint32_t gap_count = 0;
-        for (std::uint32_t b = 1; b <= score.metadata.total_bars; ++b) {
-            if (!covered_bars.contains(b)) {
-                if (gap_count == 0) gap_start = b;
-                ++gap_count;
-            } else {
-                if (gap_count > 8) {
-                    out.push_back(make_diagnostic(
-                        ValidationSeverity::Info,
-                        "M9",
-                        "Part '" + part.definition.name + "' has " + std::to_string(gap_count) +
-                            " consecutive bars without orchestration annotation"
-                            " starting at bar " +
-                            std::to_string(gap_start),
-                        ErrorCode::InconsistentOrch,
-                        ScoreTime{gap_start, Beat::zero()},
-                        part.id));
-                }
-                gap_count = 0;
-            }
-        }
-        // Check trailing gap
-        if (gap_count > 8) {
+        const auto sounding = sounding_bars(part);
+        for (const auto& [start, length] :
+             uncovered_runs(covered_bars, score.metadata.total_bars)) {
+            const auto note = sounding.lower_bound(start);
+            if (length <= 8 || note == sounding.end() || *note - start >= length) continue;
             out.push_back(make_diagnostic(ValidationSeverity::Info,
                                           "M9",
                                           "Part '" + part.definition.name + "' has " +
-                                              std::to_string(gap_count) +
+                                              std::to_string(length) +
                                               " consecutive bars without orchestration annotation"
                                               " starting at bar " +
-                                              std::to_string(gap_start),
+                                              std::to_string(start),
                                           ErrorCode::InconsistentOrch,
-                                          ScoreTime{gap_start, Beat::zero()},
+                                          ScoreTime{start, Beat::zero()},
                                           part.id));
         }
     }
 }
 
 // =============================================================================
-// M10: Dynamic absent > 16 bars (Warning)
+// M10: Dynamic marking absent > 16 bars (Warning)
 // =============================================================================
 
 void validate_m10(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
-        // Collect bars that have a dynamic marking (note.dynamic) or hairpin
+        if (sounding_bars(part).empty()) continue;
         std::set<std::uint32_t> dynamic_bars;
-
         for (const auto& measure : part.measures) {
             for (const auto& voice : measure.voices) {
                 for (const auto& event : voice.events) {
                     const auto* ng = event.as_note_group();
                     if (!ng) continue;
-                    for (const auto& note : ng->notes) {
-                        if (note.dynamic) {
+                    for (const auto& note : ng->notes)
+                        if (note.dynamic || note.velocity.written)
                             dynamic_bars.insert(measure.bar_number);
-                        }
-                    }
                 }
             }
         }
-
-        // Also include bars covered by hairpins
-        for (const auto& hairpin : part.hairpins) {
-            for (std::uint32_t b = hairpin.start.bar; b <= hairpin.end.bar; ++b) {
+        for (const auto& hairpin : part.hairpins)
+            for (std::uint32_t b = hairpin.start.bar; b <= hairpin.end.bar; ++b)
                 dynamic_bars.insert(b);
-            }
-        }
 
-        // Scan for gaps > 16 consecutive bars without dynamics
-        std::uint32_t gap_start = 0;
-        std::uint32_t gap_count = 0;
-        for (std::uint32_t b = 1; b <= score.metadata.total_bars; ++b) {
-            if (!dynamic_bars.contains(b)) {
-                if (gap_count == 0) gap_start = b;
-                ++gap_count;
-            } else {
-                if (gap_count > 16) {
-                    out.push_back(make_diagnostic(ValidationSeverity::Warning,
-                                                  "M10",
-                                                  "Part '" + part.definition.name + "' has " +
-                                                      std::to_string(gap_count) +
-                                                      " consecutive bars without dynamic marking"
-                                                      " starting at bar " +
-                                                      std::to_string(gap_start),
-                                                  ErrorCode::InconsistentOrch,
-                                                  ScoreTime{gap_start, Beat::zero()},
-                                                  part.id));
-                }
-                gap_count = 0;
-            }
-        }
-        // Check trailing gap
-        if (gap_count > 16) {
-            out.push_back(make_diagnostic(ValidationSeverity::Info,
+        for (const auto& [start, length] :
+             uncovered_runs(dynamic_bars, score.metadata.total_bars)) {
+            if (length <= 16) continue;
+            out.push_back(make_diagnostic(ValidationSeverity::Warning,
                                           "M10",
                                           "Part '" + part.definition.name + "' has " +
-                                              std::to_string(gap_count) +
+                                              std::to_string(length) +
                                               " consecutive bars without dynamic marking"
                                               " starting at bar " +
-                                              std::to_string(gap_start),
+                                              std::to_string(start),
                                           ErrorCode::InconsistentOrch,
-                                          ScoreTime{gap_start, Beat::zero()},
+                                          ScoreTime{start, Beat::zero()},
                                           part.id));
         }
     }
@@ -1529,38 +1477,31 @@ void validate_r4(const Score& score, std::vector<Diagnostic>& out) {
 }
 
 // =============================================================================
-// R5: Tick rounding error (Warning)
+// R5: Bar line off the integer tick grid (Warning)
 // =============================================================================
 
 void validate_r5(const Score& score, std::vector<Diagnostic>& out) {
-    for (const auto& part : score.parts) {
-        for (const auto& measure : part.measures) {
-            for (const auto& voice : measure.voices) {
-                for (const auto& event : voice.events) {
-                    if (!event.is_note_group() && !event.is_rest()) continue;
+    // An invalid document can declare far more bars than it holds.
+    std::size_t bars = 0;
+    for (const auto& part : score.parts)
+        bars = std::max(bars, part.measures.size());
+    bars = std::min<std::size_t>(bars, score.metadata.total_bars);
 
-                    ScoreTime st{measure.bar_number, event.offset};
-                    auto abs_result = score_time_to_absolute_beat(st, score.time_map);
-                    if (!abs_result) continue;
-
-                    Beat absolute = *abs_result;
-                    std::int64_t tick = absolute_beat_to_tick(absolute);
-                    Beat round_trip = tick_to_absolute_beat(tick);
-                    std::int64_t tick2 = absolute_beat_to_tick(round_trip);
-
-                    if (tick != tick2) {
-                        out.push_back(make_diagnostic(
-                            ValidationSeverity::Warning,
-                            "R5",
-                            "Tick rounding residual in bar " + std::to_string(measure.bar_number) +
-                                " at offset " + std::to_string(event.offset.to_float()),
-                            ErrorCode::TickConversionError,
-                            st,
-                            part.id));
-                    }
-                }
-            }
-        }
+    Beat bar_line = Beat::zero();
+    for (std::uint32_t bar = 1; bar <= bars; ++bar) {
+        const auto duration = global_measure_duration(score, bar);
+        if (!duration) return;
+        const auto next = checked_add(bar_line, *duration);
+        if (!next) return;
+        bar_line = *next;
+        const auto ticks = checked_mul(bar_line, Beat{4 * DEFAULT_PPQ, 1});
+        if (!ticks || ticks->denominator() == 1) continue;
+        out.push_back(make_diagnostic(ValidationSeverity::Warning,
+                                      "R5",
+                                      "The bar line after bar " + std::to_string(bar) +
+                                          " does not fall on an integer tick",
+                                      ErrorCode::TickConversionError,
+                                      ScoreTime{bar, Beat::zero()}));
     }
 }
 
@@ -1649,6 +1590,7 @@ void validate_s14(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
         for (const auto& m : part.measures) {
             for (const auto& v : m.voices) {
+                const auto tuplet_contexts = collect_tuplet_contexts(v);
                 std::map<std::uint64_t, std::size_t> voice_event_indices;
                 std::map<std::uint64_t, std::size_t> measured_event_indices;
                 std::size_t measured_index = 0;
@@ -1748,11 +1690,20 @@ void validate_s14(const Score& score, std::vector<Diagnostic>& out) {
                         previous_event_index = voice_it->second;
                         previous_measured_index = measured_it->second;
 
-                        Beat written_duration = event.duration();
+                        Result<Beat> written_duration = event.duration();
+                        if (const auto* context = event_tuplet_context(event)) {
+                            const auto chain = tuplet_context_chain(context, tuplet_contexts);
+                            if (!chain) {
+                                written_duration = std::unexpected(chain.error());
+                            } else {
+                                const auto ratio = cumulative_tuplet_written_ratio(*chain);
+                                written_duration =
+                                    ratio ? checked_mul(event.duration(), *ratio)
+                                          : Result<Beat>{std::unexpected(ratio.error())};
+                            }
+                        }
                         bool contains_grace = false;
                         if (const auto* group = event.as_note_group()) {
-                            if (group->tuplet_context)
-                                written_duration = group->tuplet_context->normal_type;
                             contains_grace =
                                 std::ranges::any_of(group->notes, [](const Note& note) {
                                     return note.grace.has_value();
@@ -1766,12 +1717,17 @@ void validate_s14(const Score& score, std::vector<Diagnostic>& out) {
                                     ScoreTime{m.bar_number, event.offset},
                                     part.id));
                             }
-                        } else if (const auto* rest = event.as_rest();
-                                   rest && rest->tuplet_context) {
-                            written_duration = rest->tuplet_context->normal_type;
                         }
-                        if (written_duration <= Beat::zero() || written_duration >= Beat{1, 4} ||
-                            contains_grace) {
+                        if (!written_duration) {
+                            out.push_back(make_diagnostic(
+                                ValidationSeverity::Error,
+                                "S14",
+                                "BeamGroup member written duration cannot be resolved exactly",
+                                ErrorCode::InvariantViolation,
+                                ScoreTime{m.bar_number, event.offset},
+                                part.id));
+                        } else if (*written_duration <= Beat::zero() ||
+                                   *written_duration >= Beat{1, 4} || contains_grace) {
                             out.push_back(make_diagnostic(
                                 ValidationSeverity::Error,
                                 "S14",
@@ -2062,36 +2018,25 @@ void validate_s16(const Score& score, std::vector<Diagnostic>& out) {
             }
             break;
         default:
-            // Non-role-specific: doubled_part, pedal_pitch, dialogue_partner
-            // should not be populated
-            if (ann.doubled_part) {
-                out.push_back(make_diagnostic(ValidationSeverity::Warning,
-                                              "S16",
-                                              "doubled_part set on non-Doubling role",
-                                              ErrorCode::InconsistentOrchField,
-                                              ann.start,
-                                              ann.part_id));
-            }
-            if (ann.pedal_pitch) {
-                out.push_back(make_diagnostic(ValidationSeverity::Warning,
-                                              "S16",
-                                              "pedal_pitch set on non-PedalTone role",
-                                              ErrorCode::InconsistentOrchField,
-                                              ann.start,
-                                              ann.part_id));
-            }
-            if (ann.dialogue_partner) {
-                out.push_back(make_diagnostic(ValidationSeverity::Warning,
-                                              "S16",
-                                              "dialogue_partner set on non-Dialogue role",
-                                              ErrorCode::InconsistentOrchField,
-                                              ann.start,
-                                              ann.part_id));
-            }
             break;
         }
-    }
 
+        const auto warn_irrelevant = [&](bool irrelevant, const char* message) {
+            if (irrelevant)
+                out.push_back(make_diagnostic(ValidationSeverity::Warning,
+                                              "S16",
+                                              message,
+                                              ErrorCode::InconsistentOrchField,
+                                              ann.start,
+                                              ann.part_id));
+        };
+        warn_irrelevant(ann.doubled_part && ann.role != TexturalRole::Doubling,
+                        "doubled_part set on non-Doubling role");
+        warn_irrelevant(ann.pedal_pitch && ann.role != TexturalRole::PedalTone,
+                        "pedal_pitch set on non-PedalTone role");
+        warn_irrelevant(ann.dialogue_partner && ann.role != TexturalRole::Dialogue,
+                        "dialogue_partner set on non-Dialogue role");
+    }
     for (const auto& part : score.parts) {
         std::vector<const OrchestrationAnnotation*> ordered;
         for (const auto& annotation : score.orchestration_annotations)
@@ -2588,7 +2533,7 @@ void validate_s23(const Score& score, std::vector<Diagnostic>& out) {
                 for (std::size_t event_order = 0; event_order < voice.events.size();
                      ++event_order) {
                     const auto& event = voice.events[event_order];
-                    const ScoreTime location{measure.bar_number, event.offset};
+                    const ScoreTime location = event_position(score, measure, event);
 
                     if (const auto* group = event.as_note_group()) {
                         // Incoming endpoints precede outgoing endpoints at one
@@ -2801,7 +2746,7 @@ void validate_s23(const Score& score, std::vector<Diagnostic>& out) {
 void validate_s24(const Score& score, std::vector<Diagnostic>& out) {
     const auto tempo_error = [&](const std::string& message, ScoreTime location) {
         out.push_back(make_diagnostic(
-            ValidationSeverity::Error, "S24", message, ErrorCode::InvalidTempo, location));
+            ValidationSeverity::Error, "S24", message, ErrorCode::TempoMapGap, location));
     };
     const auto valid_beat_unit = [](BeatUnit unit) {
         return static_cast<std::uint8_t>(unit) <= static_cast<std::uint8_t>(BeatUnit::Sixteenth);
@@ -2899,7 +2844,7 @@ void validate_s24(const Score& score, std::vector<Diagnostic>& out) {
 }
 
 // =============================================================================
-// S25: Event payload and closed-enum domains
+// S25: Part and Event payload and closed-enum domains
 // =============================================================================
 
 void validate_s25(const Score& score, std::vector<Diagnostic>& out) {
@@ -2914,6 +2859,10 @@ void validate_s25(const Score& score, std::vector<Diagnostic>& out) {
     const auto valid_pitch = [](const SpelledPitch& pitch) { return pitch.letter <= 6; };
 
     for (const auto& part : score.parts) {
+        if (static_cast<std::uint8_t>(part.definition.instrument_type) >
+            static_cast<std::uint8_t>(InstrumentType::Custom))
+            event_error(
+                "Part instrument_type is outside the modelled enumeration", SCORE_START, part.id);
         for (const auto& measure : part.measures) {
             for (const auto& voice : measure.voices) {
                 for (const auto& event : voice.events) {

@@ -11,8 +11,10 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <set>
+#include <sunny/core/harmony/harmonic_function.hpp>
 #include <sunny/core/harmony/roman_numeral.hpp>
 #include <sunny/core/scale/definitions.hpp>
 #include <sunny/core/score/midi_compiler.hpp>
@@ -236,6 +238,7 @@ Result<Score> create_score(const ScoreSpec& spec) {
             return std::unexpected(ErrorCode::InvariantViolation);
     }
 
+    retain_score_identities(score, ScoreIdentityReservations{});
     return score;
 }
 
@@ -247,6 +250,7 @@ Result<MutationResult>
 set_formal_plan(Score& score, const std::vector<SectionDefinition>& sections, UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
+    const detail::ScoreIdentityCommit identities(score);
     // Build new section map
     SectionMap new_map;
     auto section_ids = detail::section_id_allocator(score);
@@ -274,7 +278,7 @@ set_formal_plan(Score& score, const std::vector<SectionDefinition>& sections, Un
 
     candidate.section_map = std::move(new_map);
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    if (auto advanced = detail::advance_score_version(candidate); !advanced)
+    if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
     score = std::move(candidate);
 
@@ -293,6 +297,7 @@ Result<MutationResult> set_section_harmony(Score& score,
                                            UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
+    const detail::ScoreIdentityCommit identities(score);
     if (!valid_workflow_region(score, region)) return std::unexpected(ErrorCode::InvalidRegion);
     auto region_start = score_time_to_absolute_beat(region.start, score.time_map);
     auto region_end = score_time_to_absolute_beat(region.end, score.time_map);
@@ -358,29 +363,16 @@ Result<MutationResult> set_section_harmony(Score& score,
         if (!numeral) return std::unexpected(numeral.error());
         ha.roman_numeral = *numeral;
 
-        // Classify harmonic function by parsing the Roman numeral to
-        // extract the base degree, then mapping degree to function via
-        // a lookup table. This handles all suffixed numerals (V7, iii7)
-        // and case variations automatically.
-        auto parsed = parse_roman_numeral_full(ha.roman_numeral);
-        if (parsed.has_value()) {
-            // Degree 0-6 → function: T, PD, T, PD, D, T, D
-            static constexpr ScoreHarmonicFunction DEGREE_FUNCTION[7] = {
-                ScoreHarmonicFunction::Tonic,       // I/i
-                ScoreHarmonicFunction::Predominant, // II/ii
-                ScoreHarmonicFunction::Tonic,       // III/iii
-                ScoreHarmonicFunction::Predominant, // IV/iv
-                ScoreHarmonicFunction::Dominant,    // V/v
-                ScoreHarmonicFunction::Tonic,       // VI/vi
-                ScoreHarmonicFunction::Dominant,    // VII/vii
-            };
-            int deg = parsed->degree;
-            if (deg >= 0 && deg < 7)
-                ha.function = DEGREE_FUNCTION[deg];
-            else
-                ha.function = ScoreHarmonicFunction::Ambiguous;
-        } else {
-            ha.function = ScoreHarmonicFunction::Ambiguous;
+        switch (harmonic_function_of_root(ha.chord.root, key_pc, is_minor)) {
+        case HarmonicFunction::Tonic:
+            ha.function = ScoreHarmonicFunction::Tonic;
+            break;
+        case HarmonicFunction::Subdominant:
+            ha.function = ScoreHarmonicFunction::Predominant;
+            break;
+        case HarmonicFunction::Dominant:
+            ha.function = ScoreHarmonicFunction::Dominant;
+            break;
         }
 
         new_annotations.push_back(std::move(ha));
@@ -399,7 +391,7 @@ Result<MutationResult> set_section_harmony(Score& score,
               });
 
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    if (auto advanced = detail::advance_score_version(candidate); !advanced)
+    if (auto advanced = identities.advance(candidate); !advanced)
         return std::unexpected(advanced.error());
     score = std::move(candidate);
 
@@ -530,6 +522,7 @@ Result<MutationResult> write_melody(Score& score,
     if (undo) before = score;
     Score candidate = score;
 
+    MutationResult written;
     for (const auto& entry : melody) {
         Note note;
         note.pitch = entry.pitch;
@@ -545,12 +538,13 @@ Result<MutationResult> write_melody(Score& score,
                                   entry.duration,
                                   nullptr);
         if (!result) return result;
+        std::ranges::move(result->diagnostics, std::back_inserter(written.diagnostics));
     }
 
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "write_melody");
-    return MutationResult{{}};
+    return written;
 }
 
 // =============================================================================

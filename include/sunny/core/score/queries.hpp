@@ -28,7 +28,7 @@ namespace sunny::core {
 struct LocatedEvent {
     ScoreTime position;
     PartId part_id;
-    const Event* event;
+    const Event* event = nullptr;
 };
 
 [[nodiscard]] std::vector<LocatedEvent> query_notes_in_range(const Score& score,
@@ -188,7 +188,7 @@ struct FormSummaryEntry {
     ScoreTime start;
     ScoreTime end;
     KeySignature key;
-    double tempo_bpm;
+    double tempo_bpm = 0.0;
 };
 
 /**
@@ -206,6 +206,9 @@ struct MotifOccurrence {
 
 /**
  * @brief Find occurrences of a pitch-class motif pattern within a region
+ *
+ * Each Voice is searched as its own line of attacks; tied continuations do not repeat a pitch and
+ * a chord contributes its first note.
  */
 [[nodiscard]] std::vector<MotifOccurrence> query_find_motif(const Score& score,
                                                             const std::vector<PitchClass>& pattern,

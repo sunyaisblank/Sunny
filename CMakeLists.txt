@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.28)
 
+# A Visual Studio shell offers cl.exe first. It rejects the consteval MIDI types
+# in aggregates and needs over 17 GB for one optimized MCP source, so select the
+# supported Clang driver unless the caller chose a compiler.
+if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles" AND
+   NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX} AND NOT CMAKE_TOOLCHAIN_FILE)
+    find_program(_sunny_clang_cl clang-cl)
+    if(_sunny_clang_cl)
+        set(CMAKE_CXX_COMPILER "${_sunny_clang_cl}" CACHE FILEPATH "C++ compiler")
+    endif()
+endif()
+
 project(
     Sunny
     VERSION 0.4.0
@@ -56,7 +67,24 @@ foreach(
         message(FATAL_ERROR "${_sunny_contract_version} must be a positive uint32")
     endif()
 endforeach()
+# Standalone native parser is the shared authority for the production contract.
+set(_sunny_runtime_configuration "${PROJECT_SOURCE_DIR}/remote_script/Sunny/configuration.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_sunny_runtime_configuration}")
+file(READ "${_sunny_runtime_configuration}" _sunny_runtime_configuration_source)
+foreach(_constant CONFIGURATION_SCHEMA_VERSION MAX_CONFIGURATION_BYTES MAX_CONFIGURATION_DEPTH MAX_CONFIGURATION_PATH_BYTES)
+    string(REGEX MATCH "(^|\n)${_constant} = ([1-9][0-9]*)\n" _match "${_sunny_runtime_configuration_source}")
+    if(NOT _match)
+        message(FATAL_ERROR "Missing literal runtime configuration authority: ${_constant}")
+    endif()
+    set(${_constant} "${CMAKE_MATCH_2}")
+endforeach()
 set(_sunny_generated_include_dir "${PROJECT_BINARY_DIR}/generated/include")
+include(cmake/BridgeBundle.cmake)
+sunny_prepare_bridge_bundle(
+    "${PROJECT_SOURCE_DIR}/remote_script/Sunny"
+    "${PROJECT_BINARY_DIR}/remote_script/Sunny"
+    SUNNY_BRIDGE_SOURCE_SHA256_VALUE
+)
 file(MAKE_DIRECTORY "${_sunny_generated_include_dir}/sunny/infrastructure/ableton")
 configure_file(
     cmake/version.hpp.in
@@ -69,9 +97,16 @@ configure_file(
     @ONLY
 )
 
+configure_file(
+    cmake/runtime_configuration_contract.hpp.in
+    "${_sunny_generated_include_dir}/sunny/infrastructure/runtime_configuration_contract.hpp"
+    @ONLY
+)
+
 include(cmake/Dependencies.cmake)
 include(cmake/Warnings.cmake)
 include(cmake/Architecture.cmake)
+include(cmake/Windows.cmake)
 
 add_library(sunny_core STATIC)
 add_library(sunny::core ALIAS sunny_core)
@@ -127,6 +162,7 @@ target_sources(
         src/core/score/harmony_analysis.cpp
         src/core/score/midi_compiler.cpp
         src/core/score/mutations.cpp
+        src/core/score/projection.cpp
         src/core/score/queries.cpp
         src/core/score/score_document.cpp
         src/core/score/serialization.cpp
@@ -137,6 +173,7 @@ target_sources(
         src/core/score/views.cpp
         src/core/score/workflows.cpp
         src/core/timbre/serialization.cpp
+        src/core/timbre/live_capabilities.cpp
         src/core/timbre/validation.cpp
         src/core/timbre/workflows.cpp
         src/core/transform/k_net.cpp
@@ -217,9 +254,28 @@ target_link_libraries(
 target_sources(
     sunny_infrastructure
     PRIVATE
+        src/infrastructure/runtime_configuration.cpp
+        src/infrastructure/ableton/ordinary_clip.cpp
+        src/infrastructure/ableton/legacy_authority.cpp
+        src/infrastructure/ableton/authority_transport.cpp
         src/infrastructure/ableton/dispatcher.cpp
         src/infrastructure/ableton/deployment.cpp
         src/infrastructure/ableton/lom_protocol.cpp
+        src/infrastructure/ableton/managed_realization.cpp
+        src/infrastructure/ableton/managed_devices.cpp
+        src/infrastructure/ableton/managed_device_recovery.cpp
+        src/infrastructure/ableton/managed_recovery.cpp
+        src/infrastructure/ableton/managed_song_settings.cpp
+        src/infrastructure/ableton/managed_envelope_revision.cpp
+        src/infrastructure/ableton/managed_mixer.cpp
+        src/infrastructure/ableton/managed_routing.cpp
+        src/infrastructure/ableton/managed_clip_revision.cpp
+        src/infrastructure/ableton/native_mixer_units.cpp
+        src/infrastructure/ableton/native_mix_plan.cpp
+        src/infrastructure/ableton/native_effect_plan.cpp
+        src/infrastructure/ableton/native_units.cpp
+        src/infrastructure/ableton/native_timbre_plan.cpp
+        src/infrastructure/ableton/realization_store.cpp
         src/infrastructure/ableton/target_snapshot.cpp
         src/infrastructure/ableton/target_profile.cpp
         src/infrastructure/ableton/transport.cpp
@@ -241,13 +297,24 @@ target_sources(
         src/infrastructure/mcp/corpus_tools.cpp
         src/infrastructure/mcp/mix_tools.cpp
         src/infrastructure/mcp/project_tools.cpp
+        src/infrastructure/mcp/project_session.cpp
+        src/infrastructure/mcp/realization_state.cpp
+        src/infrastructure/mcp/realization_tools.cpp
+        src/infrastructure/mcp/realization_coordinator.cpp
+        src/infrastructure/mcp/project_timeline.cpp
+        src/infrastructure/mcp/workspace_state.cpp
+        src/infrastructure/mcp/workspace_tools.cpp
         src/infrastructure/mcp/evidence_encoding.cpp
         src/infrastructure/mcp/score_tools.cpp
+        src/infrastructure/mcp/score_notation_tools.cpp
         src/infrastructure/mcp/server.cpp
         src/infrastructure/mcp/timbre_tools.cpp
         src/infrastructure/orchestrator.cpp
 )
 sunny_enable_warnings(sunny_infrastructure)
+if(WIN32)
+    target_link_libraries(sunny_infrastructure PRIVATE ws2_32)
+endif()
 
 sunny_verify_layer(
     LAYER core
@@ -293,6 +360,7 @@ if(SUNNY_BUILD_MCP_SERVER)
     add_executable(sunny-mcp apps/sunny_mcp.cpp)
     target_link_libraries(sunny-mcp PRIVATE sunny::infrastructure)
     sunny_enable_warnings(sunny-mcp)
+    sunny_use_utf8_code_page(sunny-mcp)
 endif()
 
 if(SUNNY_BUILD_PYTHON_BINDINGS)
@@ -319,7 +387,11 @@ install(
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 if(TARGET sunny-mcp)
-    install(TARGETS sunny-mcp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS sunny-mcp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT SunnyRuntime)
+    if(WIN32)
+        include(cmake/WindowsPackage.cmake)
+    endif()
 endif()
 if(TARGET sunny_native)
     if(SKBUILD)
@@ -345,6 +417,11 @@ install(
     FILES
         "${_sunny_generated_include_dir}/sunny/infrastructure/ableton/bridge_contract.hpp"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/sunny/infrastructure/ableton"
+)
+
+install(
+    FILES "${_sunny_generated_include_dir}/sunny/infrastructure/runtime_configuration_contract.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/sunny/infrastructure"
 )
 
 set(_sunny_cmake_install_dir "${CMAKE_INSTALL_LIBDIR}/cmake/Sunny")

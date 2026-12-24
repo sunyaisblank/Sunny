@@ -684,8 +684,20 @@ bool finite_range(float value, float minimum, float maximum) {
     return std::isfinite(value) && value >= minimum && value <= maximum;
 }
 
+template <typename E> bool defined(E value, E last) {
+    using Underlying = std::underlying_type_t<E>;
+    const auto raw = static_cast<Underlying>(value);
+    if constexpr (std::is_signed_v<Underlying>)
+        if (raw < 0) return false;
+    return raw <= static_cast<Underlying>(last);
+}
+
 std::optional<std::string> sidechain_parameter_reason(const MixSidechainConfig& sidechain) {
+    if (!defined(sidechain.source, SidechainSourceType::ExternalBus))
+        return "sidechain source is not a defined value";
     if (!sidechain.filter) return std::nullopt;
+    if (!defined(sidechain.filter->filter_type, MixEQBandType::TiltShelf))
+        return "sidechain filter type is not a defined value";
     if (!finite_range(sidechain.filter->frequency, 20.0f, 20000.0f))
         return "sidechain filter frequency must be in [20, 20000] Hz";
     if (!finite_range(sidechain.filter->q, std::numeric_limits<float>::min(), 100.0f))
@@ -694,6 +706,9 @@ std::optional<std::string> sidechain_parameter_reason(const MixSidechainConfig& 
 }
 
 std::optional<std::string> compressor_parameter_reason(const MixCompressor& value) {
+    if (!defined(value.detection, DetectionMode::Envelope) ||
+        !defined(value.topology, CompressorTopology::FeedBack))
+        return "compressor detection or topology is not a defined value";
     if (!finite_range(value.threshold, -160.0f, 60.0f))
         return "compressor threshold must be in [-160, 60] dB";
     if (!finite_range(value.ratio, 1.0f, 1000.0f)) return "compressor ratio must be in [1, 1000]";
@@ -723,6 +738,13 @@ std::optional<std::string> gate_parameter_reason(const MixGate& value) {
 }
 
 void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out) {
+    for (const auto& channel : graph.channels)
+        if (!finite_range(channel.input_trim, -24.0f, 24.0f))
+            add_diagnostic(out,
+                           ValidationSeverity::Error,
+                           "X7",
+                           "Channel input trim must be finite and in [-24, +24] dB",
+                           ErrorCode::MixInvalidParameter);
     auto unit_interval = [](float value) {
         return std::isfinite(value) && value >= 0.0f && value <= 1.0f;
     };
@@ -738,6 +760,10 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
                             reason = "EQ supports at most eight bands";
                         } else {
                             for (const auto& band : parameters.bands) {
+                                if (!defined(band.band_type, MixEQBandType::TiltShelf)) {
+                                    reason = "EQ band type is not a defined value";
+                                    break;
+                                }
                                 if (!finite_range(band.frequency, 20.0f, 20000.0f)) {
                                     reason = "EQ frequency must be in [20, 20000] Hz";
                                     break;
@@ -769,7 +795,9 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
                     } else if constexpr (std::is_same_v<T, MixGate>) {
                         reason = gate_parameter_reason(parameters);
                     } else if constexpr (std::is_same_v<T, MixLimiter>) {
-                        if (!finite_range(parameters.ceiling, -60.0f, 6.0f))
+                        if (!defined(parameters.algorithm, LimiterAlgorithm::ISP))
+                            reason = "limiter algorithm is not a defined value";
+                        else if (!finite_range(parameters.ceiling, -60.0f, 6.0f))
                             reason = "limiter ceiling must be in [-60, 6] dBFS";
                         else if (!finite_range(parameters.release,
                                                std::numeric_limits<float>::min(),
@@ -778,7 +806,9 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
                         else if (!finite_range(parameters.lookahead, 0.0f, 1000.0f))
                             reason = "limiter lookahead must be in [0, 1000] ms";
                     } else if constexpr (std::is_same_v<T, MixMultibandDynamics>) {
-                        if (parameters.crossover_frequencies.size() > 7)
+                        if (!defined(parameters.crossover_slope, CrossoverSlope::LinearPhase))
+                            reason = "crossover slope is not a defined value";
+                        else if (parameters.crossover_frequencies.size() > 7)
                             reason = "multiband dynamics supports at most seven crossovers";
                         else if ((!parameters.crossover_frequencies.empty() ||
                                   !parameters.bands.empty()) &&
@@ -803,7 +833,11 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
                                 reason = gate_parameter_reason(*band.expander);
                         }
                     } else if constexpr (std::is_same_v<T, MixSaturation>) {
-                        if (!unit_interval(parameters.drive) || !unit_interval(parameters.mix))
+                        if (!defined(parameters.algorithm.type, SaturationTypeTag::Hard) ||
+                            !defined(parameters.algorithm.tape_speed, TapeSpeed::Ips30) ||
+                            !defined(parameters.algorithm.console_type, ConsoleType::Generic))
+                            reason = "saturation algorithm is not a defined value";
+                        else if (!unit_interval(parameters.drive) || !unit_interval(parameters.mix))
                             reason = "saturation drive and mix must be in [0, 1]";
                         else if (!finite_range(parameters.output_level, -120.0f, 120.0f))
                             reason = "saturation output level must be in [-120, 120] dB";
@@ -822,9 +856,11 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
                                  !finite_range(*parameters.mono_below, 20.0f, 20000.0f))
                             reason = "mono-below frequency must be in [20, 20000] Hz";
                     } else if constexpr (std::is_same_v<T, MixDelay>) {
-                        if (!parameters.tempo_synced &&
-                            (!std::isfinite(parameters.delay_ms) || parameters.delay_ms <= 0.0f ||
-                             parameters.delay_ms > 10000.0f))
+                        if (!defined(parameters.stereo_mode, MixDelayMode::PingPong))
+                            reason = "delay stereo mode is not a defined value";
+                        else if (!parameters.tempo_synced &&
+                                 (!std::isfinite(parameters.delay_ms) ||
+                                  parameters.delay_ms <= 0.0f || parameters.delay_ms > 10000.0f))
                             reason = "delay time must be in (0, 10000] ms";
                         else if (parameters.tempo_synced &&
                                  parameters.beat_division.numerator() <= 0)
@@ -853,8 +889,10 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
                         else if (!unit_interval(parameters.mix))
                             reason = "delay mix must be in [0, 1]";
                     } else if constexpr (std::is_same_v<T, MixReverb>) {
-                        if (parameters.algorithm == MixReverbAlgorithm::Convolution &&
-                            parameters.impulse_response.empty())
+                        if (!defined(parameters.algorithm, MixReverbAlgorithm::Shimmer))
+                            reason = "reverb algorithm is not a defined value";
+                        else if (parameters.algorithm == MixReverbAlgorithm::Convolution &&
+                                 parameters.impulse_response.empty())
                             reason = "convolution reverb requires an impulse response";
                         else if (parameters.algorithm == MixReverbAlgorithm::Shimmer &&
                                  (!std::isfinite(parameters.shimmer_pitch) ||
@@ -902,6 +940,82 @@ void check_effect_parameters(const MixGraph& graph, std::vector<Diagnostic>& out
     for (const auto& aux : graph.aux_buses)
         check_chain(aux.effect_chain, "Aux bus " + std::to_string(aux.id.value));
     check_chain(graph.master_bus.insert_chain, "Master bus");
+}
+
+// -------------------------------------------------------------------------
+// X14: documented ranges and aux returns that older files may already violate
+// -------------------------------------------------------------------------
+
+void check_aux_returns(const MixGraph& graph, const auto& warn) {
+    std::unordered_map<std::uint64_t, const GroupBus*> groups;
+    std::unordered_map<std::uint64_t, const AuxBus*> auxes;
+    for (const auto& group : graph.group_buses)
+        groups.emplace(group.id.value, &group);
+    for (const auto& aux : graph.aux_buses)
+        auxes.emplace(aux.id.value, &aux);
+
+    for (const auto& start : graph.aux_buses) {
+        if (start.output.type != AuxOutputType::Group) continue;
+        if (!groups.contains(start.output.group_id.value)) {
+            warn("Aux bus " + std::to_string(start.id.value) + " returns to a missing group",
+                 ErrorCode::MixInvalidParameter);
+            continue;
+        }
+        // Follow every enabled send reached from this return.
+        std::unordered_set<std::uint64_t> seen_groups;
+        std::unordered_set<std::uint64_t> seen_auxes;
+        std::vector<std::uint64_t> pending{start.output.group_id.value};
+        bool feedback = false;
+        while (!pending.empty() && !feedback) {
+            const auto found = groups.find(pending.back());
+            pending.pop_back();
+            if (found == groups.end() || !seen_groups.insert(found->first).second) continue;
+            const auto& group = *found->second;
+            if (group.output.type == GroupOutputType::Group)
+                pending.push_back(group.output.parent_group_id.value);
+            for (const auto& send : group.sends) {
+                if (!send.enabled) continue;
+                if (send.aux_bus_id == start.id) feedback = true;
+                const auto aux = auxes.find(send.aux_bus_id.value);
+                if (aux != auxes.end() && seen_auxes.insert(aux->first).second &&
+                    aux->second->output.type == AuxOutputType::Group)
+                    pending.push_back(aux->second->output.group_id.value);
+            }
+        }
+        if (feedback)
+            warn("Aux bus " + std::to_string(start.id.value) + " feeds back into itself",
+                 ErrorCode::SignalFlowCycle);
+    }
+}
+
+void check_declared_ranges(const MixGraph& graph, std::vector<Diagnostic>& out) {
+    const auto warn = [&](std::string message, ErrorCode code) {
+        add_diagnostic(out, ValidationSeverity::Warning, "X14", message, code);
+    };
+    const auto spatial = [&](const SpatialPosition& position, const std::string& owner) {
+        if (!is_spatial_position_valid(position))
+            warn(owner + " has a spatial position outside its documented ranges",
+                 ErrorCode::MixInvalidParameter);
+    };
+    for (const auto& channel : graph.channels)
+        spatial(channel.spatial, "Channel " + std::to_string(channel.id.value));
+    for (const auto& group : graph.group_buses)
+        spatial(group.spatial, "Group bus " + std::to_string(group.id.value));
+    for (const auto& aux : graph.aux_buses) {
+        const auto owner = "Aux bus " + std::to_string(aux.id.value);
+        spatial(aux.return_spatial, owner);
+        if (!std::isfinite(aux.return_level) || aux.return_level > MIX_LEVEL_CEILING_DB)
+            warn(owner + " return level is not finite and at most +12 dB",
+                 ErrorCode::MixInvalidParameter);
+    }
+    const auto& dithering = graph.master_bus.dithering;
+    if (dithering && dithering->target_bit_depth != 16 && dithering->target_bit_depth != 24)
+        warn("Dithering target bit depth must be 16 or 24", ErrorCode::MixInvalidParameter);
+    const auto& loudness = graph.master_bus.target_loudness;
+    if (loudness && !matches_loudness_standard(*loudness))
+        warn("Loudness target does not have the values of its named standard",
+             ErrorCode::MixInvalidParameter);
+    check_aux_returns(graph, warn);
 }
 
 // -------------------------------------------------------------------------
@@ -963,6 +1077,7 @@ std::vector<Diagnostic> validate_mix(const MixGraph& graph) {
     check_relative_levels(graph, diags);
     check_automation(graph, diags);
     check_loudness_target(graph, diags);
+    check_declared_ranges(graph, diags);
 
     // Intent rules
     check_intent_annotations(graph, diags);
@@ -1034,6 +1149,34 @@ bool is_loudness_target_valid(const LoudnessTarget& target) {
         (!std::isfinite(*target.loudness_range_lu) || *target.loudness_range_lu < 0.0f))
         return false;
     return true;
+}
+
+bool matches_loudness_standard(const LoudnessTarget& target) {
+    const auto row = [&](float lowest, float highest, float peak) {
+        return target.integrated_lufs >= lowest && target.integrated_lufs <= highest &&
+               target.true_peak_dbfs <= peak;
+    };
+    switch (target.standard) {
+    case LoudnessStandard::StreamingLoud:
+        return row(-14.0f, -14.0f, -1.0f);
+    case LoudnessStandard::StreamingDynamic:
+        return row(-16.0f, -16.0f, -1.0f);
+    case LoudnessStandard::Broadcast:
+        return row(-23.0f, -23.0f, -1.0f);
+    case LoudnessStandard::Film:
+        return row(-24.0f, -24.0f, -2.0f);
+    case LoudnessStandard::Vinyl:
+        return row(-12.0f, -9.0f, -0.5f);
+    case LoudnessStandard::Custom:
+        return true;
+    }
+    return false;
+}
+
+bool is_spatial_position_valid(const SpatialPosition& position) {
+    return finite_range(position.pan, -1.0f, 1.0f) && finite_range(position.depth, 0.0f, 1.0f) &&
+           finite_range(position.elevation, -1.0f, 1.0f) &&
+           finite_range(position.width, 0.0f, 1.0f);
 }
 
 bool is_mix_valid(const MixGraph& graph) {

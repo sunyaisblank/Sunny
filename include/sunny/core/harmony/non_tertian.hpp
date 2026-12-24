@@ -34,7 +34,7 @@ namespace sunny::core {
  * @param stack_interval Interval in semitones to stack
  * @param count Number of notes (>= 2)
  * @param octave Base octave for voicing
- * @return ChordVoicing or error
+ * @return ChordVoicing, or ChordGenerationFailed if a note would leave the MIDI range
  */
 [[nodiscard]] Result<ChordVoicing>
 chord_by_stacking(PitchClass root, Interval stack_interval, int count, int octave = 4);
@@ -76,7 +76,7 @@ chord_by_stacking(PitchClass root, Interval stack_interval, int count, int octav
  * @param root Root pitch class
  * @param width Cluster width in semitones (>= 1)
  * @param octave Base octave
- * @return ChordVoicing with quality "cluster"
+ * @return ChordVoicing with quality "cluster", or ChordGenerationFailed beyond MIDI 127
  */
 [[nodiscard]] Result<ChordVoicing> tone_cluster(PitchClass root, int width, int octave = 4);
 

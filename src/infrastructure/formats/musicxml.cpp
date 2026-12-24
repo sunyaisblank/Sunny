@@ -671,7 +671,8 @@ sunny::core::Result<std::string> write_musicxml(const MusicXmlScore& score) {
             if (!has_key && (measure.key_mode.has_value() || measure.key_is_major.has_value()))
                 return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
 
-            bool need_attrs = measure.time_signature.has_value() || has_key || measure.number == 1;
+            bool need_attrs =
+                measure.time_signature.has_value() || has_key || &measure == &part.measures.front();
             if (need_attrs) {
                 auto attrs = m.append_child("attributes");
                 attrs.append_child("divisions").text().set(divisions);
@@ -832,8 +833,8 @@ musicxml_to_note_events(const MusicXmlScore& score) {
 
 sunny::core::Result<MusicXmlScore>
 note_events_to_musicxml(std::span<const sunny::core::NoteEvent> events, int key_lof) {
-    // from_line_of_fifths and default_spelling store accidentals in int8_t and
-    // search six fifth-steps around the key centre.
+    // from_line_of_fifths and spell_midi store accidentals in int8_t, and a spelling lies up to
+    // six fifths from the key centre.
     if (key_lof < -891 || key_lof > 888)
         return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
 
@@ -870,10 +871,9 @@ note_events_to_musicxml(std::span<const sunny::core::NoteEvent> events, int key_
             if (ev.muted || !group_is_pitched || ev.duration != *group_duration)
                 return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
 
-            const auto octave = static_cast<std::int8_t>(ev.pitch / 12 - 1);
-            const auto pitch_class = sunny::core::pitch_class(ev.pitch);
-            const auto spelling = sunny::core::default_spelling(pitch_class, key_lof, octave);
-            measure.notes.push_back({spelling, ev.duration, false, true, 1});
+            const auto spelling = sunny::core::spell_midi(ev.pitch, key_lof);
+            if (!spelling) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+            measure.notes.push_back({*spelling, ev.duration, false, true, 1});
             continue;
         }
 
@@ -890,9 +890,9 @@ note_events_to_musicxml(std::span<const sunny::core::NoteEvent> events, int key_
         note.is_chord = false;
         note.voice = 1;
         if (!ev.muted) {
-            const auto octave = static_cast<std::int8_t>(ev.pitch / 12 - 1);
-            const auto pitch_class = sunny::core::pitch_class(ev.pitch);
-            note.pitch = sunny::core::default_spelling(pitch_class, key_lof, octave);
+            const auto spelling = sunny::core::spell_midi(ev.pitch, key_lof);
+            if (!spelling) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+            note.pitch = *spelling;
         }
         measure.notes.push_back(note);
 

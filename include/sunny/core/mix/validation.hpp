@@ -5,7 +5,7 @@
  *
  * Implements the validation rules from Mix Spec §11:
  *
- *   Structural (X0-X13):
+ *   Structural (X0-X14):
  *     X0 Error:   All typed identities are unique in their document scope
  *     X1 Error:   Every Score IR Part has a corresponding ChannelStrip
  *     X2 Error:   Signal flow graph is acyclic (DAG)
@@ -23,6 +23,7 @@
  *                 interpolation, no breakpoints, a non-finite value, a time
  *                 before SCORE_START, or non-increasing times (§15.3(9))
  *     X13 Error:  The master loudness target lies outside BS.1770's domain
+ *     X14 Warning: A documented range or aux return is violated
  *
  *   Audio quality (A1-A7): static analysis of parameter values
  *   Intent (I1-I5): consistency between declared intent and actual settings
@@ -31,7 +32,7 @@
  * diagnostics block compilation; warnings and info do not.
  *
  * Invariants:
- * - validate_mix runs all MixGraph-internal rules (X0, X2-X13, I1-I5)
+ * - validate_mix runs all MixGraph-internal rules (X0, X2-X14, I1-I5)
  * - validate_mix_correspondence runs X1 (Part ↔ ChannelStrip)
  * - Diagnostics are deterministic given the same input
  */
@@ -49,7 +50,7 @@ namespace sunny::core {
 // =============================================================================
 
 /**
- * @brief Run all MixGraph-internal validation rules (X0, X2-X13 and I1-I5)
+ * @brief Run all MixGraph-internal validation rules (X0, X2-X14 and I1-I5)
  *
  * @param graph   The mix graph to validate
  * @return Diagnostics sorted by severity (Error first)
@@ -72,6 +73,17 @@ namespace sunny::core {
  * targets are unreachable.
  */
 [[nodiscard]] bool is_loudness_target_valid(const LoudnessTarget& target);
+
+/**
+ * @brief Whether a target meets the row of the §7.3 table that its standard names.
+ * A lower true-peak limit also meets it. A Custom target always does.
+ */
+[[nodiscard]] bool matches_loudness_standard(const LoudnessTarget& target);
+
+/**
+ * @brief Whether every axis and the width are finite and inside their §6.2 ranges
+ */
+[[nodiscard]] bool is_spatial_position_valid(const SpatialPosition& position);
 
 /**
  * @brief Run X1: verify every Score IR Part has a ChannelStrip

@@ -41,8 +41,8 @@ struct ScoreSpec {
     /// Complete source sounding-pitch function; defaults to 12-TET/A4=440.
     ScoreTuning tuning;
     std::string title;
-    std::uint32_t total_bars;
-    double bpm;
+    std::uint32_t total_bars = 0;
+    double bpm = 0.0;
     SpelledPitch key_root;
     bool minor = false;
     /// Explicit traditional fifths count; when absent it is derived from root/mode.
@@ -73,8 +73,8 @@ struct ScoreSpec {
  */
 struct SectionDefinition {
     std::string label;
-    std::uint32_t start_bar;
-    std::uint32_t end_bar;
+    std::uint32_t start_bar = 0;
+    std::uint32_t end_bar = 0;
     std::optional<FormFunction> function;
 };
 

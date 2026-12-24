@@ -30,6 +30,7 @@
 #include <span>
 #include <string_view>
 #include <sunny/core/corpus/document.hpp>
+#include <sunny/core/pitch/spelled_pitch.hpp>
 
 namespace sunny::infrastructure::corpus {
 
@@ -37,6 +38,8 @@ struct IngestionOptions {
     std::string title;
     std::string instrumentation = "Piano";
     int quantise_grid = 16; // divisions per whole note; 16 is a sixteenth-note grid
+    /// Spelling of MIDI notes, which carry none. MusicXML pitches keep their written spelling.
+    sunny::core::SpellingPolicy spelling = sunny::core::SpellingPolicy::LineOfFifths;
 };
 
 [[nodiscard]] sunny::core::Result<sunny::core::IngestedWork>

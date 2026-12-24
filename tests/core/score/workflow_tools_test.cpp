@@ -633,6 +633,33 @@ TEST_CASE("get_reduction piano produces a result", "[score-ir][workflow]") {
     CHECK(reduced->parts.size() == 1);
 }
 
+TEST_CASE("each reduction view is the one that its name states", "[score-ir][workflow]") {
+    // Strings and brass: one Part for both hands of the piano, one Part per family in the short
+    // score, and the original Parts in the skeleton.
+    auto score = make_two_part_score();
+    score.parts[0].definition.instrument_type = InstrumentType::Violin;
+    score.parts[1].definition.instrument_type = InstrumentType::Trumpet;
+    for (auto& part : score.parts) {
+        NoteGroup group;
+        group.notes = {Note{SpelledPitch{0, 0, 5}, VelocityValue{std::nullopt, 80}}};
+        group.duration = Beat{1, 1};
+        part.measures[0].voices[0].events = {
+            Event{EventId{&part == &score.parts[0] ? 9001U : 9002U}, Beat::zero(), group}};
+    }
+    const auto names = [&](const char* view) {
+        std::vector<std::string> result;
+        const auto reduced = get_reduction(score, ScoreId{2}, view);
+        REQUIRE(reduced);
+        for (const auto& part : reduced->parts)
+            result.push_back(part.definition.name);
+        return result;
+    };
+    CHECK(names("piano").size() == 1);
+    CHECK(names("short") == std::vector<std::string>{"Strings", "Brass"});
+    CHECK(names("skeleton") ==
+          std::vector<std::string>{score.parts[0].definition.name, score.parts[1].definition.name});
+}
+
 TEST_CASE("get_reduction rejects unknown view types", "[score-ir][workflow]") {
     auto score = make_two_part_score();
     auto reduced = get_reduction(score, ScoreId{2}, "plausible-but-unknown");

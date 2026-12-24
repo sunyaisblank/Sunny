@@ -29,9 +29,9 @@ chord_by_stacking(PitchClass root, Interval stack_interval, int count, int octav
 
     int midi = *base_midi;
     for (int i = 0; i < count; ++i) {
-        if (auto note = MidiNote::from_int(midi)) {
-            voicing.notes.push_back(*note);
-        }
+        const auto note = MidiNote::from_int(midi);
+        if (!note) return std::unexpected(ErrorCode::ChordGenerationFailed);
+        voicing.notes.push_back(*note);
         midi += stack_interval;
     }
 
@@ -70,9 +70,9 @@ Result<ChordVoicing> tone_cluster(PitchClass root, int width, int octave) {
     voicing.inversion = 0;
 
     for (int i = 0; i <= width; ++i) {
-        if (auto note = MidiNote::from_int(*base_midi + i)) {
-            voicing.notes.push_back(*note);
-        }
+        const auto note = MidiNote::from_int(*base_midi + i);
+        if (!note) return std::unexpected(ErrorCode::ChordGenerationFailed);
+        voicing.notes.push_back(*note);
     }
 
     return voicing;

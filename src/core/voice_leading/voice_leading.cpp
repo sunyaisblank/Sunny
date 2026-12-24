@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstddef>
+#include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <sunny/core/pitch/midi_note.hpp>
 #include <sunny/core/voice_leading/voice_leading.hpp>
@@ -341,78 +344,52 @@ std::vector<MidiNote> generate_close_voicing(std::span<const PitchClass> pitch_c
         return {};
     }
 
-    std::vector<MidiNote> voicing;
-    voicing.reserve(pitch_classes.size());
-
     auto base = pitch_octave_to_midi(pitch_classes[0], root_octave);
     if (!base) {
         return {};
     }
 
-    voicing.push_back(*base);
+    std::vector<MidiNote> voicing(pitch_classes.size(), *base);
 
-    // Add remaining notes in ascending order within one octave
+    // Each further note is the next occurrence of its pitch class above the last
     for (std::size_t i = 1; i < pitch_classes.size(); ++i) {
-        MidiNote last = voicing.back();
-        PitchClass target_pc = pitch_classes[i];
-
-        // Find next occurrence of this PC above the last note; adjust in
-        // int space, then store through the validated factory. The +12/-12
-        // steps keep the value within [0, 139] and the final correction
-        // returns it to [0, 127], so the fallback to the uncorrected
-        // candidate is unreachable.
-        MidiNote candidate = closest_pitch_class_midi(last, target_pc);
-        int candidate_val = candidate;
-        if (candidate_val <= last) {
-            candidate_val += 12;
-        }
-        if (candidate_val > Constants::MIDI_NOTE_MAX) {
-            candidate_val -= 12; // Wrap if needed
-        }
-
-        voicing.push_back(MidiNote::from_int(candidate_val).value_or(candidate));
+        const int last = voicing[i - 1];
+        const int above = ((static_cast<int>(pitch_classes[i]) - last) % 12 + 12) % 12;
+        const auto note = MidiNote::from_int(last + (above == 0 ? 12 : above));
+        if (!note) return {};
+        voicing[i] = *note;
     }
 
     return voicing;
 }
 
-Result<std::vector<MidiNote>> generate_drop2_voicing(std::span<const MidiNote> close_voicing) {
+namespace {
+
+/// Drop the voices at the given distances from the top (1 = second from top) by an octave.
+Result<std::vector<MidiNote>> drop_from_top(std::span<const MidiNote> close_voicing,
+                                            std::initializer_list<std::size_t> below_top) {
     if (close_voicing.size() < 4) {
         return std::unexpected(ErrorCode::VoiceLeadingFailed);
     }
-
     std::vector<MidiNote> result(close_voicing.begin(), close_voicing.end());
-
-    // Drop the second-from-top note down an octave; the factory refuses
-    // the drop below MIDI 0, matching the old >= 12 guard.
-    std::size_t drop_idx = result.size() - 2;
-    if (auto dropped = MidiNote::from_int(result[drop_idx] - 12)) {
-        result[drop_idx] = *dropped;
+    for (const auto offset : below_top) {
+        auto& note = result[result.size() - 1 - offset];
+        const auto dropped = MidiNote::from_int(note - 12);
+        if (!dropped) return std::unexpected(ErrorCode::VoiceLeadingFailed);
+        note = *dropped;
     }
-
-    // Re-sort to maintain ascending order
     std::sort(result.begin(), result.end());
-
     return result;
 }
 
+} // namespace
+
+Result<std::vector<MidiNote>> generate_drop2_voicing(std::span<const MidiNote> close_voicing) {
+    return drop_from_top(close_voicing, {1});
+}
+
 Result<std::vector<MidiNote>> generate_drop3_voicing(std::span<const MidiNote> close_voicing) {
-    if (close_voicing.size() < 4) {
-        return std::unexpected(ErrorCode::VoiceLeadingFailed);
-    }
-
-    std::vector<MidiNote> result(close_voicing.begin(), close_voicing.end());
-
-    // Drop the third-from-top note down an octave; the factory refuses
-    // the drop below MIDI 0, matching the old >= 12 guard.
-    std::size_t drop_idx = result.size() - 3;
-    if (auto dropped = MidiNote::from_int(result[drop_idx] - 12)) {
-        result[drop_idx] = *dropped;
-    }
-
-    std::sort(result.begin(), result.end());
-
-    return result;
+    return drop_from_top(close_voicing, {2});
 }
 
 std::vector<MidiNote> generate_open_voicing(std::span<const MidiNote> close_voicing) {
@@ -422,12 +399,11 @@ std::vector<MidiNote> generate_open_voicing(std::span<const MidiNote> close_voic
 
     std::vector<MidiNote> result(close_voicing.begin(), close_voicing.end());
 
-    // Drop every other voice (index 1, 3, 5, ...) down an octave; the
-    // factory refuses drops below MIDI 0, matching the old >= 12 guard.
+    // Drop every other voice (index 1, 3, 5, ...) down an octave
     for (std::size_t i = 1; i < result.size(); i += 2) {
-        if (auto dropped = MidiNote::from_int(result[i] - 12)) {
-            result[i] = *dropped;
-        }
+        const auto dropped = MidiNote::from_int(result[i] - 12);
+        if (!dropped) return {};
+        result[i] = *dropped;
     }
 
     std::sort(result.begin(), result.end());
@@ -436,26 +412,7 @@ std::vector<MidiNote> generate_open_voicing(std::span<const MidiNote> close_voic
 }
 
 Result<std::vector<MidiNote>> generate_drop24_voicing(std::span<const MidiNote> close_voicing) {
-    if (close_voicing.size() < 4) {
-        return std::unexpected(ErrorCode::VoiceLeadingFailed);
-    }
-
-    std::vector<MidiNote> result(close_voicing.begin(), close_voicing.end());
-
-    // Drop 2nd-from-top and 4th-from-top voices down an octave
-    std::size_t drop2_idx = result.size() - 2;
-    std::size_t drop4_idx = result.size() - 4;
-
-    if (auto dropped = MidiNote::from_int(result[drop2_idx] - 12)) {
-        result[drop2_idx] = *dropped;
-    }
-    if (auto dropped = MidiNote::from_int(result[drop4_idx] - 12)) {
-        result[drop4_idx] = *dropped;
-    }
-
-    std::sort(result.begin(), result.end());
-
-    return result;
+    return drop_from_top(close_voicing, {1, 3});
 }
 
 Result<std::vector<MidiNote>> generate_spread_voicing(std::span<const MidiNote> close_voicing) {
@@ -466,14 +423,11 @@ Result<std::vector<MidiNote>> generate_spread_voicing(std::span<const MidiNote> 
     std::vector<MidiNote> result(close_voicing.begin(), close_voicing.end());
 
     // Bass note must be >= octave below the next voice.
-    // Drop bass until the gap is at least 12 semitones; the factory
-    // refuses drops below MIDI 0, matching the old >= 12 guard.
-    while (result.size() >= 2 && (result[1] - result[0]) < 12) {
-        if (auto dropped = MidiNote::from_int(result[0] - 12)) {
-            result[0] = *dropped;
-        } else {
-            break; // Cannot drop further
-        }
+    // Drop bass until the gap is at least 12 semitones.
+    while (result[1] - result[0] < 12) {
+        const auto dropped = MidiNote::from_int(result[0] - 12);
+        if (!dropped) return std::unexpected(ErrorCode::VoiceLeadingFailed);
+        result[0] = *dropped;
     }
 
     // Already sorted since only the lowest note moved lower
@@ -536,13 +490,33 @@ Result<VoiceLeadingResult> voice_lead_optimal(std::span<const MidiNote> source_p
         }
     }
 
-    // Lock bass: force voice 0 to target slot 0
+    // Lock bass: force voice 0 to target slot 0 and keep every other voice at or above it
     if (lock_bass && n > 1) {
-        // Set cost[0][j] = very high for j != 0, and cost[i][0] = very high for i != 0
+        // Of two equally near tones the lower leaves the other voices more room.
+        if (cost[0][0] == 6) {
+            if (const auto lower = MidiNote::from_int(source_pitches[0] - 6)) {
+                candidates[0][0] = *lower;
+            }
+        }
+        const int bass = candidates[0][0];
         for (int j = 1; j < n; ++j)
             cost[0][j] = 10000;
-        for (int i = 1; i < n; ++i)
+        for (int i = 1; i < n; ++i) {
             cost[i][0] = 10000;
+            for (int j = 1; j < n; ++j) {
+                if (candidates[i][j] >= bass) continue;
+                // The nearest tone lies below the bass, so the nearest admissible one is the
+                // first occurrence of its pitch class from the bass upwards.
+                const int above = ((static_cast<int>(targets[j]) - bass) % 12 + 12) % 12;
+                const auto raised = MidiNote::from_int(bass + above);
+                if (!raised) {
+                    cost[i][j] = 10000;
+                    continue;
+                }
+                candidates[i][j] = *raised;
+                cost[i][j] = std::abs(static_cast<int>(*raised) - source_pitches[i]);
+            }
+        }
     }
 
     auto assignment = hungarian_assign(cost);
@@ -554,26 +528,26 @@ Result<VoiceLeadingResult> voice_lead_optimal(std::span<const MidiNote> source_p
     result.has_parallel_octaves = false;
 
     for (int i = 0; i < n; ++i) {
-        result.voiced_notes[i] = candidates[i][assignment[i]];
-        result.total_motion += cost[i][assignment[i]];
-    }
-
-    // Fix voice crossings (ensure ascending order). The factory calls
-    // encode the old range guards, as in resolve_voices above.
-    for (std::size_t i = 1; i < result.voiced_notes.size(); ++i) {
-        while (result.voiced_notes[i] <= result.voiced_notes[i - 1]) {
-            if (auto raised = MidiNote::from_int(result.voiced_notes[i] + 12)) {
-                result.voiced_notes[i] = *raised;
-            } else if (auto lowered = MidiNote::from_int(result.voiced_notes[i - 1] - 12)) {
-                result.voiced_notes[i - 1] = *lowered;
-            } else {
-                break;
-            }
+        if (cost[i][assignment[i]] >= 10000) {
+            return std::unexpected(ErrorCode::VoiceLeadingFailed);
         }
+        result.voiced_notes[i] = candidates[i][assignment[i]];
     }
 
-    // Recalculate total motion after crossing fix
-    result.total_motion = 0;
+    // Give the pitches to the voices in the order of their sources. Uncrossing two voices never
+    // lengthens |a - x| + |b - y|, so the assignment stays minimal.
+    const auto first = static_cast<std::ptrdiff_t>(lock_bass ? 1 : 0);
+    std::vector<std::size_t> order(num_voices);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin() + first, order.end(), [&](std::size_t a, std::size_t b) {
+        return source_pitches[a] < source_pitches[b];
+    });
+    auto pitches = result.voiced_notes;
+    std::sort(pitches.begin() + first, pitches.end());
+    for (std::size_t i = 0; i < num_voices; ++i) {
+        result.voiced_notes[order[i]] = pitches[i];
+    }
+
     for (std::size_t i = 0; i < num_voices; ++i) {
         result.total_motion += std::abs(static_cast<int>(result.voiced_notes[i]) -
                                         static_cast<int>(source_pitches[i]));

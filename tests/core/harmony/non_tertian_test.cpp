@@ -213,3 +213,12 @@ TEST_CASE("chord_by_stacking error on invalid interval", "[harmony][non-tertian]
     auto chord2 = chord_by_stacking(0, 12, 3, 4);
     REQUIRE_FALSE(chord2.has_value());
 }
+
+TEST_CASE("Stacked chords and clusters are complete or refused", "[harmony][core]") {
+    // C9 is 120: a quartal triad reaches 130, a fourth-stack of two 125.
+    CHECK(quartal_chord(0, 2, 9).has_value());
+    CHECK_FALSE(quartal_chord(0, 3, 9).has_value());
+    CHECK_FALSE(quintal_chord(0, 3, 9).has_value());
+    CHECK(tone_cluster(0, 7, 9).has_value()); // reaches 127
+    CHECK_FALSE(tone_cluster(0, 8, 9).has_value());
+}

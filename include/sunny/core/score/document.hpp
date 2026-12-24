@@ -17,13 +17,14 @@
  * - Every Voice's events fill exactly the measure duration
  * - Events within a Voice are non-overlapping and ordered by offset
  * - All Note pitches are concert (sounding), never written
- * - Event offset in [0, measure_duration)
+ * - Event offset in [0, measure_duration); a closing Direction may stand at the Score end
  */
 
 #pragma once
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <sunny/core/harmony/cadence.hpp>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
@@ -387,12 +388,12 @@ struct RenderingConfig {
  * @brief Instrument specification and rendering configuration
  */
 struct PartDefinition {
-    std::string name;               ///< Display name (e.g. "Violin I")
-    std::string abbreviation;       ///< Short name (e.g. "Vln. I")
-    InstrumentType instrument_type; ///< Specific instrument
-    Interval transposition = 0;     ///< Written-to-sounding interval
-    Clef clef = Clef::Treble;       ///< Default clef
-    PitchRange range{};             ///< Playable and comfortable range
+    std::string name;                                        ///< Display name (e.g. "Violin I")
+    std::string abbreviation;                                ///< Short name (e.g. "Vln. I")
+    InstrumentType instrument_type = InstrumentType::Custom; ///< Specific instrument
+    Interval transposition = 0;                              ///< Written-to-sounding interval
+    Clef clef = Clef::Treble;                                ///< Default clef
+    PitchRange range{};                                      ///< Playable and comfortable range
     std::vector<ArticulationType> articulation_vocabulary;
     std::uint8_t staff_count = 1;                 ///< Staves (2 for piano/organ)
     std::vector<Clef> staff_clefs;                ///< Per-staff initial clefs; empty = clef for all
@@ -433,9 +434,9 @@ written_to_sounding_interval(const PartDefinition& definition) noexcept {
  */
 struct TupletContext {
     TupletId id{};
-    std::uint8_t actual{};               ///< Notes in tuplet (m in m:n)
-    std::uint8_t normal{};               ///< Notes in normal division (n in m:n)
-    Beat normal_type{};                  ///< Duration of each normal note
+    std::uint8_t actual{};               ///< Nominal rhythmic units in tuplet (m in m:n)
+    std::uint8_t normal{};               ///< Nominal rhythmic units in normal span (n in m:n)
+    Beat normal_type{};                  ///< Written duration of a nominal rhythmic unit
     std::optional<TupletId> nested_in{}; ///< Parent tuplet if nested
 };
 
@@ -619,7 +620,8 @@ using EventPayload = std::variant<NoteGroup, RestEvent, ChordSymbolEvent, ScoreD
  * @brief Atomic unit of musical content within a voice
  *
  * offset is relative to the start of the enclosing measure.
- * Invariant: offset in [Beat(0,1), measure_duration)
+ * Invariant: offset in [Beat(0,1), measure_duration), except as
+ * admits_event_offset() allows a closing Direction at the end of the last bar.
  */
 struct Event {
     EventId id{};
@@ -683,7 +685,7 @@ struct BeamGroup {
  * Events are ordered by offset; no overlapping note events.
  */
 struct Voice {
-    std::uint8_t voice_index;           ///< 0-indexed within measure
+    std::uint8_t voice_index = 0;       ///< 0-indexed within measure
     std::vector<Event> events;          ///< Ordered by offset
     std::vector<BeamGroup> beam_groups; ///< Beam groupings for this voice
     std::uint8_t staff_index = 0;       ///< 0-indexed owning staff within the Part
@@ -696,7 +698,7 @@ struct Voice {
  * duration derived from the applicable TimeSignature.
  */
 struct Measure {
-    std::uint32_t bar_number;                ///< 1-indexed
+    std::uint32_t bar_number = 0;            ///< 1-indexed
     std::vector<Voice> voices;               ///< Non-empty
     std::optional<KeySignature> local_key;   ///< Local key override
     std::optional<TimeSignature> local_time; ///< Local time sig override
@@ -734,7 +736,7 @@ struct KeySignatureEntry {
 
 /// Entry in TimeSignatureMap (§2.5)
 struct TimeSignatureEntry {
-    std::uint32_t bar; ///< Bar where this takes effect
+    std::uint32_t bar = 0; ///< Bar where this takes effect
     TimeSignature time_signature;
 };
 
@@ -759,8 +761,8 @@ using SectionMap = std::vector<ScoreSection>;
  */
 struct NonChordToneAnnotation {
     EventId event_id;
-    std::uint8_t note_index; ///< Which note within NoteGroup
-    NonChordToneType type;
+    std::uint8_t note_index = 0; ///< Which note within NoteGroup
+    NonChordToneType type = NonChordToneType::PassingTone;
 };
 
 /**
@@ -772,7 +774,7 @@ struct HarmonicAnnotation {
     ChordVoicing chord;       ///< The chord (Theory Spec type)
     KeySignature key_context; ///< Local key for Roman numeral
     std::string roman_numeral;
-    ScoreHarmonicFunction function;
+    ScoreHarmonicFunction function = ScoreHarmonicFunction::Ambiguous;
     std::optional<std::string> secondary_function; ///< e.g. "V/V"
     std::vector<NonChordToneAnnotation> non_chord_tones;
     std::optional<CadenceType> cadence;
@@ -789,7 +791,7 @@ struct OrchestrationAnnotation {
     PartId part_id;
     ScoreTime start;
     ScoreTime end;
-    TexturalRole role;
+    TexturalRole role = TexturalRole::Melody;
     std::optional<TextureType> texture;
     std::optional<DynamicBalance> dynamic_balance;
     std::optional<PartId> doubled_part;      ///< For Doubling role
@@ -883,6 +885,20 @@ enum class VoiceLeadingStyle : std::uint8_t {
  * - time_map has entry at bar 1
  * - version increases monotonically (including through undo/redo)
  */
+/** IDs actually exposed by this Score's history, including retired identities.
+ * Sets are typed and document-local. A high imported ID reserves only itself;
+ * untouched lower holes remain available to the lowest-free allocator.
+ */
+struct ScoreIdentityReservations {
+    std::set<EventId> events;
+    std::set<PartId> parts;
+    std::set<SectionId> sections;
+    std::set<TupletId> tuplets;
+    std::set<BeamGroupId> beams;
+
+    [[nodiscard]] bool operator==(const ScoreIdentityReservations&) const = default;
+};
+
 struct Score {
     ScoreId id;
     ScoreMetadata metadata;
@@ -899,6 +915,16 @@ struct Score {
     std::vector<ScoreRegion> stale_harmonic_regions;      ///< Invalidated by mutations (§14.1)
     std::vector<ScoreRegion> stale_orchestration_regions; ///< Invalidated by mutations (§14.1)
     std::uint64_t version = 1;                            ///< Monotonically increasing edit counter
+    ScoreIdentityReservations identity_reservations;      ///< Persistent typed identity history
 };
+
+/** Collect stored reservations plus all actually represented typed IDs. */
+[[nodiscard]] ScoreIdentityReservations collect_score_identities(const Score& score);
+
+/** Retain represented and previously observed IDs without changing content/version. */
+void retain_score_identities(Score& score, const ScoreIdentityReservations& observed);
+
+/** Union both documents' represented/stored identities into a restored candidate. */
+void retain_score_identities(Score& restored, const Score& current);
 
 } // namespace sunny::core

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cmath>
 #include <limits>
 #include <sunny/core/score/midi_compiler.hpp>
@@ -276,6 +277,8 @@ TEST_CASE("compile_to_midi: tied notes merge into single event", "[score][midi]"
     CHECK(midi.notes[0].duration_ticks == 3840);
     CHECK(midi.notes[0].note == 60);
     CHECK(midi.notes[0].release_velocity == 93);
+    CHECK(midi.notes[0].attack_event_id == score.parts[0].measures[0].voices[0].events[0].id);
+    CHECK(midi.notes[0].attack_note_index == 0);
 
     const auto note_events = compile_to_note_events(score);
     REQUIRE(note_events.has_value());
@@ -1019,6 +1022,8 @@ TEST_CASE("compile_to_midi: acciaccatura is short and right-aligned in its alloc
     Note main;
     main.pitch = E4;
     NoteGroup main_group{{main}, Beat{15, 16}};
+    // A slur is notation: it changes neither the grace timing nor either gate.
+    grace_group.slur_start = main_group.slur_end = GENERATE(false, true);
     events.push_back(Event{EventId{9001}, Beat::zero(), grace_group});
     events.push_back(Event{EventId{9002}, Beat{1, 16}, main_group});
 
@@ -1324,6 +1329,36 @@ TEST_CASE("pedal Directions and an equivalent PartDirective share one MIDI CC64 
     CHECK(result->midi.control_changes[1].tick == 1440);
     CHECK(result->midi.control_changes[1].controller == 64);
     CHECK(result->midi.control_changes[1].value == 0);
+}
+
+TEST_CASE("a PedalUp at the Score end releases CC64 at the end tick",
+          "[score][midi][direction][pedal][score-end]") {
+    auto score = make_compilable_score(2);
+    score.time_map.push_back(TimeSignatureEntry{2, make_time_signature(3, 4).value()});
+    auto& last = score.parts[0].measures[1].voices[0].events;
+    last = {Event{EventId{8600}, Beat::zero(), RestEvent{Beat{3, 4}, true}}};
+    ScoreDirection down;
+    down.type = DirectionType::PedalDown;
+    ScoreDirection up;
+    up.type = DirectionType::PedalUp;
+    score.parts[0].measures[0].voices[0].events.push_back(Event{EventId{8601}, Beat{3, 4}, down});
+    last.push_back(Event{EventId{8602}, Beat{3, 4}, up});
+    const bool with_directive = GENERATE(false, true);
+    if (with_directive)
+        score.parts[0].part_directives.push_back(PartDirective{ScoreTime{1, Beat{3, 4}},
+                                                               ScoreTime{3, Beat::zero()},
+                                                               DirectiveType::SustainingPedal,
+                                                               0});
+
+    const auto result = compile_to_midi(score, 480);
+    REQUIRE(result.has_value());
+    REQUIRE(result->midi.control_changes.size() == 2);
+    CHECK(result->midi.control_changes[0].tick == 1440);
+    CHECK(result->midi.control_changes[0].value == 127);
+    CHECK(result->midi.control_changes[1].tick == 1920 + 1440);
+    CHECK(result->midi.control_changes[1].controller == 64);
+    CHECK(result->midi.control_changes[1].value == 0);
+    CHECK(result->report.diagnostics.empty());
 }
 
 TEST_CASE("terminal PedalDown is safely released at the MIDI score endpoint",

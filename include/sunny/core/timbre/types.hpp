@@ -53,9 +53,9 @@ using ModulationTarget = std::string;
 enum class WaveformType : std::uint8_t { Sine, Triangle, Saw, Square, Pulse, SuperSaw, Custom };
 
 struct HarmonicPartial {
-    std::uint16_t partial_number;
-    float amplitude;
-    float phase;
+    std::uint16_t partial_number = 0;
+    float amplitude = 0.0f;
+    float phase = 0.0f;
 };
 
 struct Waveform {
@@ -195,9 +195,9 @@ struct Filter {
 // =============================================================================
 
 struct FMRouting {
-    std::uint8_t modulator;
-    std::uint8_t carrier;
-    float depth;
+    std::uint8_t modulator = 0;
+    std::uint8_t carrier = 0;
+    float depth = 0.0f;
 };
 
 struct FMAlgorithm {
@@ -289,10 +289,10 @@ struct ResonatorConfig {
 enum class RoundRobinMode : std::uint8_t { Sequential, Random, RoundRobin };
 
 struct SampleZone {
-    std::uint8_t low_key;
-    std::uint8_t high_key;
-    std::uint8_t low_velocity;
-    std::uint8_t high_velocity;
+    std::uint8_t low_key = 0;
+    std::uint8_t high_key = 0;
+    std::uint8_t low_velocity = 0;
+    std::uint8_t high_velocity = 0;
     std::string articulation{};
     std::string sample_path{};
 };

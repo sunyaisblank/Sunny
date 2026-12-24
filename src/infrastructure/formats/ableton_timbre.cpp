@@ -7,8 +7,10 @@
  *   SubtractiveSynth → Analog
  *   FMSynth          → Operator
  *   WavetableSynth   → Wavetable
+ *   AdditiveSynth    → Operator
+ *   PhysicalModel    → Collision
  *   SamplerSource    → Simpler
- *   Hybrid           → Instrument Rack
+ * Granular and Hybrid sources have no native mapping and are reported.
  *
  * EffectChain entries map to Ableton audio effects in order.
  * Native devices are inserted through Track.insert_device (Live 12.3+).

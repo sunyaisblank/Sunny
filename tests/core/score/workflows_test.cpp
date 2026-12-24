@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <sunny/core/score/midi_compiler.hpp>
+#include <sunny/core/score/serialization.hpp>
 #include <sunny/core/score/validation.hpp>
 #include <sunny/core/score/views.hpp>
 #include <sunny/core/score/workflows.hpp>
@@ -20,6 +21,44 @@ using namespace sunny::core;
 // =============================================================================
 // create_score
 // =============================================================================
+
+TEST_CASE("Instrument admission matches the persisted Score domain",
+          "[score-ir][workflow][instrument][regression]") {
+    ScoreSpec spec;
+    spec.title = "Instrument domain";
+    spec.total_bars = 1;
+    spec.bpm = 120;
+    spec.key_root = SpelledPitch{0, 0, 4};
+    spec.parts.emplace_back();
+    spec.parts.front().name = "Part";
+    const auto baseline = create_score(spec);
+    REQUIRE(baseline.has_value());
+    const auto before = score_to_json(*baseline);
+
+    // InstrumentType occupies one byte. Every defined value is durable; none
+    // of the remaining representations may enter an authored Score or history.
+    for (int value = 0; value <= 255; ++value) {
+        CAPTURE(value);
+        spec.parts.front().instrument_type = static_cast<InstrumentType>(value);
+        const auto created = create_score(spec);
+        if (value <= static_cast<int>(InstrumentType::Custom)) {
+            REQUIRE(created.has_value());
+            const auto encoded = score_to_json(*created);
+            const auto reopened = score_from_json(encoded);
+            REQUIRE(reopened.has_value());
+            CHECK(score_to_json(*reopened) == encoded);
+        } else {
+            CHECK_FALSE(created.has_value());
+            auto score = *baseline;
+            UndoStack history;
+            CHECK_FALSE(add_part(score, spec.parts.front(), &history).has_value());
+            CHECK(score_to_json(score) == before);
+            CHECK_FALSE(history.can_undo());
+            score.parts.front().definition.instrument_type = static_cast<InstrumentType>(value);
+            CHECK_FALSE(is_compilable(score));
+        }
+    }
+}
 
 TEST_CASE("create_score produces valid score", "[score-ir][workflow]") {
     ScoreSpec spec;
@@ -362,6 +401,44 @@ TEST_CASE("set_section_harmony writes annotations with Roman numerals", "[score-
     CHECK(score.harmonic_annotations[2].chord.notes ==
           std::vector<MidiNote>{MidiNote{67}, MidiNote{71}, MidiNote{74}});
     CHECK(is_compilable(score));
+}
+
+TEST_CASE("section chords last until the next chord and carry their function",
+          "[score-ir][workflow][harmony]") {
+    ScoreSpec spec;
+    spec.title = "Durations";
+    spec.total_bars = 5;
+    spec.bpm = 120;
+    spec.key_root = SpelledPitch{0, 0, 4};
+    PartDefinition piano;
+    piano.name = "Piano";
+    piano.instrument_type = InstrumentType::Piano;
+    spec.parts.push_back(piano);
+    auto score = create_score(spec).value();
+
+    const ScoreRegion region{SCORE_START, ScoreTime{5, Beat::zero()}, {}};
+    const ChordSymbolEntry tonic{SCORE_START, SpelledPitch{0, 0, 4}, "major", std::nullopt};
+    const ChordSymbolEntry fourth{{2, Beat{1, 2}}, SpelledPitch{3, 0, 4}, "major", std::nullopt};
+    const ChordSymbolEntry fifth{{3, Beat::zero()}, SpelledPitch{4, 0, 4}, "major", std::nullopt};
+
+    REQUIRE(set_section_harmony(score, region, {tonic, fourth, fifth}));
+    REQUIRE(score.harmonic_annotations.size() == 3);
+    // Bars of 4/4: C to the middle of bar 2, F to bar 3, and G to the end of the region at bar 5.
+    CHECK(score.harmonic_annotations[0].duration == Beat{3, 2});
+    CHECK(score.harmonic_annotations[1].duration == Beat{1, 2});
+    CHECK(score.harmonic_annotations[2].duration == Beat{2, 1});
+    CHECK(score.harmonic_annotations[0].function == ScoreHarmonicFunction::Tonic);
+    CHECK(score.harmonic_annotations[1].function == ScoreHarmonicFunction::Predominant);
+    CHECK(score.harmonic_annotations[2].function == ScoreHarmonicFunction::Dominant);
+
+    const auto refused = [&](std::vector<ChordSymbolEntry> progression) {
+        const auto result = set_section_harmony(score, region, std::move(progression));
+        return !result && result.error() == ErrorCode::InvalidRegion &&
+               score.harmonic_annotations.size() == 3;
+    };
+    CHECK(refused({tonic, fifth, fourth}));
+    CHECK(refused({tonic, tonic}));
+    CHECK(refused({{{5, Beat::zero()}, SpelledPitch{0, 0, 4}, "major", std::nullopt}}));
 }
 
 TEST_CASE("set_section_harmony constructs an exact slash-bass inversion",
@@ -864,4 +941,59 @@ TEST_CASE("S16 advisory fields do not block structural compilation",
     }));
     CHECK(is_compilable(score));
     CHECK(compile_to_midi(score).has_value());
+}
+
+TEST_CASE("every listed instrument has its Appendix A range, transposition and clef",
+          "[score-ir][workflow][instrument]") {
+    using enum InstrumentType;
+    struct Row {
+        InstrumentType instrument;
+        std::string range; ///< Absolute low and high, then comfortable low and high
+        int transposition;
+        Clef clef;
+    };
+    const std::vector<Row> rows{
+        {Piccolo, "D5 C8 D5 A7", 12, Clef::Treble},
+        {Flute, "C4 D7 C4 C7", 0, Clef::Treble},
+        {Oboe, "Bb3 A6 C4 G6", 0, Clef::Treble},
+        {EnglishHorn, "E3 C6 B3 A5", -7, Clef::Treble},
+        {Clarinet, "D3 Bb6 E3 G6", -2, Clef::Treble},
+        {BassClarinet, "Db2 G5 Eb3 E5", -14, Clef::Treble},
+        {Bassoon, "Bb1 Eb5 C2 C5", 0, Clef::Bass},
+        {Contrabassoon, "Bb0 Bb3 C1 A3", -12, Clef::Bass},
+        {FrenchHorn, "B1 F5 F2 C5", -7, Clef::Treble},
+        {Trumpet, "E3 Bb5 G3 G5", -2, Clef::Treble},
+        {Trombone, "E2 Bb4 A2 G4", 0, Clef::Bass},
+        {BassTrombone, "Bb1 G4 C2 F4", 0, Clef::Bass},
+        {Tuba, "D1 F4 F1 D4", 0, Clef::Bass},
+        {Timpani, "D2 C4 D2 C4", 0, Clef::Bass},
+        {Violin, "G3 E7 G3 B6", 0, Clef::Treble},
+        {Viola, "C3 E6 C3 A5", 0, Clef::Alto},
+        {Cello, "C2 A5 C2 E5", 0, Clef::Bass},
+        {DoubleBass, "E1 G4 E2 D4", -12, Clef::Bass},
+        {Harp, "Cb1 G#7 C1 G7", 0, Clef::Treble},
+        {Piano, "A0 C8 A0 C8", 0, Clef::Treble},
+    };
+    const auto name = [](const SpelledPitch& pitch) {
+        return std::string(1, "CDEFGAB"[pitch.letter]) +
+               (pitch.accidental < 0   ? "b"
+                : pitch.accidental > 0 ? "#"
+                                       : "") +
+               std::to_string(static_cast<int>(pitch.octave));
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.range);
+        const auto profile = standard_instrument_profile(row.instrument);
+        CHECK(name(profile.range.absolute_low) + " " + name(profile.range.absolute_high) + " " +
+                  name(profile.range.comfortable_low) + " " +
+                  name(profile.range.comfortable_high) ==
+              row.range);
+        CHECK(profile.transposition == row.transposition);
+        CHECK(profile.clef == row.clef);
+        CHECK(profile.listed);
+    }
+    const auto unlisted = standard_instrument_profile(Marimba);
+    CHECK_FALSE(unlisted.listed);
+    CHECK(midi_value(unlisted.range.absolute_low) == 0);
+    CHECK(midi_value(unlisted.range.absolute_high) == 127);
 }

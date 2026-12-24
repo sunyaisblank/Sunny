@@ -7,6 +7,9 @@
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <regex>
+#include <set>
 #include <sunny/core/post_tonal/twelve_tone.hpp>
 #include <sunny/core/score/mutations.hpp>
 #include <sunny/infrastructure/formats/score_to_lilypond.hpp>
@@ -433,16 +436,12 @@ TEST_CASE("two voices produce polyphony syntax", "[lilypond][compiler]") {
     auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
 
-    // Replaces a check that any `\\` appeared, which also passed when the
-    // separator only wrapped annotations. Exactly one separator divides the
-    // two genuine voices; the annotation spacer joins the first voice without.
+    // Each Voice keeps one context of its own. The `\\\\` separator would make
+    // new ones in this bar and cut every tie, slur and hairpin at its barlines.
     const std::string& ly = result->ly;
-    CHECK(ly.find("<<") != std::string::npos);
-    std::size_t separators = 0;
-    for (auto at = ly.find("\\\\"); at != std::string::npos; at = ly.find("\\\\", at + 2))
-        ++separators;
-    CHECK(separators == 1);
-    CHECK(ly.find("\\\\ { e'1") != std::string::npos);
+    CHECK(ly.find("\\\\") == std::string::npos);
+    CHECK(ly.find("\\voiceOne << { c'1 }") != std::string::npos);
+    CHECK(ly.find("\\new Voice { \\voiceTwo e'1 | s1 |") != std::string::npos);
 }
 
 // =============================================================================
@@ -791,6 +790,73 @@ TEST_CASE("tuplet rests retain their written duration", "[lilypond][compiler][tu
     CHECK(rest < result->ly.find("}", tuplet));
 }
 
+TEST_CASE("Mixed-duration tuplet spacers preserve the exact sounding allocation",
+          "[lilypond][compiler][tuplet][rest][regression]") {
+    auto score = make_test_score(1);
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.clear();
+    const TupletContext context{TupletId{3}, 3, 2, Beat{1, 8}, std::nullopt};
+    NoteGroup note;
+    note.notes.push_back(Note{SpelledPitch{0, 0, 4}, VelocityValue{{}, 80}});
+    note.duration = Beat{1, 12};
+    note.tuplet_context = context;
+    events.push_back(Event{EventId{8092001}, Beat::zero(), RestEvent{Beat{1, 6}, false, context}});
+    events.push_back(Event{EventId{8092002}, Beat{1, 6}, note});
+    events.push_back(Event{EventId{8092003}, Beat{1, 4}, RestEvent{Beat{3, 4}, true}});
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result);
+    // 1/6 sounding × 3/2 = a quarter spacer; normal_type is only the eighth unit.
+    CHECK(result->ly.find("\\tuplet 3/2 { s4 c'8 }") != std::string::npos);
+}
+
+TEST_CASE("Tuplet residual multipliers preserve mixed durations below the glyph limit",
+          "[lilypond][compiler][tuplet][regression]") {
+    auto score = make_test_score(1);
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.clear();
+    const TupletContext context{TupletId{3}, 3, 2, Beat{1, 8}, std::nullopt};
+    NoteGroup note;
+    note.notes.push_back(Note{SpelledPitch{0, 0, 4}, VelocityValue{DynamicLevel::mf, 80}});
+    note.duration = Beat{1, 3072};
+    note.tuplet_context = context;
+    events.push_back(Event{EventId{8093001}, Beat::zero(), note});
+    events.push_back(
+        Event{EventId{8093002}, Beat{1, 3072}, RestEvent{Beat{767, 3072}, false, context}});
+    events.push_back(Event{EventId{8093003}, Beat{1, 4}, RestEvent{Beat{3, 4}, true}});
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result);
+    INFO(result->ly);
+    CHECK(result->ly.find("c'1*1/2048") != std::string::npos);
+    CHECK(result->ly.find("s1*767/2048") != std::string::npos);
+    CHECK(result->report.has_residuals());
+    REQUIRE(result->report.diagnostics.size() == 1);
+    CHECK(result->report.diagnostics[0].message.find("no written note value") != std::string::npos);
+}
+
+TEST_CASE("LilyPond tuplet glyphs include the documented 256th and 1024th values",
+          "[lilypond][compiler][tuplet][regression]") {
+    for (const auto denominator : {256, 1024}) {
+        auto score = make_test_score(1);
+        auto& events = score.parts[0].measures[0].voices[0].events;
+        events.clear();
+        const TupletContext context{TupletId{3}, 3, 2, Beat{1, 8}, std::nullopt};
+        NoteGroup note;
+        note.notes.push_back(Note{SpelledPitch{0, 0, 4}, VelocityValue{DynamicLevel::mf, 80}});
+        note.duration = Beat{2, 3 * denominator};
+        note.tuplet_context = context;
+        events.push_back(Event{EventId{8094001}, Beat::zero(), note});
+        events.push_back(Event{EventId{8094002},
+                               note.duration,
+                               RestEvent{Beat{1, 4} - note.duration, false, context}});
+        events.push_back(Event{EventId{8094003}, Beat{1, 4}, RestEvent{Beat{3, 4}, true}});
+        const auto result = compile_score_to_lilypond(score);
+        REQUIRE(result);
+        INFO(result->ly);
+        CHECK(result->ly.find("c'" + std::to_string(denominator)) != std::string::npos);
+        CHECK_FALSE(result->report.has_residuals());
+    }
+}
+
 TEST_CASE("chord noteheads ties and articulations remain per-note", "[lilypond][compiler][chord]") {
     auto score = make_test_score(1);
     auto& voice = score.parts[0].measures[0].voices[0];
@@ -848,7 +914,88 @@ TEST_CASE("grace chords retain grace type and structural allocation",
 
     auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
-    CHECK(result->ly.find("\\acciaccatura { <c' e'>4 } s4") != std::string::npos);
+    CHECK(result->ly.find("\\slashedGrace { <c' e'>4 } s4") != std::string::npos);
+}
+
+TEST_CASE("a grace without a single written value is written as tied graces",
+          "[lilypond][compiler][grace]") {
+    auto score = make_test_score(1);
+    Note note;
+    note.pitch = SpelledPitch{0, 0, 4};
+    note.velocity = {};
+    note.grace = GraceType::Appoggiatura;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8200031}, Beat::zero(), NoteGroup{{note}, Beat{5, 32}}},
+        Event{EventId{8200032}, Beat{5, 32}, RestEvent{Beat{27, 32}, true}}};
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result.has_value());
+    INFO(result->ly);
+    CHECK(result->ly.find("\\grace { c'8~ c'32 } s1*5/32") != std::string::npos);
+}
+
+TEST_CASE("LilyPond draws only the slurs a grace NoteGroup stores",
+          "[lilypond][compiler][grace][span-endpoint]") {
+    const auto [type, command] = GENERATE(table<GraceType, std::string>({
+        {GraceType::Acciaccatura, "\\slashedGrace"},
+        {GraceType::Appoggiatura, "\\grace"},
+    }));
+    struct Slurs {
+        std::string before, grace, principal;
+    };
+    const auto slurs = GENERATE(Slurs{"", "", ""},   // no slur at all
+                                Slurs{"", "(", ")"}, // from the grace to its principal
+                                Slurs{"(", "", ")"}, // over the grace
+                                Slurs{"(", ")", ""}  // ending on the grace
+    );
+    const auto group = [](std::uint8_t letter, Beat duration, const std::string& marks) {
+        Note note;
+        note.pitch = SpelledPitch{letter, 0, 4};
+        note.velocity = {};
+        NoteGroup result{{note}, duration};
+        result.slur_start = marks == "(";
+        result.slur_end = marks == ")";
+        return result;
+    };
+    auto score = make_test_score(1);
+    auto grace = group(1, Beat{1, 16}, slurs.grace);
+    grace.notes[0].grace = type;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8200011}, Beat::zero(), group(2, Beat{1, 4}, slurs.before)},
+        Event{EventId{8200012}, Beat{1, 4}, grace},
+        Event{EventId{8200013}, Beat{5, 16}, group(0, Beat{1, 8}, slurs.principal)},
+        Event{EventId{8200014}, Beat{7, 16}, RestEvent{Beat{9, 16}, true}}};
+
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result.has_value());
+    INFO(result->ly);
+    CHECK(result->ly.find("e'4" + slurs.before + " " + command + " { d'16" + slurs.grace +
+                          " } s16  c'8" + slurs.principal + " ") != std::string::npos);
+}
+
+TEST_CASE("a glissando from a grace reaches its principal in LilyPond",
+          "[lilypond][compiler][grace][glissando]") {
+    auto score = make_test_score(1);
+    Note ornamental;
+    ornamental.pitch = SpelledPitch{1, 0, 4};
+    ornamental.velocity = {};
+    ornamental.grace = GraceType::Acciaccatura;
+    ornamental.articulation = ArticulationType::GlissandoStart;
+    Note main;
+    main.pitch = SpelledPitch{0, 0, 4};
+    main.velocity = {};
+    main.articulation = ArticulationType::GlissandoEnd;
+    score.parts[0].measures[0].voices[0].events = {
+        Event{EventId{8200021}, Beat::zero(), NoteGroup{{ornamental}, Beat{1, 16}}},
+        Event{EventId{8200022}, Beat{1, 16}, NoteGroup{{main}, Beat{1, 8}}},
+        Event{EventId{8200023}, Beat{3, 16}, RestEvent{Beat{13, 16}, true}}};
+
+    const auto result = compile_score_to_lilypond(score);
+    REQUIRE(result.has_value());
+    INFO(result->ly);
+    // The reserved length keeps the line visible between close heads.
+    CHECK(result->ly.find("#ly:spanner::set-spacing-rods d'16\\glissando } s16  c'8 ") !=
+          std::string::npos);
+    CHECK(result->ly.find("Glissando.minimum-length") != std::string::npos);
 }
 
 TEST_CASE("ornament technical lyric and cue metadata reach LilyPond",
@@ -1005,7 +1152,7 @@ TEST_CASE("point metadata uses an exact parallel spacer timeline", "[lilypond][c
     const auto start = ly.find("<>\\<");
     const auto direction = ly.find("<>^\"dolce\"");
     const auto harmony = ly.find("Cmaj7/G [Imaj7] #11");
-    const auto tempo = ly.find("\\tempo 8 = #(/ 181 2)");
+    const auto tempo = ly.find("'tempo-unit #{ 8 #} 'metronome-count 181/2");
     const auto stop = ly.find("<>\\!");
     const auto target = ly.find("<>\\f", stop);
     REQUIRE(start != std::string::npos);
@@ -1134,4 +1281,107 @@ TEST_CASE("additive meter groups use LilyPond compoundMeter", "[lilypond][compil
     auto result = compile_score_to_lilypond(score);
     REQUIRE(result.has_value());
     CHECK(result->ly.find("\\compoundMeter #'(3 2 8)") != std::string::npos);
+}
+
+TEST_CASE("LilyPond part names stay letters for any number of parts",
+          "[lilypond][compiler][regression]") {
+    // LilyPond Notation Reference: an unquoted variable name is alphabetic.
+    auto score = make_test_score(1);
+    const Part first = score.parts[0];
+    for (std::uint64_t i = 1; i < 60; ++i) {
+        score.parts.push_back(first);
+        score.parts.back().id = PartId{1000 + i};
+        score.parts.back().measures[0].voices[0].events[0].id = EventId{8100000 + i};
+    }
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE(compiled);
+    std::set<std::string> names;
+    const std::regex definition{"\npart([^ ]*) = "};
+    for (std::sregex_iterator it{compiled->ly.begin(), compiled->ly.end(), definition}, end;
+         it != end;
+         ++it) {
+        const std::string name = (*it)[1];
+        CHECK(std::ranges::all_of(name, [](char c) { return c >= 'A' && c <= 'Z'; }));
+        CHECK(compiled->ly.find("    \\part" + name + "\n") != std::string::npos);
+        names.insert(name);
+    }
+    CHECK(names.size() == 60);
+}
+
+TEST_CASE("LilyPond state that \\transpose cannot reach is written for the player",
+          "[lilypond][compiler][transposition][regression]") {
+    // A B-flat clarinet reads a major second above concert pitch: two sharps
+    // more, and C7/G for a concert B-flat 7/F.
+    auto score = make_test_score(2);
+    score.parts[0].definition.transposition = -2;
+    score.key_map[0].key.mode = *find_scale("harmonic_minor");
+    KeySignatureEntry change = score.key_map[0];
+    change.position = ScoreTime{1, Beat{1, 2}};
+    change.key.accidentals = 1;
+    score.key_map.push_back(change);
+    ChordSymbolEvent symbol;
+    symbol.root = SpelledPitch{6, -1, 4};
+    symbol.quality = "7";
+    symbol.bass = SpelledPitch{3, 0, 4};
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    events.insert(events.begin(), Event{EventId{8200001}, Beat::zero(), symbol});
+    REQUIRE(is_compilable(score));
+
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE(compiled);
+    const auto count = [&](std::string_view text) {
+        std::size_t found = 0;
+        for (auto at = compiled->ly.find(text); at != std::string::npos;
+             at = compiled->ly.find(text, at + 1))
+            ++found;
+        return found;
+    };
+    CHECK(count("\"C7/G\"") == 1);
+    CHECK(count("keyAlterations = #`((3 . 1/2) (0 . 1/2)) ") == 1);
+    // The change inside bar 1 is not stated again at the head of bar 2.
+    CHECK(count("keyAlterations = #`((3 . 1/2) (0 . 1/2) (4 . 1/2)) ") == 1);
+}
+
+TEST_CASE("LilyPond keeps time per staff when a bar has its own length",
+          "[lilypond][compiler][regression]") {
+    // Notation Reference 1.2.3: metres of unequal length need the timing
+    // translator in each Staff; the engraved barlines follow from it.
+    auto score = make_test_score(2);
+    const auto ordinary = compile_score_to_lilypond(score);
+    REQUIRE(ordinary);
+    CHECK(ordinary->ly.find("Timing_translator") == std::string::npos);
+
+    auto& measure = score.parts[0].measures[1];
+    measure.local_time = *make_time_signature(3, 4);
+    measure.voices[0].events = {Event{EventId{8300001}, Beat::zero(), RestEvent{Beat{3, 4}, true}}};
+    REQUIRE(is_compilable(score));
+    const auto local = compile_score_to_lilypond(score);
+    REQUIRE(local);
+    CHECK(local->ly.find("\\context { \\Score \\remove Timing_translator }") != std::string::npos);
+    CHECK(local->ly.find("\\context { \\Staff \\consists Timing_translator }") !=
+          std::string::npos);
+}
+
+TEST_CASE("LilyPond refuses a pitch it has no name for", "[lilypond][compiler][regression]") {
+    auto score = make_test_score(1);
+    insert_note_at(score, SpelledPitch{0, 3, 4}, Beat{1, 4});
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE_FALSE(compiled);
+    CHECK(compiled.error() == ErrorCode::TargetValueUnrepresentable);
+}
+
+TEST_CASE("LilyPond refuses a pitch that transposition leaves without a name",
+          "[lilypond][compiler][transposition][regression]") {
+    // B double sharp on a B-flat clarinet is written C triple sharp, which
+    // LilyPond prints without its accidental and with only a warning.
+    auto score = make_test_score(1);
+    insert_note_at(score, SpelledPitch{6, 2, 4}, Beat{1, 4});
+    CHECK(compile_score_to_lilypond(score).has_value());
+    score.parts[0].definition.transposition = -2;
+    REQUIRE(is_compilable(score));
+    const auto compiled = compile_score_to_lilypond(score);
+    REQUIRE_FALSE(compiled);
+    CHECK(compiled.error() == ErrorCode::TargetValueUnrepresentable);
 }

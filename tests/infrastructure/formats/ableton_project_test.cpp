@@ -302,6 +302,17 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
 
 class ProjectFailureTransport final : public LomTransport {
   public:
+    Result<std::optional<LegacyPlanningAuthority>> capture_legacy_authority() override {
+        return std::optional(
+            LegacyPlanningAuthority{nlohmann::json{{"schema_version", 1},
+                                                   {"bridge_instance", std::string(32, 'b')},
+                                                   {"document_token", std::string(32, 'd')},
+                                                   {"scope_id", std::string(32, 'a')}},
+                                    0,
+                                    std::string(32, '1')});
+    }
+    Result<void> activate_legacy_workflow(const LegacyWorkflowRecipe&) override { return {}; }
+
     explicit ProjectFailureTransport(std::size_t fail_at) : fail_at_(fail_at) {}
 
     LomResponse send(const LomRequest& request) override {
@@ -367,6 +378,17 @@ enum class FinalParameterMode : std::uint8_t {
 
 class ProjectNoteTransport final : public LomTransport {
   public:
+    Result<std::optional<LegacyPlanningAuthority>> capture_legacy_authority() override {
+        return std::optional(
+            LegacyPlanningAuthority{nlohmann::json{{"schema_version", 1},
+                                                   {"bridge_instance", std::string(32, 'b')},
+                                                   {"document_token", std::string(32, 'd')},
+                                                   {"scope_id", std::string(32, 'a')}},
+                                    0,
+                                    std::string(32, '1')});
+    }
+    Result<void> activate_legacy_workflow(const LegacyWorkflowRecipe&) override { return {}; }
+
     ProjectNoteTransport(AbletonTargetSnapshot before,
                          AbletonTargetSnapshot after,
                          FinalNoteMode mode = FinalNoteMode::Exact,
@@ -847,6 +869,15 @@ TEST_CASE("project plans retain route assumptions and final snapshots verify exa
     CHECK(divergent->track_gates[0].output_routing.selected_output_available_verified);
     CHECK(divergent->track_gates[0].output_routing.source_target_identity_mapped);
     CHECK_FALSE(divergent->track_gates[0].output_routing.verified);
+
+    // A selection that Live does not offer is not a coherent observation.
+    auto unavailable_snapshot = make_post_snapshot(score, mix);
+    unavailable_snapshot.song_state["tracks"][0]["available_output_routing_channels"] = {
+        {"available_output_routing_channels",
+         nlohmann::json::array({{{"display_name", "1"}, {"identifier", "mono_1"}}})}};
+    const auto unavailable = evaluate_project_ableton_postconditions(
+        project, attempt.compilation->part_tracks, unavailable_snapshot, &*attempt.compilation);
+    CHECK_FALSE(unavailable.has_value());
 }
 
 TEST_CASE("project postconditions expose Track output and external solo gating",
@@ -2452,6 +2483,68 @@ TEST_CASE("project apply rejects changed output-routing provenance before mutati
     CHECK(attempt.error == ErrorCode::ProjectPlanProjectChanged);
     CHECK(attempt.mutation_journal.empty());
     CHECK(target.entries().empty());
+}
+
+TEST_CASE("project planning needs a snapshot and an unused first Scene",
+          "[ableton][project][plan][precondition]") {
+    auto score = make_score();
+    auto first = make_profile(1, score.parts[0].id);
+    auto second = make_profile(2, score.parts[1].id);
+    const std::vector<const TimbreProfile*> profiles{&first, &second};
+    auto mix = create_mix_graph(MixGraphId{1}, {score.parts[0].id, score.parts[1].id});
+    const ProjectView project{score, profiles, mix};
+
+    struct NoSnapshot final : LomTransport {
+        unsigned sends = 0;
+        LomResponse send(const LomRequest&) override {
+            ++sends;
+            return {true, std::nullopt, std::nullopt};
+        }
+        LomResponse send_notes(const LomPath&, const std::vector<LomNoteData>&) override {
+            ++sends;
+            return {true, std::nullopt, std::nullopt};
+        }
+        [[nodiscard]] bool is_connected() const override { return true; }
+        [[nodiscard]] bool records_without_execution() const noexcept override { return true; }
+        [[nodiscard]] Result<std::optional<AbletonTargetProfile>> target_profile() override {
+            return std::optional<AbletonTargetProfile>{};
+        }
+        [[nodiscard]] Result<std::optional<AbletonTargetSnapshot>> target_snapshot() override {
+            return std::optional<AbletonTargetSnapshot>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> scene_count() override {
+            return std::optional<std::uint32_t>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> return_track_count() override {
+            return std::optional<std::uint32_t>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> device_count(const LomPath&) override {
+            return std::optional<std::uint32_t>{};
+        }
+    } missing;
+    const auto unobserved = plan_project_to_ableton(project, missing);
+    REQUIRE_FALSE(unobserved.has_value());
+    CHECK(static_cast<int>(unobserved.error()) == 9005);
+    CHECK(missing.sends == 0);
+
+    CommandBuffer target;
+    const auto original = target.target_snapshot();
+    REQUIRE(original.has_value());
+    REQUIRE(original->has_value());
+    REQUIRE_FALSE(original->value().song_state.at("scenes").empty());
+    const auto plan_with = [&](const char* field, const nlohmann::json& value) {
+        auto snapshot = original->value();
+        snapshot.song_state["scenes"][0][field] = value;
+        target.set_target_snapshot(std::move(snapshot));
+        const auto plan = plan_project_to_ableton(project, target);
+        CHECK(target.entries().empty());
+        return plan.has_value() ? 0 : static_cast<int>(plan.error());
+    };
+    CHECK(plan_with("name", "Verse idea") == 9007);
+    CHECK(plan_with("tempo_enabled", true) == 9007);
+    CHECK(plan_with("time_signature_enabled", true) == 9007);
+    CHECK(plan_with("name", "") == 0);
+    CHECK(plan_with("name", score.metadata.title) == 0);
 }
 
 TEST_CASE("project command guard declines a divergent plan before the wrong mutation",

@@ -211,3 +211,30 @@ TEST_CASE("ji_cents out of range returns error", "[tuning][ji][core]") {
     REQUIRE_FALSE(c.has_value());
     REQUIRE(c.error() == ErrorCode::InvalidJIRatio);
 }
+
+TEST_CASE("Every 5-limit interval has its tabulated ratio and size", "[tuning][ji][core]") {
+    struct Row {
+        JIRatio ratio;
+        double cents;
+    };
+    const Row rows[] = {{{1, 1}, 0.0},
+                        {{16, 15}, 111.7},
+                        {{9, 8}, 203.9},
+                        {{6, 5}, 315.6},
+                        {{5, 4}, 386.3},
+                        {{4, 3}, 498.0},
+                        {{45, 32}, 590.2},
+                        {{3, 2}, 702.0},
+                        {{8, 5}, 813.7},
+                        {{5, 3}, 884.4},
+                        {{9, 5}, 1017.6},
+                        {{15, 8}, 1088.3},
+                        {{2, 1}, 1200.0}};
+    int semitones = 0;
+    for (const auto& row : rows) {
+        CAPTURE(semitones);
+        CHECK(ji_ratio(semitones) == row.ratio);
+        CHECK_THAT(ji_cents(semitones).value(), WithinAbs(row.cents, 0.05));
+        ++semitones;
+    }
+}

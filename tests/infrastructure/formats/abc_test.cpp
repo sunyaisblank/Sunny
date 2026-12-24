@@ -388,3 +388,39 @@ TEST_CASE("full tune with bar lines", "[abc][format]") {
     REQUIRE(r->notes.size() == 8);
     REQUIRE(r->header.title == "Simple");
 }
+
+TEST_CASE("ABC header values do not depend on reduction or field order", "[abc][format][header]") {
+    // 6/8 and 3/4 are different metres of equal length (ABC 2.1, 3.1.6), and a
+    // bare Q: counts unit note lengths wherever L: stands (3.1.8).
+    const auto compound = parse_abc("X:1\nQ:90\nM:6/8\nL:1/16\nK:C\nC\n");
+    REQUIRE(compound);
+    CHECK(compound->header.metre_num == 6);
+    CHECK(compound->header.metre_den == 8);
+    CHECK(compound->header.tempo_unit == Beat{1, 16});
+    const auto derived = parse_abc("X:1\nQ:90\nM:2/4\nK:C\nC\n");
+    REQUIRE(derived);
+    CHECK(derived->header.tempo_unit == Beat{1, 16});
+}
+
+TEST_CASE("ABC music ends at the first empty line", "[abc][format]") {
+    const auto closed = parse_abc("X:1\nK:C\nC D\n\n% remark\n\n");
+    REQUIRE(closed);
+    CHECK(closed->notes.size() == 2);
+    CHECK_FALSE(parse_abc("X:1\nK:C\nC D\n\nabc\n"));
+}
+
+TEST_CASE("ABC accidentals last until the bar line and a minor key supplies its flats",
+          "[abc][format]") {
+    const auto pitches = [](std::string_view tune) {
+        std::vector<int> result;
+        const auto parsed = parse_abc(tune);
+        REQUIRE(parsed);
+        for (const auto& note : parsed->notes)
+            result.push_back(static_cast<int>(note.pitch));
+        return result;
+    };
+    CHECK(pitches("X:1\nK:C\n^F F G|F =B|\n") == std::vector<int>{66, 66, 67, 65, 71});
+    CHECK(pitches("X:1\nK:G\n=F F|F|\n") == std::vector<int>{65, 65, 66});
+    CHECK(pitches("X:1\nK:Cm\nC E G B|A|\n") == std::vector<int>{60, 63, 67, 70, 68});
+    CHECK(pitches("X:1\nK:Em\nF C|\n") == std::vector<int>{66, 60});
+}

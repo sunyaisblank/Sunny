@@ -10,9 +10,11 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
+#include <sunny/core/score/serialization.hpp>
 #include <sunny/infrastructure/mcp/score_tools.hpp>
 #include <sunny/infrastructure/mcp/server.hpp>
 #include <tuple>
@@ -101,6 +103,61 @@ json insert_quarter(ScoreFixture& fixture,
 }
 
 } // anonymous namespace
+
+TEST_CASE("Score creation and reduction use checked global high-water identities",
+          "[mcp][score][identity][allocation]") {
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    for (const bool reduction : {false, true}) {
+        INFO("reduction=" << reduction);
+        ScoreFixture fixture;
+        const json specification{{"total_bars", 2},
+                                 {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}};
+        REQUIRE_FALSE(fixture.call("score_create", specification).contains("error"));
+        const auto allocate = [&] {
+            return reduction ? fixture.call("score_get_reduction", {{"score_id", 1}})
+                             : fixture.call("score_create", specification);
+        };
+        const auto original = sunny::core::score_to_json(*fixture.session->find(1));
+        for (const auto counter : {std::uint64_t{0}, std::uint64_t{1}, maximum}) {
+            fixture.session->next_score_id = counter;
+            REQUIRE(allocate().contains("error"));
+            CHECK(fixture.session->next_score_id == counter);
+            CHECK(fixture.session->scores.size() == 1);
+            CHECK(sunny::core::score_to_json(*fixture.session->find(1)) == original);
+        }
+        auto imported = *fixture.session->find(1);
+        imported.id = sunny::core::ScoreId{73};
+        fixture.session->scores.emplace(73, imported);
+        fixture.session->next_score_id = 70;
+        CHECK(allocate().contains("error"));
+        CHECK(fixture.session->next_score_id == 70);
+        CHECK(fixture.session->scores.size() == 2);
+        fixture.session->next_score_id = maximum - 1;
+        const auto last = allocate();
+        REQUIRE_FALSE(last.contains("error"));
+        CHECK(last.at("score_id") == maximum - 1);
+        CHECK(fixture.session->next_score_id == maximum);
+        CHECK(allocate().contains("error"));
+        CHECK(fixture.session->scores.size() == 3);
+    }
+}
+
+TEST_CASE("Failed Score candidates consume no global identities",
+          "[mcp][score][identity][allocation]") {
+    ScoreFixture fixture;
+    const json specification{{"total_bars", 2},
+                             {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}};
+    REQUIRE_FALSE(fixture.call("score_create", specification).contains("error"));
+    const auto before = sunny::core::score_to_json(*fixture.session->find(1));
+    auto invalid = specification;
+    invalid["total_bars"] = 0;
+    CHECK(fixture.call("score_create", invalid).contains("error"));
+    CHECK(fixture.call("score_get_reduction", {{"score_id", 1}, {"view_type", "unknown"}})
+              .contains("error"));
+    CHECK(fixture.session->next_score_id == 2);
+    CHECK(fixture.session->scores.size() == 1);
+    CHECK(sunny::core::score_to_json(*fixture.session->find(1)) == before);
+}
 
 // =============================================================================
 // Issue #9: distinct default MIDI channels
@@ -265,8 +322,15 @@ TEST_CASE("MCP region end_bar is inclusive", "[mcp][score][region][regression]")
         const auto& properties = tool["inputSchema"]["properties"];
         if (!properties.contains("region")) continue;
         INFO(tool["name"]);
-        CHECK(properties["region"]["description"].get<std::string>().find("inclusive") !=
-              std::string::npos);
+        const auto& region = properties["region"];
+        const auto description = region["description"].get<std::string>();
+        if (region.contains("properties") && region["properties"].contains("start")) {
+            REQUIRE(region["properties"].contains("end"));
+            CHECK(description.find("Half-open") != std::string::npos);
+        } else {
+            // Existing bar-region schemas describe their fields in prose.
+            CHECK(description.find("inclusive") != std::string::npos);
+        }
     }
 }
 
@@ -426,4 +490,316 @@ TEST_CASE("MCP undo restores the prior document and redo reapplies it",
 
     REQUIRE(fixture.call("score_undo", {{"score_id", score_id}}).contains("ok"));
     CHECK(fixture.call("score_undo", {{"score_id", score_id}}).contains("error"));
+}
+
+TEST_CASE("MCP undo and redo step only the history of the named Score",
+          "[mcp][score][undo][regression]") {
+    ScoreFixture fixture;
+    const json request{{"total_bars", 1},
+                       {"parts", json::array({{{"name", "Pno"}, {"instrument_type", 47}}})}};
+    const auto first = fixture.call("score_create", request);
+    const auto second = fixture.call("score_create", request);
+    for (const auto& created : {first, second})
+        REQUIRE(insert_quarter(
+                    fixture, created["score_id"], created["part_ids"][0], 1, 0, pitch("E", 0, 4))
+                    .contains("ok"));
+    const auto notes = [&](const json& created) {
+        return stored_notes(fixture.call("score_get_json", {{"score_id", created["score_id"]}}), 0)
+            .size();
+    };
+
+    REQUIRE(fixture.call("score_undo", {{"score_id", second["score_id"]}}).contains("ok"));
+    CHECK(notes(first) == 1);
+    CHECK(notes(second) == 0);
+    CHECK(fixture.call("score_redo", {{"score_id", first["score_id"]}}).contains("error"));
+
+    REQUIRE(fixture.call("score_undo", {{"score_id", first["score_id"]}}).contains("ok"));
+    REQUIRE(fixture.call("score_redo", {{"score_id", second["score_id"]}}).contains("ok"));
+    CHECK(notes(first) == 0);
+    CHECK(notes(second) == 1);
+}
+
+TEST_CASE("the Score tools are exactly those that Score IR 12.2 lists", "[mcp][score][tools]") {
+    const std::set<std::string> documented{
+        "score_create",
+        "score_set_tuning",
+        "score_set_formal_plan",
+        "score_add_part",
+        "score_remove_part",
+        "score_reorder_parts",
+        "score_insert_measures",
+        "score_delete_measures",
+        "score_set_time_signature",
+        "score_set_key_signature",
+        "score_set_tempo_map",
+        "score_assign_instrument",
+        "score_set_section_harmony",
+        "score_write_melody",
+        "score_write_harmony",
+        "score_reorchestrate",
+        "score_double_part",
+        "score_set_dynamics",
+        "score_set_articulation",
+        "score_set_articulation_mapping",
+        "score_delete_region",
+        "score_copy_region",
+        "score_move_region",
+        "score_retrograde_region",
+        "score_invert_region",
+        "score_augment_region",
+        "score_diminish_region",
+        "score_insert_note",
+        "score_insert_chord_symbol",
+        "score_modify_note",
+        "score_delete_event",
+        "score_set_tie",
+        "score_add_voice",
+        "score_remove_voice",
+        "score_insert_hairpin",
+        "score_create_tuplet_group",
+        "score_remove_tuplet_group",
+        "score_transpose",
+        "score_undo",
+        "score_redo",
+        "score_analyze_harmony",
+        "score_get_orchestration",
+        "score_get_reduction",
+        "score_validate",
+        "score_get_form_summary",
+        "score_get_json",
+        "score_query_harmony_at",
+        "score_find_motif",
+        "score_compile_to_midi",
+        "score_export_midi",
+        "score_compile_to_musicxml",
+        "score_compile_to_lilypond",
+    };
+    ScoreFixture fixture;
+    std::set<std::string> registered;
+    json params = json::object();
+    for (int page = 0; page < 20; ++page) {
+        const auto response = fixture.server.process_request({{"jsonrpc", "2.0"},
+                                                              {"method", "tools/list"},
+                                                              {"params", params},
+                                                              {"id", 1000 + page}});
+        for (const auto& tool : response["result"]["tools"])
+            registered.insert(tool["name"].get<std::string>());
+        if (!response["result"].contains("nextCursor")) break;
+        params["cursor"] = response["result"]["nextCursor"];
+    }
+    CHECK(registered == documented);
+}
+
+// =============================================================================
+// Velocities in a view and after a deletion
+// =============================================================================
+
+TEST_CASE("bars taken out of a crescendo sound as they did in the score",
+          "[mcp][score][view][dynamics]") {
+    ScoreFixture fixture;
+    const auto created =
+        fixture.call("score_create",
+                     {{"total_bars", 5}, {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}});
+    const auto score_id = created.at("score_id");
+    const auto document = fixture.call("score_get_json", {{"score_id", score_id}});
+    const auto part_id = document["parts"][0]["id"];
+    for (int bar = 1; bar <= 5; ++bar)
+        for (int quarter = 0; quarter < 4; ++quarter)
+            REQUIRE_FALSE(insert_quarter(fixture, score_id, part_id, bar, quarter, pitch("C", 0, 4))
+                              .contains("error"));
+    const auto velocities = [&](const json& id) {
+        const auto midi = fixture.call("score_compile_to_midi", {{"score_id", id}});
+        std::vector<int> result;
+        for (const auto& note : midi.at("notes"))
+            result.push_back(note.at("velocity").get<int>());
+        return result;
+    };
+    // p is stated in bar 1 alone, so the later notes take it from there.
+    REQUIRE(fixture
+                .call("score_set_dynamics",
+                      {{"score_id", score_id},
+                       {"region", {{"start_bar", 1}, {"end_bar", 1}}},
+                       {"level", 3}})
+                .at("ok") == true);
+    const auto at = [](int bar) { return json{{"bar", bar}, {"beat_n", 0}, {"beat_d", 1}}; };
+    REQUIRE_FALSE(fixture
+                      .call("score_insert_hairpin",
+                            {{"score_id", score_id},
+                             {"part_id", part_id},
+                             {"start", at(2)},
+                             {"end", at(6)},
+                             {"type", 0},
+                             {"target", 7}})
+                      .contains("error"));
+    // From p, 56, to ff, 116, over sixteen quarters: 3.75 at each.
+    const std::vector<int> bars_1_to_3{56, 56, 56, 56, 56, 60, 64, 67, 71, 75, 79, 82};
+    auto source = velocities(score_id);
+    source.resize(12);
+    REQUIRE(source == bars_1_to_3);
+
+    // Half way it has reached 86, and mf is 88.
+    const std::vector<int> cut{56, 56, 56, 56, 56, 60, 64, 68, 72, 76, 80, 84};
+    const auto view = fixture.call("score_get_reduction",
+                                   {{"score_id", score_id},
+                                    {"view_type", "skeleton"},
+                                    {"region", {{"start_bar", 1}, {"end_bar", 3}}}});
+    CHECK(velocities(view.at("score_id")) == cut);
+    const auto ly =
+        fixture.call("score_compile_to_lilypond", {{"score_id", view.at("score_id")}}).dump();
+    CHECK(ly.find("\\\\mf") != std::string::npos);
+    CHECK(ly.find("\\\\ff") == std::string::npos);
+
+    REQUIRE_FALSE(
+        fixture.call("score_delete_measures", {{"score_id", score_id}, {"bar", 4}, {"count", 2}})
+            .contains("error"));
+    CHECK(velocities(score_id) == cut);
+}
+
+TEST_CASE("a note takes the velocity it is given, and deleted bars take none from others",
+          "[mcp][score][dynamics]") {
+    ScoreFixture fixture;
+    const auto score_id =
+        fixture
+            .call("score_create",
+                  {{"total_bars", 3}, {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}})
+            .at("score_id");
+    const auto part_id = fixture.call("score_get_json", {{"score_id", score_id}})["parts"][0]["id"];
+    const auto insert = [&](int bar, int quarter, const char* letter, int velocity) {
+        return fixture.call("score_insert_note",
+                            {{"score_id", score_id},
+                             {"part_id", part_id},
+                             {"bar", bar},
+                             {"offset", {{"n", quarter}, {"d", 4}}},
+                             {"pitch", pitch(letter, 0, 4)},
+                             {"duration", {{"n", 1}, {"d", 4}}},
+                             {"velocity", velocity}});
+    };
+    for (int bar = 1; bar <= 3; ++bar)
+        for (int quarter = 0; quarter < 2; ++quarter)
+            REQUIRE_FALSE(insert(bar, quarter, "C", 0).contains("error"));
+    const auto velocities = [&] {
+        std::vector<int> result;
+        const auto midi = fixture.call("score_compile_to_midi", {{"score_id", score_id}});
+        for (const auto& note : midi.at("notes"))
+            result.push_back(note.at("velocity").get<int>());
+        return result;
+    };
+    const auto level = [&](int bar, int value) {
+        return fixture.call("score_set_dynamics",
+                            {{"score_id", score_id},
+                             {"region", {{"start_bar", bar}, {"end_bar", bar}}},
+                             {"level", value}});
+    };
+    const auto modify = [&](std::size_t bar, std::size_t note, int velocity) {
+        const auto score = fixture.call("score_get_json", {{"score_id", score_id}});
+        std::vector<json> ids;
+        for (const auto& event : score["parts"][0]["measures"][bar - 1]["voices"][0]["events"])
+            ids.push_back(event["id"]);
+        return fixture.call(
+            "score_modify_note",
+            {{"score_id", score_id}, {"event_id", ids.at(note)}, {"velocity", velocity}});
+    };
+    const auto hairpin = [&] {
+        const auto at = [](int bar) { return json{{"bar", bar}, {"beat_n", 0}, {"beat_d", 1}}; };
+        REQUIRE_FALSE(fixture
+                          .call("score_insert_hairpin",
+                                {{"score_id", score_id},
+                                 {"part_id", part_id},
+                                 {"start", at(2)},
+                                 {"end", at(3)},
+                                 {"type", 0},
+                                 {"target", 7}})
+                          .contains("error"));
+    };
+    // p is 56 and ff 116.
+    level(1, 3);
+    REQUIRE(velocities() == std::vector<int>(6, 56));
+    SECTION("a number replaces the note's own dynamic") {
+        REQUIRE_FALSE(modify(1, 1, 99).contains("error"));
+        CHECK(velocities() == std::vector<int>{56, 99, 56, 56, 56, 56});
+        REQUIRE_FALSE(modify(1, 0, 98).contains("error"));
+        CHECK(velocities() == std::vector<int>{98, 99, 56, 56, 56, 56});
+    }
+    SECTION("in a hairpin it is refused or reported") {
+        hairpin();
+        const auto before = velocities();
+        CHECK(modify(2, 0, 99).contains("error"));
+        CHECK(modify(2, 1, 99).contains("error"));
+        CHECK(velocities() == before);
+        CHECK(insert(2, 1, "E", 99).at("diagnostics").size() == 1);
+        CHECK(level(2, 3).at("diagnostics").size() == 1);
+        CHECK_FALSE(level(3, 3).contains("diagnostics"));
+    }
+    SECTION("a dynamic governs every note of a chord") {
+        REQUIRE_FALSE(insert(1, 0, "E", 40).contains("error"));
+        level(1, 7);
+        CHECK(velocities() == std::vector<int>(7, 116));
+    }
+    SECTION("later notes keep a dynamic whose bar goes") {
+        level(2, 7);
+        REQUIRE_FALSE(
+            fixture
+                .call("score_delete_measures", {{"score_id", score_id}, {"bar", 2}, {"count", 1}})
+                .contains("error"));
+        CHECK(velocities() == std::vector<int>{56, 56, 116, 116});
+    }
+}
+
+TEST_CASE("a crescendo sounds the same before inserted bars and in each reduction",
+          "[mcp][score][view][dynamics]") {
+    ScoreFixture fixture;
+    const auto created =
+        fixture.call("score_create",
+                     {{"total_bars", 3}, {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}});
+    const auto score_id = created.at("score_id");
+    const auto part_id = fixture.call("score_get_json", {{"score_id", score_id}})["parts"][0]["id"];
+    for (int bar = 1; bar <= 3; ++bar)
+        for (int quarter = 0; quarter < 4; ++quarter)
+            REQUIRE_FALSE(insert_quarter(fixture, score_id, part_id, bar, quarter, pitch("C", 0, 4))
+                              .contains("error"));
+    REQUIRE(fixture
+                .call("score_set_dynamics",
+                      {{"score_id", score_id},
+                       {"region", {{"start_bar", 1}, {"end_bar", 1}}},
+                       {"level", 3}})
+                .at("ok") == true);
+    const auto at = [](int bar) { return json{{"bar", bar}, {"beat_n", 0}, {"beat_d", 1}}; };
+    REQUIRE_FALSE(fixture
+                      .call("score_insert_hairpin",
+                            {{"score_id", score_id},
+                             {"part_id", part_id},
+                             {"start", at(2)},
+                             {"end", at(3)},
+                             {"type", 0},
+                             {"target", 7}})
+                      .contains("error"));
+    const auto velocities = [&](const json& id) {
+        const auto midi = fixture.call("score_compile_to_midi", {{"score_id", id}});
+        std::vector<int> result;
+        for (const auto& note : midi.at("notes"))
+            result.push_back(note.at("velocity").get<int>());
+        return result;
+    };
+    const auto parts = [&] {
+        return fixture.call("score_get_json", {{"score_id", score_id}}).at("parts");
+    };
+    // From p, 56, to ff, 116, over four quarters: 15 at each.
+    const std::vector<int> expected{56, 56, 56, 56, 56, 71, 86, 101, 56, 56, 56, 56};
+    REQUIRE(velocities(score_id) == expected);
+    for (const auto* type : {"piano", "short", "skeleton"}) {
+        INFO(type);
+        const auto view =
+            fixture.call("score_get_reduction", {{"score_id", score_id}, {"view_type", type}});
+        CHECK(velocities(view.at("score_id")) == expected);
+    }
+    const auto before = parts();
+    REQUIRE_FALSE(
+        fixture
+            .call("score_insert_measures", {{"score_id", score_id}, {"after_bar", 2}, {"count", 2}})
+            .contains("error"));
+    CHECK(velocities(score_id) == expected);
+    REQUIRE_FALSE(
+        fixture.call("score_delete_measures", {{"score_id", score_id}, {"bar", 3}, {"count", 2}})
+            .contains("error"));
+    CHECK(parts() == before);
 }

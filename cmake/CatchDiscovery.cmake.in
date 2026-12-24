@@ -1,0 +1,5 @@
+# Test names are UTF-8. CMake otherwise decodes the listing with the console code page.
+macro(execute_process)
+    _execute_process(${ARGV} ENCODING UTF-8)
+endmacro()
+include("@_CATCH_DISCOVER_TESTS_SCRIPT@")

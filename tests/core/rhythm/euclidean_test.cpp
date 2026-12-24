@@ -7,6 +7,7 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <string>
 #include <string_view>
 #include <sunny/core/rhythm/euclidean.hpp>
 #include <utility>
@@ -471,4 +472,18 @@ TEST_CASE("apply_swing multiple beats (§9.9)", "[rhythm][core]") {
     // Pitch and velocity preserved
     CHECK(result[1].pitch == 62);
     CHECK(result[3].pitch == 65);
+}
+
+TEST_CASE("a rotated Euclidean rhythm begins at the named slot", "[rhythm][core]") {
+    const auto text = [](int rotation) {
+        std::string slots;
+        for (const bool onset : euclidean_rhythm(3, 8, rotation).value())
+            slots += onset ? 'x' : '.';
+        return slots;
+    };
+    CHECK(text(0) == "x..x..x.");
+    CHECK(text(1) == "..x..x.x");
+    CHECK(text(3) == "x..x.x..");
+    CHECK(text(-1) == ".x..x..x");
+    CHECK(text(9) == text(1));
 }

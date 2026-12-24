@@ -833,3 +833,66 @@ TEST_CASE("MusicXML graphic duration is emitted only when exactly derivable",
         CHECK(count_occurrences(*xml, "<dot") == 2);
     }
 }
+
+TEST_CASE("The first MusicXML measure declares divisions whatever its number",
+          "[musicxml][format][regression]") {
+    // A pickup is numbered 0, yet its durations still need divisions.
+    MusicXmlScore source;
+    MusicXmlPart part;
+    part.id = "P1";
+    part.name = "Pickup";
+    for (const int number : {0, 1}) {
+        MusicXmlMeasure measure;
+        measure.number = number;
+        measure.notes.push_back({SpelledPitch{4, 0, 4}, Beat{1, 8}, false, false, 1});
+        part.measures.push_back(measure);
+    }
+    source.parts.push_back(part);
+    const auto xml = write_musicxml(source);
+    REQUIRE(xml);
+    const auto parsed = parse_musicxml(*xml);
+    REQUIRE(parsed);
+    REQUIRE(parsed->parts[0].measures.size() == 2);
+    for (const auto& measure : parsed->parts[0].measures) {
+        REQUIRE(measure.notes.size() == 1);
+        CHECK(measure.notes[0].duration == Beat{1, 8});
+    }
+}
+
+TEST_CASE("MusicXML note events keep their pitch in keys that respell C and B",
+          "[musicxml][format]") {
+    const auto check = [](MidiNote low, MidiNote high, int key, SpelledPitch expected) {
+        // The first event opens a chord and the second joins it; both paths spell.
+        const std::array events = {NoteEvent{low, Beat::zero(), Beat{1, 4}, 80},
+                                   NoteEvent{high, Beat::zero(), Beat{1, 4}, 80}};
+        const auto score = note_events_to_musicxml(events, key);
+        REQUIRE(score.has_value());
+        const auto& notes = score->parts[0].measures[0].notes;
+        REQUIRE(notes.size() == 2);
+        CHECK(notes[0].pitch == expected);
+        ++expected.octave;
+        CHECK(notes[1].pitch == expected);
+    };
+    check(59, 71, -6, {0, -1, 4}); // Cb4, Cb5 in G flat major
+    check(60, 72, 7, {6, 1, 3});   // B#3, B#4 in C sharp major
+}
+
+TEST_CASE("MusicXML harmony keeps the alterations of its root and numeral",
+          "[musicxml][format][harmony]") {
+    const auto symbol = [](std::string_view harmony) {
+        const auto parsed = parse_musicxml(harmony_document(std::string{harmony}));
+        REQUIRE(parsed.has_value());
+        return parsed->parts[0].measures[0].harmonies.at(0).symbol;
+    };
+    const auto root = symbol(
+        R"(<harmony><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind>major</kind></harmony>)");
+    CHECK(root.root.letter == 2);
+    CHECK(root.root.accidental == -1);
+    // The lowered second of C major is D flat.
+    const auto numeral = symbol(
+        R"(<harmony><numeral><numeral-root>2</numeral-root><numeral-alter>-1</numeral-alter><numeral-key><numeral-fifths>0</numeral-fifths><numeral-mode>major</numeral-mode></numeral-key></numeral><kind>major</kind></harmony>)");
+    REQUIRE(numeral.numeral.has_value());
+    CHECK(numeral.numeral->alteration == -1);
+    CHECK(numeral.root.letter == 1);
+    CHECK(numeral.root.accidental == -1);
+}
