@@ -1052,7 +1052,9 @@ void register_score_tools(McpServer& server, std::shared_ptr<ScoreSession> sessi
          {"note_index", "integer (optional, default 0)"},
          {"pitch", "object {letter, accidental, octave} (optional)"},
          {"duration", "object {n, d} (optional)"},
-         {"velocity", "integer (optional)"},
+         {"velocity",
+          "integer (0-127, optional; refused in a hairpin, which sets the velocity, and on a note "
+          "that a tie leads into)"},
          {"release_velocity", "integer (0-127, optional)"},
          {"articulation", "integer (optional)"}},
         [session](const json& params) -> json {

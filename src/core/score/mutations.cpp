@@ -468,6 +468,30 @@ template <typename MeasureT> auto last_group(MeasureT& measure, std::uint8_t voi
     return result;
 }
 
+const Hairpin* hairpin_at(const Part& part, ScoreTime time) {
+    const auto found = std::ranges::find_if(part.hairpins, [&](const Hairpin& hairpin) {
+        return hairpin.start <= time && time < hairpin.end;
+    });
+    return found == part.hairpins.end() ? nullptr : &*found;
+}
+
+/// Whether a tie leads into a note, which then has no attack of its own.
+bool continues_tie(const Part& part, std::uint8_t voice_index, EventId event_id, const Note& note) {
+    const NoteGroup* previous = nullptr;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices) {
+            if (voice.voice_index != voice_index) continue;
+            for (const auto& event : voice.events) {
+                if (event.id == event_id)
+                    return previous && std::ranges::any_of(previous->notes, [&](const Note& tied) {
+                               return tied.tie_forward && tied.pitch == note.pitch;
+                           });
+                if (event.duration() > Beat::zero()) previous = event.as_note_group();
+            }
+        }
+    return false;
+}
+
 /// Identities of the selected events whose ties lead out of the selection.
 std::set<std::uint64_t> events_tied_out(const Score& score,
                                         const std::set<std::uint64_t>& selected) {
@@ -484,10 +508,27 @@ std::set<std::uint64_t> events_tied_out(const Score& score,
     return result;
 }
 
-/// A note states one dynamic, so a new one replaces a written level too (R7).
-void state_dynamic(Note& note, DynamicLevel level) {
-    note.dynamic = level;
-    note.velocity.written.reset();
+/// The whole chord takes the level. A note states one dynamic, so it replaces a written
+/// level too (R7).
+void state_dynamic(NoteGroup& group, DynamicLevel level) {
+    for (auto& note : group.notes) {
+        note.dynamic = level;
+        note.velocity.written.reset();
+    }
+}
+
+constexpr const char* DYNAMIC_IN_HAIRPIN =
+    "A hairpin sets the velocity of the notes in it, so a dynamic stated there governs only the "
+    "music after it";
+
+/// Part of an edit's velocities will not sound (SS-IR §9.5, §11.1).
+Diagnostic velocity_overridden(std::string message, ScoreTime position, PartId part) {
+    return {ValidationSeverity::Warning,
+            "MUT1",
+            std::move(message),
+            position,
+            part,
+            ErrorCode::InvariantViolation};
 }
 
 void clear_ties(NoteGroup& group) {
@@ -1231,6 +1272,11 @@ Result<MutationResult> insert_note(Score& score,
         *insertion_end > *measure_duration)
         return std::unexpected(ErrorCode::InvalidMutation);
 
+    const auto* hairpin = hairpin_at(*part, ScoreTime{bar, offset});
+    const bool hairpin_overrides =
+        hairpin &&
+        (is_valid_velocity(note.velocity.value) ||
+         ((note.dynamic || note.velocity.written) && hairpin->start < ScoreTime{bar, offset}));
     auto event_ids = detail::event_id_allocator(score);
 
     // A tuplet duration landing in plain silence first divides its tuplet
@@ -1352,6 +1398,12 @@ Result<MutationResult> insert_note(Score& score,
     mark_harmonic_stale(score, bar);
 
     MutationResult result;
+    if (hairpin_overrides)
+        result.diagnostics.push_back(velocity_overridden(
+            "The inserted note takes its velocity from the hairpin it stands in, not from the "
+            "dynamic or number given",
+            ScoreTime{bar, offset},
+            part_id));
     if (!removed_beam_groups.empty())
         result.diagnostics.push_back(
             {ValidationSeverity::Warning,
@@ -1545,9 +1597,17 @@ Result<MutationResult> modify_velocity(Score& score,
         return std::unexpected(ErrorCode::InvalidMutation);
     }
 
+    auto& note = ng->notes[note_index];
+    const bool stated = new_velocity.written || is_valid_velocity(new_velocity.value);
+    // A hairpin sets the velocity of its notes, and a tied note has no attack.
+    if (stated && (hairpin_at(*loc.part, ScoreTime{loc.measure->bar_number, loc.event->offset}) ||
+                   continues_tie(*loc.part, loc.voice->voice_index, event_id, note)))
+        return std::unexpected(ErrorCode::InvalidMutation);
+
     Score before_state = score;
 
-    ng->notes[note_index].velocity = new_velocity;
+    note.velocity = new_velocity;
+    if (stated) note.dynamic.reset();
     keep_other_dynamics(before_state, score);
     if (!is_compilable(score)) {
         score = std::move(before_state);
@@ -1669,11 +1729,16 @@ set_dynamic(Score& score, PartId part_id, ScoreTime position, DynamicLevel level
             if (ng && !ng->notes.empty()) {
                 std::optional<Score> before;
                 if (undo) before = score;
-                state_dynamic(ng->notes[0], level);
+                state_dynamic(*ng, level);
                 if (auto advanced = identities.advance(score); !advanced)
                     return std::unexpected(advanced.error());
                 push_snapshot(undo, std::move(before), "set_dynamic");
-                return MutationResult{{}};
+                MutationResult result;
+                if (const auto* hairpin = hairpin_at(*part, position);
+                    hairpin && hairpin->start < position)
+                    result.diagnostics.push_back(
+                        velocity_overridden(DYNAMIC_IN_HAIRPIN, position, part_id));
+                return result;
             }
         }
     }
@@ -1988,6 +2053,8 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
         }
     for (const auto id : removed_events)
         delete_event_content_and_repair_spans(candidate, id);
+    // While the empty bars still stand, both Scores number their bars alike.
+    keep_other_dynamics(score, candidate);
     // A tie into the bars goes, unless the note that follows them was itself tied from them:
     // the same pitch struck there is another note.
     if (bar > 1)
@@ -3197,17 +3264,23 @@ set_dynamic_region(Score& score, const ScoreRegion& region, DynamicLevel level, 
     std::optional<Score> before;
     if (undo) before = score;
 
-    for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
-        auto* ng = std::get_if<NoteGroup>(&event.payload);
-        if (ng && !ng->notes.empty()) {
-            state_dynamic(ng->notes[0], level);
-        }
-    });
+    MutationResult result;
+    for_each_event_in_region(
+        score, region, [&](Part& part, Measure& measure, Voice&, Event& event) {
+            auto* ng = std::get_if<NoteGroup>(&event.payload);
+            if (!ng) return;
+            state_dynamic(*ng, level);
+            const ScoreTime position{measure.bar_number, event.offset};
+            if (const auto* hairpin = hairpin_at(part, position);
+                hairpin && hairpin->start < position && result.diagnostics.empty())
+                result.diagnostics.push_back(
+                    velocity_overridden(DYNAMIC_IN_HAIRPIN, position, part.id));
+        });
 
     if (auto advanced = identities.advance(score); !advanced)
         return std::unexpected(advanced.error());
     push_snapshot(undo, std::move(before), "set_dynamic_region");
-    return MutationResult{{}};
+    return result;
 }
 
 Result<MutationResult>
@@ -3220,23 +3293,35 @@ scale_velocity_region(Score& score, const ScoreRegion& region, double factor, Un
     std::optional<Score> before;
     if (undo) before = score;
 
-    for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
-        auto* ng = std::get_if<NoteGroup>(&event.payload);
-        if (!ng) return;
+    MutationResult result;
+    for_each_event_in_region(
+        score, region, [&](Part& part, Measure& measure, Voice& voice, Event& event) {
+            auto* ng = std::get_if<NoteGroup>(&event.payload);
+            if (!ng) return;
 
-        for (auto& note : ng->notes) {
-            // Zero marks an unresolved velocity, so it neither scales nor
-            // results from scaling a resolved one.
-            if (note.velocity.value == 0) continue;
-            const double scaled = std::clamp(std::round(note.velocity.value * factor), 1.0, 127.0);
-            note.velocity.value = static_cast<std::uint8_t>(scaled);
-        }
-    });
+            const ScoreTime position{measure.bar_number, event.offset};
+            for (auto& note : ng->notes) {
+                const bool scales = is_valid_velocity(note.velocity.value) && !note.dynamic &&
+                                    !note.velocity.written && !hairpin_at(part, position);
+                if (!scales && result.diagnostics.empty() &&
+                    !continues_tie(part, voice.voice_index, event.id, note))
+                    result.diagnostics.push_back(velocity_overridden(
+                        "Notes that take their velocity from a dynamic or a hairpin do not scale",
+                        position,
+                        part.id));
+                // Zero marks an unresolved velocity, so it neither scales nor
+                // results from scaling a resolved one.
+                if (note.velocity.value == 0) continue;
+                const double scaled =
+                    std::clamp(std::round(note.velocity.value * factor), 1.0, 127.0);
+                note.velocity.value = static_cast<std::uint8_t>(scaled);
+            }
+        });
 
     if (auto advanced = identities.advance(score); !advanced)
         return std::unexpected(advanced.error());
     push_snapshot(undo, std::move(before), "scale_velocity_region");
-    return MutationResult{{}};
+    return result;
 }
 
 Result<MutationResult> retrograde_region(Score& score, const ScoreRegion& region, UndoStack* undo) {

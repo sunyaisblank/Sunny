@@ -655,6 +655,96 @@ TEST_CASE("bars taken out of a crescendo sound as they did in the score",
     CHECK(velocities(score_id) == cut);
 }
 
+TEST_CASE("a note takes the velocity it is given, and deleted bars take none from others",
+          "[mcp][score][dynamics]") {
+    ScoreFixture fixture;
+    const auto score_id =
+        fixture
+            .call("score_create",
+                  {{"total_bars", 3}, {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}})
+            .at("score_id");
+    const auto part_id = fixture.call("score_get_json", {{"score_id", score_id}})["parts"][0]["id"];
+    const auto insert = [&](int bar, int quarter, const char* letter, int velocity) {
+        return fixture.call("score_insert_note",
+                            {{"score_id", score_id},
+                             {"part_id", part_id},
+                             {"bar", bar},
+                             {"offset", {{"n", quarter}, {"d", 4}}},
+                             {"pitch", pitch(letter, 0, 4)},
+                             {"duration", {{"n", 1}, {"d", 4}}},
+                             {"velocity", velocity}});
+    };
+    for (int bar = 1; bar <= 3; ++bar)
+        for (int quarter = 0; quarter < 2; ++quarter)
+            REQUIRE_FALSE(insert(bar, quarter, "C", 0).contains("error"));
+    const auto velocities = [&] {
+        std::vector<int> result;
+        const auto midi = fixture.call("score_compile_to_midi", {{"score_id", score_id}});
+        for (const auto& note : midi.at("notes"))
+            result.push_back(note.at("velocity").get<int>());
+        return result;
+    };
+    const auto level = [&](int bar, int value) {
+        return fixture.call("score_set_dynamics",
+                            {{"score_id", score_id},
+                             {"region", {{"start_bar", bar}, {"end_bar", bar}}},
+                             {"level", value}});
+    };
+    const auto modify = [&](std::size_t bar, std::size_t note, int velocity) {
+        const auto score = fixture.call("score_get_json", {{"score_id", score_id}});
+        std::vector<json> ids;
+        for (const auto& event : score["parts"][0]["measures"][bar - 1]["voices"][0]["events"])
+            ids.push_back(event["id"]);
+        return fixture.call(
+            "score_modify_note",
+            {{"score_id", score_id}, {"event_id", ids.at(note)}, {"velocity", velocity}});
+    };
+    const auto hairpin = [&] {
+        const auto at = [](int bar) { return json{{"bar", bar}, {"beat_n", 0}, {"beat_d", 1}}; };
+        REQUIRE_FALSE(fixture
+                          .call("score_insert_hairpin",
+                                {{"score_id", score_id},
+                                 {"part_id", part_id},
+                                 {"start", at(2)},
+                                 {"end", at(3)},
+                                 {"type", 0},
+                                 {"target", 7}})
+                          .contains("error"));
+    };
+    // p is 56 and ff 116.
+    level(1, 3);
+    REQUIRE(velocities() == std::vector<int>(6, 56));
+    SECTION("a number replaces the note's own dynamic") {
+        REQUIRE_FALSE(modify(1, 1, 99).contains("error"));
+        CHECK(velocities() == std::vector<int>{56, 99, 56, 56, 56, 56});
+        REQUIRE_FALSE(modify(1, 0, 98).contains("error"));
+        CHECK(velocities() == std::vector<int>{98, 99, 56, 56, 56, 56});
+    }
+    SECTION("in a hairpin it is refused or reported") {
+        hairpin();
+        const auto before = velocities();
+        CHECK(modify(2, 0, 99).contains("error"));
+        CHECK(modify(2, 1, 99).contains("error"));
+        CHECK(velocities() == before);
+        CHECK(insert(2, 1, "E", 99).at("diagnostics").size() == 1);
+        CHECK(level(2, 3).at("diagnostics").size() == 1);
+        CHECK_FALSE(level(3, 3).contains("diagnostics"));
+    }
+    SECTION("a dynamic governs every note of a chord") {
+        REQUIRE_FALSE(insert(1, 0, "E", 40).contains("error"));
+        level(1, 7);
+        CHECK(velocities() == std::vector<int>(7, 116));
+    }
+    SECTION("later notes keep a dynamic whose bar goes") {
+        level(2, 7);
+        REQUIRE_FALSE(
+            fixture
+                .call("score_delete_measures", {{"score_id", score_id}, {"bar", 2}, {"count", 1}})
+                .contains("error"));
+        CHECK(velocities() == std::vector<int>{56, 56, 116, 116});
+    }
+}
+
 TEST_CASE("a crescendo sounds the same before inserted bars and in each reduction",
           "[mcp][score][view][dynamics]") {
     ScoreFixture fixture;

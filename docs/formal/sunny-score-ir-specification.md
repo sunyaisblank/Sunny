@@ -2193,15 +2193,25 @@ whether their requested history direction exists because an unavailable traversa
 transition; only an available traversal then applies the exhaustion check.
 
 **Dynamics around an edit.** A dynamic governs the notes after it, so an edit that removes, moves or
-adds a note with one could change notes that it does not name. `DeleteEvent`, `DeleteRegion`,
-`RemoveVoice`, `ModifyVelocity`, `CopyRegion`, `MoveRegion`, `RetrogradeRegion`, `Reorchestrate` and
+adds a note with one could change notes that it does not name. `DeleteEvent`, `DeleteMeasure`,
+`DeleteRegion`, `RemoveVoice`, `ModifyVelocity`, `CopyRegion`, `MoveRegion`, `RetrogradeRegion`,
+`Reorchestrate` and
 `DoubleAtInterval` leave the other notes as they sound, by the rule of the RegionView (§8.2.5): exactly
 outside a hairpin, as a number and without a new mark, and within 8 inside one that has lost its
 starting dynamic, unless a dynamic stated at its new start stands. A note that is copied or moved
-without a dynamic of its own takes the one in force where it arrives.
+without a dynamic of its own takes the one in force where it arrives. `DeleteMeasure` also cuts or
+squeezes the hairpins that meet the deleted bars (§11.3), and their velocities follow.
 
 `SetDynamic`, `SetDynamicRegion` and `InsertNote` with a dynamic state one on purpose, and it governs
-what follows as in §9.5. `SetDynamic` and `SetDynamicRegion` replace a written level on the note.
+what follows as in §9.5. `SetDynamic` and `SetDynamicRegion` state the level on every note of the
+chord and replace a written level there.
+
+A hairpin sets the velocity of the notes in it (§9.5), and a note that a tie leads into has no attack.
+An edit that would not be heard there says so. `ModifyVelocity` rejects a level or a number for such a
+note. The others succeed with a `MUT1` warning: `SetDynamic` and `SetDynamicRegion` where a note stands
+in a hairpin after its start, so that the level governs only what follows the hairpin; `InsertNote`
+with a number in a hairpin, or with a dynamic after its start; and `ScaleVelocityRegion` where a note
+takes its velocity from a dynamic or a hairpin.
 
 ### 11.2 Event-Level Mutations
 
@@ -2211,10 +2221,10 @@ what follows as in §9.5. `SetDynamic` and `SetDynamicRegion` replace a written 
 | `DeleteEvent` | event_id | Replaces measured content with an equal rest or removes a point; paired notation endpoints cascade, a tie into the event is cleared, non-chord-tone references to it are dropped, and a BeamGroup containing it is removed with `MUT1` |
 | `ModifyPitch` | event_id, note_index, new_pitch | Changes the pitch of a note within a NoteGroup |
 | `ModifyDuration` | event_id, new_duration | Changes a fixed-onset measured duration; growth consumes only rests, shrinkage creates rests, and collisions reject atomically |
-| `ModifyVelocity` | event_id, note_index, new_velocity | Changes the velocity |
+| `ModifyVelocity` | event_id, note_index, new_velocity | Changes the velocity. A level or a number takes the place of the note's own dynamic; zero leaves the velocity to the dynamic. Rejected in a hairpin and on a note that a tie leads into (§11.1) |
 | `ModifyReleaseVelocity` | event_id, note_index, new_release_velocity | Changes Note Off velocity in `[0,127]` |
 | `SetArticulation` | event_id, note_index, articulation | Adds or changes an articulation |
-| `SetDynamic` | part_id, position, dynamic_level | Inserts a dynamic marking |
+| `SetDynamic` | part_id, position, dynamic_level | Inserts a dynamic marking for the whole chord |
 | `InsertHairpin` | part_id, start, end, type, target | Inserts a crescendo/diminuendo |
 | `SetTie` | event_id, note_index, tied | Sets or clears a tie forward |
 | `TransposeEvent` | event_id, interval | Transposes all notes by a diatonic interval |
@@ -2224,7 +2234,7 @@ what follows as in §9.5. `SetDynamic` and `SetDynamicRegion` replace a written 
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
 | `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans, leaves what ends at the insertion point before the new bars (§4.7) and recomputes exact incoming ramp durations. Where a Linear transition ends there, an Immediate event of the same tempo opens the bar that moves. A tie across the point rejects |
-| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A transition that ends at the splice stays if the bar that follows has the tempo it reaches. A tie into the deleted bars stays only if the note that follows them was tied from them. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target. Notes and hairpins after the splice take the dynamic then in force |
+| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A transition that ends at the splice stays if the bar that follows has the tempo it reaches. A tie into the deleted bars stays only if the note that follows them was tied from them. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target, and one that starts in the deleted bars starts again at the splice. Notes and hairpins after the splice keep the dynamic they had, by the rule of §11.1 |
 | `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; marks at the Score end move with it (§4.7), and clipping other musical/point content rejects atomically. A hairpin over a changed bar keeps its ends, so its velocities follow the new lengths |
 | `SetKeySignature` | position, key_signature | Updates an in-score/in-meter key point and rejects an invalid resulting key identity |
 | `AddVoice` | part, bar | Adds a new voice to a measure |
@@ -2249,7 +2259,7 @@ what follows as in §9.5. `SetDynamic` and `SetDynamicRegion` replace a written 
 | `MoveRegion` | source_region, target_position | Moves the NoteGroups by the same rule after removing them from the source, so that the destination may overlap it; rests, directions, and chord symbols stay. Source and destination become stale, removing source/destination beam identity with `MUT1` |
 | `DeleteRegion` | region | Replaces all content in the region with rests, keeping marks at the Score end and closing Directions at the region's start (§4.7), with the same repairs as DeleteEvent |
 | `SetDynamicRegion` | region, dynamic_level | Applies a dynamic to all parts in the region |
-| `ScaleVelocityRegion` | region, factor | Multiplies each explicit velocity in the region by a non-negative finite factor, rounds to the nearest integer, and clamps to 1–127; the unresolved value zero is unchanged |
+| `ScaleVelocityRegion` | region, factor | Multiplies each explicit velocity in the region by a non-negative finite factor, rounds to the nearest integer, and clamps to 1–127; the unresolved value zero is unchanged. Notes that sound by a dynamic or a hairpin do not change, and `MUT1` reports them |
 | `RetrogradeRegion` | region | Reverses measured payloads within each affected measure, repacks unequal durations, keeps point times, and removes touched slur/glissando spans and BeamGroups with `MUT1`. A tie leads forward, so one in the reversed notes rejects the operation |
 | `InvertRegion` | region, axis_pitch | Reflects staff position and pitch about the axis: a note *s* steps and *c* semitones above it becomes *s* steps and *c* semitones below it, so a second inversion about the same axis restores the region. A result outside the SpelledPitch or MIDI domain rejects the operation |
 | `AugmentRegion` | region, factor | Multiplies fixed-onset non-tuplet NoteGroup durations; rest coverage is reconstructed, musical collisions reject atomically, and touched BeamGroups are removed for re-beaming with `MUT1` |
@@ -2324,8 +2334,8 @@ The Score IR exposes its operations as MCP (Model Context Protocol) tools, exten
 | `score_add_part` | Add an instrument to the score with Appendix A defaults and the first free MIDI channel |
 | `score_remove_part` | Remove a Part and its owned bound siblings; refuse retained incoming references |
 | `score_reorder_parts` | Apply an exact Part permutation while retaining typed identities |
-| `score_insert_measures` | Insert whole bars and atomically relocate bound automation and morph anchors |
-| `score_delete_measures` | Delete whole bars, report removed controls, clip morph spans, and relocate survivors |
+| `score_insert_measures` | Insert whole bars and atomically splice bound automation and morphs (project model §1) |
+| `score_delete_measures` | Delete whole bars and splice bound automation and morphs in the same way, reporting the points removed and stated |
 | `score_set_time_signature` | Apply positive ordered additive groups and a power-of-two denominator; bound controls must still fit |
 | `score_set_key_signature` | Apply an exact spelled root and registered mode; derive or validate the fifths count |
 | `score_set_tempo_map` | Replace a caller-ordered exact rational map with explicit incoming linear/metric payloads |
@@ -2357,7 +2367,7 @@ The Score IR exposes its operations as MCP (Model Context Protocol) tools, exten
 |------|-------------|
 | `score_insert_note` | Insert a bounded note by carving covered rests, or merge it into an exactly coincident chord; reject partial musical overlap |
 | `score_insert_chord_symbol` | Insert one zero-duration typed harmony event; validate numeral/root coherence atomically and preserve undo identity |
-| `score_modify_note` | Change pitch, duration, attack velocity, release velocity, or articulation |
+| `score_modify_note` | Change pitch, duration, attack velocity, release velocity, or articulation; an attack velocity is refused in a hairpin and on a note that a tie leads into |
 | `score_delete_event` | Remove an event |
 | `score_set_tie` | Set or clear the forward tie of one note; a tie needs an adjacent same-pitch continuation, so both notes are inserted first |
 | `score_add_voice` | Add a distinct voice in one Part/bar, optionally selecting a staff |

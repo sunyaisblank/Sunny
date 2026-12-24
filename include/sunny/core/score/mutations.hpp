@@ -191,6 +191,10 @@ modify_duration(Score& score, EventId event_id, Beat new_duration, UndoStack* un
 
 /**
  * @brief Change the velocity of a note within a NoteGroup
+ *
+ * A level or a number replaces the note's own dynamic, and other notes keep
+ * their velocities. Rejected in a hairpin and on a note that a tie leads into,
+ * where it would not sound (SS-IR §11.1).
  */
 [[nodiscard]] Result<MutationResult> modify_velocity(Score& score,
                                                      EventId event_id,
@@ -274,7 +278,8 @@ insert_hairpin(Score& score,
  * the start of the deleted bars move to the end of the music they close (SS-IR
  * §4.7). An OttavaEnd whose Staff has no Voice there is rejected, as are two
  * endpoints that would meet. A hairpin that ends in the deleted bars takes the
- * nearest level to the velocity it has reached as its target.
+ * nearest level to the velocity it has reached as its target. The notes that
+ * stay keep their velocities (SS-IR §11.1).
  */
 [[nodiscard]] Result<MutationResult>
 delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack* undo = nullptr);
@@ -487,7 +492,9 @@ copy_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
 move_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* undo = nullptr);
 
 /**
- * @brief Set the dynamic level on the first note of every NoteGroup in a region
+ * @brief Set the dynamic level of every NoteGroup in a region
+ *
+ * Reports MUT1 where a hairpin sets the velocity instead (SS-IR §11.1).
  */
 [[nodiscard]] Result<MutationResult> set_dynamic_region(Score& score,
                                                         const ScoreRegion& region,
@@ -497,7 +504,8 @@ move_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
 /**
  * @brief Scale velocity of all notes in a region by a factor
  *
- * Clamps the result to [0, 127].
+ * Clamps the result to [1, 127]. Reports MUT1 where notes sound by a dynamic
+ * or a hairpin and so do not change (SS-IR §11.1).
  */
 [[nodiscard]] Result<MutationResult> scale_velocity_region(Score& score,
                                                            const ScoreRegion& region,

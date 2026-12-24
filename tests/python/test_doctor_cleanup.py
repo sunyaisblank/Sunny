@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from test_doctor import (  # noqa: F401
+    HEALTHY_SECONDS,
     _sunny_mcp_binary,
     doctor,
     native_boundary,
@@ -32,10 +35,12 @@ print(json.dumps({{"jsonrpc":"2.0","id":request["id"],
     "result":{{"pid":child.pid,"parent":os.getpid()}}}}),flush=True)
 if not {parent_exits!r}: time.sleep(30)
 """
-    client = doctor.StdioClient([sys.executable, "-u", "-c", program], time.monotonic() + 3)
+    client = doctor.StdioClient(
+        [sys.executable, "-u", "-c", program], time.monotonic() + HEALTHY_SECONDS
+    )
     identifiers = client.request("ping", {})
     if parent_exits:
-        client.process.wait(timeout=2)
+        client.process.wait(timeout=HEALTHY_SECONDS)
     started = time.monotonic()
     cleanup = client.close(2)
     assert cleanup["success"] and cleanup["process_group_empty"], cleanup
@@ -70,12 +75,35 @@ def test_unsupported_cleanup_profiles_decline_before_any_process(command, monkey
     assert report["cleanup"] is None and not report["success"]
 
 
+def test_cleanup_waits_within_its_budget_for_a_slow_reader():
+    """A busy machine may take a moment to show a reader the end of an ended process."""
+    client = doctor.StdioClient([sys.executable, "-c", "pass"], time.monotonic() + HEALTHY_SECONDS)
+    slow = threading.Thread(target=time.sleep, args=(0.5,), daemon=True)
+    client._readers.append(slow)
+    slow.start()
+    cleanup = client.close(HEALTHY_SECONDS)
+    assert cleanup["success"], cleanup
+
+
+def _windows_process_runs(pid, wait_seconds=0):
+    """Ask the kernel; `tasklist` goes through WMI, which a busy machine can starve for minutes."""
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return kernel.WaitForSingleObject(ctypes.c_void_p(handle), wait_seconds * 1000) == 0x102
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object containment witness")
 @pytest.mark.parametrize("parent_exits", [False, True])
 def test_actual_windows_job_cleanup_stops_owned_descendants_even_after_parent_exit(parent_exits):
     """OS process absence proves a native wrapper cannot leave a child running."""
     program = f"""import json,os,subprocess,sys,time
-child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],
+child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(120)"],
     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
 request=json.loads(sys.stdin.readline())
@@ -83,21 +111,22 @@ print(json.dumps({{"jsonrpc":"2.0","id":request["id"],
     "result":{{"pid":child.pid,"parent":os.getpid()}}}}),flush=True)
 if not {parent_exits!r}: time.sleep(30)
 """
-    client = doctor.StdioClient([sys.executable, "-u", "-c", program], time.monotonic() + 3)
+    client = doctor.StdioClient(
+        [sys.executable, "-u", "-c", program], time.monotonic() + HEALTHY_SECONDS
+    )
     identifiers = client.request("ping", {})
+    assert _windows_process_runs(identifiers["pid"])
     if parent_exits:
-        client.process.wait(timeout=2)
+        client.process.wait(timeout=HEALTHY_SECONDS)
     started = time.monotonic()
     cleanup = client.close(3)
     assert cleanup["success"] and cleanup["process_group_empty"], cleanup
     assert cleanup["process_scope"] == "owned_windows_job"
     assert cleanup["process_exited"] and time.monotonic() - started < 3.2
     assert client.close(3) is cleanup
-    listing = subprocess.run(
-        ["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True, timeout=60
-    ).stdout
-    running = {int(row.split('","')[1]) for row in listing.splitlines() if row.count('","') >= 2}
-    assert running.isdisjoint(identifiers.values()), identifiers
+    # A process leaves its job a moment before it has finished exiting. A survivor sleeps on.
+    running = [pid for pid in identifiers.values() if _windows_process_runs(pid, 10)]
+    assert not running, identifiers
 
 
 @pytest.mark.usefixtures("native_boundary")
@@ -111,7 +140,7 @@ def test_unconfirmed_cleanup_invalidates_an_actual_healthy_diagnosis(monkeypatch
         return {**result, "success": False}
 
     monkeypatch.setattr(doctor.StdioClient, "close", unconfirmed)
-    report = doctor.diagnose([str(_sunny_mcp_binary())], 5)
+    report = doctor.diagnose([str(_sunny_mcp_binary())], HEALTHY_SECONDS)
     assert report["doctor"]["success"] and report["read_only_ready"]
     assert not report["success"] and not report["cleanup"]["success"]
     assert report["checks"][-1]["layer"] == "cleanup"

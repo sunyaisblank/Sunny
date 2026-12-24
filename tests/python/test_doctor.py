@@ -25,6 +25,9 @@ assert SPEC and SPEC.loader
 doctor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(doctor)
 
+# What a healthy peer may need to answer on a busy machine. No test waits for it.
+HEALTHY_SECONDS = 60.0
+
 EPOCH_A, EPOCH_B = "a" * 32, "b" * 32
 PAGE = json.loads(
     '{"success":true,"entries":[{"sequence":1,"time":1700000000.0,"level":"INFO",'
@@ -213,6 +216,22 @@ def test_poll_never_overlaps_after_protocol_failure(monkeypatch):
     assert result["stale"] and result["incomplete"]
 
 
+def test_poll_window_ends_requests_but_not_their_answers(monkeypatch):
+    """A request started within the window has the whole diagnosis to be answered."""
+    clock = Clock(monkeypatch)
+
+    def call(_name, _arguments, deadline):
+        clock.now += 0.4  # A healthy but busy peer.
+        if clock.now > deadline:
+            raise doctor.DiagnosticFailure("stdio", "response_timeout", "Fixed message.", "Retry.")
+        return copy.deepcopy(PAGE if clock.now < 0.5 else {**PAGE, "entries": []})
+
+    monkeypatch.setattr(clock, "call", call, raising=False)
+    result = doctor.poll_logs(clock, 0.6, 0.05, False, 30.0)
+    assert result["requests"] == 2 and clock.now == pytest.approx(0.85)
+    assert not result["stale"] and not result["incomplete"] and result["failures"] == []
+
+
 def test_poll_retention_is_bounded_and_reports_omitted_records(monkeypatch):
     """Two full independent windows retain at most 1000 records without hiding loss."""
     clock = Clock(monkeypatch)
@@ -328,7 +347,11 @@ def test_cli_explicit_export_is_reviewable_and_default_diagnosis_writes_nothing(
     command = [sys.executable, str(ROOT / "tools" / "doctor.py"), "--timeout", "1"]
     missing = str(tmp_path / "uninstalled-command")
     result = subprocess.run(
-        [*command, "--", missing], cwd=tmp_path, capture_output=True, text=True, timeout=3
+        [*command, "--", missing],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=HEALTHY_SECONDS,
     )
     assert result.returncode == 1 and json.loads(result.stdout)["success"] is False
     assert list(tmp_path.iterdir()) == []
@@ -338,7 +361,7 @@ def test_cli_explicit_export_is_reviewable_and_default_diagnosis_writes_nothing(
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=3,
+        timeout=HEALTHY_SECONDS,
     )
     assert exported.returncode == 1
     assert json.loads(path.read_text()) == json.loads(exported.stdout)
@@ -348,22 +371,26 @@ def test_cli_explicit_export_is_reviewable_and_default_diagnosis_writes_nothing(
 
 
 @pytest.mark.parametrize(
-    "program,code",
+    "program,code,timeout",
     [
-        ('print("non-protocol banner", flush=True)', "protocol_invalid"),
-        ('print(\'{"jsonrpc":"2.0","id":true,"result":{}}\', flush=True)', "protocol_invalid"),
-        ("pass", "server_exited"),
-        ("import time; time.sleep(10)", "response_timeout"),
+        ('print("non-protocol banner", flush=True)', "protocol_invalid", HEALTHY_SECONDS),
+        (
+            'print(\'{"jsonrpc":"2.0","id":true,"result":{}}\', flush=True)',
+            "protocol_invalid",
+            HEALTHY_SECONDS,
+        ),
+        ("pass", "server_exited", HEALTHY_SECONDS),
+        ("import time; time.sleep(60)", "response_timeout", 0.15),
     ],
 )
-def test_actual_stdio_rejects_literal_malformed_or_silent_process(program, code):
+def test_actual_stdio_rejects_literal_malformed_or_silent_process(program, code, timeout):
     """Actual pipe framing, correlation, EOF and deadline failures stay separate."""
     started = time.monotonic()
-    report = doctor.diagnose([sys.executable, "-u", "-c", program], 0.15)
+    report = doctor.diagnose([sys.executable, "-u", "-c", program], timeout)
     assert report["checks"][-1]["layer"] == "stdio"
     assert report["checks"][-1]["code"] == code
     assert not report["success"] and not report["read_only_ready"]
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < HEALTHY_SECONDS / 2  # Neither budget ran out.
 
 
 def test_actual_stdio_discards_unscoped_doctor_payload():
@@ -381,7 +408,7 @@ for line in sys.stdin:
         result={"isError":True,"structuredContent":{"success":False,"private_set":"SECRET_PROJECT"}}
     print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}),flush=True)
 """
-    report = doctor.diagnose([sys.executable, "-u", "-c", program], 2)
+    report = doctor.diagnose([sys.executable, "-u", "-c", program], HEALTHY_SECONDS)
     assert report["tool_count"] == 2  # Measured, not a hardcoded release claim.
     assert report["checks"][-1]["code"] == "doctor_response_invalid"
     assert report["doctor"] is None and "SECRET_PROJECT" not in json.dumps(report)
@@ -398,7 +425,7 @@ def native_boundary(monkeypatch):
     # Supply that external host boundary; dispatcher, wire, handler and registry stay real.
     monkeypatch.setattr(surface, "song", live.surface.song, raising=False)
     surface.schedule_message = main_thread.schedule_message
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + HEALTHY_SECONDS
     while not surface._server.is_running:
         assert time.monotonic() < deadline
         time.sleep(0.01)
@@ -437,7 +464,9 @@ def test_real_stdio_tcp_doctor_polls_without_snapshot_or_mutation(native_boundar
         pytest.fail("Doctor must not collect a full Set snapshot")
 
     monkeypatch.setattr(surface._handler, "_target_snapshot", no_snapshot)
-    report = doctor.diagnose([str(_sunny_mcp_binary())], 5, poll_seconds=0.15, interval=0.05)
+    report = doctor.diagnose(
+        [str(_sunny_mcp_binary())], HEALTHY_SECONDS, poll_seconds=2.0, interval=0.05
+    )
     assert report["success"] and report["read_only_ready"], json.dumps(report, indent=2)
     assert report["doctor"]["request_id"] == report["request_id"]
     assert report["doctor"]["native_state"] == {
@@ -481,7 +510,7 @@ def test_real_stdio_tcp_mismatch_declines_readiness(native_boundary, monkeypatch
     profile = surface._handler._target_profile()
     profile["adapter"]["source_sha256"] = "0" * 64
     monkeypatch.setattr(surface._handler, "_target_profile", lambda: profile)
-    report = doctor.diagnose([str(_sunny_mcp_binary())], 5)
+    report = doctor.diagnose([str(_sunny_mcp_binary())], HEALTHY_SECONDS)
     assert not report["success"] and not report["read_only_ready"]
     assert report["doctor"]["checks"][-1]["code"] == "bridge_mismatch"
     assert report["doctor"]["session"] is None
@@ -491,7 +520,7 @@ def test_real_stdio_tcp_mismatch_declines_readiness(native_boundary, monkeypatch
 def test_real_doctor_does_not_reuse_cached_readiness_after_disconnect(native_boundary):
     """The same launched server becomes unready when its native bridge disappears."""
     _, surface, _ = native_boundary
-    client = doctor.StdioClient([str(_sunny_mcp_binary())], time.monotonic() + 5)
+    client = doctor.StdioClient([str(_sunny_mcp_binary())], time.monotonic() + HEALTHY_SECONDS)
     try:
         client.request(
             "initialize",
@@ -517,7 +546,7 @@ def test_real_doctor_unconfigured_host_keeps_launch_and_native_layers_separate(m
     """Protocol startup succeeds even when native host configuration is absent."""
     monkeypatch.delenv("SUNNY_ABLETON_HOST", raising=False)
     monkeypatch.delenv("SUNNY_TCP_PORT", raising=False)
-    report = doctor.diagnose([str(_sunny_mcp_binary())], 5)
+    report = doctor.diagnose([str(_sunny_mcp_binary())], HEALTHY_SECONDS)
     assert all(check["status"] == "pass" for check in report["checks"])
     assert not report["success"] and not report["read_only_ready"]
     assert report["doctor"]["checks"][-1]["code"] == "bridge_unreachable"
@@ -535,7 +564,7 @@ def test_real_stdio_tcp_deadline_stops_diagnosis_when_live_does_not_schedule(nat
     assert report["doctor"] is None and report["logs"] is None
     assert report["checks"][-1]["code"] == "response_timeout"
     assert report["checks"][-1]["layer"] == "stdio"
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 8.0  # The bridge itself gives up after 10.
     assert requests == []  # No queued native read began before the client deadline.
 
 

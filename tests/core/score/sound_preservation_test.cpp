@@ -539,7 +539,8 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
     for (int trial = 0; trial < TRIALS; ++trial) {
         Composer composer{static_cast<std::uint32_t>(trial) + 20261224U};
         const auto below = [&](std::uint32_t bound) { return composer.below(bound); };
-        Score source = composer.compose(trial % 2 == 0);
+        const bool balanced = trial % 2 == 0;
+        Score source = composer.compose(balanced);
         const int operation = trial % OPERATIONS;
         const std::uint32_t first = 1 + below(BARS - 1);
         const ScoreTime from = composer.point(source, first);
@@ -659,9 +660,10 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
         }
         case 2:
         case 3: {
-            // §11.3: what stood in the bars goes. A hairpin that ended in them is cut
-            // within 8, one that goes on after them is squeezed, and what follows takes the
-            // dynamic then in force. A ramp that ended in them holds its starting tempo.
+            // §11.3: what stood in the bars goes, and the notes that stay keep their
+            // velocities. A hairpin that ended in the bars is cut within 8, one that goes on
+            // after them is squeezed, and one that starts in them starts again at the splice
+            // unless its level went with them. A ramp that ended in them holds its starting tempo.
             const ScoreTime splice = bar_start(bar);
             const ScoreTime resume = bar_start(bar + count);
             const auto deleted = [=](ScoreTime time) { return time >= splice && time < resume; };
@@ -678,26 +680,37 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
             edit.moved = [=](ScoreTime time) {
                 return time < splice ? time : ScoreTime{time.bar - count, time.beat};
             };
-            edit.claims = [=, &source](const Source& note) {
-                Claim claim = removes(gone)(note);
-                claim.velocity = 0;
-                if (note.hairpin && note.hairpin->start < resume && splice < note.hairpin->end)
-                    claim.velocity = note.hairpin->end <= resume ? 8 : ANY;
-                const bool restated = std::ranges::any_of(source.parts, [&](const Part& part) {
-                    if (part.id != note.part.id) return false;
-                    for (std::uint32_t at = bar; at < std::min(bar + count, BARS + 1); ++at)
-                        for (const auto& voice : part.measures[at - 1].voices)
+            // Whether the level a hairpin starts from is further from the one in force before
+            // the bars than from the nearest level of all.
+            const auto level_lost = [=](const Part& part, ScoreTime start) {
+                const auto velocity = [&](std::optional<NoteId> mark) {
+                    if (!mark) return int{default_velocity(DynamicLevel::mf)};
+                    for (const auto& measure : part.measures)
+                        for (const auto& voice : measure.voices)
                             for (const auto& event : voice.events)
-                                if (const auto* group = event.as_note_group())
-                                    if (std::ranges::any_of(group->notes, [](const Note& entry) {
-                                            return marking(entry).has_value();
-                                        }))
-                                        return true;
-                    return false;
-                });
-                if (note.at >= resume && restated &&
-                    (note.hairpin || (!marking(note.note) && note.note.velocity.value == 0)))
-                    claim.velocity = ANY;
+                                if (event.id.value == mark->first)
+                                    return int{default_velocity(
+                                        *marking(event.as_note_group()->notes[mark->second]))};
+                    return 0;
+                };
+                const int before = bar == 1
+                                       ? int{default_velocity(DynamicLevel::mf)}
+                                       : velocity(starting_mark(part, {bar - 1, Beat{23, 24}}));
+                const int level = velocity(starting_mark(part, start));
+                int nearest = ANY;
+                for (int rung = 0; rung < 10; ++rung)
+                    nearest = std::min(
+                        nearest,
+                        std::abs(int{default_velocity(static_cast<DynamicLevel>(rung))} - level));
+                return std::abs(before - level) > nearest;
+            };
+            edit.claims = [=](const Source& note) {
+                Claim claim = removes(gone)(note);
+                if (note.hairpin) {
+                    const auto [start, end] = std::pair{note.hairpin->start, note.hairpin->end};
+                    if (start < splice && splice < end) claim.velocity = end <= resume ? 8 : ANY;
+                    if (deleted(start) && !level_lost(note.part, start)) claim.velocity = ANY;
+                }
                 // A ramp that ends where the bars go stays if the tempo it reaches does.
                 claim.tempo = bar > 1 && note.at < splice &&
                               (bar < 4 || (bar == 4 && resume >= bar_start(6)));
@@ -877,8 +890,16 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
             };
             break;
         case 28:
-            edit.apply = [=](Score& score) {
-                return set_dynamic_region(score, region, DynamicLevel::ff).has_value();
+            // §11.1: every note there outside a hairpin takes the level.
+            edit.apply = [=, &notes](Score& score) {
+                if (!set_dynamic_region(score, region, DynamicLevel::ff)) return false;
+                const auto heard = sounds(score);
+                for (const auto& note : notes)
+                    if (!balanced && in_region(note) && !note.hairpin && !note.note.articulation)
+                        CHECK(
+                            heard.at({note.part.id.value, note.event.value, note.index}).velocity ==
+                            default_velocity(DynamicLevel::ff));
+                return true;
             };
             edit.claims = states(from, until, chosen);
             break;
@@ -904,11 +925,18 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
             break;
         }
         case 31: {
+            // §11.2: the note takes the number, and one in a hairpin rejects it.
             const auto [id, index] = std::pair{picked.event, picked.index};
             const VelocityValue value{std::nullopt, static_cast<std::uint8_t>(1 + below(127))};
+            const bool in_hairpin = picked.hairpin != nullptr;
+            const bool plain = !balanced && !picked.note.articulation;
+            const Key key{picked.part.id.value, id.value, index};
             edit.apply = [=](Score& score) {
-                return modify_velocity(score, id, static_cast<std::uint8_t>(index), value)
-                    .has_value();
+                const auto edited =
+                    modify_velocity(score, id, static_cast<std::uint8_t>(index), value);
+                CHECK(edited.has_value() == !in_hairpin);
+                if (edited && plain) CHECK(sounds(score).at(key).velocity == value.value);
+                return edited.has_value();
             };
             edit.claims = [=](const Source& note) {
                 Claim claim{.velocity = hairpin_allowance(note, [&](NoteId other) {

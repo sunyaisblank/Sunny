@@ -3829,6 +3829,206 @@ TEST_CASE("an edit that takes a dynamic away leaves later notes as they sound",
     }
 }
 
+TEST_CASE("deleted bars take their dynamics away but not from the music after them",
+          "[score-ir][mutation][dynamics]") {
+    // p is 56, ff 116, mf 88 and mp 72.
+    auto score = make_plain_notes(5);
+    note_at(score, 1).dynamic = DynamicLevel::p;
+    note_at(score, 2).dynamic = DynamicLevel::ff;
+    SECTION("outside a hairpin exactly, without a new mark") {
+        const auto before = score;
+        UndoStack stack;
+        REQUIRE(delete_measures(score, 2, 1, &stack));
+        CHECK(velocities(score) == std::vector<int>{56, 56, 116, 116, 116, 116, 116, 116});
+        CHECK_FALSE(note_at(score, 2).dynamic);
+        check_undo(score, stack, before);
+    }
+    SECTION("until the next mark") {
+        note_at(score, 4).velocity.written = DynamicLevel::mp;
+        REQUIRE(delete_measures(score, 1, 2));
+        CHECK(velocities(score) == std::vector<int>{116, 116, 72, 72, 72, 72});
+    }
+    SECTION("nor from a hairpin after them, which implies the same target") {
+        // One step below ff is f, 104.
+        score.parts[0].hairpins = {
+            Hairpin{{4, Beat::zero()}, {5, Beat::zero()}, HairpinType::Diminuendo, std::nullopt}};
+        REQUIRE(delete_measures(score, 2, 1));
+        CHECK(velocities(score) == std::vector<int>{56, 56, 116, 116, 116, 110, 116, 116});
+        CHECK(note_at(score, 3).dynamic == DynamicLevel::ff);
+    }
+    SECTION("nor from a hairpin that starts in them") {
+        // From 116 to 56 over bars 2 to 4 it has reached 96 at bar 3, and mf is 88.
+        score.parts[0].hairpins = {Hairpin{
+            {2, Beat::zero()}, {5, Beat::zero()}, HairpinType::Diminuendo, DynamicLevel::p}};
+        REQUIRE(delete_measures(score, 2, 1));
+        CHECK(velocities(score) == std::vector<int>{56, 56, 88, 80, 72, 64, 116, 116});
+    }
+}
+
+TEST_CASE("a numeric velocity replaces the note's own dynamic", "[score-ir][mutation][dynamics]") {
+    auto score = make_plain_notes(3);
+    const auto edit = [&](std::uint64_t id, VelocityValue value) {
+        return modify_velocity(score, EventId{id}, 0, value).has_value();
+    };
+    SECTION("and later notes keep theirs") {
+        note_at(score, 1).dynamic = DynamicLevel::p;
+        REQUIRE(edit(10, {{}, 99}));
+        CHECK_FALSE(note_at(score, 1).dynamic);
+        CHECK(velocities(score) == std::vector<int>{99, 56, 56, 56, 56, 56});
+    }
+    SECTION("as a written level does") {
+        note_at(score, 1).dynamic = DynamicLevel::p;
+        REQUIRE(edit(10, {DynamicLevel::ff, 0}));
+        CHECK(velocities(score) == std::vector<int>{116, 56, 56, 56, 56, 56});
+    }
+    SECTION("but the unresolved value leaves it") {
+        note_at(score, 1).dynamic = DynamicLevel::p;
+        REQUIRE(edit(10, {}));
+        CHECK(velocities(score) == std::vector<int>(6, 56));
+    }
+    SECTION("except where a hairpin sets the velocity") {
+        note_at(score, 2).dynamic = DynamicLevel::p;
+        score.parts[0].hairpins = {Hairpin{
+            {2, Beat::zero()}, {3, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff}};
+        const auto before = score_to_json(score);
+        CHECK_FALSE(edit(20, {{}, 99})); // Starts it.
+        CHECK_FALSE(edit(21, {{}, 99})); // Stands in it.
+        CHECK(score_to_json(score) == before);
+        CHECK(edit(21, {}));
+        CHECK(edit(11, {{}, 98}));
+        CHECK(edit(30, {{}, 99}));
+        CHECK(velocities(score) == std::vector<int>{88, 98, 56, 86, 99, 56});
+    }
+    SECTION("nor on a note that a tie leads into") {
+        note_at(score, 1, 1).tie_forward = true;
+        CHECK_FALSE(edit(20, {{}, 99}));
+        CHECK(edit(11, {{}, 99}));
+        CHECK(edit(21, {{}, 98}));
+        CHECK(velocities(score) == std::vector<int>{88, 99, 98, 88, 88});
+    }
+    SECTION("but on the notes beside it") {
+        note_at(score, 1, 1).tie_forward = true;
+        note_at(score, 2, 1).tie_forward = true;
+        auto& measure = score.parts[0].measures[1];
+        std::get<NoteGroup>(measure.voices[0].events[0].payload)
+            .notes.push_back(Note{SpelledPitch{4, 0, 4}, VelocityValue{}});
+        NoteGroup other;
+        other.duration = Beat{1, 1};
+        other.notes = {Note{SpelledPitch{0, 0, 4}, VelocityValue{}}};
+        measure.voices.push_back(Voice{1, {Event{EventId{900}, Beat::zero(), other}}, {}, 0});
+        // A symbol between the tied notes does not part them.
+        ChordSymbolEvent symbol;
+        symbol.quality = "major";
+        measure.voices[0].events.insert(measure.voices[0].events.begin(),
+                                        Event{EventId{901}, Beat::zero(), symbol});
+        CHECK_FALSE(edit(20, {{}, 99}));
+        CHECK(modify_velocity(score, EventId{20}, 1, {{}, 97}));
+        CHECK(edit(900, {{}, 96}));
+    }
+}
+
+TEST_CASE("a dynamic governs the whole chord", "[score-ir][mutation][dynamics]") {
+    auto score = make_plain_notes(1);
+    auto& chord = std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload);
+    chord.notes.push_back(Note{SpelledPitch{2, 0, 4}, VelocityValue{{}, 40}});
+    chord.notes.push_back(Note{SpelledPitch{4, 0, 4}, VelocityValue{}});
+    chord.notes[2].dynamic = DynamicLevel::p;
+    if (GENERATE(true, false))
+        REQUIRE(set_dynamic(score, PartId{100}, SCORE_START, DynamicLevel::ff));
+    else
+        REQUIRE(set_dynamic_region(
+            score, ScoreRegion{SCORE_START, {1, Beat{1, 4}}, {}}, DynamicLevel::ff));
+    CHECK(velocities(score) == std::vector<int>(4, 116));
+}
+
+TEST_CASE("an edit reports the velocities that will not sound", "[score-ir][mutation][dynamics]") {
+    auto score = make_plain_notes(3);
+    score.parts[0].hairpins = {
+        Hairpin{{2, Beat::zero()}, {3, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff}};
+    const auto reports = [](const Result<MutationResult>& result) {
+        REQUIRE(result);
+        for (const auto& diagnostic : result->diagnostics) {
+            CHECK(diagnostic.severity == ValidationSeverity::Warning);
+            CHECK(diagnostic.rule == "MUT1");
+        }
+        return result->diagnostics.size();
+    };
+    const auto bar = [](std::uint32_t first, std::uint32_t last) {
+        return ScoreRegion{{first, Beat::zero()}, {last + 1, Beat::zero()}, {}};
+    };
+    SECTION("SetDynamic within a hairpin, but not at its start or after it") {
+        const auto set = [&](ScoreTime at) {
+            return reports(set_dynamic(score, PartId{100}, at, DynamicLevel::pp));
+        };
+        CHECK(set({2, Beat::zero()}) == 0);
+        CHECK(set({2, Beat{1, 2}}) == 1);
+        CHECK(set({3, Beat::zero()}) == 0);
+        CHECK(reports(set_dynamic_region(score, bar(1, 3), DynamicLevel::pp)) == 1);
+        CHECK(reports(set_dynamic_region(score, bar(3, 3), DynamicLevel::pp)) == 0);
+        CHECK(reports(set_dynamic_region(
+                  score, ScoreRegion{SCORE_START, {2, Beat{1, 2}}, {}}, DynamicLevel::pp)) == 0);
+        // Once for the three notes after its start.
+        score.parts[0].hairpins[0].start = SCORE_START;
+        CHECK(reports(set_dynamic_region(score, bar(1, 3), DynamicLevel::pp)) == 1);
+    }
+    SECTION("InsertNote and a melody with a dynamic after the start of a hairpin") {
+        for (std::size_t half = 0; half < 2; ++half)
+            REQUIRE(delete_event(score, EventId{20 + half}));
+        const auto write = [&](Beat offset) {
+            auto edited = score;
+            return reports(write_melody(edited,
+                                        PartId{100},
+                                        0,
+                                        {{{2, offset},
+                                          SpelledPitch{0, 0, 5},
+                                          Beat{1, 2},
+                                          DynamicLevel::pp,
+                                          std::nullopt}}));
+        };
+        CHECK(write(Beat::zero()) == 0);
+        CHECK(write(Beat{1, 2}) == 1);
+        Note written{SpelledPitch{0, 0, 5}, VelocityValue{DynamicLevel::pp, 0}};
+        CHECK(reports(insert_note(score, PartId{100}, 2, 0, Beat{1, 2}, written, Beat{1, 2})) == 1);
+    }
+    SECTION("InsertNote with a number in a hairpin") {
+        const auto insert = [&](std::uint32_t at, std::uint8_t letter, std::uint8_t value) {
+            return reports(insert_note(score,
+                                       PartId{100},
+                                       at,
+                                       0,
+                                       Beat::zero(),
+                                       Note{SpelledPitch{letter, 0, 5}, VelocityValue{{}, value}},
+                                       Beat{1, 2}));
+        };
+        CHECK(insert(2, 0, 40) == 1);
+        CHECK(insert(2, 1, 0) == 0);
+        CHECK(insert(1, 0, 40) == 0);
+        CHECK(insert(3, 0, 40) == 0);
+    }
+    SECTION("ScaleVelocityRegion over notes that no number governs") {
+        for (std::uint32_t at = 1; at <= 3; ++at)
+            for (std::size_t half = 0; half < 2; ++half)
+                note_at(score, at, half).velocity.value = 100;
+        const auto scale = [&](std::uint32_t at) {
+            return reports(scale_velocity_region(score, bar(at, at), 0.5));
+        };
+        CHECK(scale(1) == 0);
+        CHECK(scale(2) == 1);
+        CHECK(scale(3) == 0);
+        // The tied note sounds as part of the one before it.
+        note_at(score, 1).tie_forward = true;
+        note_at(score, 1, 1).velocity.value = 0;
+        CHECK(scale(1) == 0);
+        note_at(score, 1).tie_forward = false;
+        CHECK(scale(1) == 1);
+        note_at(score, 3).dynamic = DynamicLevel::p;
+        CHECK(scale(3) == 1);
+        note_at(score, 3).dynamic.reset();
+        note_at(score, 3).velocity.written = DynamicLevel::p;
+        CHECK(scale(3) == 1);
+    }
+}
+
 TEST_CASE("a merged view states the velocities of its source", "[score-ir][view][dynamics]") {
     auto score = make_plain_notes(3);
     score.parts.push_back(score.parts[0]);

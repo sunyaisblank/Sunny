@@ -85,12 +85,31 @@ Workspace save/open/import and explicit backup recovery persist the complete aut
 components under the [workspace contract](sunny-workspace-format.md). External asset collection
 remains outside that file format.
 
-Whole-measure insertion and deletion relocate bar-anchored Timbre and Mix controls inside the same
-transaction. Insertion shifts every later anchor by the inserted count. Deletion removes lane
-points inside the removed bars, shifts later points, and removes empty lanes. Morph endpoints inside
-the removed bars clip to the surviving join downbeat; collapsed morphs are removed. Responses report
-the affected counts. Existing interpolation follows the relocated anchors. Meter changes preserve
-bar anchors and are rejected atomically when an offset no longer fits its owning Score.
+Whole-measure insertion and deletion splice Timbre and Mix automation and preset morphs inside the same
+transaction, by the rule of the Score (SS-IR §4.7): what ends at the splice stays with the music before
+it, what starts there moves with the music after it, and what crosses it stretches or is squeezed. A
+lane holds its first value before its first point and its last value after its last. Between two points
+a continuous lane (Linear, Smooth or Exponential) depends on those two alone. The music on each side of
+the splice therefore keeps its values, except in a segment or morph that crosses it:
+
+- **Insertion.** Points at or after the splice move. Where a segment of a continuous lane ends at the
+  splice, the Score end included, its value is stated there as well as on the point that moves, and the
+  new bars hold it. A Step point starts its value, so it only moves. A morph that ends at the splice
+  stays. Deleting the new bars restores the lanes and morphs.
+- **Deletion.** Points in the deleted bars go and later points move. If any go, the value that the lane
+  had in the first bar after the deleted ones is stated at the splice, so a step made in those bars still
+  governs what follows. A continuous segment that ended in the deleted bars, or at their end, stops at
+  the value it had reached at the splice. Where that differs from the value that follows, it stops one
+  tick (1/1920 of a whole note) earlier and the lane steps in that tick. A lane whose first point goes
+  states its first value at bar 1 if the music before the splice needs it. No lane becomes empty.
+- A cut value lies on the straight line between the two points. That is exact for Linear. A cut Smooth
+  or Exponential segment keeps its outer end but not its curve, and the response counts it in
+  `curves_approximated`.
+- Morph endpoints in the deleted bars clip to the splice, and a collapsed morph is removed. A PresetMorph
+  cannot hold part of a morph, so a clipped one runs through the whole of it in the time left.
+
+Responses report the affected counts. Meter changes preserve bar anchors and are rejected atomically
+when an offset no longer fits its owning Score.
 
 ## 2. Identity and correspondence
 

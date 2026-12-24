@@ -11,6 +11,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <sunny/core/harmony/harmonic_function.hpp>
@@ -521,6 +522,7 @@ Result<MutationResult> write_melody(Score& score,
     if (undo) before = score;
     Score candidate = score;
 
+    MutationResult written;
     for (const auto& entry : melody) {
         Note note;
         note.pitch = entry.pitch;
@@ -536,12 +538,13 @@ Result<MutationResult> write_melody(Score& score,
                                   entry.duration,
                                   nullptr);
         if (!result) return result;
+        std::ranges::move(result->diagnostics, std::back_inserter(written.diagnostics));
     }
 
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
     score = std::move(candidate);
     push_snapshot(undo, std::move(before), "write_melody");
-    return MutationResult{{}};
+    return written;
 }
 
 // =============================================================================

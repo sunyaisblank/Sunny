@@ -541,9 +541,10 @@ json execute_tool(const McpSession& session,
     if (!candidates) return error("Cannot prepare bound project mutation");
     ProjectRecord next = live;
     RequestStage stage(session, live, std::move(*candidates));
+    const auto source_time_map = session.score->find(*owner)->time_map;
     auto result = handler(params);
     if (failed(result)) return result;
-    auto relocation = relocate_project_controls(session, next, name, params);
+    auto relocation = relocate_project_controls(session, next, source_time_map, name, params);
     if (!relocation.empty()) result["control_relocation"] = std::move(relocation);
     if (auto failure = close_part_bindings(session, *before, next, name, result))
         return error(*failure);

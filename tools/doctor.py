@@ -772,7 +772,7 @@ class StdioClient:
             and (not self.docker or result["container"]["removed"])
         )
         for reader in self._readers:
-            reader.join(timeout=min(0.1, max(0, deadline - time.monotonic())))
+            reader.join(timeout=max(0, deadline - time.monotonic()))
         if any(reader.is_alive() for reader in self._readers):
             result["success"] = False
         if self.docker:
@@ -997,8 +997,14 @@ def redact(text: str) -> str:
     return text
 
 
-def poll_logs(client, end: float, interval: float, include_messages: bool) -> dict:
-    """Observe a finite stream with cursors/backoff; preserve every loss indication."""
+def poll_logs(
+    client, end: float, interval: float, include_messages: bool, deadline: float | None = None
+) -> dict:
+    """Observe a finite stream with cursors/backoff; preserve every loss indication.
+
+    No request starts after `end`. One that has started may take until `deadline` to be answered.
+    """
+    deadline = end if deadline is None else deadline
     result = dict(
         requested=True,
         stale=True,
@@ -1022,7 +1028,7 @@ def poll_logs(client, end: float, interval: float, include_messages: bool) -> di
         if stream is not None:
             arguments["stream_id"] = stream
         try:
-            page = client.call("get_ableton_remote_log", arguments, end)
+            page = client.call("get_ableton_remote_log", arguments, deadline)
             validate_page(page, sequence, stream)
             result["stale"] = False
             result["last_received_at"] = time.time()
@@ -1193,7 +1199,11 @@ def diagnose(
         report["read_only_ready"] = doctor["read_only_ready"]
         if poll_seconds:
             report["logs"] = poll_logs(
-                client, min(deadline, time.monotonic() + poll_seconds), interval, include_messages
+                client,
+                min(deadline, time.monotonic() + poll_seconds),
+                interval,
+                include_messages,
+                deadline,
             )
             if report["logs"]["stale"] or report["logs"]["incomplete"]:
                 report["success"] = False
