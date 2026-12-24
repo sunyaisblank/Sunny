@@ -8,6 +8,7 @@
 #include "id_allocator.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <limits>
 #include <map>
@@ -297,6 +298,88 @@ VoidResult blank_bars_outside(Part& part,
     if (!end_marks.empty())
         detail::place_end_marks(final_bar, filled_length(final_bar), std::move(end_marks));
     return {};
+}
+
+/// Give the notes and hairpins of bars [first, last] the velocities they have in the
+/// source, once the other bars and the dynamics they state are blank.
+void keep_dynamics(const Part& source,
+                   Part& part,
+                   std::uint32_t first,
+                   std::uint32_t last,
+                   const TimeSignatureMap& time_map) {
+    const auto marking = [](const Note& note) {
+        return note.dynamic ? note.dynamic : note.velocity.written;
+    };
+    std::vector<std::pair<ScoreTime, NoteGroup*>> onsets;
+    for (auto& measure : part.measures)
+        for (auto& voice : measure.voices)
+            for (auto& event : voice.events)
+                if (auto* group = std::get_if<NoteGroup>(&event.payload))
+                    onsets.emplace_back(ScoreTime{measure.bar_number, event.offset}, group);
+    std::ranges::stable_sort(onsets, {}, &std::pair<ScoreTime, NoteGroup*>::first);
+
+    // A level stated for one hairpin is in force at the next. A hairpin outside the bars
+    // is left empty here and goes with the bars it was in.
+    std::ranges::stable_sort(part.hairpins, {}, &Hairpin::start);
+    const ScoreTime origin{first, Beat::zero()};
+    const ScoreTime limit{last + 1, Beat::zero()};
+    for (auto& hairpin : part.hairpins) {
+        const Hairpin whole = hairpin;
+        const auto velocity_at = [&](ScoreTime time) {
+            return detail::hairpin_velocity(source, whole, time, time_map);
+        };
+        const auto error_of = [&](DynamicLevel level) {
+            return std::abs(default_velocity(level) - velocity_at(hairpin.start));
+        };
+        hairpin.start = std::max(whole.start, origin);
+        hairpin.end = std::min(whole.end, limit);
+        const auto shown = query_dynamics_at(part, hairpin.start).value_or(DynamicLevel::mf);
+        const auto opening = std::ranges::lower_bound(
+            onsets, hairpin.start, {}, &std::pair<ScoreTime, NoteGroup*>::first);
+        if (error_of(shown) > error_of(detail::nearest_level(velocity_at(hairpin.start))) &&
+            opening != onsets.end() && opening->first < hairpin.end) {
+            // Only a note can state the starting level, so the hairpin starts at one.
+            hairpin.start = opening->first;
+            const bool stated = std::any_of(opening, onsets.end(), [&](const auto& onset) {
+                return onset.first == hairpin.start &&
+                       std::ranges::any_of(onset.second->notes, [&](const Note& note) {
+                           return marking(note).has_value();
+                       });
+            });
+            if (!stated)
+                opening->second->notes.front().dynamic =
+                    detail::nearest_level(velocity_at(hairpin.start));
+        }
+        if (hairpin.end != whole.end)
+            hairpin.target = detail::nearest_level(velocity_at(hairpin.end));
+        else if (hairpin.start != whole.start)
+            hairpin.target = detail::hairpin_target(source, whole);
+    }
+
+    // Visit each note that takes the current dynamic of its Voice.
+    const auto each_unmarked = [&](auto& measures, const auto& visit) {
+        std::map<std::uint8_t, DynamicLevel> levels;
+        for (auto& measure : measures)
+            for (auto& voice : measure.voices) {
+                auto& level = levels.try_emplace(voice.voice_index, DynamicLevel::mf).first->second;
+                for (auto& event : voice.events)
+                    if (auto* group = std::get_if<NoteGroup>(&event.payload))
+                        for (std::size_t index = 0; index < group->notes.size(); ++index) {
+                            auto& note = group->notes[index];
+                            if (const auto marked = marking(note))
+                                level = *marked;
+                            else if (!is_valid_velocity(note.velocity.value))
+                                visit(std::pair{event.id.value, index}, note, level);
+                        }
+            }
+    };
+    std::map<std::pair<std::uint64_t, std::size_t>, std::uint8_t> heard;
+    each_unmarked(source.measures, [&](const auto& key, const Note&, DynamicLevel level) {
+        heard.emplace(key, default_velocity(level));
+    });
+    each_unmarked(part.measures, [&](const auto& key, Note& note, DynamicLevel level) {
+        if (heard.at(key) != default_velocity(level)) note.velocity.value = heard.at(key);
+    });
 }
 
 /// Get the active time signature at a given bar
@@ -1042,9 +1125,12 @@ Result<Score> region_view(const Score& score, ScoreId result_id, const ScoreRegi
         return measure.bar_number >= start_bar && measure.bar_number <= end_bar;
     });
     auto event_ids = detail::event_id_allocator(result);
-    for (auto& part : result.parts)
+    for (auto& part : result.parts) {
         if (auto blanked = blank_bars_outside(part, start_bar, end_bar, event_ids); !blanked)
             return std::unexpected(blanked.error());
+        const auto source = std::ranges::find(score.parts, part.id, &Part::id);
+        keep_dynamics(*source, part, start_bar, end_bar, score.time_map);
+    }
     drop_absent_references(result);
     close_lyric_lanes(result);
 

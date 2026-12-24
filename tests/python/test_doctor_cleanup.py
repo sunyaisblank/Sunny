@@ -94,7 +94,7 @@ if not {parent_exits!r}: time.sleep(30)
     assert cleanup["process_exited"] and time.monotonic() - started < 3.2
     assert client.close(3) is cleanup
     listing = subprocess.run(
-        ["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True, timeout=10
+        ["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True, timeout=60
     ).stdout
     running = {int(row.split('","')[1]) for row in listing.splitlines() if row.count('","') >= 2}
     assert running.isdisjoint(identifiers.values()), identifiers

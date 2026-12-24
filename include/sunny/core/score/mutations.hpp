@@ -268,8 +268,11 @@ insert_hairpin(Score& score,
 /**
  * @brief Delete measures from all parts
  *
- * Updates global maps accordingly. Closing Directions at the Score end move
- * with it; an OttavaEnd whose Staff has no Voice in the new last bar is rejected.
+ * Updates global maps accordingly. Closing Directions at the Score end and at
+ * the start of the deleted bars move to the end of the music they close (SS-IR
+ * §4.7). An OttavaEnd whose Staff has no Voice there is rejected, as are two
+ * endpoints that would meet. A hairpin that ends in the deleted bars takes the
+ * nearest level to the velocity it has reached as its target.
  */
 [[nodiscard]] Result<MutationResult>
 delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack* undo = nullptr);
@@ -457,7 +460,8 @@ set_articulation_mapping(Score& score,
  *
  * Any paired-notation endpoint deleted at the boundary atomically repairs its
  * mate, so a valid input cannot be left with an orphan S23 span. A closing
- * Direction at the Score end is outside every region.
+ * Direction at the Score end is outside every region, and one at the region's
+ * start closes the music before it and stays.
  */
 [[nodiscard]] Result<MutationResult>
 delete_region(Score& score, const ScoreRegion& region, UndoStack* undo = nullptr);

@@ -857,12 +857,25 @@ same point is offset zero of the next bar, its one form. The mark moves with the
 - A region is half-open and never contains it, so deleting a region up to the Score end keeps the mark.
   `DeleteEvent` removes it.
 
-Region mutations select every event by its stored position: a closing Direction at the region's start
-is inside it, and one at the region's end is not. `RegionView` instead keeps it with the music it
-closes (§8.2.5).
+**The start of a deletion.** A closing Direction exactly at the start of a deleted span closes the
+music before it, which stays, so the mark survives with its pair and its directive. At the start of
+the Score nothing comes before it, and it goes.
 
-It keeps its event identity and its Voice; where the new last bar has no such Voice on its Staff, it
-takes the first Voice on that Staff, or, for a mark other than `OttavaEnd`, the first Voice of the bar.
+- `DeleteRegion` leaves it where it is, within a bar as at a barline. One at the region's end is
+  outside the region.
+- `DeleteMeasure` moves it to offset zero of the bar that follows the deleted ones, ahead of the
+  events there, or to the Score end when the last bars go. Barlines that meet there are all kept, and
+  an export draws one.
+- The deletion is rejected if the ottava's Staff has no Voice in that bar, or if two ottava
+  endpoints on one Staff, or two pedal endpoints, would meet at one time (S23).
+- A pair that is still open at the start of the span crosses it and goes as a whole when its end is
+  deleted.
+
+`RegionView` keeps a closing Direction with the music it closes in the same way (§8.2.5).
+
+A mark that moves keeps its event identity and its Voice; where the bar it moves to has no such Voice
+on its Staff, it takes the first Voice on that Staff, or, for a mark other than `OttavaEnd`, the first
+Voice of the bar.
 
 Missing required payload is an S19 Error. Populating one of these fields on another variant is an
 S19 Warning: the document remains compilable, but the irrelevant value is not part of that
@@ -1316,6 +1329,23 @@ What ends exactly at a boundary does not cross it:
 - A tie, slur, or glissando reaches its next note, so one that joins the last retained bar to the bar
   after it crosses the boundary.
 - Any other Direction at the end boundary, `RepeatStart` included, belongs to the bar after it.
+
+A view keeps the attack velocities (§9.5) of the notes it retains:
+
+- Outside a hairpin they are exact. A note that takes its velocity from a dynamic stated in an omitted
+  bar carries that velocity as a numeric value. No dynamic mark is added for it.
+- A hairpin cut at its end takes as target the level from `pppp` to `ffff` nearest to the velocity it
+  has reached there, the softer of two equally near. One cut at its start states its target, even
+  where the source left it implied. An export shows that target.
+- Where the dynamic in force at a hairpin's first retained point is further from the velocity there
+  than the nearest level is, the first note at or after that point states the nearest level, and the
+  hairpin starts at that note. This is a new dynamic mark, and an export shows it. If a note there
+  already states a dynamic, that dynamic stands and the hairpin starts from it.
+
+Neighbouring levels are at most 16 apart, so inside such a hairpin each velocity is within 8 of the
+source, except where a stated dynamic stands. A whole hairpin is exact if the view retains its
+starting dynamic, or if a note stands at its start and that dynamic has the velocity of a level from
+`pppp` to `ffff`.
 
 This is useful for focused work on a single section, and for comparing parallel passages (e.g., the exposition and recapitulation of a sonata).
 
@@ -2162,7 +2192,7 @@ transition; only an available traversal then applies the exhaustion check.
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
 | `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans, moves marks at the Score end with it (§4.7) and recomputes exact incoming ramp durations |
-| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end with it (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo |
+| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target. Notes and hairpins after the splice take the dynamic then in force |
 | `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; marks at the Score end move with it (§4.7), and clipping other musical/point content rejects atomically |
 | `SetKeySignature` | position, key_signature | Updates an in-score/in-meter key point and rejects an invalid resulting key identity |
 | `AddVoice` | part, bar | Adds a new voice to a measure |
@@ -2185,7 +2215,7 @@ transition; only an available traversal then applies the exhaustion check.
 | `TransposeRegion` | region, interval | Transposes all notes in the region by a diatonic interval; one note outside the SpelledPitch or MIDI domain rejects the whole operation |
 | `CopyRegion` | source_region, target_position | Copies NoteGroups into exact rest coverage, keeping every onset's exact distance from the region start across barlines and metre changes; an event that would cross a barline rejects the operation. Ties leading out of the region are cleared; complete slur/glissando pairs survive, boundary-crossing endpoints are stripped, and source-local BeamGroup references are removed with `MUT1` |
 | `MoveRegion` | source_region, target_position | Moves the NoteGroups by the same rule after removing them from the source, so that the destination may overlap it; rests, directions, and chord symbols stay. Source and destination become stale, removing source/destination beam identity with `MUT1` |
-| `DeleteRegion` | region | Replaces all content in the region with rests, keeping marks at the Score end (§4.7), with the same repairs as DeleteEvent |
+| `DeleteRegion` | region | Replaces all content in the region with rests, keeping marks at the Score end and closing Directions at the region's start (§4.7), with the same repairs as DeleteEvent |
 | `SetDynamicRegion` | region, dynamic_level | Applies a dynamic to all parts in the region |
 | `ScaleVelocityRegion` | region, factor | Multiplies each explicit velocity in the region by a non-negative finite factor, rounds to the nearest integer, and clamps to 1–127; the unresolved value zero is unchanged |
 | `RetrogradeRegion` | region | Reverses measured payloads within each affected measure, repacks unequal durations, keeps point times, and removes touched slur/glissando spans and BeamGroups with `MUT1` |

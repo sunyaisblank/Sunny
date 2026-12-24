@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1054,16 +1055,30 @@ Result<void> retile_voice_to_measure_duration(Voice& voice,
     return {};
 }
 
-/// Take the marks at the Score end out of the last bar of a Part.
-std::vector<detail::EndMark> take_end_marks(const Score& score, Measure& last) {
+/// Whether a Direction at the start of a deleted span closes music that stays.
+bool closes_retained_music(const Measure& measure, const Event& event, ScoreTime start) {
+    const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+    return direction && is_closing_direction(direction->type) && start != SCORE_START &&
+           ScoreTime{measure.bar_number, event.offset} == start;
+}
+
+/// Take the Directions that stand at a time out of the bar that stores them.
+std::vector<detail::EndMark>
+take_directions(const Score& score, Measure& measure, ScoreTime position) {
     std::vector<detail::EndMark> marks;
-    for (auto& voice : last.voices)
+    for (auto& voice : measure.voices)
         std::erase_if(voice.events, [&](const Event& event) {
-            if (event_position(score, last, event).bar == last.bar_number) return false;
+            if (!event.is_direction() || event_position(score, measure, event) != position)
+                return false;
             marks.push_back({voice.voice_index, voice.staff_index, event});
             return true;
         });
     return marks;
+}
+
+/// Take the marks at the Score end out of the last bar of a Part.
+std::vector<detail::EndMark> take_end_marks(const Score& score, Measure& last) {
+    return take_directions(score, last, ScoreTime{last.bar_number + 1, Beat::zero()});
 }
 
 bool strip_voice_span_metadata(NoteGroup& group) {
@@ -1890,30 +1905,38 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
         splice_time = query_time_signature_at(candidate, source_splice_bar);
     }
 
-    // A mark at the Score end is in no bar, so it survives and closes the new last bar.
+    // A mark at the Score end is in no bar, so it survives and closes the new last bar. So does
+    // one that closes the bar before the deleted ones, at the splice.
+    const ScoreTime splice{bar, Beat::zero()};
     std::vector<EventId> removed_events;
     for (const auto& part : candidate.parts)
         for (std::uint32_t source_bar = bar; source_bar < bar + count; ++source_bar) {
             const auto& measure = part.measures[source_bar - 1];
             for (const auto& voice : measure.voices)
                 for (const auto& event : voice.events)
-                    if (event_position(candidate, measure, event).bar == source_bar)
+                    if (event_position(candidate, measure, event).bar == source_bar &&
+                        !closes_retained_music(measure, event, splice))
                         removed_events.push_back(event.id);
         }
     for (const auto id : removed_events)
         delete_event_content_and_repair_spans(candidate, id);
 
     for (auto& part : candidate.parts) {
-        std::vector<detail::EndMark> end_marks;
-        if (!retains_following_bar) end_marks = take_end_marks(candidate, part.measures.back());
+        auto marks = take_directions(candidate, part.measures[first], splice);
+        if (!retains_following_bar)
+            std::ranges::move(take_end_marks(candidate, part.measures.back()),
+                              std::back_inserter(marks));
         part.measures.erase(part.measures.begin() + first, part.measures.begin() + first + count);
         for (std::size_t m = first; m < part.measures.size(); ++m) {
             part.measures[m].bar_number = static_cast<std::uint32_t>(m + 1);
         }
-        if (end_marks.empty()) continue;
+        if (retains_following_bar) {
+            detail::place_end_marks(part.measures[first], Beat::zero(), std::move(marks));
+            continue;
+        }
         const auto duration = part_measure_duration(candidate, part.measures.back());
         if (!duration) return std::unexpected(duration.error());
-        detail::place_end_marks(part.measures.back(), *duration, std::move(end_marks));
+        detail::place_end_marks(part.measures.back(), *duration, std::move(marks));
     }
 
     const ScoreTime source_splice{source_splice_bar, Beat::zero()};
@@ -2001,6 +2024,12 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
     }
 
     for (auto& part : candidate.parts) {
+        // A hairpin that ends in the deleted bars stops at the level it has reached. One that
+        // also starts in them is about to go.
+        for (auto& hairpin : part.hairpins)
+            if (splice < hairpin.end && hairpin.end <= source_splice)
+                hairpin.target = detail::nearest_level(
+                    detail::hairpin_velocity(part, hairpin, splice, source_time_map));
         splice_spans_for_deleted_bars(part.hairpins, bar, count);
         splice_spans_for_deleted_bars(part.part_directives, bar, count);
     }
@@ -2488,8 +2517,8 @@ Result<MutationResult> delete_region(Score& score, const ScoreRegion& region, Un
     if (undo) before = score;
 
     std::vector<EventId> selected;
-    for_each_event_in_region(score, region, [&](Part&, Measure&, Voice&, Event& event) {
-        selected.push_back(event.id);
+    for_each_event_in_region(score, region, [&](Part&, Measure& measure, Voice&, Event& event) {
+        if (!closes_retained_music(measure, event, region.start)) selected.push_back(event.id);
     });
     std::set<std::uint64_t> selected_ids;
     for (const auto id : selected)
@@ -2936,19 +2965,22 @@ place_region(Score& score, const ScoreRegion& src, ScoreTime dest, bool move, Un
 
 } // namespace
 
-void detail::place_end_marks(Measure& last, Beat duration, std::vector<EndMark> marks) {
-    if (last.voices.empty()) return; // Validation rejects such a bar.
+void detail::place_end_marks(Measure& measure, Beat offset, std::vector<EndMark> marks) {
+    if (measure.voices.empty()) return; // Validation rejects such a bar.
+    const bool opens_bar = offset == Beat::zero();
+    if (opens_bar) std::ranges::reverse(marks); // Each goes ahead of the one before it.
     for (auto& mark : marks) {
         const auto on_staff = [&](const Voice& voice) {
             return voice.staff_index == mark.staff_index;
         };
-        auto voice = std::ranges::find_if(last.voices, [&](const Voice& candidate) {
+        auto voice = std::ranges::find_if(measure.voices, [&](const Voice& candidate) {
             return on_staff(candidate) && candidate.voice_index == mark.voice_index;
         });
-        if (voice == last.voices.end()) voice = std::ranges::find_if(last.voices, on_staff);
-        if (voice == last.voices.end()) voice = last.voices.begin();
-        mark.event.offset = duration;
-        voice->events.push_back(std::move(mark.event));
+        if (voice == measure.voices.end()) voice = std::ranges::find_if(measure.voices, on_staff);
+        if (voice == measure.voices.end()) voice = measure.voices.begin();
+        mark.event.offset = offset;
+        voice->events.insert(opens_bar ? voice->events.begin() : voice->events.end(),
+                             std::move(mark.event));
     }
 }
 

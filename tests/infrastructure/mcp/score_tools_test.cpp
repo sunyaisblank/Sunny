@@ -589,3 +589,68 @@ TEST_CASE("the Score tools are exactly those that Score IR 12.2 lists", "[mcp][s
     }
     CHECK(registered == documented);
 }
+
+// =============================================================================
+// Velocities in a view and after a deletion
+// =============================================================================
+
+TEST_CASE("bars taken out of a crescendo sound as they did in the score",
+          "[mcp][score][view][dynamics]") {
+    ScoreFixture fixture;
+    const auto created =
+        fixture.call("score_create",
+                     {{"total_bars", 5}, {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}});
+    const auto score_id = created.at("score_id");
+    const auto document = fixture.call("score_get_json", {{"score_id", score_id}});
+    const auto part_id = document["parts"][0]["id"];
+    for (int bar = 1; bar <= 5; ++bar)
+        for (int quarter = 0; quarter < 4; ++quarter)
+            REQUIRE_FALSE(insert_quarter(fixture, score_id, part_id, bar, quarter, pitch("C", 0, 4))
+                              .contains("error"));
+    const auto velocities = [&](const json& id) {
+        const auto midi = fixture.call("score_compile_to_midi", {{"score_id", id}});
+        std::vector<int> result;
+        for (const auto& note : midi.at("notes"))
+            result.push_back(note.at("velocity").get<int>());
+        return result;
+    };
+    // p is stated in bar 1 alone, so the later notes take it from there.
+    REQUIRE(fixture
+                .call("score_set_dynamics",
+                      {{"score_id", score_id},
+                       {"region", {{"start_bar", 1}, {"end_bar", 1}}},
+                       {"level", 3}})
+                .at("ok") == true);
+    const auto at = [](int bar) { return json{{"bar", bar}, {"beat_n", 0}, {"beat_d", 1}}; };
+    REQUIRE_FALSE(fixture
+                      .call("score_insert_hairpin",
+                            {{"score_id", score_id},
+                             {"part_id", part_id},
+                             {"start", at(2)},
+                             {"end", at(6)},
+                             {"type", 0},
+                             {"target", 7}})
+                      .contains("error"));
+    // From p, 56, to ff, 116, over sixteen quarters: 3.75 at each.
+    const std::vector<int> bars_1_to_3{56, 56, 56, 56, 56, 60, 64, 67, 71, 75, 79, 82};
+    auto source = velocities(score_id);
+    source.resize(12);
+    REQUIRE(source == bars_1_to_3);
+
+    // Half way it has reached 86, and mf is 88.
+    const std::vector<int> cut{56, 56, 56, 56, 56, 60, 64, 68, 72, 76, 80, 84};
+    const auto view = fixture.call("score_get_reduction",
+                                   {{"score_id", score_id},
+                                    {"view_type", "skeleton"},
+                                    {"region", {{"start_bar", 1}, {"end_bar", 3}}}});
+    CHECK(velocities(view.at("score_id")) == cut);
+    const auto ly =
+        fixture.call("score_compile_to_lilypond", {{"score_id", view.at("score_id")}}).dump();
+    CHECK(ly.find("\\\\mf") != std::string::npos);
+    CHECK(ly.find("\\\\ff") == std::string::npos);
+
+    REQUIRE_FALSE(
+        fixture.call("score_delete_measures", {{"score_id", score_id}, {"bar", 4}, {"count", 2}})
+            .contains("error"));
+    CHECK(velocities(score_id) == cut);
+}

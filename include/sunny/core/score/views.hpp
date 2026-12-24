@@ -92,7 +92,8 @@ namespace sunny::core {
  * @brief Extract a rectangular region as a standalone score
  *
  * Creates a new score of the bars that the region intersects, with every layer
- * clipped to them. Bar numbers are renumbered starting from 1.
+ * clipped to them. Bar numbers are renumbered starting from 1. Notes keep their
+ * velocities, within 8 where a hairpin is cut (SS-IR §8.2.5).
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score

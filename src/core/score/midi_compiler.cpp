@@ -4,6 +4,8 @@
  *
  */
 
+#include "coherence.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -105,27 +107,25 @@ double hairpin_ratio(const Hairpin& h, ScoreTime position, const TimeSignatureMa
     return std::clamp(elapsed->to_float() / span->to_float(), 0.0, 1.0);
 }
 
-DynamicLevel implicit_hairpin_target(DynamicLevel start, HairpinType type) {
-    constexpr std::array ladder{DynamicLevel::pppp,
-                                DynamicLevel::ppp,
-                                DynamicLevel::pp,
-                                DynamicLevel::p,
-                                DynamicLevel::mp,
-                                DynamicLevel::mf,
-                                DynamicLevel::f,
-                                DynamicLevel::ff,
-                                DynamicLevel::fff,
-                                DynamicLevel::ffff};
-    const auto start_velocity = static_cast<int>(default_velocity(start));
-    auto closest = ladder.begin();
-    for (auto candidate = std::next(ladder.begin()); candidate != ladder.end(); ++candidate) {
-        if (std::abs(static_cast<int>(default_velocity(*candidate)) - start_velocity) <
-            std::abs(static_cast<int>(default_velocity(*closest)) - start_velocity))
-            closest = candidate;
-    }
-    if (type == HairpinType::Crescendo && std::next(closest) != ladder.end()) ++closest;
-    if (type == HairpinType::Diminuendo && closest != ladder.begin()) --closest;
-    return *closest;
+constexpr std::array DYNAMIC_LADDER{DynamicLevel::pppp,
+                                    DynamicLevel::ppp,
+                                    DynamicLevel::pp,
+                                    DynamicLevel::p,
+                                    DynamicLevel::mp,
+                                    DynamicLevel::mf,
+                                    DynamicLevel::f,
+                                    DynamicLevel::ff,
+                                    DynamicLevel::fff,
+                                    DynamicLevel::ffff};
+
+auto nearest_rung(double velocity) {
+    return std::ranges::min_element(DYNAMIC_LADDER, {}, [velocity](DynamicLevel level) {
+        return std::abs(static_cast<double>(default_velocity(level)) - velocity);
+    });
+}
+
+DynamicLevel hairpin_start_level(const Part& part, const Hairpin& hairpin) {
+    return query_dynamics_at(part, hairpin.start).value_or(DynamicLevel::mf);
 }
 
 /// Resolve the dynamic/hairpin stages. Articulation and orchestration balance
@@ -149,15 +149,7 @@ double resolve_dynamic_velocity(const Note& note,
 
     // Hairpin interpolation overrides the base if active.
     const Hairpin* hairpin = find_active_hairpin(part, position);
-    if (hairpin) {
-        DynamicLevel start_dyn = query_dynamics_at(part, hairpin->start).value_or(DynamicLevel::mf);
-        double start_vel = static_cast<double>(default_velocity(start_dyn));
-        const DynamicLevel target =
-            hairpin->target.value_or(implicit_hairpin_target(start_dyn, hairpin->type));
-        double target_vel = static_cast<double>(default_velocity(target));
-        double ratio = hairpin_ratio(*hairpin, position, time_map);
-        velocity = start_vel + ratio * (target_vel - start_vel);
-    }
+    if (hairpin) velocity = detail::hairpin_velocity(part, *hairpin, position, time_map);
     return velocity;
 }
 
@@ -517,6 +509,28 @@ collapse_nested_unisons(std::vector<MidiNoteData>& notes, const std::vector<Scor
 }
 
 } // anonymous namespace
+
+DynamicLevel detail::nearest_level(double velocity) {
+    return *nearest_rung(velocity);
+}
+
+DynamicLevel detail::hairpin_target(const Part& part, const Hairpin& hairpin) {
+    if (hairpin.target) return *hairpin.target;
+    auto rung =
+        nearest_rung(static_cast<double>(default_velocity(hairpin_start_level(part, hairpin))));
+    if (hairpin.type == HairpinType::Crescendo && std::next(rung) != DYNAMIC_LADDER.end()) ++rung;
+    if (hairpin.type == HairpinType::Diminuendo && rung != DYNAMIC_LADDER.begin()) --rung;
+    return *rung;
+}
+
+double detail::hairpin_velocity(const Part& part,
+                                const Hairpin& hairpin,
+                                ScoreTime position,
+                                const TimeSignatureMap& time_map) {
+    const auto start = static_cast<double>(default_velocity(hairpin_start_level(part, hairpin)));
+    const auto target = static_cast<double>(default_velocity(hairpin_target(part, hairpin)));
+    return start + hairpin_ratio(hairpin, position, time_map) * (target - start);
+}
 
 Result<GraceTiming>
 resolve_grace_timing(GraceType type, Beat allocation_start, Beat allocation_duration) {

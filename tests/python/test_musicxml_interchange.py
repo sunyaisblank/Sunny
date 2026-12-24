@@ -1368,3 +1368,45 @@ def test_marks_at_the_score_end_follow_edits_through_the_server(tmp_path, monkey
     with exporter.process.start() as client:
         _call(client, "workspace_open", path=exporter.process.path)
         assert marks(client) == at(3, Fraction(3, 4))
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "bars"),
+    [
+        ("score_delete_measures", {"bar": 4, "count": 1}, 4),
+        ("score_delete_measures", {"bar": 4, "count": 2}, 3),
+        (
+            "score_delete_region",
+            {"region": {"start": {"bar": 4}, "end": {"bar": 6}}},
+            5,
+        ),
+    ],
+)
+def test_what_ends_before_a_deletion_stays_through_the_server(
+    reader, tmp_path, tool, arguments, bars
+):
+    """An ottava, a pedal and a repeat over bars 1 to 3 outlive every later bar."""
+    parts, changes = staves_score()
+    _, whole = reader.read(parts, **changes)
+    kept = [("octave-shift", HALF, "down 8", "stop 8"), ("pedal", Fraction(0), "start", "stop")]
+    if "region" in arguments:
+        for time in arguments["region"].values():
+            time.update(beat_n=0, beat_d=1)
+    with reader.process.start() as client:
+        _call(client, "workspace_open", path=reader.process.path)
+        _call(client, tool, score_id=1, **arguments)
+        exported = _call(client, "score_compile_to_musicxml", score_id=1)
+        drawn = _call(client, "score_compile_to_lilypond", score_id=1)["ly"]
+    assert list(reader.schema.iter_errors(exported["xml"].encode())) == []
+    read = Read(exported["xml"], [])
+    end = whole.bar_starts[0][3]
+    assert len(read.bar_starts[0]) == bars + 1
+    for name, start, *kinds in kept:
+        assert [row[1:] for row in _point_spans(read, name)][0] == (start, end, *kinds)
+        assert _point_spans(read, name) == _point_spans(whole, name)
+    repeats = [
+        time for staff, time, node in read.points if staff == 0 and node.find("repeat") is not None
+    ]
+    assert repeats == [end]
+    assert drawn.count("\\sustainOn") == drawn.count("\\sustainOff") == 1
+    assert drawn.count("\\ottava #0") == 2
