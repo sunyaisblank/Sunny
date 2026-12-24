@@ -165,6 +165,7 @@ struct UndoGroup {
  *
  * A slur/glissando mate is cleared atomically. Paired ottava/pedal Directions
  * are removed together, including an exact duplicate sustain PartDirective.
+ * Later notes keep the velocities a removed dynamic gave them (SS-IR §11.1).
  */
 [[nodiscard]] Result<MutationResult>
 delete_event(Score& score, EventId event_id, UndoStack* undo = nullptr);
@@ -257,8 +258,9 @@ insert_hairpin(Score& score,
 /**
  * @brief Insert empty measures after a given bar in all parts
  *
- * Updates global maps (tempo, key, time signature) accordingly. Closing
- * Directions at the Score end move with it.
+ * Updates global maps (tempo, key, time signature) accordingly. What ends where
+ * the measures go in stays before them; only a final barline moves with the
+ * Score end (SS-IR §4.7).
  */
 [[nodiscard]] Result<MutationResult> insert_measures(Score& score,
                                                      std::uint32_t after_bar,
@@ -508,7 +510,7 @@ move_region(Score& score, const ScoreRegion& src, ScoreTime dest, UndoStack* und
  * Reversed durations are repacked from the first selected onset; point events
  * retain their exact time. Slur/glissando spans touching the region are removed
  * with a MUT1 warning because the current Boolean endpoints have no stable
- * transformed identity.
+ * transformed identity. A tie in the reversed notes rejects the operation.
  */
 [[nodiscard]] Result<MutationResult>
 retrograde_region(Score& score, const ScoreRegion& region, UndoStack* undo = nullptr);

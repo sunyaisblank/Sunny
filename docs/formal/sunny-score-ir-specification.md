@@ -846,16 +846,25 @@ The programmed Direction payload is closed:
 music before them. These closing Directions alone may stand at an offset equal to the measure's
 length, and only in the last bar. Such a mark stands at the Score end, `ScoreTime(total_bars + 1, 0)`,
 which is also where a hairpin or PartDirective that reaches the end stops. After any earlier bar the
-same point is offset zero of the next bar, its one form. The mark moves with the Score end:
+same point is offset zero of the next bar, its one form. When the end of the Score changes:
 
-- Bars appended after the last bar go before it. A mark that belongs to an earlier barline is stored
-  at offset zero of the bar after that barline.
+- Bars appended after the last bar go before a `FinalBarline`, which moves to the new Score end. Every
+  other mark closes the last bar that had music, so it stays there, at offset zero of the first new
+  bar, and hairpins and PartDirectives that end there stay too. A pedal that is never released still
+  lasts to the Score end, and a `SustainingPedal` directive that repeats it moves with that end.
 - Deleting the last bars leaves it at the end of the new last bar. A pair whose start is deleted goes
   as a whole. An `OttavaEnd` whose Staff has no Voice in the new last bar rejects the deletion.
 - A metre change of the last bar moves it to the bar's new length. A closing Direction already stored
   exactly there becomes a mark at the Score end; one beyond it rejects the change.
 - A region is half-open and never contains it, so deleting a region up to the Score end keeps the mark.
   `DeleteEvent` removes it.
+
+**The start of an insertion.** What ends exactly where bars go in closes the music before them, so it
+stays there and does not stretch over them: closing Directions, hairpins, PartDirectives, sections,
+orchestration annotations, stale regions and Linear tempo transitions. A closing Direction is then at
+offset zero of the first new bar. What starts there moves with the bar it opens, and what crosses the
+point stretches. Deleting the new bars gives back the original content, except inside a Linear tempo
+transition, which a deletion ends (§11.3).
 
 **The start of a deletion.** A closing Direction exactly at the start of a deleted span closes the
 music before it, which stays, so the mark survives with its pair and its directive. At the start of
@@ -1260,6 +1269,14 @@ Views serve two functions: they provide an agent with simplified representations
 5. Divide each voice at every change of its sounding notes and tie the pieces. Articulations,
    dynamics, ornaments, and technical marks stay on the attack. Lyrics and glissandi are omitted,
    since a merged voice has no lyric lane or glissando partner.
+6. Give each attack the velocity it has in the source (§9.5), with its hairpin and its Part's balance.
+   A stated dynamic is kept if it gives that velocity. Every other attack carries a number, and a
+   dynamic that it stated is left out. No dynamic mark is added.
+
+Hairpins, Directions, PartDirectives and orchestration annotations are omitted, because voices of
+several Parts are merged. A custom articulation mapping goes with its Part, so its effect is not
+kept. A soft accented note under a balance may need less than velocity 1 before its accent; it takes 1
+and sounds louder than the source. A tie goes with a continuation that step 3 leaves out.
 
 A source whose Parts have bars of unequal length has no common vertical alignment and is refused.
 
@@ -1272,8 +1289,8 @@ brass, percussion, keyboard, voices, electronic) into one two-staff Part per fam
 Middle C and above goes to the treble staff.
 
 Every sounding note is retained. At an onset with more than two notes on a staff, those between the
-highest and the lowest take cue-sized noteheads. Division, ties, omitted lyrics and glissandi, and
-the refusal of unequal bars follow the PianoReduction. A score without notes yields one empty Part.
+highest and the lowest take cue-sized noteheads. Division, ties, velocities, omitted layers, and the
+refusal of unequal bars follow the PianoReduction. A score without notes yields one empty Part.
 
 #### 8.2.3 PartExtract
 
@@ -1283,7 +1300,9 @@ the refusal of unequal bars follow the PianoReduction. A score without notes yie
 - Rehearsal marks and section labels.
 - One cue note at the start of the last bar of each rest of *n* or more bars (default 4; zero disables cues), taken from the Melody part or else from the highest note at that bar's start. It lasts one beat of the metre, or the opening rest if that is shorter; a bar opening with a tuplet rest or having no other sounding part receives none.
 - The part's transposition, so that notation exports show written pitch.
-- Its orchestration annotations, except those that name another part.
+- Its orchestration annotations, except those that name another part. The balance of one left out goes
+  with it.
+- Its velocities, which are otherwise exact, because its dynamics and hairpins are whole.
 
 This is the standard format for producing individual performer parts.
 
@@ -1292,7 +1311,9 @@ This is the standard format for producing individual performer parts.
 **Definition 8.2.4**. A *HarmonicSkeleton* reduces the score to its chord tones. It removes grace
 notes, ornaments, and every note classified as a non-chord tone in the harmonic layer, and keeps the
 rhythm of what remains; an event left without notes becomes a rest of equal duration. Parts, staves,
-and the harmonic layer are retained. A slur or glissando losing an endpoint is removed, as is a tie
+and the harmonic and orchestration layers are retained. The remaining notes keep their velocities
+under the rule of the RegionView (§8.2.5), since a removed note may have stated their dynamic. A slur
+or glissando losing an endpoint is removed, as is a tie
 losing its continuation, and a lyric word is closed around its remaining syllables. The chord
 progression itself is available from `GetChordProgression` (§12.1).
 
@@ -2171,6 +2192,17 @@ therefore takes precedence over operation-specific argument errors. Undo and red
 whether their requested history direction exists because an unavailable traversal is not a state
 transition; only an available traversal then applies the exhaustion check.
 
+**Dynamics around an edit.** A dynamic governs the notes after it, so an edit that removes, moves or
+adds a note with one could change notes that it does not name. `DeleteEvent`, `DeleteRegion`,
+`RemoveVoice`, `ModifyVelocity`, `CopyRegion`, `MoveRegion`, `RetrogradeRegion`, `Reorchestrate` and
+`DoubleAtInterval` leave the other notes as they sound, by the rule of the RegionView (§8.2.5): exactly
+outside a hairpin, as a number and without a new mark, and within 8 inside one that has lost its
+starting dynamic, unless a dynamic stated at its new start stands. A note that is copied or moved
+without a dynamic of its own takes the one in force where it arrives.
+
+`SetDynamic`, `SetDynamicRegion` and `InsertNote` with a dynamic state one on purpose, and it governs
+what follows as in §9.5. `SetDynamic` and `SetDynamicRegion` replace a written level on the note.
+
 ### 11.2 Event-Level Mutations
 
 | Operation | Parameters | Effect |
@@ -2191,9 +2223,9 @@ transition; only an available traversal then applies the exhaustion check.
 
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
-| `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans, moves marks at the Score end with it (§4.7) and recomputes exact incoming ramp durations |
-| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target. Notes and hairpins after the splice take the dynamic then in force |
-| `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; marks at the Score end move with it (§4.7), and clipping other musical/point content rejects atomically |
+| `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans, leaves what ends at the insertion point before the new bars (§4.7) and recomputes exact incoming ramp durations. Where a Linear transition ends there, an Immediate event of the same tempo opens the bar that moves. A tie across the point rejects |
+| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A transition that ends at the splice stays if the bar that follows has the tempo it reaches. A tie into the deleted bars stays only if the note that follows them was tied from them. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target. Notes and hairpins after the splice take the dynamic then in force |
+| `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; marks at the Score end move with it (§4.7), and clipping other musical/point content rejects atomically. A hairpin over a changed bar keeps its ends, so its velocities follow the new lengths |
 | `SetKeySignature` | position, key_signature | Updates an in-score/in-meter key point and rejects an invalid resulting key identity |
 | `AddVoice` | part, bar | Adds a new voice to a measure |
 | `RemoveVoice` | part, bar, voice_index | Removes a non-final Voice and repairs any notation span or tie crossing its boundary |
@@ -2203,7 +2235,7 @@ transition; only an available traversal then applies the exhaustion check.
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
 | `AddPart` | definition, position_in_order | Adds a new part with empty measures |
-| `RemovePart` | part_id | Removes a part and all its content |
+| `RemovePart` | part_id | Removes a part and all its content, and the orchestration annotations of other parts that name it, with their balance |
 | `ReorderParts` | new_order | Changes the ordering of parts in the score |
 | `SetPartDirective` | part_id, start, end, directive | Adds a performance directive |
 | `AssignInstrument` | part_id, instrument_preset | Updates the RenderingConfig |
@@ -2218,7 +2250,7 @@ transition; only an available traversal then applies the exhaustion check.
 | `DeleteRegion` | region | Replaces all content in the region with rests, keeping marks at the Score end and closing Directions at the region's start (§4.7), with the same repairs as DeleteEvent |
 | `SetDynamicRegion` | region, dynamic_level | Applies a dynamic to all parts in the region |
 | `ScaleVelocityRegion` | region, factor | Multiplies each explicit velocity in the region by a non-negative finite factor, rounds to the nearest integer, and clamps to 1–127; the unresolved value zero is unchanged |
-| `RetrogradeRegion` | region | Reverses measured payloads within each affected measure, repacks unequal durations, keeps point times, and removes touched slur/glissando spans and BeamGroups with `MUT1` |
+| `RetrogradeRegion` | region | Reverses measured payloads within each affected measure, repacks unequal durations, keeps point times, and removes touched slur/glissando spans and BeamGroups with `MUT1`. A tie leads forward, so one in the reversed notes rejects the operation |
 | `InvertRegion` | region, axis_pitch | Reflects staff position and pitch about the axis: a note *s* steps and *c* semitones above it becomes *s* steps and *c* semitones below it, so a second inversion about the same axis restores the region. A result outside the SpelledPitch or MIDI domain rejects the operation |
 | `AugmentRegion` | region, factor | Multiplies fixed-onset non-tuplet NoteGroup durations; rest coverage is reconstructed, musical collisions reject atomically, and touched BeamGroups are removed for re-beaming with `MUT1` |
 | `DiminuteRegion` | region, factor | Divides fixed-onset non-tuplet NoteGroup durations, materialises the resulting rest coverage, and removes touched BeamGroups for re-beaming with `MUT1` |

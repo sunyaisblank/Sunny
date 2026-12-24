@@ -300,88 +300,6 @@ VoidResult blank_bars_outside(Part& part,
     return {};
 }
 
-/// Give the notes and hairpins of bars [first, last] the velocities they have in the
-/// source, once the other bars and the dynamics they state are blank.
-void keep_dynamics(const Part& source,
-                   Part& part,
-                   std::uint32_t first,
-                   std::uint32_t last,
-                   const TimeSignatureMap& time_map) {
-    const auto marking = [](const Note& note) {
-        return note.dynamic ? note.dynamic : note.velocity.written;
-    };
-    std::vector<std::pair<ScoreTime, NoteGroup*>> onsets;
-    for (auto& measure : part.measures)
-        for (auto& voice : measure.voices)
-            for (auto& event : voice.events)
-                if (auto* group = std::get_if<NoteGroup>(&event.payload))
-                    onsets.emplace_back(ScoreTime{measure.bar_number, event.offset}, group);
-    std::ranges::stable_sort(onsets, {}, &std::pair<ScoreTime, NoteGroup*>::first);
-
-    // A level stated for one hairpin is in force at the next. A hairpin outside the bars
-    // is left empty here and goes with the bars it was in.
-    std::ranges::stable_sort(part.hairpins, {}, &Hairpin::start);
-    const ScoreTime origin{first, Beat::zero()};
-    const ScoreTime limit{last + 1, Beat::zero()};
-    for (auto& hairpin : part.hairpins) {
-        const Hairpin whole = hairpin;
-        const auto velocity_at = [&](ScoreTime time) {
-            return detail::hairpin_velocity(source, whole, time, time_map);
-        };
-        const auto error_of = [&](DynamicLevel level) {
-            return std::abs(default_velocity(level) - velocity_at(hairpin.start));
-        };
-        hairpin.start = std::max(whole.start, origin);
-        hairpin.end = std::min(whole.end, limit);
-        const auto shown = query_dynamics_at(part, hairpin.start).value_or(DynamicLevel::mf);
-        const auto opening = std::ranges::lower_bound(
-            onsets, hairpin.start, {}, &std::pair<ScoreTime, NoteGroup*>::first);
-        if (error_of(shown) > error_of(detail::nearest_level(velocity_at(hairpin.start))) &&
-            opening != onsets.end() && opening->first < hairpin.end) {
-            // Only a note can state the starting level, so the hairpin starts at one.
-            hairpin.start = opening->first;
-            const bool stated = std::any_of(opening, onsets.end(), [&](const auto& onset) {
-                return onset.first == hairpin.start &&
-                       std::ranges::any_of(onset.second->notes, [&](const Note& note) {
-                           return marking(note).has_value();
-                       });
-            });
-            if (!stated)
-                opening->second->notes.front().dynamic =
-                    detail::nearest_level(velocity_at(hairpin.start));
-        }
-        if (hairpin.end != whole.end)
-            hairpin.target = detail::nearest_level(velocity_at(hairpin.end));
-        else if (hairpin.start != whole.start)
-            hairpin.target = detail::hairpin_target(source, whole);
-    }
-
-    // Visit each note that takes the current dynamic of its Voice.
-    const auto each_unmarked = [&](auto& measures, const auto& visit) {
-        std::map<std::uint8_t, DynamicLevel> levels;
-        for (auto& measure : measures)
-            for (auto& voice : measure.voices) {
-                auto& level = levels.try_emplace(voice.voice_index, DynamicLevel::mf).first->second;
-                for (auto& event : voice.events)
-                    if (auto* group = std::get_if<NoteGroup>(&event.payload))
-                        for (std::size_t index = 0; index < group->notes.size(); ++index) {
-                            auto& note = group->notes[index];
-                            if (const auto marked = marking(note))
-                                level = *marked;
-                            else if (!is_valid_velocity(note.velocity.value))
-                                visit(std::pair{event.id.value, index}, note, level);
-                        }
-            }
-    };
-    std::map<std::pair<std::uint64_t, std::size_t>, std::uint8_t> heard;
-    each_unmarked(source.measures, [&](const auto& key, const Note&, DynamicLevel level) {
-        heard.emplace(key, default_velocity(level));
-    });
-    each_unmarked(part.measures, [&](const auto& key, Note& note, DynamicLevel level) {
-        if (heard.at(key) != default_velocity(level)) note.velocity.value = heard.at(key);
-    });
-}
-
 /// Get the active time signature at a given bar
 const TimeSignatureEntry* find_time_sig(const TimeSignatureMap& time_map, std::uint32_t bar) {
     const TimeSignatureEntry* active = nullptr;
@@ -394,7 +312,7 @@ const TimeSignatureEntry* find_time_sig(const TimeSignatureMap& time_map, std::u
     return active;
 }
 
-/// Collect all notes from a measure across all voices
+/// A source note and where it stands in its bar
 struct CollectedNote {
     Note note;
     Beat offset;
@@ -402,15 +320,32 @@ struct CollectedNote {
     bool is_lead = false; ///< Its Part has the role that its staff prefers
     PartId source_part{};
     std::uint8_t source_voice = 0;
+    std::uint8_t velocity = 0; ///< What it needs to sound as it does in its Part
 };
 
-std::vector<CollectedNote> collect_notes_from_measure(const Measure& measure, PartId part_id) {
+/// The dynamic in force in each source Voice.
+using SourceDynamics = std::map<std::pair<PartId, std::uint8_t>, DynamicLevel>;
+
+std::optional<DynamicLevel> stated_dynamic(const Note& note) {
+    return note.dynamic ? note.dynamic : note.velocity.written;
+}
+
+/// Collect a bar's notes. The bars of a Part are visited in order.
+std::vector<CollectedNote> collect_notes(const Score& score,
+                                         const Part& part,
+                                         const Measure& measure,
+                                         SourceDynamics& dynamics) {
     std::vector<CollectedNote> notes;
     for (const auto& voice : measure.voices) {
+        auto& level =
+            dynamics.try_emplace({part.id, voice.voice_index}, DynamicLevel::mf).first->second;
         for (const auto& event : voice.events) {
             const auto* ng = event.as_note_group();
             if (!ng) continue;
             for (auto note : ng->notes) {
+                level = stated_dynamic(note).value_or(level);
+                const auto velocity = detail::standalone_velocity(
+                    score, part, note, level, ScoreTime{measure.bar_number, event.offset});
                 // Merged voices have no lyric lane and no glissando partner.
                 note.lyrics.clear();
                 if (note.articulation == ArticulationType::GlissandoStart ||
@@ -420,8 +355,9 @@ std::vector<CollectedNote> collect_notes_from_measure(const Measure& measure, Pa
                                  event.offset,
                                  ng->duration,
                                  false,
-                                 part_id,
-                                 voice.voice_index});
+                                 part.id,
+                                 voice.voice_index,
+                                 velocity});
             }
         }
     }
@@ -443,6 +379,15 @@ class DerivedEventIdCursor {
 
 EventId allocate_view_event_id(DerivedEventIdCursor& event_ids) {
     return event_ids.allocate();
+}
+
+/// Give a note its velocity as a number, unless the dynamic it states does so.
+void state_velocity(Note& note, std::uint8_t velocity) {
+    const auto stated = stated_dynamic(note);
+    if (stated && default_velocity(*stated) == velocity) return;
+    note.dynamic.reset();
+    note.velocity.written.reset();
+    note.velocity.value = velocity;
 }
 
 /// Build a Voice from collected notes, grouping simultaneous notes into chords
@@ -492,8 +437,11 @@ Result<Voice> build_voice_from_collected(std::vector<CollectedNote>& notes,
                     // Markings belong to the attack, not to a tied continuation.
                     note.articulation.reset();
                     note.dynamic.reset();
+                    note.velocity.written.reset();
                     note.ornament.reset();
                     note.technical.clear();
+                } else {
+                    state_velocity(note, notes[index].velocity);
                 }
                 group.notes.push_back(std::move(note));
             }
@@ -712,6 +660,7 @@ Result<Score> piano_reduction(const Score& score, ScoreId result_id) {
     }
 
     const bool has_orchestration = !score.orchestration_annotations.empty();
+    SourceDynamics source_dynamics;
 
     for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
         const auto* ts_entry = find_time_sig(score.time_map, bar);
@@ -723,7 +672,7 @@ Result<Score> piano_reduction(const Score& score, ScoreId result_id) {
 
         for (const auto& part : score.parts) {
             if (bar - 1 >= part.measures.size()) continue;
-            auto collected = collect_notes_from_measure(part.measures[bar - 1], part.id);
+            auto collected = collect_notes(score, part, part.measures[bar - 1], source_dynamics);
             for (auto& cn : collected) {
                 const bool is_treble = midi_value(cn.note.pitch) >= 60;
                 cn.is_lead = has_role_at(score,
@@ -812,6 +761,7 @@ Result<Score> short_score(const Score& score, ScoreId result_id) {
         }
         family_part.definition.staff_count = 2;
         family_part.definition.staff_clefs = {Clef::Treble, Clef::Bass};
+        SourceDynamics source_dynamics;
 
         for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
             const auto* ts_entry = find_time_sig(score.time_map, bar);
@@ -822,7 +772,8 @@ Result<Score> short_score(const Score& score, ScoreId result_id) {
 
             for (const auto* part : parts) {
                 if (bar - 1 >= part->measures.size()) continue;
-                auto collected = collect_notes_from_measure(part->measures[bar - 1], part->id);
+                auto collected =
+                    collect_notes(score, *part, part->measures[bar - 1], source_dynamics);
                 for (const auto& cn : collected) {
                     int mv = midi_value(cn.note.pitch);
                     if (mv >= 60) {
@@ -990,8 +941,9 @@ part_extract(const Score& score, ScoreId result_id, PartId part_id, std::uint32_
                 if (silence > length) {
                     const auto rest_id = event_ids.allocate();
                     if (!rest_id) return std::unexpected(rest_id.error());
+                    // A Direction may stand within the cue.
                     voice->events.insert(
-                        voice->events.begin() + 1,
+                        std::ranges::lower_bound(voice->events, length, {}, &Event::offset),
                         Event{*rest_id, length, RestEvent{silence - length, true}});
                 }
                 return {};
@@ -1031,16 +983,19 @@ part_extract(const Score& score, ScoreId result_id, PartId part_id, std::uint32_
 Score harmonic_skeleton(const Score& score, ScoreId result_id) {
     Score result = copy_score_skeleton(score, result_id);
     result.parts = score.parts;
+    result.orchestration_annotations = score.orchestration_annotations;
 
     std::set<std::pair<std::uint64_t, std::size_t>> non_chord_tones;
     for (const auto& annotation : score.harmonic_annotations)
         for (const auto& tone : annotation.non_chord_tones)
             non_chord_tones.insert({tone.event_id.value, tone.note_index});
-    const auto keeps_note = [&](const Measure&, const Event& event, std::size_t index) {
+    const auto keeps_note = [&](const Event& event, std::size_t index) {
         return !event.as_note_group()->notes[index].grace &&
                !non_chord_tones.contains({event.id.value, index});
     };
-    clear_cut_note_spans(result, keeps_note);
+    clear_cut_note_spans(result, [&](const Measure&, const Event& event, std::size_t index) {
+        return keeps_note(event, index);
+    });
 
     for (auto& part : result.parts)
         for (auto& measure : part.measures)
@@ -1052,7 +1007,7 @@ Score harmonic_skeleton(const Score& score, ScoreId result_id) {
                     auto lyrics = std::exchange(group->notes.front().lyrics, {});
                     std::vector<Note> kept;
                     for (std::size_t index = 0; index < group->notes.size(); ++index)
-                        if (keeps_note(measure, event, index)) {
+                        if (keeps_note(event, index)) {
                             kept.push_back(group->notes[index]);
                             kept.back().ornament.reset();
                         }
@@ -1066,6 +1021,13 @@ Score harmonic_skeleton(const Score& score, ScoreId result_id) {
 
     detail::clear_severed_ties(result);
     close_lyric_lanes(result);
+    for (std::size_t i = 0; i < result.parts.size(); ++i)
+        detail::keep_dynamics(score.parts[i],
+                              result.parts[i],
+                              1,
+                              score.metadata.total_bars,
+                              score.time_map,
+                              keeps_note);
     return result;
 }
 
@@ -1129,7 +1091,7 @@ Result<Score> region_view(const Score& score, ScoreId result_id, const ScoreRegi
         if (auto blanked = blank_bars_outside(part, start_bar, end_bar, event_ids); !blanked)
             return std::unexpected(blanked.error());
         const auto source = std::ranges::find(score.parts, part.id, &Part::id);
-        keep_dynamics(*source, part, start_bar, end_bar, score.time_map);
+        detail::keep_dynamics(*source, part, start_bar, end_bar, score.time_map);
     }
     drop_absent_references(result);
     close_lyric_lanes(result);

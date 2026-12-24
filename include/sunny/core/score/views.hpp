@@ -39,6 +39,7 @@ namespace sunny::core {
  *         Invalid source topology/arithmetic or more than 256 derived voices
  *         returns an error. Structural allocations are retained exactly;
  *         split ordinary notes use ties and durations are respelled.
+ *         Notes keep their velocities; hairpins are omitted (SS-IR §8.2.1).
  */
 [[nodiscard]] Result<Score> piano_reduction(const Score& score, ScoreId result_id);
 
@@ -80,7 +81,8 @@ namespace sunny::core {
  *
  * Removes grace notes, ornaments, and notes marked as non-chord tones
  * in the harmonic annotation layer. Preserves rhythmic structure by
- * converting removed notes to rests where needed.
+ * converting removed notes to rests where needed. The rest keep their
+ * velocities, within 8 in a hairpin whose dynamic is removed (SS-IR §8.2.4).
  *
  * @param score Source score
  * @param result_id Repository-selected identity for the independent output Score

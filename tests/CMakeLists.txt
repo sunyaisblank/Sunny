@@ -69,6 +69,7 @@ target_sources(
         core/score/mutation_effects_test.cpp
         core/score/mutations_test.cpp
         core/score/score_document_test.cpp
+        core/score/sound_preservation_test.cpp
         core/score/serialization_test.cpp
         core/score/types_test.cpp
         core/score/tuning_test.cpp

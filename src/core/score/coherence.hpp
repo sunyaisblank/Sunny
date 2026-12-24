@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <sunny/core/score/document.hpp>
 #include <vector>
 
@@ -46,5 +47,34 @@ double hairpin_velocity(const Part& part,
 
 /// The level from pppp to ffff nearest to a velocity, the softer of two equally near.
 DynamicLevel nearest_level(double velocity);
+
+/// Whether an edit or view keeps a source note as it is; an empty one keeps all.
+using KeepsNote = std::function<bool(const Event& event, std::size_t index)>;
+
+/**
+ * @brief Give the notes and hairpins of bars [first, last] their velocities in the source
+ *
+ * Both Parts number their bars alike. A note is known by its event and its
+ * index among those that the Part keeps from the source. No other is altered,
+ * except to state a hairpin's level. A note that took its velocity from a
+ * dynamic no longer in force carries it as a number. A hairpin that has lost
+ * its starting level starts at the nearest one, at its first note.
+ */
+void keep_dynamics(const Part& source,
+                   Part& part,
+                   std::uint32_t first,
+                   std::uint32_t last,
+                   const TimeSignatureMap& time_map,
+                   const KeepsNote& keeps_note = {});
+
+/**
+ * @brief The velocity, before articulation, that a note needs without its Part's
+ *        hairpins and balance to sound as it does with them (SS-IR §8.2.1)
+ */
+std::uint8_t standalone_velocity(const Score& score,
+                                 const Part& part,
+                                 const Note& note,
+                                 DynamicLevel current,
+                                 ScoreTime position);
 
 } // namespace sunny::core::detail

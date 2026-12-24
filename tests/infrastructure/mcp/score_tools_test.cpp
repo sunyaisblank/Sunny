@@ -654,3 +654,62 @@ TEST_CASE("bars taken out of a crescendo sound as they did in the score",
             .contains("error"));
     CHECK(velocities(score_id) == cut);
 }
+
+TEST_CASE("a crescendo sounds the same before inserted bars and in each reduction",
+          "[mcp][score][view][dynamics]") {
+    ScoreFixture fixture;
+    const auto created =
+        fixture.call("score_create",
+                     {{"total_bars", 3}, {"parts", {{{"name", "Piano"}, {"instrument_type", 0}}}}});
+    const auto score_id = created.at("score_id");
+    const auto part_id = fixture.call("score_get_json", {{"score_id", score_id}})["parts"][0]["id"];
+    for (int bar = 1; bar <= 3; ++bar)
+        for (int quarter = 0; quarter < 4; ++quarter)
+            REQUIRE_FALSE(insert_quarter(fixture, score_id, part_id, bar, quarter, pitch("C", 0, 4))
+                              .contains("error"));
+    REQUIRE(fixture
+                .call("score_set_dynamics",
+                      {{"score_id", score_id},
+                       {"region", {{"start_bar", 1}, {"end_bar", 1}}},
+                       {"level", 3}})
+                .at("ok") == true);
+    const auto at = [](int bar) { return json{{"bar", bar}, {"beat_n", 0}, {"beat_d", 1}}; };
+    REQUIRE_FALSE(fixture
+                      .call("score_insert_hairpin",
+                            {{"score_id", score_id},
+                             {"part_id", part_id},
+                             {"start", at(2)},
+                             {"end", at(3)},
+                             {"type", 0},
+                             {"target", 7}})
+                      .contains("error"));
+    const auto velocities = [&](const json& id) {
+        const auto midi = fixture.call("score_compile_to_midi", {{"score_id", id}});
+        std::vector<int> result;
+        for (const auto& note : midi.at("notes"))
+            result.push_back(note.at("velocity").get<int>());
+        return result;
+    };
+    const auto parts = [&] {
+        return fixture.call("score_get_json", {{"score_id", score_id}}).at("parts");
+    };
+    // From p, 56, to ff, 116, over four quarters: 15 at each.
+    const std::vector<int> expected{56, 56, 56, 56, 56, 71, 86, 101, 56, 56, 56, 56};
+    REQUIRE(velocities(score_id) == expected);
+    for (const auto* type : {"piano", "short", "skeleton"}) {
+        INFO(type);
+        const auto view =
+            fixture.call("score_get_reduction", {{"score_id", score_id}, {"view_type", type}});
+        CHECK(velocities(view.at("score_id")) == expected);
+    }
+    const auto before = parts();
+    REQUIRE_FALSE(
+        fixture
+            .call("score_insert_measures", {{"score_id", score_id}, {"after_bar", 2}, {"count", 2}})
+            .contains("error"));
+    CHECK(velocities(score_id) == expected);
+    REQUIRE_FALSE(
+        fixture.call("score_delete_measures", {{"score_id", score_id}, {"bar", 3}, {"count", 2}})
+            .contains("error"));
+    CHECK(parts() == before);
+}

@@ -532,6 +532,26 @@ double detail::hairpin_velocity(const Part& part,
     return start + hairpin_ratio(hairpin, position, time_map) * (target - start);
 }
 
+std::uint8_t detail::standalone_velocity(const Score& score,
+                                         const Part& part,
+                                         const Note& note,
+                                         DynamicLevel current,
+                                         ScoreTime position) {
+    double velocity = resolve_dynamic_velocity(note, current, part, position, score.time_map);
+    if (const auto balance = find_balance(score, part.id, position);
+        balance && balance_factor(*balance) != 1.0) {
+        // The balance scales the articulation too, so the note gives up its share of that.
+        double articulated = velocity;
+        double accent = 0.0;
+        if (note.articulation) {
+            apply_default_articulation_velocity(*note.articulation, articulated);
+            apply_default_articulation_velocity(*note.articulation, accent);
+        }
+        velocity = std::round(articulated * balance_factor(*balance)) - accent;
+    }
+    return static_cast<std::uint8_t>(std::clamp(std::round(velocity), 1.0, 127.0));
+}
+
 Result<GraceTiming>
 resolve_grace_timing(GraceType type, Beat allocation_start, Beat allocation_duration) {
     if (allocation_start < Beat::zero() || allocation_duration <= Beat::zero())

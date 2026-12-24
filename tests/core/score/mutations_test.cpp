@@ -2499,7 +2499,7 @@ void check_undo(Score score, UndoStack& stack, const Score& before) {
 
 } // namespace
 
-TEST_CASE("marks at the Score end move with it when bars are appended",
+TEST_CASE("appended bars follow what closes the music, but not the final barline",
           "[score-ir][mutation][score-end]") {
     auto score = make_end_marked_score();
     REQUIRE(is_compilable(score));
@@ -2507,9 +2507,35 @@ TEST_CASE("marks at the Score end move with it when bars are appended",
     UndoStack stack;
 
     SECTION("after the last bar") {
+        // Only the final barline goes on to the new end. The rest close bar 2.
         REQUIRE(insert_measures(score, 2, 2, &stack));
-        CHECK(placed_marks(score) == end_marks_at(4, Beat{1, 1}));
-        CHECK(score.parts[0].part_directives[0].end == ScoreTime{5, Beat::zero()});
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{11, 1, Beat{1, 4}, 0, 0},
+                                                             {12, 1, Beat{1, 2}, 1, 1},
+                                                             {21, 3, Beat::zero(), 0, 0},
+                                                             {23, 3, Beat::zero(), 1, 1},
+                                                             {22, 4, Beat{1, 1}, 0, 0}});
+        CHECK(score.parts[0].part_directives[0].end == ScoreTime{3, Beat::zero()});
+        auto shortened = score;
+        REQUIRE(delete_measures(shortened, 3, 2));
+        CHECK(shortened.parts[0].part_directives[0].end == ScoreTime{3, Beat::zero()});
+        CHECK(std::ranges::is_permutation(placed_marks(shortened), end_marks_at(2, Beat{1, 1})));
+    }
+    SECTION("a pedal without an end lasts to the new one, and its directive with it") {
+        const bool drawn = GENERATE(true, false);
+        for (auto& measure : score.parts[0].measures)
+            std::erase_if(measure.voices[1].events, [&](const Event& event) {
+                return event.id == EventId{23} || (!drawn && event.id == EventId{12});
+            });
+        auto muted = score.parts[0].part_directives[0];
+        muted.directive = DirectiveType::ConSordino;
+        score.parts[0].part_directives.push_back(muted);
+        REQUIRE(is_compilable(score));
+        REQUIRE(insert_measures(score, 2, 2));
+        CHECK(score.parts[0].part_directives[0].end == ScoreTime{drawn ? 5U : 3U, Beat::zero()});
+        CHECK(score.parts[0].part_directives[1].end == ScoreTime{3, Beat::zero()});
+        CHECK(is_compilable(score));
+        score = before;
+        REQUIRE(insert_measures(score, 1, 1, &stack));
     }
     SECTION("before the last bar") {
         REQUIRE(insert_measures(score, 1, 2, &stack));
@@ -2537,7 +2563,7 @@ TEST_CASE("an appended bar takes marks from a last bar with its own metre",
     CHECK(placed_marks(changed) == std::vector<PlacedMark>{{2, 1, Beat{3, 4}, 5, 0}});
 
     REQUIRE(insert_measures(score, 1, 1));
-    CHECK(placed_marks(score) == std::vector<PlacedMark>{{2, 2, Beat{1, 1}, 0, 0}});
+    CHECK(placed_marks(score) == std::vector<PlacedMark>{{2, 2, Beat::zero(), 0, 0}});
     CHECK(is_compilable(score));
 
     // It returns to the end of a bar that has its own length.
@@ -3549,4 +3575,401 @@ TEST_CASE("retained notes keep their velocities, within half a dynamic step in a
     CHECK(worst <= 8);
     CHECK(worst >= 5);
     CHECK(in_cut_hairpins > 1000);
+}
+
+// =============================================================================
+// Sound that an edit or view does not name (§4.7, §8.2, §11.1)
+// =============================================================================
+
+TEST_CASE("inserted bars follow what closes the music before them",
+          "[score-ir][mutation][score-end][dynamics]") {
+    SECTION("a hairpin does not stretch over them") {
+        // p (56) to ff (116) over four half notes rises 15 at each.
+        auto score = make_plain_notes(4);
+        note_at(score, 1).dynamic = DynamicLevel::p;
+        auto& hairpin = score.parts[0].hairpins.emplace_back(
+            Hairpin{SCORE_START, {3, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff});
+        const std::uint32_t after = GENERATE(2U, 4U);
+        if (after == 4) {
+            hairpin.start = {3, Beat::zero()};
+            hairpin.end = {5, Beat::zero()};
+        }
+        const auto whole = after == 4 ? std::vector<int>{56, 56, 56, 56, 56, 71, 86, 101}
+                                      : std::vector<int>{56, 71, 86, 101, 56, 56, 56, 56};
+        REQUIRE(velocities(score) == whole);
+        const auto end = hairpin.end;
+        REQUIRE(insert_measures(score, after, 2));
+        CHECK(velocities(score) == whole);
+        CHECK(score.parts[0].hairpins[0].end == end);
+        // One that goes on over them does: a quarter of the way at bar 2.
+        REQUIRE(insert_measures(score, after - 1, 2));
+        CHECK(score.parts[0].hairpins[0].end == ScoreTime{end.bar + 2, Beat::zero()});
+        CHECK(velocities(score)[after == 4 ? 5 : 1] == 64);
+    }
+    SECTION("nor do pedals, ottavas, barlines, directives and annotations") {
+        auto score = make_barline_marked_score();
+        const ScoreTime barline{3, Beat::zero()};
+        const auto tied = score;
+        std::get<NoteGroup>(score.parts[0].measures[1].voices[0].events[2].payload)
+            .notes[0]
+            .tie_forward = false;
+        score.orchestration_annotations = {OrchestrationAnnotation{
+            PartId{100}, SCORE_START, barline, TexturalRole::Melody, {}, {}, {}, {}, {}}};
+        score.section_map = {
+            {SectionId{1}, "A", SCORE_START, barline, {}, std::nullopt},
+            {SectionId{2}, "B", barline, ScoreTime{5, Beat::zero()}, {}, std::nullopt}};
+        score.stale_harmonic_regions = {ScoreRegion{SCORE_START, barline, {}}};
+        REQUIRE(is_compilable(score));
+        const auto before = score;
+        UndoStack stack;
+        REQUIRE(insert_measures(score, 2, 2, &stack));
+        CHECK(is_compilable(score));
+        CHECK(placed_marks(score) == std::vector<PlacedMark>{{12, 1, Beat{1, 2}, 1, 1},
+                                                             {11, 2, Beat::zero(), 0, 0},
+                                                             {21, 3, Beat::zero(), 0, 0},
+                                                             {22, 3, Beat::zero(), 0, 0},
+                                                             {23, 3, Beat::zero(), 0, 0},
+                                                             {26, 3, Beat::zero(), 1, 1},
+                                                             {24, 5, Beat::zero(), 0, 0},
+                                                             {25, 5, Beat::zero(), 0, 0}});
+        const auto& part = score.parts[0];
+        CHECK(part.part_directives[0].end == barline);
+        CHECK(part.part_directives[1].end == barline);
+        CHECK(part.hairpins[0].end == barline);
+        CHECK(part.hairpins[1].start == ScoreTime{5, Beat::zero()});
+        CHECK(score.orchestration_annotations[0].end == barline);
+        CHECK(score.section_map[0].end == barline);
+        CHECK(score.section_map[1].start == ScoreTime{5, Beat::zero()});
+        CHECK(score.stale_harmonic_regions[0].end == barline);
+        check_undo(score, stack, before);
+        REQUIRE(delete_measures(score, 3, 2));
+        CHECK(score_to_json(score)["parts"] == score_to_json(before)["parts"]);
+        CHECK(score_to_json(score)["section_map"] == score_to_json(before)["section_map"]);
+
+        // A tie cannot reach over rests.
+        auto rejected = tied;
+        CHECK_FALSE(insert_measures(rejected, 2, 2));
+        CHECK(score_to_json(rejected) == score_to_json(tied));
+    }
+}
+
+TEST_CASE("a tempo ramp ends where inserted bars begin, and deleting them keeps it",
+          "[score-ir][mutation][tempo-transition]") {
+    auto score = make_valid_score(5);
+    TempoEvent slower = score.tempo_map.front();
+    slower.position = ScoreTime{3, Beat::zero()};
+    slower.bpm = make_bpm(60);
+    slower.transition_type = TempoTransitionType::Linear;
+    slower.linear_duration = Beat{2, 1};
+    score.tempo_map.push_back(slower);
+    REQUIRE(is_compilable(score));
+    const auto rate = [&](std::uint32_t bar) {
+        return effective_quarter_tempo_at({bar, Beat::zero()}, score.tempo_map, score.time_map)
+            .value();
+    };
+    SECTION("insertion") {
+        const auto before = score_to_json(score)["tempo_map"];
+        REQUIRE(insert_measures(score, 2, 1));
+        CHECK(score_to_json(score)["tempo_map"][1] == before[1]);
+        REQUIRE(score.tempo_map.size() == 3);
+        CHECK(score.tempo_map[2].position == ScoreTime{4, Beat::zero()});
+        CHECK(score.tempo_map[2].transition_type == TempoTransitionType::Immediate);
+        CHECK(rate(2) == make_bpm(90));
+        CHECK(rate(4) == make_bpm(60));
+        const auto deleted = delete_measures(score, 3, 1);
+        REQUIRE(deleted);
+        CHECK(deleted->diagnostics.empty());
+        CHECK(score_to_json(score)["tempo_map"] == before);
+    }
+    SECTION("a following ramp starts from the bar that moved") {
+        auto faster = slower;
+        faster.position = ScoreTime{5, Beat::zero()};
+        faster.bpm = make_bpm(120);
+        score.tempo_map.push_back(faster);
+        REQUIRE(insert_measures(score, 2, 3));
+        CHECK(rate(6) == make_bpm(60));
+        CHECK(rate(7) == make_bpm(90));
+    }
+    SECTION("a step moves with the bar it opens") {
+        score.tempo_map[1].transition_type = TempoTransitionType::Immediate;
+        score.tempo_map[1].linear_duration = Beat::zero();
+        REQUIRE(insert_measures(score, 2, 1));
+        CHECK(score.tempo_map.size() == 2);
+        CHECK(rate(3) == make_bpm(120));
+        CHECK(rate(4) == make_bpm(60));
+    }
+    SECTION("deletion up to another tempo cannot keep the ramp") {
+        auto step = score.tempo_map.front();
+        step.position = ScoreTime{4, Beat::zero()};
+        score.tempo_map.push_back(step);
+        const auto deleted = delete_measures(score, 3, 1);
+        REQUIRE(deleted);
+        CHECK(deleted->diagnostics.size() == 1);
+        CHECK(rate(2) == make_bpm(120));
+        CHECK(rate(3) == make_bpm(120));
+    }
+}
+
+TEST_CASE("deleted bars do not tie the note before them to another after them",
+          "[score-ir][mutation][ties]") {
+    auto score = make_plain_notes(4);
+    note_at(score, 1, 1).tie_forward = true;
+    const auto durations = [&] {
+        const auto midi = compile_to_midi(score, 480);
+        REQUIRE(midi);
+        std::vector<std::int64_t> result;
+        for (const auto& note : midi->midi.notes)
+            result.push_back(note.duration_ticks);
+        return result;
+    };
+    SECTION("which was struck again") {
+        const std::uint32_t count = GENERATE(1U, 2U);
+        REQUIRE(delete_measures(score, 2, count));
+        CHECK(durations() == std::vector<std::int64_t>(6 - 2 * (count - 1), 960));
+    }
+    SECTION("unless the tie went on through them") {
+        note_at(score, 2, 0).tie_forward = true;
+        note_at(score, 2, 1).tie_forward = true;
+        ScoreDirection text;
+        text.type = DirectionType::Text;
+        text.text = "dolce";
+        score.parts[0].measures[1].voices[0].events.push_back(Event{EventId{77}, Beat{3, 4}, text});
+        REQUIRE(delete_measures(score, 2, 1));
+        CHECK(durations() == std::vector<std::int64_t>{960, 1920, 960, 960, 960});
+    }
+    SECTION("nor when another note was tied through them") {
+        // The D goes on into bar 3, where the C is struck again beside it.
+        auto& last = note_at(score, 2, 1);
+        last.pitch = SpelledPitch{1, 0, 4};
+        last.tie_forward = true;
+        auto& chord = std::get<NoteGroup>(score.parts[0].measures[2].voices[0].events[0].payload);
+        chord.notes.push_back(chord.notes[0]);
+        chord.notes[1].pitch = SpelledPitch{1, 0, 4};
+        REQUIRE(delete_measures(score, 2, 1));
+        CHECK(durations() == std::vector<std::int64_t>(7, 960));
+    }
+}
+
+TEST_CASE("a region that holds a tie is not reversed", "[score-ir][mutation][ties]") {
+    // Reversed, the tie would absorb the first note of bar 2.
+    auto score = make_plain_notes(2);
+    note_at(score, 1).tie_forward = true;
+    const auto before = score;
+    CHECK_FALSE(retrograde_region(score, ScoreRegion{SCORE_START, {2, Beat::zero()}, {}}));
+    CHECK(score_to_json(score) == score_to_json(before));
+}
+
+TEST_CASE("a reversed note takes the dynamic in force where it arrives",
+          "[score-ir][mutation][dynamics]") {
+    auto score = make_plain_notes(2);
+    note_at(score, 1).dynamic = DynamicLevel::p;
+    auto& events = score.parts[0].measures[0].voices[0].events;
+    std::get<NoteGroup>(events[1].payload).duration = Beat{1, 4};
+    events.push_back(events[1]);
+    events[2].id = EventId{12};
+    events[2].offset = Beat{3, 4};
+    REQUIRE(velocities(score) == std::vector<int>(5, 56));
+    REQUIRE(retrograde_region(score, ScoreRegion{SCORE_START, {2, Beat::zero()}, {}}));
+    CHECK(velocities(score) == std::vector<int>{88, 88, 56, 56, 56});
+}
+
+TEST_CASE("a new dynamic replaces a written level", "[score-ir][mutation][dynamics]") {
+    auto score = make_plain_notes(1);
+    note_at(score, 1).velocity.written = DynamicLevel::p;
+    if (GENERATE(true, false))
+        REQUIRE(set_dynamic(score, PartId{100}, SCORE_START, DynamicLevel::ff));
+    else
+        REQUIRE(set_dynamic_region(
+            score, ScoreRegion{SCORE_START, {1, Beat{1, 4}}, {}}, DynamicLevel::ff));
+    CHECK(velocities(score) == std::vector<int>{116, 116});
+}
+
+TEST_CASE("an edit that takes a dynamic away leaves later notes as they sound",
+          "[score-ir][mutation][dynamics]") {
+    auto score = make_plain_notes(4);
+    note_at(score, 1).velocity.written = DynamicLevel::p;
+    const ScoreRegion opening{SCORE_START, {1, Beat{1, 2}}, {}};
+    const auto remove = [&](Score& edited) {
+        switch (GENERATE(0, 1, 2)) {
+        case 0:
+            return delete_event(edited, EventId{10}).has_value();
+        case 1:
+            return delete_region(edited, opening).has_value();
+        default:
+            return modify_velocity(edited, EventId{10}, 0, VelocityValue{{}, 56}).has_value();
+        }
+    };
+    const auto last_seven = [](const Score& edited) {
+        auto result = velocities(edited);
+        return std::vector<int>(result.end() - 7, result.end());
+    };
+    SECTION("outside a hairpin exactly, without a new mark") {
+        REQUIRE(remove(score));
+        CHECK(last_seven(score) == std::vector<int>(7, 56));
+        CHECK_FALSE(note_at(score, 1, 1).dynamic);
+    }
+    SECTION("in a hairpin from the nearest level") {
+        // From p it has risen 15 to 71 at the second note, and mp is 72.
+        score.parts[0].hairpins = {
+            Hairpin{SCORE_START, {3, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff}};
+        REQUIRE(delete_event(score, EventId{10}));
+        CHECK(note_at(score, 1, 1).dynamic == DynamicLevel::mp);
+        CHECK(velocities(score) == std::vector<int>{72, 87, 101, 56, 56, 56, 56});
+    }
+    SECTION("and a hairpin keeps the target it implied") {
+        // rfz is 110, so its diminuendo falls from f to mf. The ff in force once it has gone
+        // is as near, but falls only to f.
+        note_at(score, 1).velocity.written = DynamicLevel::ff;
+        note_at(score, 1, 1).dynamic = DynamicLevel::rfz;
+        score.parts[0].hairpins = {
+            Hairpin{{2, Beat::zero()}, {4, Beat::zero()}, HairpinType::Diminuendo, std::nullopt}};
+        REQUIRE(delete_event(score, EventId{11}));
+        CHECK(score.parts[0].hairpins[0].target == DynamicLevel::mf);
+        CHECK(velocities(score) == std::vector<int>{116, 116, 109, 102, 95, 110, 110});
+    }
+}
+
+TEST_CASE("a merged view states the velocities of its source", "[score-ir][view][dynamics]") {
+    auto score = make_plain_notes(3);
+    score.parts.push_back(score.parts[0]);
+    auto& second = score.parts[1];
+    second.id = PartId{101};
+    for (auto& measure : second.measures)
+        for (auto& event : measure.voices[0].events) {
+            event.id.value += 500;
+            std::get<NoteGroup>(event.payload).notes[0].pitch = SpelledPitch{4, 0, 4};
+        }
+    // The upper Part has a crescendo and the lower one an f that goes on.
+    note_at(score, 1).dynamic = DynamicLevel::p;
+    score.parts[0].hairpins = {
+        Hairpin{SCORE_START, {3, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff}};
+    auto& forte = std::get<NoteGroup>(second.measures[0].voices[0].events[0].payload).notes[0];
+    forte.dynamic = DynamicLevel::f;
+    const bool family = GENERATE(true, false);
+    const auto view = [&] {
+        REQUIRE(is_compilable(score));
+        auto result = family ? short_score(score, ScoreId{2}) : piano_reduction(score, ScoreId{2});
+        REQUIRE(result);
+        CHECK(is_compilable(*result));
+        return *result;
+    };
+    const auto heard = [](const Score& reduced, int pitch) {
+        const auto midi = compile_to_midi(reduced, 480);
+        REQUIRE(midi);
+        std::vector<int> result;
+        for (const auto& note : midi->midi.notes)
+            if (note.note == pitch) result.push_back(note.velocity);
+        return result;
+    };
+    SECTION("through a hairpin and carried dynamics") {
+        const auto reduced = view();
+        CHECK(heard(reduced, 60) == std::vector<int>{56, 71, 86, 101, 56, 56});
+        CHECK(heard(reduced, 67) == std::vector<int>(6, 104));
+        CHECK(reduced.parts[0].hairpins.empty());
+        // The marks that hold are kept, and none is added.
+        int marks = 0;
+        for (const auto& measure : reduced.parts[0].measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    if (const auto* group = event.as_note_group())
+                        for (const auto& note : group->notes)
+                            marks += note.dynamic ? 1 : 0;
+        CHECK(marks == 2);
+    }
+    SECTION("a mark stays on the attack of a note that is divided") {
+        auto& events = second.measures[0].voices[0].events;
+        events.pop_back();
+        std::get<NoteGroup>(events[0].payload).duration = Beat{1, 1};
+        forte.dynamic.reset();
+        forte.velocity.written = DynamicLevel::f;
+        const auto reduced = view();
+        CHECK(heard(reduced, 67) == std::vector<int>(5, 104));
+        int pieces = 0;
+        int marks = 0;
+        for (const auto& voice : reduced.parts[0].measures[0].voices)
+            for (const auto& event : voice.events)
+                if (const auto* group = event.as_note_group())
+                    for (const auto& note : group->notes) {
+                        pieces += note.pitch == forte.pitch ? 1 : 0;
+                        marks += note.velocity.written ? 1 : 0;
+                    }
+        CHECK(pieces == 2);
+        CHECK(marks == 1);
+    }
+    SECTION("a mark inside the hairpin is not heard there") {
+        note_at(score, 2).dynamic = DynamicLevel::pp;
+        const auto reduced = view();
+        CHECK(heard(reduced, 60) == std::vector<int>{56, 71, 86, 101, 40, 40});
+    }
+    SECTION("with the balance of the Part, which scales an accent too") {
+        // f is 104 and an accent adds 20; Background is 0.7 of that.
+        forte.articulation = ArticulationType::Accent;
+        OrchestrationAnnotation soft;
+        soft.part_id = PartId{101};
+        soft.start = SCORE_START;
+        soft.end = ScoreTime{2, Beat::zero()};
+        soft.role = TexturalRole::HarmonicFill;
+        soft.dynamic_balance = DynamicBalance::Background;
+        score.orchestration_annotations = {soft};
+        CHECK(heard(view(), 67) == std::vector<int>{87, 73, 104, 104, 104, 104});
+        // (12 + 40) * 0.7 is 36, less than sforzando adds by itself, so 1 + 40 remains.
+        forte.dynamic = DynamicLevel::pppp;
+        forte.articulation = ArticulationType::Sforzando;
+        CHECK(heard(view(), 67) == std::vector<int>{41, 8, 12, 12, 12, 12});
+        // Foreground scales nothing, so a mark whose sforzando is capped at 127 still holds.
+        forte.dynamic = DynamicLevel::fff;
+        score.orchestration_annotations[0].dynamic_balance = DynamicBalance::Foreground;
+        const auto reduced = view();
+        CHECK(heard(reduced, 67) == std::vector<int>{127, 123, 123, 123, 123, 123});
+        int marks = 0;
+        for (const auto& voice : reduced.parts[0].measures[0].voices)
+            for (const auto& event : voice.events)
+                if (const auto* group = event.as_note_group())
+                    marks += static_cast<int>(
+                        std::ranges::count(group->notes, DynamicLevel::fff, &Note::dynamic));
+        CHECK(marks == 1);
+    }
+}
+
+TEST_CASE("a skeleton keeps what a removed note stated", "[score-ir][view][dynamics]") {
+    auto score = make_plain_notes(2);
+    auto& chord = std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload);
+    chord.notes.push_back(Note{SpelledPitch{2, 0, 4}, VelocityValue{}});
+    chord.notes[0].dynamic = DynamicLevel::p;
+    HarmonicAnnotation harmony;
+    harmony.position = SCORE_START;
+    harmony.duration = Beat{2, 1};
+    harmony.chord.root = PitchClass{4};
+    harmony.chord.quality = "minor";
+    harmony.chord.notes = {64, 67, 71};
+    harmony.roman_numeral = "iii";
+    harmony.non_chord_tones = {{EventId{10}, 0, NonChordToneType::Suspension}};
+    score.harmonic_annotations = {harmony};
+    OrchestrationAnnotation balance;
+    balance.part_id = PartId{100};
+    balance.start = {2, Beat::zero()};
+    balance.end = {3, Beat::zero()};
+    balance.role = TexturalRole::HarmonicFill;
+    balance.dynamic_balance = DynamicBalance::Background;
+    score.orchestration_annotations = {balance};
+    REQUIRE(is_compilable(score));
+    REQUIRE(velocities(score) == std::vector<int>{56, 56, 56, 39, 39});
+    const auto view = harmonic_skeleton(score, ScoreId{2});
+    CHECK(is_compilable(view));
+    CHECK(velocities(view) == std::vector<int>{56, 56, 39, 39});
+}
+
+TEST_CASE("a cue leaves room for a Direction inside it", "[score-ir][view]") {
+    auto score = make_plain_notes(2);
+    score.parts.push_back(make_valid_score(2).parts[0]);
+    score.parts[1].id = PartId{101};
+    ScoreDirection text;
+    text.type = DirectionType::Text;
+    text.text = "ready";
+    score.parts[1].measures[1].voices[0].events.push_back(Event{EventId{77}, Beat{1, 8}, text});
+    REQUIRE(is_compilable(score));
+    const auto view = part_extract(score, ScoreId{2}, PartId{101}, 1);
+    REQUIRE(view);
+    CHECK(is_compilable(*view));
+    CHECK(view->parts[0].measures[1].voices[0].events.size() == 3);
 }

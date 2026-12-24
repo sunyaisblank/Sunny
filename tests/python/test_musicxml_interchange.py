@@ -1333,7 +1333,7 @@ def test_mido_reads_the_silence_that_ends_the_score(tmp_path, monkeypatch, sound
 
 
 def test_marks_at_the_score_end_follow_edits_through_the_server(tmp_path, monkeypatch):
-    """Bars added, deleted and resized over MCP move the marks, and undo puts them back."""
+    """Bars added and deleted over MCP place the marks, and undo puts them back."""
     exporter = ScoreExporter(tmp_path, monkeypatch)
     parts, changes = end_marks_score("final_bar")
     exporter.export("score_compile_to_lilypond", parts, **changes)
@@ -1352,11 +1352,13 @@ def test_marks_at_the_score_end_follow_edits_through_the_server(tmp_path, monkey
         return [(bar, offset, kind) for kind in (10, 6, 12)]
 
     stored = at(2, Fraction(3, 4))
+    # Only the final barline goes on to the new end. The ottava and the pedal close bar 2.
+    appended = [(3, Fraction(0), 10), (3, Fraction(0), 12), (4, Fraction(3, 4), 6)]
     with exporter.process.start() as client:
         _call(client, "workspace_open", path=exporter.process.path)
         assert marks(client) == stored
         for tool, arguments, moved in (
-            ("score_insert_measures", {"after_bar": 2, "count": 2}, at(4, Fraction(3, 4))),
+            ("score_insert_measures", {"after_bar": 2, "count": 2}, appended),
             ("score_delete_measures", {"bar": 2, "count": 1}, at(1, Fraction(1))[1:]),
         ):
             _call(client, tool, score_id=1, **arguments)
@@ -1367,7 +1369,11 @@ def test_marks_at_the_score_end_follow_edits_through_the_server(tmp_path, monkey
         _call(client, "workspace_save", path=exporter.process.path)
     with exporter.process.start() as client:
         _call(client, "workspace_open", path=exporter.process.path)
-        assert marks(client) == at(3, Fraction(3, 4))
+        assert marks(client) == [
+            (3, Fraction(0), 10),
+            (3, Fraction(0), 12),
+            (3, Fraction(3, 4), 6),
+        ]
 
 
 @pytest.mark.parametrize(
