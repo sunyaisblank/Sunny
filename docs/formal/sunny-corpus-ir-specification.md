@@ -1061,7 +1061,16 @@ local statistics and unavailable evidence.
 | `GetCorpusStatistics` | — | Aggregate statistics across the entire corpus |
 | `MostDistinctiveFeature` | composer_id, domain | Single most statistically distinctive feature |
 
-`get_corpus_json` returns the data for `ListComposers`, `ListWorks` and `GetCorpusStatistics`.
+`list_composer_profiles` and `list_corpus_works` return identities and descriptive data in ascending
+ID order. Both accept a `limit` of 1–200 (default 50). Start with no cursor, then pass each
+non-null `next_after_id` as the exclusive `after_id` on the next request with the same filters.
+The final page returns `next_after_id: null`. Each page reads the current session. Composer
+filter `name_contains` is a case-sensitive substring. Work filter `composer_id` selects the
+current owner, with 0 for unassigned works. A composer's `work_count` includes catalogue entries
+without an analysis. Only analysed works contribute to `sample_size`.
+
+`get_corpus_json` returns the data for `GetCorpusStatistics` together with full profiles and works.
+For a corpus too large for one MCP reply, use the paged tools and `workspace_save`.
 Pattern search is limited to `get_progression_examples` and `find_examples`.
 `MostDistinctiveFeature` is reserved and has no tool.
 
@@ -1110,7 +1119,9 @@ Pattern search is limited to `get_progression_examples` and `find_examples`.
 
 | Tool | Description |
 |------|-------------|
-| `get_work_analysis` | Return one work's complete analysis with each domain's method and availability |
+| `list_composer_profiles` | Page through composers and their work and analysis counts |
+| `list_corpus_works` | Page through work IDs, metadata and analysis status, optionally by owner |
+| `get_work_analysis` | Return one work's metadata, ingestion confidence and complete analysis with each domain's method and availability |
 | `validate_corpus` | Validate the corpus and return diagnostics, with `valid` (no Error diagnostic) and `loadable` (no load-blocking structural Error) |
 | `get_corpus_json` | Serialise the complete in-memory corpus |
 
@@ -1118,10 +1129,10 @@ Pattern search is limited to `get_progression_examples` and `find_examples`.
 
 1. **Collect**: Gather MIDI or MusicXML files for a composer.
 2. **Create profile**: `create_composer_profile("Sergei Rachmaninov", birth_year=1873, death_year=1943)`.
-3. **Ingest**: call `ingest_batch` with an array of `{title, midi_base64/musicxml, composer_id, format}` objects. Each supplied document is processed through the ingestion pipeline (§1).
-4. **Assign**: `assign_work_to_composer(work_id, composer_id)` for each ingested work. Set metadata: title, opus, year, instrumentation, whether it is a reduction.
+3. **Ingest** with `ingest_batch`. Each object in `works` carries `title`, `composer_id`, and either `format: "midi"` with `midi_base64` or `format: "musicxml"` with `musicxml`. Batch MIDI accepts the legacy key `data` in place of `midi_base64`. Supplying both is an error. MIDI can include `quantise_grid` in divisions per whole note (1–65535).
+4. **Inspect the receipts** in input order. Successful entries receive consecutive work IDs, join their composers and are analysed automatically. Rejected entries report an error and consume no IDs. The accepted set is published together after the affected profiles have been refreshed. Single and batch imports and `set_work_metadata` accept `opus`, `year_composed`, `instrumentation`, `genre`, `source_description`, `is_reduction`, `original_instrumentation`, `movement` and `tags`. Record the source edition in `source_description`.
 5. **Assign periods** (optional): `assign_work_to_period(work_id, composer_id, "Early")`, etc.
-6. **Analyse**: `analyze_work(work_id)` for each work. This runs the full analytical decomposition (§2) using the theory engine and synchronously refreshes affected composer and period aggregates.
+6. **Review evidence** with `get_work_analysis(work_id)`. An explicit `analyze_work(work_id)` repeats the analytical decomposition (§2) and refreshes composer and period aggregates.
 7. **Verify/rebuild profile** (optional): `rebuild_style_profile(composer_id)` deterministically recomputes the composer and period StyleProfiles from their analysed work memberships. Normal lifecycle workflows already perform this refresh; the explicit operation is useful after assembling or migrating a value outside those workflows.
 8. **Detect signatures**: `detect_signature_patterns(composer_id)`. This reports descriptive harmonic-bigram contrasts against other composers, with explicit observation denominators and unavailable comparison evidence.
 9. **Query**: The profile is now available for composition-time queries.

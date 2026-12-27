@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <sunny/core/corpus/serialization.hpp>
 #include <sunny/core/corpus/validation.hpp>
+#include <sunny/core/corpus/workflows.hpp>
 #include <sunny/core/detail/serialization_integer.hpp>
 #include <sunny/core/mix/serialization.hpp>
 #include <sunny/core/mix/validation.hpp>
@@ -734,13 +735,15 @@ WorkspaceState decode(const json& document) {
     const auto version = detail::checked_integer<int>(document.at("version"), "workspace version");
     if (version != 1 && version != WORKSPACE_SCHEMA_VERSION)
         deny("workspace: unsupported envelope version");
-    auto canonical = document;
+    json migrated;
     if (version == 1) {
-        if (canonical.contains("native_realization"))
+        if (document.contains("native_realization"))
             deny("workspace version 1 cannot contain native realization metadata");
-        canonical["native_realization"] = {{"workspace_namespace", new_workspace_namespace()},
-                                           {"history_base_directory", nullptr}};
+        migrated = document;
+        migrated["native_realization"] = {{"workspace_namespace", new_workspace_namespace()},
+                                          {"history_base_directory", nullptr}};
     }
+    const auto& canonical = version == 1 ? migrated : document;
     exact_fields(canonical,
                  {"format",
                   "version",
@@ -1041,18 +1044,44 @@ WorkspaceResult<std::string> read_bytes(const std::filesystem::path& path) {
     return bytes;
 }
 
-json parse_bytes(const std::string& bytes) {
-    std::vector<std::set<std::string>> keys;
-    return json::parse(bytes, [&](int, json::parse_event_t event, json& value) {
-        if (event == json::parse_event_t::object_start)
-            keys.emplace_back();
-        else if (event == json::parse_event_t::key &&
-                 !keys.back().insert(value.get<std::string>()).second)
-            deny("Workspace JSON has duplicate field '" + value.get<std::string>() + "'");
-        else if (event == json::parse_event_t::object_end)
-            keys.pop_back();
+/// Refuses a repeated field, which json::parse would resolve to its last value.
+struct UniqueFields : json::json_sax_t {
+    std::vector<std::set<std::string>> objects;
+
+    bool start_object(std::size_t) override {
+        objects.emplace_back();
         return true;
-    });
+    }
+    bool key(std::string& name) override {
+        const auto [field, inserted] = objects.back().insert(std::move(name));
+        if (!inserted) deny("Workspace JSON has duplicate field '" + *field + "'");
+        return true;
+    }
+    bool end_object() override {
+        objects.pop_back();
+        return true;
+    }
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(json::number_integer_t) override { return true; }
+    bool number_unsigned(json::number_unsigned_t) override { return true; }
+    bool number_float(json::number_float_t, const std::string&) override { return true; }
+    bool string(std::string&) override { return true; }
+    bool binary(json::binary_t&) override { return true; }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    // json::parse reports the same syntax error with its position.
+    bool parse_error(std::size_t, const std::string&, const json::exception&) override {
+        return false;
+    }
+};
+
+json parse_bytes(const std::string& bytes) {
+    // A json::parse callback rescans every sibling when a value closes, which is
+    // quadratic in the number of composers or works. Check the fields first.
+    UniqueFields fields;
+    static_cast<void>(json::sax_parse(bytes, &fields));
+    return json::parse(bytes);
 }
 
 struct FileReplacement {
@@ -1545,6 +1574,10 @@ WorkspaceResult<json> import_workspace(const McpSession& session,
         merge(state.timbre.profiles, incoming->timbre.profiles, "timbre_profiles");
         merge(state.mix.graphs, incoming->mix.graphs, "mix_graphs");
         merge(state.project.projects, incoming->project.projects, "projects");
+        // Stored contrasts refer to the other composers in their original
+        // corpus. An import may change that comparison in both directions.
+        invalidate_signature_baseline(state.corpus.corpus, incoming->corpus.corpus.works);
+        invalidate_signature_baseline(incoming->corpus.corpus, state.corpus.corpus.works);
         merge(state.corpus.corpus.composers, incoming->corpus.corpus.composers, "corpus.composers");
         merge(state.corpus.corpus.works, incoming->corpus.corpus.works, "corpus.works");
         std::set<std::uint64_t> presets;

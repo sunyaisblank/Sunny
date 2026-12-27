@@ -38,7 +38,7 @@ reparse types are refused. UNC installation trees, shared-network project volume
 ARM release images and future Live versions are outside this production profile. Paths may contain
 spaces and Unicode; Docker bind-mount paths in these examples must not contain commas.
 
-Current source exposes 197 MCP tools, bridge protocol 47 and target snapshot schema 35. Treat
+Current source exposes 199 MCP tools, bridge protocol 47 and target snapshot schema 35. Treat
 `release.json`, its bridge contract and actual `tools/list` as the selected artifact's authority.
 A version-floor capability claim is not proof of edition, licensing, installed devices, native
 acceptance or sound. No exact host/version combination has completed all final qualification gates.
@@ -482,8 +482,14 @@ query supplies admissible evidence.
 The reader stays available while one worker runs tools. Typed request-ID cancellation reaches
 active/queued work; requests have a 120-second lifetime including queue time. Shutdown and observed
 stdin EOF revoke native admission, while EOF permits bounded local/read-only response drain.
-Unread stdout has a five-second budget and pending output is at most 64 MiB; output failure ends
-the session unsuccessfully. TCP resolution, connect, send/backpressure and receive have finite
+Unread stdout has a five-second budget, which each 64 KiB that the client takes renews, up to
+120 seconds for one reply. Pending output is at most 64 MiB. A reply too large
+for one line returns JSON-RPC `-32050` with `data.result_omitted`. For a tool, `data.tool_is_error`
+retains its original error flag. A mutation may have taken effect. Inspect the current state
+and reconcile any native receipt before proceeding. Never replay a mutation on this evidence.
+Use `list_composer_profiles` and `list_corpus_works` to inspect a large corpus in pages, and
+`workspace_save` to persist it in full. Output failure or queue saturation still ends the
+session unsuccessfully. TCP resolution, connect, send/backpressure and receive have finite
 budgets; partial requests are never replayed. A second native client receives busy while the
 admitted client retains the bridge. The runtime's pinned Python 3 serves an owned bounded resolver
 helper; it is separate from client Windows requirements. Cancellation or timeout does not prove

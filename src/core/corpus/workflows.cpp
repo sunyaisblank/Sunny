@@ -1359,6 +1359,51 @@ IngestedWork create_ingested_work(IngestedWorkId id, const WorkMetadata& metadat
     return work;
 }
 
+void invalidate_signature_baseline(CorpusDatabase& corpus,
+                                   const std::map<std::uint64_t, IngestedWork>& additions) {
+    if (!std::ranges::any_of(additions, [](const auto& item) {
+            return item.second.analysis_complete && item.second.metadata.composer.value != 0;
+        }))
+        return;
+    for (auto& [_, composer] : corpus.composers)
+        composer.style_profile.signature_patterns.clear();
+}
+
+Result<void> append_ingested_works(CorpusDatabase& corpus,
+                                   std::map<std::uint64_t, IngestedWork> additions) {
+    // Existing Scores and analyses stay in place. Prepare replacement composer
+    // nodes and their exact memberships before publishing any new work.
+    std::map<std::uint64_t, ComposerProfile> updated;
+    std::map<std::uint64_t, std::vector<const WorkAnalysis*>> analysed;
+    for (const auto& [key, work] : additions) {
+        if (key == 0 || key != work.id.value || work.metadata.period)
+            return std::unexpected(ErrorCode::CorpusInvalidParameter);
+        if (corpus.works.contains(key)) return std::unexpected(duplicate_id());
+        const auto owner = work.metadata.composer.value;
+        if (!owner) continue;
+        const auto composer = corpus.composers.find(owner);
+        if (composer == corpus.composers.end()) return std::unexpected(not_found());
+        auto& profile = updated.try_emplace(owner, composer->second).first->second;
+        profile.works.push_back(work.id);
+        if (work.analysis_complete) analysed[owner].push_back(&work.analysis);
+    }
+    // A catalogue entry without an analysis leaves the profile and its signatures as they are.
+    for (const auto& [owner, incoming] : analysed) {
+        auto analyses = collect_analyses(corpus, corpus.composers.at(owner).works);
+        analyses.insert(analyses.end(), incoming.begin(), incoming.end());
+        updated.at(owner).style_profile = build_style_profile(analyses);
+    }
+
+    // Transfer already allocated nodes. The maps use the same allocator and
+    // integer ordering, and the new work keys are disjoint.
+    invalidate_signature_baseline(corpus, additions);
+    corpus.works.merge(additions);
+    for (const auto& [owner, _] : updated)
+        corpus.composers.erase(owner);
+    corpus.composers.merge(updated);
+    return {};
+}
+
 Result<void> assign_work_to_composer(CorpusDatabase& corpus,
                                      IngestedWorkId work_id,
                                      ComposerProfileId composer_id) {

@@ -61,7 +61,10 @@ history, and deployment plans unchanged.
 
 Open explicitly replaces authored workspace state. Import merges complete valid snapshots and
 refuses store, composer, work, or shared-preset identity collisions; it never invents remapped
-identities. Both operations preserve the current session's allocator high-water values. Saving,
+identities. Importing owned analysed works changes the comparison baseline for existing composers.
+The import clears their signature patterns and does the equivalent for incoming composers when
+the current workspace adds owned analyses. Run `detect_signature_patterns` again against the
+combined corpus. Both operations preserve the current session's allocator high-water values. Saving,
 opening, and importing collect active reservations and publication floors and merge them with
 retained namespace history in a private candidate. Opening an older same-ID Score retains all
 observed typed identities even if another workspace removed the Score in between. Reopening the

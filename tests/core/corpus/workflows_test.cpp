@@ -179,6 +179,44 @@ TEST_CASE("composer reassignment refreshes derived profiles and invalidates sign
     CHECK(db.composers[1].style_profile.signature_patterns.empty());
 }
 
+TEST_CASE("appended works refresh only the evidence they change", "[corpus-ir][workflow]") {
+    auto db = make_corpus();
+    for (auto& [_, composer] : db.composers)
+        composer.style_profile.signature_patterns.push_back({});
+    const auto works_for = [&](std::uint64_t id, std::uint64_t owner, bool analysed) {
+        auto work = db.works.at(1);
+        work.id = IngestedWorkId{id};
+        work.metadata.composer = ComposerProfileId{owner};
+        work.analysis_complete = analysed;
+        return std::map<std::uint64_t, IngestedWork>{{id, work}};
+    };
+
+    // A catalogue entry carries no evidence about either composer.
+    const auto before = db.composers[1].style_profile;
+    REQUIRE(append_ingested_works(db, works_for(20, 1, false)));
+    CHECK(db.composers[1].works.back() == IngestedWorkId{20});
+    CHECK(db.composers[1].style_profile == before);
+    CHECK(db.composers[2].style_profile.signature_patterns.size() == 1);
+
+    // Refused additions leave every membership and profile alone.
+    const auto retained = db.composers[1].works;
+    auto mixed = works_for(21, 1, true);
+    mixed.merge(works_for(22, 9, true));
+    CHECK_FALSE(append_ingested_works(db, mixed));
+    CHECK_FALSE(append_ingested_works(db, works_for(20, 1, true)));
+    CHECK(db.composers[1].works == retained);
+    CHECK(db.composers[1].style_profile == before);
+    CHECK_FALSE(db.works.contains(21));
+
+    // An analysis joins its owner's profile and every other composer's baseline.
+    REQUIRE(append_ingested_works(db, works_for(21, 1, true)));
+    CHECK(db.composers[1].style_profile.sample_size == 6);
+    CHECK(db.composers[2].style_profile.sample_size == 3);
+    CHECK(db.composers[1].style_profile.signature_patterns.empty());
+    CHECK(db.composers[2].style_profile.signature_patterns.empty());
+    CHECK(style_profile_is_fresh(db, db.composers[1].works, db.composers[1].style_profile));
+}
+
 TEST_CASE("assign_work_to_composer fails for missing work", "[corpus-ir][workflow]") {
     CorpusDatabase db;
     db.composers[1] = create_composer_profile(ComposerProfileId{1}, "Bach");

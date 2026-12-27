@@ -172,6 +172,30 @@ def test_tied_transposing_tuplet_exports_are_independently_parsed(workspace_proc
         assert "error" in client.call("score_export_midi", score_id=1, ppq=32768)
 
 
+def _lilypond_command(configured: str, directory: Path) -> list[str]:
+    """Keep a literal executable path intact, including Windows separators and spaces."""
+    if os.path.isfile(configured):
+        return [str(Path(configured).absolute())]
+    return [token.format(workspace_dir=str(directory)) for token in shlex.split(configured)]
+
+
+def test_lilypond_command_preserves_paths_and_command_templates(tmp_path):
+    """Resolve literal paths before changing directory, and expand templates after splitting."""
+    executable = tmp_path / "LilyPond 2.24" / "lilypond.exe"
+    executable.parent.mkdir()
+    executable.touch()
+    assert _lilypond_command(str(executable), tmp_path) == [str(executable)]
+    command = "docker run -v '{workspace_dir}:/data' image lilypond"
+    assert _lilypond_command(command, executable.parent) == [
+        "docker",
+        "run",
+        "-v",
+        f"{executable.parent}:/data",
+        "image",
+        "lilypond",
+    ]
+
+
 def test_lilypond_parser_preserves_written_tied_tuplet(workspace_process, tmp_path):
     """The actual 2.24 parser accepts the export and preserves hand-derived written timing."""
     configured = os.environ.get("SUNNY_LILYPOND_COMMAND")
@@ -186,7 +210,7 @@ def test_lilypond_parser_preserves_written_tied_tuplet(workspace_process, tmp_pa
     (tmp_path / "phrase.ly").write_text(
         source.replace("\\layout { }", "\\layout { }\n  \\midi { }"), encoding="utf-8"
     )
-    command = [token.format(workspace_dir=str(tmp_path)) for token in shlex.split(configured)]
+    command = _lilypond_command(configured, tmp_path)
     parsed = subprocess.run(
         # LilyPond's default MIDI extension differs between Windows and Linux.
         [*command, "-dmidi-extension=midi", "--output=phrase", "phrase.ly"],

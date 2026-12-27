@@ -506,6 +506,80 @@ nlohmann::json tool_result(nlohmann::json result, bool is_error, bool modern) {
     return response;
 }
 
+// A response can exceed the entire output budget even when the reader is
+// healthy. Encode one reply at a time, including the escaping of the text
+// copy. For legacy batches, retain as many full replies as fit on the line.
+class ResponseLine {
+  public:
+    explicit ResponseLine(bool batch) : batch_(batch), bytes_(batch ? 2 : 0) {}
+
+    void add(const nlohmann::json& response) {
+        if (response.is_null()) return;
+        Part part{response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                  request_id_or_null(response),
+                  std::nullopt,
+                  response.contains("result")};
+        if (part.can_omit && response.at("result").contains("isError"))
+            part.tool_is_error = response.at("result").at("isError").get<bool>();
+        bytes_ += part.text.size() + 1; // comma, or the final newline
+        parts_.push_back(std::move(part));
+        while (bytes_ > MCP_MAX_OUTPUT_BYTES) {
+            const auto largest = std::ranges::max_element(parts_, {}, [](const Part& item) {
+                return item.can_omit ? item.text.size() : std::size_t{0};
+            });
+            if (!largest->can_omit) break; // queue admission remains the final bound
+            largest->can_omit = false;
+            auto replacement = largest->size_error();
+            if (replacement.size() >= largest->text.size()) continue;
+            bytes_ -= largest->text.size() - replacement.size();
+            largest->text = std::move(replacement);
+        }
+    }
+
+    [[nodiscard]] std::string finish() {
+        if (parts_.empty()) return {};
+        if (!batch_) return std::move(parts_.front().text);
+        std::string line;
+        line.reserve(bytes_);
+        for (const auto& part : parts_) {
+            line += line.empty() ? '[' : ',';
+            line += part.text;
+        }
+        line += ']';
+        return line;
+    }
+
+  private:
+    struct Part {
+        std::string text;
+        nlohmann::json id;
+        std::optional<bool> tool_is_error;
+        bool can_omit;
+
+        [[nodiscard]] std::string size_error() const {
+            nlohmann::json data = {{"reason", "response_size_limit"},
+                                   {"result_omitted", true},
+                                   {"response_bytes", text.size()},
+                                   {"line_limit_bytes", MCP_MAX_OUTPUT_BYTES}};
+            std::string message = "Response omitted to fit the MCP line limit.";
+            if (tool_is_error) {
+                data["tool_is_error"] = *tool_is_error;
+                message += *tool_is_error ? " The tool reported an error."
+                                          : " The tool returned without reporting an error.";
+                message += " Do not replay a mutation. Inspect current state before proceeding.";
+            }
+            return nlohmann::json{
+                {"jsonrpc", "2.0"},
+                {"id", id},
+                {"error", {{"code", -32050}, {"message", message}, {"data", data}}}}
+                .dump();
+        }
+    };
+    bool batch_;
+    std::size_t bytes_;
+    std::vector<Part> parts_;
+};
+
 } // anonymous namespace
 
 void McpServer::register_tool(std::string name,
@@ -567,17 +641,13 @@ void McpServer::run(McpIo& io) {
         bool batch;
         std::vector<Entry> entries;
     };
-    struct Output {
-        std::string line;
-        std::chrono::steady_clock::time_point deadline;
-    };
     constexpr std::size_t MAX_QUEUED_MESSAGES = 16;
     constexpr std::size_t MAX_BATCH_ENTRIES = 1024;
     constexpr std::size_t MAX_QUEUED_OUTPUTS = 32;
     std::mutex queue_mutex, output_mutex;
     std::condition_variable ready, output_ready;
     std::deque<Group> queue;
-    std::deque<Output> outputs;
+    std::deque<std::string> outputs;
     std::size_t output_bytes = 0;
     bool closed = false, output_closed = false;
     std::atomic<bool> io_failed{false};
@@ -591,8 +661,10 @@ void McpServer::run(McpIo& io) {
     };
     // The reader never writes or waits for a writer. The finite production
     // adapter makes unread stdout revoke the entire session within five seconds.
-    const auto write_line = [&](const nlohmann::json& message) {
-        auto line = message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+    // A client that keeps reading renews that budget, up to a limit for each line.
+    const auto write_line = [&](std::string line) {
+        if (line.empty()) return;
+        line += '\n';
         bool overflow = false;
         {
             std::lock_guard output_lock(output_mutex);
@@ -601,8 +673,7 @@ void McpServer::run(McpIo& io) {
                        line.size() > MCP_MAX_OUTPUT_BYTES - output_bytes;
             if (!overflow) {
                 output_bytes += line.size();
-                outputs.push_back(
-                    {std::move(line), std::chrono::steady_clock::now() + MCP_OUTPUT_TIMEOUT});
+                outputs.push_back(std::move(line));
             }
         }
         if (overflow)
@@ -623,16 +694,16 @@ void McpServer::run(McpIo& io) {
             if (!full) queue.push_back(std::move(group));
         }
         if (full) {
-            auto errors = nlohmann::json::array();
+            ResponseLine errors(group.batch);
             for (const auto& entry : group.entries) {
                 retire_request(entry.control);
-                errors.push_back(entry.error.is_null()
-                                     ? make_error(request_id_or_null(entry.message),
-                                                  -32000,
-                                                  "Request queue is full; no tool began")
-                                     : entry.error);
+                errors.add(entry.error.is_null()
+                               ? make_error(request_id_or_null(entry.message),
+                                            -32000,
+                                            "Request queue is full; no tool began")
+                               : entry.error);
             }
-            write_line(group.batch ? errors : errors.front());
+            write_line(errors.finish());
         } else {
             // The reader selects the version here, so the lines after an
             // initialize follow it even before the worker has answered.
@@ -669,7 +740,7 @@ void McpServer::run(McpIo& io) {
         writer = std::thread([&] {
             try {
                 for (;;) {
-                    Output output{};
+                    std::string line;
                     {
                         std::unique_lock output_lock(output_mutex);
                         output_ready.wait_for(output_lock, std::chrono::milliseconds(50), [&] {
@@ -677,16 +748,23 @@ void McpServer::run(McpIo& io) {
                         });
                         if (!running_.load() || (outputs.empty() && output_closed)) return;
                         if (outputs.empty()) continue;
-                        output = std::move(outputs.front());
+                        line = std::move(outputs.front());
                         outputs.pop_front();
                     }
-                    if (!io.write(output.line, output.deadline, running_)) {
-                        abort();
-                        return;
+                    const auto limit = std::chrono::steady_clock::now() + MCP_OUTPUT_LINE_TIMEOUT;
+                    for (std::string_view rest = line; !rest.empty();) {
+                        const auto part = rest.substr(0, MCP_OUTPUT_PART_BYTES);
+                        const auto deadline =
+                            std::min(limit, std::chrono::steady_clock::now() + MCP_OUTPUT_TIMEOUT);
+                        if (!io.write(part, deadline, running_)) {
+                            abort();
+                            return;
+                        }
+                        rest.remove_prefix(part.size());
                     }
                     {
                         std::lock_guard output_lock(output_mutex);
-                        output_bytes -= output.line.size();
+                        output_bytes -= line.size();
                     }
                 }
             } catch (...) {
@@ -707,7 +785,7 @@ void McpServer::run(McpIo& io) {
                         group = std::move(queue.front());
                         queue.pop_front();
                     }
-                    auto responses = nlohmann::json::array();
+                    ResponseLine responses(group.batch);
                     for (auto& entry : group.entries) {
                         RequestControlScope scope(entry.control);
                         nlohmann::json response;
@@ -719,9 +797,9 @@ void McpServer::run(McpIo& io) {
                                 request_id_or_null(entry.message), -32603, "Internal error");
                         }
                         retire_request(entry.control);
-                        if (!response.is_null()) responses.push_back(std::move(response));
+                        responses.add(response);
                     }
-                    if (!responses.empty()) write_line(group.batch ? responses : responses.front());
+                    write_line(responses.finish());
                 }
             } catch (...) {
                 abort();

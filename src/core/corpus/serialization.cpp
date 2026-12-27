@@ -1850,6 +1850,14 @@ json work_analysis_to_json(const WorkAnalysis& analysis) {
     return work_analysis_j_v3(analysis);
 }
 
+json work_metadata_to_json(const WorkMetadata& metadata) {
+    return metadata_j(metadata);
+}
+
+json ingestion_confidence_to_json(const IngestionConfidence& confidence) {
+    return confidence_j(confidence);
+}
+
 json composer_profile_to_json(const ComposerProfile& profile) {
     json work_ids = json::array();
     for (const auto& w : profile.works)

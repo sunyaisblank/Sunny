@@ -44,6 +44,10 @@ constexpr int CORPUS_IR_SCHEMA_VERSION = 5;
 /** Serialise the current embedded analysis record, without its enclosing Score. */
 [[nodiscard]] nlohmann::json work_analysis_to_json(const WorkAnalysis& analysis);
 
+/** Serialise the descriptive fields without materialising the embedded Score. */
+[[nodiscard]] nlohmann::json work_metadata_to_json(const WorkMetadata& metadata);
+[[nodiscard]] nlohmann::json ingestion_confidence_to_json(const IngestionConfidence& confidence);
+
 /**
  * @brief Serialise a ComposerProfile to JSON.
  */

@@ -12,6 +12,10 @@ using namespace sunny::infrastructure;
 using json = nlohmann::json;
 
 namespace {
+// One 4/4 bar at 96 PPQ with four quarter notes (MIDI 60, 62, 64, 65).
+constexpr auto scale_midi =
+    "TVRoZAAAAAYAAAABAGBNVHJrAAAALAD/WAQEAhgIAJA8UGCAPAAAkD5QYIA+AACQQFBggEAAAJBBUGCAQQAA/y8A";
+
 json field_call(McpServer& server, const std::string& name, const json& args) {
     const auto reply = server.process_request({{"jsonrpc", "2.0"},
                                                {"id", 1},
@@ -36,6 +40,129 @@ std::shared_ptr<CorpusSession> field_session(const std::vector<WorkAnalysis>& an
     return session;
 }
 } // namespace
+
+TEST_CASE("batch ingestion preserves successful receipts across malformed entries and reload",
+          "[mcp][corpus][ingestion]") {
+    auto session = std::make_shared<CorpusSession>();
+    McpServer server;
+    register_corpus_tools(server, session);
+    REQUIRE(field_call(server, "create_composer_profile", {{"name", "First"}})["composer_id"] == 1);
+    REQUIRE(field_call(server, "create_composer_profile", {{"name", "Second"}})["composer_id"] ==
+            2);
+    const json work = {{"title", "Scale"},
+                       {"composer_id", 1},
+                       {"format", "midi"},
+                       {"midi_base64", scale_midi},
+                       {"source_description", "Test edition, page 2"},
+                       {"movement", "I"},
+                       {"is_reduction", true},
+                       {"original_instrumentation", "Quartet"},
+                       {"tags", {"scale", "test"}},
+                       {"year_composed", 1810}};
+    auto entries = json::array({work});
+    const json invalid = {{"title", 5},
+                          {"composer_id", -1},
+                          {"format", false},
+                          {"year_composed", 70000},
+                          {"tags", {7}},
+                          {"midi_base64", "AA=="},
+                          {"data", "AQ=="},
+                          {"quantise_grid", "16"}};
+    for (const auto& [key, value] : invalid.items()) {
+        auto malformed = work;
+        malformed[key] = value;
+        entries.push_back(std::move(malformed));
+    }
+    entries.push_back(
+        {{"title", "Legacy"}, {"composer_id", 2}, {"format", "midi"}, {"data", scale_midi}});
+    entries.push_back(work);
+    auto batch = field_call(server, "ingest_batch", {{"works", entries}});
+    REQUIRE(batch["count"] == entries.size());
+    const auto& receipts = batch["results"];
+    REQUIRE(receipts.size() == entries.size());
+    REQUIRE(receipts[0]["work_id"] == 1);
+    for (std::size_t index = 1; index + 2 < receipts.size(); ++index) {
+        CAPTURE(entries[index]);
+        CHECK(receipts[index].contains("error"));
+        CHECK_FALSE(receipts[index].contains("work_id"));
+    }
+    CHECK(receipts[receipts.size() - 2]["work_id"] == 2);
+    CHECK(receipts.back()["work_id"] == 3);
+    CHECK(session->next_work_id == 4);
+    auto loaded = corpus_from_json_string(corpus_to_json_string(session->corpus));
+    REQUIRE(loaded);
+    session->corpus = std::move(*loaded);
+    const auto profile = field_call(server, "query_style_profile", {{"composer_id", 1}});
+    CHECK(profile["sample_size"] == 2);
+    CHECK(profile["profile"]["melodic_profile"]["conjunct_proportion"] == 1.0f);
+    CHECK(profile["availability"]["melodic"]["fields"]["conjunct_proportion"]["computed_works"] ==
+          2);
+    CHECK(field_call(server, "query_style_profile", {{"composer_id", 2}})["sample_size"] == 1);
+    const auto analysed = field_call(server, "get_work_analysis", {{"work_id", 1}});
+    CHECK(analysed["ingestion_confidence"]["source_format"] == "midi");
+    for (const auto* key : {"source_description",
+                            "movement",
+                            "is_reduction",
+                            "original_instrumentation",
+                            "tags",
+                            "year_composed"}) {
+        CAPTURE(key);
+        CHECK(analysed["metadata"][key] == work[key]);
+    }
+}
+
+TEST_CASE("corpus discovery uses exclusive identity cursors and excludes embedded scores",
+          "[mcp][corpus][discovery]") {
+    McpServer server;
+    register_corpus_tools(server);
+    for (const auto* name : {"North", "South", "North East"})
+        REQUIRE(field_call(server, "create_composer_profile", {{"name", name}})
+                    .contains("composer_id"));
+    REQUIRE(field_call(server,
+                       "ingest_midi",
+                       {{"title", "Scale"},
+                        {"composer_id", 1},
+                        {"midi_base64", scale_midi},
+                        {"source_description", "First edition"}})["work_id"] == 1);
+    for (const auto owner : {2, 1})
+        REQUIRE(
+            field_call(
+                server,
+                "create_ingested_work",
+                {{"title", "Catalogue entry"}, {"source_format", "manual"}, {"composer_id", owner}})
+                .contains("work_id"));
+    const auto page =
+        field_call(server, "list_composer_profiles", {{"limit", 1}, {"name_contains", "North"}});
+    REQUIRE(page["composers"].size() == 1);
+    CHECK(page["composers"][0]["name"] == "North");
+    CHECK(page["composers"][0]["work_count"] == 2);
+    CHECK(page["composers"][0]["sample_size"] == 1);
+    CHECK(page["next_after_id"] == 1);
+    const auto next = field_call(server,
+                                 "list_composer_profiles",
+                                 {{"after_id", page["next_after_id"]}, {"name_contains", "North"}});
+    REQUIRE(next["composers"].size() == 1);
+    CHECK(next["composers"][0]["composer_id"] == 3);
+    CHECK(next.at("next_after_id").is_null());
+    const auto works = field_call(server, "list_corpus_works", {{"composer_id", 1}, {"limit", 1}});
+    REQUIRE(works["works"].size() == 1);
+    const auto& first = works["works"][0];
+    CHECK(first["metadata"]["source_description"] == "First edition");
+    CHECK(first["analysis_complete"] == true);
+    CHECK_FALSE(first.contains("score"));
+    CHECK_FALSE(first.contains("analysis"));
+    REQUIRE(works["next_after_id"] == 1);
+    const auto more = field_call(
+        server, "list_corpus_works", {{"composer_id", 1}, {"after_id", works["next_after_id"]}});
+    REQUIRE(more["works"].size() == 1);
+    CHECK(more["works"][0]["work_id"] == 3);
+    CHECK(more["works"][0]["analysis_complete"] == false);
+    CHECK(more.at("next_after_id").is_null());
+    for (const auto* name : {"list_composer_profiles", "list_corpus_works"}) {
+        CHECK(field_call(server, name, {{"limit", 0}}).contains("error"));
+        CHECK(field_call(server, name, {{"after_id", -1}}).contains("error"));
+    }
+}
 
 TEST_CASE("MCP profile fields distinguish no observations from measured zero",
           "[mcp][corpus][field-evidence]") {

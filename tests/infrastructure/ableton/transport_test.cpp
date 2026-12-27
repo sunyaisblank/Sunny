@@ -1173,25 +1173,36 @@ TEST_CASE("Cancellation after complete native frame is indeterminate and closes 
 
 TEST_CASE("Owning absolute request deadline caps the configured native exchange budget",
           "[bridge][transport][loopback][request-control]") {
-    std::atomic<int> requests{0};
+    std::atomic<int> timed_requests{0};
     ScriptedPeer peer({[&](net::Socket client) {
         const auto identity = read_frame(client);
         if (!identity || !answer_identity_request(client, *identity)) return;
-        if (read_frame(client)) ++requests;
-        (void)read_frame(client);
+        const auto warmup = read_frame(client);
+        if (!warmup || nlohmann::json::parse(*warmup).value("name", "") != "tempo") return;
+        write_bytes(client, frame(response_with_value("120.0")));
+        if (read_frame(client) != warmup) return;
+        ++timed_requests;
+        if (read_frame(client)) ++timed_requests;
     }});
     TcpTransport transport(loopback_config(peer.port()));
     REQUIRE(transport.connect());
+    // The first ordinary read performs the identity handshake. Complete it before
+    // starting the deadline for the read whose response the same peer withholds.
+    const auto request = tempo_request();
+    REQUIRE(transport.send(request).success);
     auto control = std::make_shared<RequestControl>(
         "number:4", "tools/call", std::chrono::steady_clock::now() + 100ms);
     RequestControlScope scope(control);
     const auto started = std::chrono::steady_clock::now();
-    const auto unknown = transport.send(tempo_request());
+    const auto unknown = transport.send(request);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
     CHECK_FALSE(unknown.success);
     CHECK(unknown.delivery == LomDeliveryState::SentWithoutValidResponse);
-    CHECK(std::chrono::steady_clock::now() - started < 350ms);
+    CHECK(control->expired());
+    CHECK(elapsed < 350ms);
+    CHECK_FALSE(transport.is_connected());
     peer.wait_for_closed_sessions(1);
-    CHECK(requests == 1);
+    CHECK(timed_requests == 1);
 }
 
 #ifdef _WIN32

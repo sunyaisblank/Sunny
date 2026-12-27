@@ -19,7 +19,6 @@
 #include <sunny/core/corpus/workflows.hpp>
 #include <sunny/core/detail/serialization_integer.hpp>
 #include <sunny/core/score/serialization_primitives.hpp>
-#include <sunny/infrastructure/compilation_workflows.hpp>
 #include <sunny/infrastructure/corpus/ingestion.hpp>
 #include <sunny/infrastructure/mcp/corpus_tools.hpp>
 #include <sunny/infrastructure/mcp/session_ids.hpp>
@@ -407,6 +406,150 @@ std::optional<std::vector<std::uint8_t>> decode_base64(const std::string& input)
     return out;
 }
 
+json with_metadata_fields(json schema) {
+    schema.update({{"opus", "string (optional)"},
+                   {"year_composed", "integer 0..65535 (optional)"},
+                   {"instrumentation", "string (optional)"},
+                   {"genre", "string (optional)"},
+                   {"source_description", "string identifying the source or edition (optional)"},
+                   {"is_reduction", "boolean (optional)"},
+                   {"original_instrumentation", "string (optional)"},
+                   {"movement", "string (optional)"},
+                   {"tags", "array of strings (optional)"}});
+    return schema;
+}
+
+bool read_metadata_fields(const json& params, WorkMetadata& metadata, std::string& error) {
+    if (!read_optional_year(params, "year_composed", metadata.year_composed, error)) return false;
+    if (params.contains("title")) metadata.title = params.at("title").get<std::string>();
+    if (params.contains("opus")) metadata.opus = params.at("opus").get<std::string>();
+    if (params.contains("instrumentation"))
+        metadata.instrumentation = params.at("instrumentation").get<std::string>();
+    if (params.contains("genre")) metadata.genre = params.at("genre").get<std::string>();
+    if (params.contains("source_description"))
+        metadata.source_description = params.at("source_description").get<std::string>();
+    if (params.contains("is_reduction"))
+        metadata.is_reduction = params.at("is_reduction").get<bool>();
+    if (params.contains("original_instrumentation"))
+        metadata.original_instrumentation =
+            params.at("original_instrumentation").get<std::string>();
+    if (params.contains("movement")) metadata.movement = params.at("movement").get<std::string>();
+    if (params.contains("tags")) metadata.tags = params.at("tags").get<std::vector<std::string>>();
+    return true;
+}
+
+// Stage only new works. Existing scores can be large and need no decoding,
+// copying or serialisation when another work joins a composer.
+class WorkIngestion {
+  public:
+    explicit WorkIngestion(CorpusSession& session)
+        : session_(session), next_(session.next_work_id),
+          observed_(mcp_detail::maximum_session_store_id(session.corpus.works)) {}
+
+    json add(const json& params, std::string_view format, bool batch = false) {
+        if (!params.is_object()) return error_response("work entry must be an object");
+        const auto title = params.value("title", "");
+        if (title.empty()) return error_response("title is required");
+        const bool metadata_only = !batch && format == "metadata";
+        if (!metadata_only && format != "midi" && format != "musicxml")
+            return error_response("unknown format: " + std::string(format));
+        WorkMetadata metadata;
+        if (!metadata_only || params.contains("composer_id")) {
+            metadata.composer = ComposerProfileId{
+                detail::checked_integer_or<std::uint64_t>(params, "composer_id", 0, "composer id")};
+            if (metadata.composer.value == 0) return error_response("composer_id is required");
+            if (!session_.corpus.composers.contains(metadata.composer.value))
+                return error_response("composer not found");
+        }
+        corpus::IngestionOptions options;
+        if (metadata_only) {
+            metadata.source_format = params.value("source_format", "");
+            if (metadata.source_format.empty()) return error_response("source_format is required");
+        } else {
+            metadata.instrumentation = options.instrumentation;
+            metadata.source_format = format;
+            options.quantise_grid = detail::checked_integer_or<int>(
+                params, "quantise_grid", options.quantise_grid, "quantisation grid");
+            if (options.quantise_grid <= 0 || options.quantise_grid > 65535)
+                return error_response("quantise_grid must be between 1 and 65535");
+        }
+        std::string error;
+        if (!read_metadata_fields(params, metadata, error)) return error_response(error);
+
+        const auto allocation = mcp_detail::checked_session_id_batch(next_, observed_);
+        if (!allocation) return corpus_allocation_error("Work", allocation.error());
+        const auto id = IngestedWorkId{allocation->first};
+        options.title = title;
+        options.instrumentation = metadata.instrumentation;
+        IngestedWork work;
+        if (metadata_only) {
+            work = create_ingested_work(id, metadata);
+        } else if (format == "midi") {
+            if (params.contains("midi_base64") && params.contains("data"))
+                return error_response("provide only one of midi_base64 and data");
+            const auto key = batch && params.contains("data") ? "data" : "midi_base64";
+            const auto data = decode_base64(params.value(key, ""));
+            if (!data || data->empty()) return error_response("invalid base64 data");
+            auto result = corpus::ingest_midi(*data, id, options);
+            if (!result) return ingestion_error_response("MIDI", result.error());
+            work = std::move(*result);
+        } else {
+            const auto xml = params.value("musicxml", "");
+            if (xml.empty()) return error_response("musicxml is required");
+            auto result = corpus::ingest_musicxml(xml, id, options);
+            if (!result) return ingestion_error_response("MusicXML", result.error());
+            work = std::move(*result);
+        }
+        work.metadata = std::move(metadata);
+        json response = {{"work_id", id.value}, {"title", title}};
+        if (batch)
+            response["ok"] = true;
+        else if (!metadata_only)
+            response["analysis_complete"] = work.analysis_complete;
+        (void)ingested_work_to_json(work).dump();
+        if (!works_.emplace(id.value, std::move(work)).second)
+            return corpus_allocation_error("Work", ErrorCode::InvariantViolation);
+        next_ = allocation->next;
+        return response;
+    }
+
+    json publish(json receipt) {
+        if (works_.empty()) return receipt;
+        (void)receipt.dump();
+        auto appended = append_ingested_works(session_.corpus, std::move(works_));
+        if (!appended) return ingestion_error_response("Corpus", appended.error());
+        session_.next_work_id = next_;
+        return receipt;
+    }
+
+  private:
+    CorpusSession& session_;
+    std::uint64_t next_;
+    std::uint64_t observed_;
+    std::map<std::uint64_t, IngestedWork> works_;
+};
+
+template <typename Store, typename Include, typename Encode>
+json catalogue_page(
+    const json& params, const Store& store, const char* key, Include include, Encode encode) {
+    const auto after = detail::checked_integer_or<std::uint64_t>(params, "after_id", 0, "after_id");
+    const auto limit = detail::checked_integer_or<std::size_t>(params, "limit", 50, "limit");
+    if (limit == 0 || limit > 200) return error_response("limit must be between 1 and 200");
+    json items = json::array();
+    json next = nullptr;
+    std::uint64_t last = after;
+    for (auto it = store.upper_bound(after); it != store.end(); ++it) {
+        if (!include(it->second)) continue;
+        if (items.size() == limit) {
+            next = last;
+            break;
+        }
+        items.push_back(encode(it->second));
+        last = it->first;
+    }
+    return {{key, std::move(items)}, {"next_after_id", next}};
+}
+
 } // anonymous namespace
 
 void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> session) {
@@ -460,64 +603,15 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             return response;
         });
 
-    server.register_tool(
-        "create_ingested_work",
-        "Create a new ingested work entry in the corpus",
-        {{"title", "string"},
-         {"source_format", "string"},
-         {"composer_id", "integer (optional)"},
-         {"opus", "string (optional)"},
-         {"year_composed", "integer 0..65535 (optional)"},
-         {"instrumentation", "string (optional)"}},
-        [session](const json& params) -> json {
-            auto title = params.value("title", "");
-            auto source_format = params.value("source_format", "");
-            if (title.empty()) return error_response("title is required");
-            if (source_format.empty()) return error_response("source_format is required");
-
-            std::optional<std::uint16_t> year_composed;
-            std::string year_error;
-            if (!read_optional_year(params, "year_composed", year_composed, year_error))
-                return error_response(year_error);
-
-            std::optional<ComposerProfileId> composer_id;
-            if (params.contains("composer_id")) {
-                auto cid = ComposerProfileId{
-                    detail::checked_integer<std::uint64_t>(params["composer_id"], "composer id")};
-                if (!session->corpus.composers.contains(cid.value))
-                    return error_response("composer not found");
-                composer_id = cid;
-            }
-
-            WorkMetadata meta;
-            meta.title = title;
-            meta.source_format = source_format;
-            if (params.contains("opus")) meta.opus = params["opus"].get<std::string>();
-            meta.year_composed = year_composed;
-            if (params.contains("instrumentation"))
-                meta.instrumentation = params["instrumentation"].get<std::string>();
-
-            const auto allocation = mcp_detail::checked_session_id_batch(
-                session->next_work_id, mcp_detail::maximum_session_store_id(session->corpus.works));
-            if (!allocation) return corpus_allocation_error("Work", allocation.error());
-            auto id = IngestedWorkId{allocation->first};
-            auto work = create_ingested_work(id, meta);
-            auto candidate = session->corpus;
-            if (!candidate.works.emplace(id.value, std::move(work)).second)
-                return corpus_allocation_error("Work", ErrorCode::InvariantViolation);
-
-            // Auto-assign to composer if provided
-            if (composer_id) {
-                auto r = assign_work_to_composer(candidate, id, *composer_id);
-                if (!r) return error_response("failed to assign to composer");
-            }
-            json response = {{"work_id", id.value}, {"title", title}};
-            (void)response.dump();
-            (void)corpus_to_json(candidate).dump();
-            std::swap(session->corpus, candidate);
-            session->next_work_id = allocation->next;
-            return response;
-        });
+    server.register_tool("create_ingested_work",
+                         "Create a metadata-only entry in the corpus",
+                         with_metadata_fields({{"title", "string"},
+                                               {"source_format", "string"},
+                                               {"composer_id", "integer (optional)"}}),
+                         [session](const json& params) -> json {
+                             WorkIngestion ingestion(*session);
+                             return ingestion.publish(ingestion.add(params, "metadata"));
+                         });
 
     server.register_tool(
         "assign_work_to_composer",
@@ -604,52 +698,42 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
         "set_work_metadata",
         "Transactionally update work metadata; period names an owned profile and an empty value "
         "clears membership",
-        {{"work_id", "integer"},
-         {"title", "string (optional)"},
-         {"opus", "string (optional)"},
-         {"year_composed", "integer 0..65535 (optional)"},
-         {"instrumentation", "string (optional)"},
-         {"period", "string (optional)"},
-         {"genre", "string (optional)"}},
+        with_metadata_fields({{"work_id", "integer"},
+                              {"title", "string (optional)"},
+                              {"period", "string (optional)"}}),
         [session](const json& params) -> json {
-            auto wid = detail::checked_integer_or<std::uint64_t>(params, "work_id", 0, "work id");
-            if (!session->corpus.works.contains(wid))
+            const auto wid =
+                detail::checked_integer_or<std::uint64_t>(params, "work_id", 0, "work id");
+            const auto found = session->corpus.works.find(wid);
+            if (found == session->corpus.works.end())
                 return error_response("work not found: " + std::to_string(wid));
+            auto metadata = found->second.metadata;
+            std::string error;
+            if (!read_metadata_fields(params, metadata, error)) return error_response(error);
+            (void)work_metadata_to_json(metadata).dump();
+            if (!params.contains("period")) {
+                found->second.metadata = std::move(metadata);
+                return ok_response();
+            }
 
-            // Stage the whole mutation so an invalid period never commits the
-            // otherwise-valid metadata fields supplied in the same call.
+            // Only a period edit also changes the reverse membership graph.
             auto candidate = session->corpus;
             auto& work = candidate.works.at(wid);
-            auto m = work.metadata;
-            std::optional<std::uint16_t> year_composed;
-            std::string year_error;
-            if (!read_optional_year(params, "year_composed", year_composed, year_error))
-                return error_response(year_error);
-            if (params.contains("title")) m.title = params["title"].get<std::string>();
-            if (params.contains("opus")) m.opus = params["opus"].get<std::string>();
-            if (params.contains("year_composed")) m.year_composed = year_composed;
-            if (params.contains("instrumentation"))
-                m.instrumentation = params["instrumentation"].get<std::string>();
-            if (params.contains("genre")) m.genre = params["genre"].get<std::string>();
-
-            work.metadata = std::move(m);
-            if (params.contains("period")) {
-                const auto period = params["period"].get<std::string>();
-                Result<void> period_result;
-                if (period.empty()) {
-                    period_result = clear_work_period_assignment(candidate, IngestedWorkId{wid});
-                } else if (work.metadata.composer.value == 0) {
-                    return error_response("period assignment requires a composer owner");
-                } else {
-                    period_result = assign_work_to_period(
-                        candidate, IngestedWorkId{wid}, work.metadata.composer, period);
-                }
-                if (!period_result) {
-                    if (period_result.error() == ErrorCode::CorpusNotFound)
-                        return error_response("period assignment failed: period not found");
-                    return error_response(
-                        "period assignment failed: work ownership is inconsistent");
-                }
+            work.metadata = std::move(metadata);
+            const auto period = params["period"].get<std::string>();
+            Result<void> period_result;
+            if (period.empty()) {
+                period_result = clear_work_period_assignment(candidate, IngestedWorkId{wid});
+            } else if (work.metadata.composer.value == 0) {
+                return error_response("period assignment requires a composer owner");
+            } else {
+                period_result = assign_work_to_period(
+                    candidate, IngestedWorkId{wid}, work.metadata.composer, period);
+            }
+            if (!period_result) {
+                if (period_result.error() == ErrorCode::CorpusNotFound)
+                    return error_response("period assignment failed: period not found");
+                return error_response("period assignment failed: work ownership is inconsistent");
             }
 
             session->corpus = std::move(candidate);
@@ -670,6 +754,9 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             const auto found = session->corpus.works.find(id);
             if (found == session->corpus.works.end()) return error_response("work not found");
             return {{"work_id", id},
+                    {"metadata", work_metadata_to_json(found->second.metadata)},
+                    {"ingestion_confidence",
+                     ingestion_confidence_to_json(found->second.ingestion_confidence)},
                     {"analysis_complete", found->second.analysis_complete},
                     {"schema_version", CORPUS_IR_SCHEMA_VERSION},
                     {"availability", analysis_availability(found->second)},
@@ -788,19 +875,18 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             if (!r) return error_response("query failed: composer not found");
 
             const auto* sp = *r;
-            return {
-                {"composer_id", cid.value},
-                {"sample_size", sp->sample_size},
-                {"confidence", sp->confidence},
-                {"confidence_interpretation",
-                 "sample-size heuristic, not calibrated analytical accuracy"},
-                {"profile",
-                 composer_profile_to_json(session->corpus.composers.at(cid.value))
-                     .at("style_profile")},
-                {"availability",
-                 profile_availability(session->corpus, session->corpus.composers.at(cid.value))},
-                {"harmonic_vocabulary_size", sp->harmonic_profile.chord_vocabulary_size},
-                {"signature_pattern_count", sp->signature_patterns.size()}};
+            const auto& composer = session->corpus.composers.at(cid.value);
+            return {{"composer_id", cid.value},
+                    {"name", composer.name},
+                    {"work_count", composer.works.size()},
+                    {"sample_size", sp->sample_size},
+                    {"confidence", sp->confidence},
+                    {"confidence_interpretation",
+                     "sample-size heuristic, not calibrated analytical accuracy"},
+                    {"profile", composer_profile_to_json(composer).at("style_profile")},
+                    {"availability", profile_availability(session->corpus, composer)},
+                    {"harmonic_vocabulary_size", sp->harmonic_profile.chord_vocabulary_size},
+                    {"signature_pattern_count", sp->signature_patterns.size()}};
         });
 
     server.register_tool("find_examples",
@@ -961,8 +1047,59 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                          });
 
     server.register_tool(
+        "list_composer_profiles",
+        "List composer identities and sample sizes in ID order. Pass next_after_id as after_id.",
+        {{"after_id", "integer exclusive composer ID (optional)"},
+         {"limit", "integer 1..200 (optional, default 50)"},
+         {"name_contains", "string case-sensitive substring (optional)"}},
+        [session](const json& params) -> json {
+            const auto name = params.value("name_contains", "");
+            return catalogue_page(
+                params,
+                session->corpus.composers,
+                "composers",
+                [&](const ComposerProfile& profile) { return profile.name.contains(name); },
+                [](const ComposerProfile& profile) {
+                    json item = {{"composer_id", profile.id.value},
+                                 {"name", profile.name},
+                                 {"work_count", profile.works.size()},
+                                 {"sample_size", profile.style_profile.sample_size}};
+                    if (profile.birth_year) item["birth_year"] = *profile.birth_year;
+                    if (profile.death_year) item["death_year"] = *profile.death_year;
+                    if (profile.tradition) item["tradition"] = *profile.tradition;
+                    return item;
+                });
+        });
+
+    server.register_tool(
+        "list_corpus_works",
+        "List work metadata in ID order without scores. Pass next_after_id as after_id.",
+        {{"after_id", "integer exclusive work ID (optional)"},
+         {"limit", "integer 1..200 (optional, default 50)"},
+         {"composer_id", "integer owner, 0 for unassigned (optional)"}},
+        [session](const json& params) -> json {
+            const auto owner =
+                detail::checked_integer_or<std::uint64_t>(params, "composer_id", 0, "composer id");
+            if (owner && !session->corpus.composers.contains(owner))
+                return error_response("composer not found");
+            return catalogue_page(
+                params,
+                session->corpus.works,
+                "works",
+                [&](const IngestedWork& work) {
+                    return !params.contains("composer_id") || work.metadata.composer.value == owner;
+                },
+                [](const IngestedWork& work) {
+                    return json{{"work_id", work.id.value},
+                                {"metadata", work_metadata_to_json(work.metadata)},
+                                {"analysis_complete", work.analysis_complete}};
+                });
+        });
+
+    server.register_tool(
         "get_corpus_json",
-        "Get the full corpus database as JSON",
+        "Get the full corpus. For large corpora use list_composer_profiles, list_corpus_works, "
+        "or workspace_save to persist everything.",
         {},
         [session](const json& /*params*/) -> json { return corpus_to_json(session->corpus); });
 
@@ -973,195 +1110,51 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
     server.register_tool(
         "ingest_midi",
         "Ingest a MIDI file into the corpus (base64-encoded binary)",
-        {{"midi_base64", "string"},
-         {"title", "string"},
-         {"composer_id", "integer"},
-         {"instrumentation", "string (optional)"},
-         {"quantise_grid", "integer divisions per whole note, 1..65535 (optional)"}},
+        with_metadata_fields(
+            {{"midi_base64", "string"},
+             {"title", "string"},
+             {"composer_id", "integer"},
+             {"quantise_grid", "integer divisions per whole note, 1..65535 (optional)"}}),
         [session](const json& params) -> json {
-            auto b64 = params.value("midi_base64", "");
-            auto title = params.value("title", "");
-            auto cid_val =
-                detail::checked_integer_or<std::uint64_t>(params, "composer_id", 0, "composer id");
-            if (b64.empty()) return error_response("midi_base64 is required");
-            if (title.empty()) return error_response("title is required");
-            if (cid_val == 0) return error_response("composer_id is required");
-            if (!session->corpus.composers.contains(cid_val))
-                return error_response("composer not found");
-
-            auto data = decode_base64(b64);
-            if (!data || data->empty()) return error_response("invalid base64 data");
-
-            sunny::infrastructure::corpus::IngestionOptions opts;
-            opts.title = title;
-            if (params.contains("instrumentation"))
-                opts.instrumentation = params["instrumentation"].get<std::string>();
-            if (params.contains("quantise_grid"))
-                opts.quantise_grid =
-                    detail::checked_integer<int>(params["quantise_grid"], "quantisation grid");
-            if (opts.quantise_grid <= 0 || opts.quantise_grid > 65535)
-                return error_response("quantise_grid must be between 1 and 65535");
-
-            const auto allocation = mcp_detail::checked_session_id_batch(
-                session->next_work_id, mcp_detail::maximum_session_store_id(session->corpus.works));
-            if (!allocation) return corpus_allocation_error("Work", allocation.error());
-            auto wid = IngestedWorkId{allocation->first};
-            auto cid = ComposerProfileId{cid_val};
-            auto candidate = session->corpus;
-
-            auto r = ingest_midi(candidate, std::span<const std::uint8_t>(*data), wid, cid, opts);
-            if (!r) return ingestion_error_response("MIDI", r.error());
-            json response = {{"work_id", wid.value}, {"title", title}, {"analysis_complete", true}};
-            (void)response.dump();
-            (void)corpus_to_json(candidate).dump();
-            std::swap(session->corpus, candidate);
-            session->next_work_id = allocation->next;
-            return response;
+            WorkIngestion ingestion(*session);
+            return ingestion.publish(ingestion.add(params, "midi"));
         });
 
     server.register_tool(
         "ingest_musicxml",
         "Ingest a MusicXML document into the corpus",
-        {{"musicxml", "string"},
-         {"title", "string"},
-         {"composer_id", "integer"},
-         {"instrumentation", "string (optional)"}},
+        with_metadata_fields(
+            {{"musicxml", "string"}, {"title", "string"}, {"composer_id", "integer"}}),
         [session](const json& params) -> json {
-            auto xml = params.value("musicxml", "");
-            auto title = params.value("title", "");
-            auto cid_val =
-                detail::checked_integer_or<std::uint64_t>(params, "composer_id", 0, "composer id");
-            if (xml.empty()) return error_response("musicxml is required");
-            if (title.empty()) return error_response("title is required");
-            if (cid_val == 0) return error_response("composer_id is required");
-            if (!session->corpus.composers.contains(cid_val))
-                return error_response("composer not found");
-
-            sunny::infrastructure::corpus::IngestionOptions opts;
-            opts.title = title;
-            if (params.contains("instrumentation"))
-                opts.instrumentation = params["instrumentation"].get<std::string>();
-
-            const auto allocation = mcp_detail::checked_session_id_batch(
-                session->next_work_id, mcp_detail::maximum_session_store_id(session->corpus.works));
-            if (!allocation) return corpus_allocation_error("Work", allocation.error());
-            auto wid = IngestedWorkId{allocation->first};
-            auto cid = ComposerProfileId{cid_val};
-            auto candidate = session->corpus;
-
-            auto r = ingest_musicxml(candidate, xml, wid, cid, opts);
-            if (!r) return ingestion_error_response("MusicXML", r.error());
-            json response = {{"work_id", wid.value}, {"title", title}, {"analysis_complete", true}};
-            (void)response.dump();
-            (void)corpus_to_json(candidate).dump();
-            std::swap(session->corpus, candidate);
-            session->next_work_id = allocation->next;
-            return response;
+            WorkIngestion ingestion(*session);
+            return ingestion.publish(ingestion.add(params, "musicxml"));
         });
 
     server.register_tool(
         "ingest_batch",
-        "Ingest multiple works into the corpus",
+        "Ingest multiple works. Each receipt names the new work or the entry's error.",
         {{"works",
-          "array of {title, data/musicxml, composer_id, format, quantise_grid?}; quantise_grid is "
-          "integer divisions per whole note, 1..65535"}},
+          "array of {title, composer_id, format (midi or musicxml), midi_base64 (legacy data) or "
+          "musicxml, quantise_grid?, instrumentation?, opus?, year_composed?, genre?, "
+          "source_description?, is_reduction?, original_instrumentation?, movement?, tags?}"}},
         [session](const json& params) -> json {
-            if (!params.contains("works") || !params["works"].is_array())
-                return error_response("works array is required");
-
+            WorkIngestion ingestion(*session);
             json results = json::array();
-            for (const auto& entry : params["works"]) {
-                if (!entry.is_object()) {
-                    results.push_back({{"title", ""}, {"error", "work entry must be an object"}});
-                    continue;
+            for (const auto& entry : params.at("works")) {
+                json receipt;
+                try {
+                    const auto format = entry.is_object() ? entry.value("format", "") : "";
+                    receipt = ingestion.add(entry, format, true);
+                } catch (const json::exception& error) {
+                    receipt = error_response(error.what());
                 }
-                auto title = entry.value("title", "");
-                auto cid_val = detail::checked_integer_or<std::uint64_t>(
-                    entry, "composer_id", 0, "composer id");
-                auto format = entry.value("format", "");
-                if (title.empty() || cid_val == 0 || format.empty()) {
-                    results.push_back({{"title", title}, {"error", "missing required fields"}});
-                    continue;
-                }
-                if (!session->corpus.composers.contains(cid_val)) {
-                    results.push_back({{"title", title}, {"error", "composer not found"}});
-                    continue;
-                }
-                if (format != "midi" && format != "musicxml") {
-                    results.push_back({{"title", title}, {"error", "unknown format: " + format}});
-                    continue;
-                }
-
-                sunny::infrastructure::corpus::IngestionOptions opts;
-                opts.title = title;
-                if (entry.contains("instrumentation"))
-                    opts.instrumentation = entry["instrumentation"].get<std::string>();
-                if (entry.contains("quantise_grid"))
-                    opts.quantise_grid =
-                        detail::checked_integer<int>(entry["quantise_grid"], "quantisation grid");
-                if (opts.quantise_grid <= 0 || opts.quantise_grid > 65535) {
-                    results.push_back(
-                        {{"title", title}, {"error", "quantise_grid must be between 1 and 65535"}});
-                    continue;
-                }
-
-                const auto allocation = mcp_detail::checked_session_id_batch(
-                    session->next_work_id,
-                    mcp_detail::maximum_session_store_id(session->corpus.works));
-                if (!allocation) {
-                    auto failure = corpus_allocation_error("Work", allocation.error());
-                    failure["title"] = title;
-                    results.push_back(std::move(failure));
-                    continue;
-                }
-                auto wid = IngestedWorkId{allocation->first};
-                auto cid = ComposerProfileId{cid_val};
-                auto candidate = session->corpus;
-
-                if (format == "midi") {
-                    auto b64 = entry.value("data", "");
-                    auto data = decode_base64(b64);
-                    if (!data || data->empty()) {
-                        results.push_back({{"title", title}, {"error", "invalid base64 data"}});
-                        continue;
-                    }
-                    auto r = ingest_midi(
-                        candidate, std::span<const std::uint8_t>(*data), wid, cid, opts);
-                    if (r) {
-                        json response = {{"work_id", wid.value}, {"title", title}, {"ok", true}};
-                        (void)response.dump();
-                        (void)corpus_to_json(candidate).dump();
-                        results.push_back(std::move(response));
-                        std::swap(session->corpus, candidate);
-                        session->next_work_id = allocation->next;
-                    } else {
-                        auto failure = ingestion_error_response("MIDI", r.error());
-                        failure["title"] = title;
-                        results.push_back(std::move(failure));
-                    }
-                } else if (format == "musicxml") {
-                    auto xml = entry.value("musicxml", "");
-                    if (xml.empty()) {
-                        results.push_back({{"title", title}, {"error", "musicxml is required"}});
-                        continue;
-                    }
-                    auto r = ingest_musicxml(candidate, xml, wid, cid, opts);
-                    if (r) {
-                        json response = {{"work_id", wid.value}, {"title", title}, {"ok", true}};
-                        (void)response.dump();
-                        (void)corpus_to_json(candidate).dump();
-                        results.push_back(std::move(response));
-                        std::swap(session->corpus, candidate);
-                        session->next_work_id = allocation->next;
-                    } else {
-                        auto failure = ingestion_error_response("MusicXML", r.error());
-                        failure["title"] = title;
-                        results.push_back(std::move(failure));
-                    }
-                }
+                if (receipt.contains("error"))
+                    receipt["title"] = entry.contains("title") && entry.at("title").is_string()
+                                           ? entry.at("title")
+                                           : json("");
+                results.push_back(std::move(receipt));
             }
-
-            return {{"results", results}, {"count", results.size()}};
+            return ingestion.publish({{"count", results.size()}, {"results", std::move(results)}});
         });
 }
 

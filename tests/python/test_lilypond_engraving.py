@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 from collections import defaultdict
@@ -19,7 +18,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from test_mcp_workspace_workflow import WorkspaceProcess, _call
+from test_mcp_workspace_workflow import WorkspaceProcess, _call, _lilypond_command
 
 LISTENER = Path(__file__).with_name("lilypond_listener.ily")
 
@@ -243,9 +242,7 @@ class Engraver(ScoreExporter):
     def __init__(self, command, directory, monkeypatch):
         """Keep one workspace and one LilyPond working directory."""
         super().__init__(directory, monkeypatch)
-        self.command = [
-            token.format(workspace_dir=str(directory)) for token in shlex.split(command)
-        ]
+        self.command = _lilypond_command(command, directory)
 
     def engrave(self, parts, **changes):
         """Return the stored Score and the facts LilyPond reports about its export."""

@@ -588,6 +588,82 @@ TEST_CASE("Oversized input is drained without retaining its tail or losing the n
     CHECK_FALSE(static_cast<bool>(std::getline(replies, line)));
 }
 
+TEST_CASE("An oversized tool reply preserves the outcome and the next request",
+          "[mcp][stdio][bounded]") {
+    McpServer server;
+    unsigned calls = 0;
+    server.register_tool("controlled", "One effect", json::object(), [&](const json&) {
+        ++calls;
+        // Each backslash occupies two bytes in structured JSON and four more
+        // in its text representation. Neither copy alone reaches the limit.
+        return json{{"payload", std::string(MCP_MAX_OUTPUT_BYTES / 6 + 1, '\\')}};
+    });
+    std::istringstream input(tool(7).dump() + "\n" + R"({"jsonrpc":"2.0","id":8,"method":"ping"})" +
+                             "\n");
+    std::ostringstream output;
+    server.run(input, output);
+    CHECK(calls == 1);
+    std::istringstream replies(output.str());
+    std::string line;
+    REQUIRE(static_cast<bool>(std::getline(replies, line)));
+    const auto first = json::parse(line);
+    CHECK(first.at("id") == 7);
+    CHECK(first.at("error").at("code") == -32050);
+    const auto& data = first.at("error").at("data");
+    CHECK(data.at("reason") == "response_size_limit");
+    CHECK(data.at("result_omitted") == true);
+    CHECK(data.at("tool_is_error") == false);
+    CHECK(data.at("response_bytes").get<std::size_t>() > MCP_MAX_OUTPUT_BYTES);
+    REQUIRE(static_cast<bool>(std::getline(replies, line)));
+    CHECK(json::parse(line).at("id") == 8);
+    CHECK_FALSE(static_cast<bool>(std::getline(replies, line)));
+}
+
+TEST_CASE("A client that keeps reading renews the output budget of one long reply",
+          "[mcp][stdio][bounded]") {
+    using Clock = std::chrono::steady_clock;
+    class SlowReader final : public McpIo {
+      public:
+        explicit SlowReader(std::string input) : input_(std::move(input)) {}
+        McpReadResult read(char& byte, const std::atomic<bool>&) override {
+            if (offset_ == input_.size()) return McpReadResult::End;
+            byte = input_[offset_++];
+            return McpReadResult::Byte;
+        }
+        bool write(std::string_view part,
+                   Clock::time_point deadline,
+                   const std::atomic<bool>&) override {
+            output += part;
+            budgets.push_back(deadline - Clock::now());
+            // Taking this part uses up a visible share of its budget.
+            std::this_thread::sleep_for(100ms);
+            return true;
+        }
+        std::string output;
+        std::vector<Clock::duration> budgets;
+
+      private:
+        std::string input_;
+        std::size_t offset_ = 0;
+    };
+    McpServer server;
+    const std::string payload(5 * MCP_OUTPUT_PART_BYTES, 'x');
+    server.register_tool("controlled", "Long reply", json::object(), [&](const json&) {
+        return json{{"payload", payload}};
+    });
+    SlowReader io(tool(7).dump() + "\n");
+    server.run(io);
+    const auto text = json::parse(io.output).at("result").at("content").at(0).at("text");
+    CHECK((json::parse(text.get<std::string>()).at("payload") == payload));
+    CHECK(io.output.ends_with('\n'));
+    // Ten parts use up a second in all, so a budget for the whole reply would show here.
+    REQUIRE(io.budgets.size() > 10);
+    for (const auto budget : io.budgets) {
+        CHECK(budget > MCP_OUTPUT_TIMEOUT - 700ms);
+        CHECK(budget <= MCP_OUTPUT_TIMEOUT);
+    }
+}
+
 TEST_CASE("Malformed input cannot block cancellation behind unread error output",
           "[mcp][stdio][cancellation][backpressure]") {
     McpServer server;

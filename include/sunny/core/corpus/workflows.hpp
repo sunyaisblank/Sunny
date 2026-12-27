@@ -46,6 +46,18 @@ namespace sunny::core {
 [[nodiscard]] IngestedWork create_ingested_work(IngestedWorkId id, const WorkMetadata& metadata);
 
 /**
+ * Add fresh, non-period works to a consistent corpus as a single transaction.
+ * Each nonzero metadata owner must exist. The map keys must equal the embedded
+ * work IDs. Refresh each affected composer once, preserving period memberships.
+ */
+[[nodiscard]] Result<void> append_ingested_works(CorpusDatabase& corpus,
+                                                 std::map<std::uint64_t, IngestedWork> additions);
+
+/** Invalidate explicit contrasts when new owned analyses join their baseline. */
+void invalidate_signature_baseline(CorpusDatabase& corpus,
+                                   const std::map<std::uint64_t, IngestedWork>& additions);
+
+/**
  * @brief Assign a work to a composer profile.
  */
 [[nodiscard]] Result<void> assign_work_to_composer(CorpusDatabase& corpus,

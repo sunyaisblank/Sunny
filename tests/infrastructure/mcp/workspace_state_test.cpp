@@ -270,6 +270,18 @@ TEST_CASE("Corrupt workspace candidates cannot change live documents history pla
     REQUIRE_FALSE(duplicate.has_value());
     CHECK(duplicate.error().message.find("duplicate") != std::string::npos);
     CHECK(snapshot(fixture.session) == valid);
+    // The refusal covers every nesting depth, inside arrays as well.
+    auto nested = valid.dump();
+    const auto counters = nested.find("\"next_work_id\"");
+    REQUIRE(counters != std::string::npos);
+    nested.insert(counters, "\"next_work_id\":[{\"a\":1,\"b\":{\"c\":1,\"c\":2}}],");
+    write_bytes(path, nested);
+    const auto refused = open_workspace(fixture.session, path);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().message.find("duplicate field 'c'") != std::string::npos);
+    write_bytes(path, valid.dump() + "}");
+    CHECK_FALSE(open_workspace(fixture.session, path).has_value());
+    CHECK(snapshot(fixture.session) == valid);
 }
 
 TEST_CASE("Workspace envelope refuses every malformed record", "[mcp][workspace][persistence]") {
@@ -457,6 +469,35 @@ TEST_CASE(
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().message.find("preset_library") != std::string::npos);
     CHECK(snapshot(first.session) == merged);
+}
+
+TEST_CASE("Workspace import invalidates both signature baselines when merging analysed corpora",
+          "[mcp][workspace][corpus]") {
+    Fixture first;
+    Fixture second(2);
+    for (auto* fixture : {&first, &second}) {
+        auto& corpus = fixture->session.corpus->corpus;
+        auto& work = corpus.works.begin()->second;
+        work.analysis_complete = true;
+        work.analysis.harmonic_analysis.progression_inventory = {
+            {{"I", "V"}, 2, {{1, Beat::zero()}}, "C"}};
+        REQUIRE(rebuild_style_profile(corpus, work.metadata.composer));
+        SignaturePattern signature;
+        signature.id = SignaturePatternId{1};
+        signature.examples = {{work.id, {1, Beat::zero()}}};
+        signature.pattern_data = std::vector<std::string>{"I", "V"};
+        corpus.composers.begin()->second.style_profile.signature_patterns = {signature};
+    }
+    Directory directory;
+    const auto path = directory.path / "incoming.json";
+    write_bytes(path, snapshot(second.session).dump());
+    REQUIRE(import_workspace(first.session, path));
+    const auto& composers = first.session.corpus->corpus.composers;
+    REQUIRE(composers.size() == 2);
+    for (const auto& [_, composer] : composers) {
+        CHECK(composer.style_profile.sample_size == 1);
+        CHECK(composer.style_profile.signature_patterns.empty());
+    }
 }
 
 TEST_CASE("Same-ID workspace replacement advances publication versions and retains retired IDs",

@@ -32,7 +32,10 @@ namespace sunny::infrastructure {
 
 inline constexpr std::size_t MCP_MAX_INPUT_BYTES = std::size_t{4} * 1024 * 1024;
 inline constexpr std::size_t MCP_MAX_OUTPUT_BYTES = std::size_t{64} * 1024 * 1024;
+/// The client must take each part of a line within the timeout, and the line within its limit.
+inline constexpr std::size_t MCP_OUTPUT_PART_BYTES = std::size_t{64} * 1024;
 inline constexpr auto MCP_OUTPUT_TIMEOUT = std::chrono::seconds(5);
+inline constexpr auto MCP_OUTPUT_LINE_TIMEOUT = std::chrono::seconds(120);
 
 enum class McpReadResult { Byte, End, Stopped };
 
