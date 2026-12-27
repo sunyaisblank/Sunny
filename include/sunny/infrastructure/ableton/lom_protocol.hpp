@@ -10,11 +10,13 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sunny/core/types/music_types.hpp>
 #include <sunny/core/types/note_event.hpp>
 #include <variant>
@@ -179,5 +181,14 @@ namespace LomPaths {
         {"song", "tracks", std::to_string(track), "clip_slots", std::to_string(slot), "clip"}};
 }
 } // namespace LomPaths
+
+/// Whether a Return Track at @p index carries the name @p tag. Live puts the
+/// Return's letter before the name it was given: "Room" reads "B-Room".
+[[nodiscard]] inline bool
+return_track_named(std::string_view name, std::size_t index, std::string_view tag) {
+    if (name == tag) return true;
+    return index < 26 && name.size() == tag.size() + 2 &&
+           name[0] == static_cast<char>('A' + index) && name[1] == '-' && name.substr(2) == tag;
+}
 
 } // namespace sunny::infrastructure

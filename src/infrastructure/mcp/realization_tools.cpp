@@ -487,6 +487,34 @@ json authored_step_pan_lane(const McpSession& session,
     return lane;
 }
 
+struct StepLaneSamples {
+    std::vector<double> times, expected;
+};
+
+// At the exact time of a step Live 12.4.5 still returns the value before it, so sample
+// just inside both ends of every interval, and its midpoint.
+StepLaneSamples step_lane_samples(const json& points, double clip_end) {
+    constexpr double edge = 1.0 / 1024.0; // quarter notes
+    StepLaneSamples result;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const double start = points.at(i).at("time").get<double>();
+        const double stop =
+            i + 1 < points.size() ? points.at(i + 1).at("time").get<double>() : clip_end;
+        const double inset = std::min(edge, (stop - start) / 4.0);
+        const auto population = result.times.size();
+        for (const double time : {start + inset, start + (stop - start) / 2.0, stop - inset}) {
+            if (time <= start || time >= stop ||
+                (!result.times.empty() && time <= result.times.back()))
+                continue;
+            result.times.push_back(time);
+            result.expected.push_back(points.at(i).at("value").get<double>());
+        }
+        if (result.times.size() == population)
+            throw std::runtime_error("A Step interval has no representable interior time");
+    }
+    return result;
+}
+
 json owning_step_pan_lane(const McpSession& session,
                           const DesiredPart& desired,
                           const ManagedBindingReceipt& binding,
@@ -1435,16 +1463,16 @@ json prepare_project_realization(const McpSession& session,
         const auto& rows = candidates->at("frame").at("mixers");
         const auto tag =
             "Sunny|" + project_key(session, owner.score_id) + "|" + aux_key + "|return";
-        auto row = std::ranges::find_if(
-            rows, [&](const auto& r) { return r.at("kind") == "return" && r.at("name") == tag; });
-        if (row == rows.end() ||
-            std::ranges::count_if(rows,
-                                  [&](const auto& r) {
-                                      return r.at("kind") == "return" && r.at("name") == tag;
-                                  }) != 1 ||
+        const auto own = [&](const auto& r) {
+            return r.at("kind") == "return" &&
+                   return_track_named(r.at("name").template get<std::string>(),
+                                      r.at("index").template get<std::size_t>(),
+                                      tag);
+        };
+        auto row = std::ranges::find_if(rows, own);
+        if (row == rows.end() || std::ranges::count_if(rows, own) != 1 ||
             std::ranges::none_of(old_rows, [&](const auto& r) {
-                return r.at("kind") == "return" && r.at("name") == tag &&
-                       r.at("index") == row->at("index");
+                return own(r) && r.at("index") == row->at("index");
             }))
             throw std::runtime_error("Saved own Return selection changed; explicitly select its "
                                      "current actual adoption");
@@ -1780,20 +1808,8 @@ json verify_project_realization(const McpSession& session,
                 input["lane_index"] = selected.at("pan_lane").at("lane_index");
                 const auto lane = owning_step_pan_lane(session, desired, binding, input);
                 const auto& points = lane.at("points");
-                std::vector<double> times, expected;
-                for (std::size_t i = 0; i < points.size(); ++i) {
-                    const double start = points[i].at("time").get<double>();
-                    const double stop = i + 1 < points.size()
-                                            ? points[i + 1].at("time").get<double>()
-                                            : desired.projection.clip_end;
-                    times.push_back(start);
-                    expected.push_back(points[i].at("value").get<double>());
-                    const double midpoint = start + (stop - start) / 2.0;
-                    if (midpoint > start && midpoint < stop) {
-                        times.push_back(midpoint);
-                        expected.push_back(expected.back());
-                    }
-                }
+                const auto [times, expected] =
+                    step_lane_samples(points, desired.projection.clip_end);
                 const auto sampled = sample_managed_envelope(*context,
                                                              binding.project_key,
                                                              binding.binding_key,
@@ -1814,8 +1830,8 @@ json verify_project_realization(const McpSession& session,
                 for (std::size_t i = 0; i < expected.size(); ++i)
                     if (samples[i].at("time") != times[i] ||
                         std::abs(samples[i].at("value").get<double>() - expected[i]) > 1.0e-6)
-                        throw std::runtime_error("Final actual selected pan lane differs at a "
-                                                 "boundary or interval midpoint");
+                        throw std::runtime_error("Final actual selected pan lane differs near "
+                                                 "a boundary or at an interval midpoint");
                 proof["pan_lane_observation"] = {
                     {"binding_guard", final_binding_guard(*sampled_binding)},
                     {"parameter", lane.at("parameter")},
@@ -3501,6 +3517,8 @@ void register_project_realization_tools(McpServer& server,
                                        ? "ReplyCapacityUnavailable: initial lane evidence exceeds "
                                          "the finite bridge limit; no dispatch fence was created"
                                        : "Native lane admission is unavailable for this binding");
+                const auto [times, expected] =
+                    step_lane_samples(points, desired.projection.clip_end);
                 auto output = dispatch(store, desired, *context, *request, *transport);
                 output["scope"] = "selected_part_mix_panning_step_lane";
                 output["unapplied_domains"] = {"global Song settings",
@@ -3518,21 +3536,6 @@ void register_project_realization_tools(McpServer& server,
                 if (!actual_receipt ||
                     actual_receipt->outcome != ManagedOperationOutcome::Acknowledged)
                     return output;
-                std::vector<double> times, expected;
-                for (std::size_t index = 0; index < points.size(); ++index) {
-                    const double start = points.at(index).at("time").get<double>();
-                    const double stop = index + 1 < points.size()
-                                            ? points.at(index + 1).at("time").get<double>()
-                                            : desired.projection.clip_end;
-                    const double value = points.at(index).at("value").get<double>();
-                    times.push_back(start);
-                    expected.push_back(value);
-                    const double midpoint = start + (stop - start) / 2.0;
-                    if (midpoint > start && midpoint < stop) {
-                        times.push_back(midpoint);
-                        expected.push_back(value);
-                    }
-                }
                 auto sampled = sample_managed_envelope(binding.context,
                                                        binding.project_key,
                                                        binding.binding_key,
@@ -3555,7 +3558,7 @@ void register_project_realization_tools(McpServer& server,
                 output["native_calls_acknowledged"] = true;
                 output["native_lane_samples_verified"] = verified;
                 output["sample_tolerance_internal"] = 1.0e-6;
-                output["sample_coverage"] = "step_boundaries_and_interval_midpoints";
+                output["sample_coverage"] = "inside_both_interval_ends_and_midpoints";
                 output["success"] = output.at("history_saved") == true && verified;
                 output["state"] = output.at("history_saved") != true ? "history_write_failed"
                                   : verified ? "native_lane_samples_verified"

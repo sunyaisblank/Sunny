@@ -421,6 +421,43 @@ def test_fault_after_native_mutation_retains_partial_objects_and_never_reruns(
     assert len(target.live.song.tracks) == 2
 
 
+def test_a_groove_forced_by_live_is_declined_and_leaves_the_set_as_it_was(target: Any) -> None:
+    """Auto Load Groove must not strand a Track or block the Part once it is off."""
+    before = tuple(target.live.song.tracks)
+    target.live.song.auto_load_groove = True
+    refused = call(target, "sunny_managed_create_clip", intent(target))
+    assert refused["outcome"] == "declined", refused
+    assert "Auto Load Groove" in refused["error"]
+    assert refused["native_mutation_started"] is False
+    assert refused["partial_binding_retained"] is False
+    assert tuple(target.live.song.tracks) == before
+    target.live.song.auto_load_groove = False
+    created = call(target, "sunny_managed_create_clip", intent(target, "second_create"))
+    assert created["outcome"] == "acknowledged", created
+    assert len(target.live.song.tracks) == len(before) + 1
+
+
+@pytest.mark.parametrize("fault", ["refused", "no_effect"])
+def test_a_forced_groove_stays_indeterminate_when_the_track_cannot_be_taken_back(
+    target: Any, monkeypatch: Any, fault: str
+) -> None:
+    """Only the exact earlier Track list supports a decline."""
+
+    def delete(song: Any, index: int) -> None:
+        if fault == "refused":
+            raise RuntimeError("Track is locked")
+
+    monkeypatch.setattr(Song, "delete_track", delete)
+    target.live.song.auto_load_groove = True
+    result = call(target, "sunny_managed_create_clip", intent(target))
+    assert result["outcome"] == "indeterminate", result
+    assert "Auto Load Groove" in result["error"]
+    assert ("Track is locked" in result["error"]) is (fault == "refused")
+    assert result["native_mutation_started"] is True
+    assert result["partial_binding_retained"] is True
+    assert len(target.live.song.tracks) == 2
+
+
 def test_no_scene_declines_before_mutation_and_does_not_create_global_scene(target: Any) -> None:
     """Require an existing first Scene before creating any native Track."""
     target.live.song._scenes.clear()
@@ -1173,7 +1210,7 @@ def test_additional_absent_lane_preserves_existing_envelope_and_opaque_note_fiel
     assert clip._user_mpe_expression == {1: {"pressure": [0.1, 0.8]}}
     assert clip._user_follow_actions == {"next": True}
     assert clip.automation_envelope(track.mixer_device.panning) is lanes["panning"]
-    assert [lanes["panning"].value_at_time(time) for time in (0.0, 1.0, 2.0, 3.0)] == [
+    assert [lanes["panning"].value_at_time(time) for time in (0.01, 1.0, 2.01, 3.0)] == [
         -0.5,
         -0.5,
         0.5,
@@ -1223,7 +1260,7 @@ def test_managed_envelope_sampling_resolves_retained_objects_after_track_and_sce
         "project_key": "project_a",
         "binding_key": "part_a",
         "parameter": {"kind": "panning"},
-        "sample_times": [0.0, 1.0, 2.0, 3.0],
+        "sample_times": [0.001, 1.0, 2.001, 3.0],
     }
     journals = copy.deepcopy(target.registry._operations)
     guard = target.registry._bindings[("project_a", "part_a")]["content_fingerprint"]
@@ -1233,9 +1270,9 @@ def test_managed_envelope_sampling_resolves_retained_objects_after_track_and_sce
     assert sampled["observation"]["slot_index"] == 1
     assert track.clip_slots[1].clip is clip
     assert sampled["envelope"]["samples"] == [
-        {"time": 0.0, "value": -0.5},
+        {"time": 0.001, "value": -0.5},
         {"time": 1.0, "value": -0.5},
-        {"time": 2.0, "value": 0.5},
+        {"time": 2.001, "value": 0.5},
         {"time": 3.0, "value": 0.5},
     ]
     assert target.registry._operations == journals

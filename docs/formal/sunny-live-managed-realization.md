@@ -122,7 +122,10 @@ is explicit, not a journal reset that proves old operations absent.
 Outcome states include `acknowledged`, `declined` before native writes, and
 `indeterminate` once a native call could have changed the host. A failure after Track
 or Clip creation retains any uniquely observed partial native identities. There is no
-compensating deletion. An identical failed token reports that failure and never reruns
+compensating deletion, with one exception: Live 12.4.5 gives new Clips a groove while Auto
+Load Groove is on and refuses to clear it. A create call that meets such a groove deletes the
+Track it has just made, and reports `declined` only if the exact earlier Track list returns;
+otherwise the partial state is retained as `indeterminate`. An identical failed token reports that failure and never reruns
 the mutation; a different create token for an already retained binding also declines.
 Partial binding observation reports known current native locators when available,
 without claiming a complete Clip or recovery authority.
@@ -229,8 +232,9 @@ of history for retired authored Parts. No tool claims whole-project realization 
 `project_realization_author_mix_lane` admits only the selected Part's owning
 `channels[PartId].spatial.pan` lane with Step interpolation and the observed stereo `[-1,+1]`
 domain. Score whole-note rational positions convert explicitly to Live quarter-note time by
-multiplication by four. Readback compares each Step start and representable interval midpoint
-with its authored value at absolute tolerance `1e-6`. This proves only those samples; it never
+multiplication by four. At the exact time of a step Live 12.4.5 returns the value before it, so
+readback compares the times 1/1024 quarter note inside both ends of each Step interval, and its
+midpoint, with the authored value at absolute tolerance `1e-6`. This proves only those samples; it never
 claims complete envelope population. A repeat preserves any existing selected envelope, including
 unsampled user edits. Linear/curve interpolation remains unavailable; selected Step-lane
 replacement requires separate approval of overwriting unsampled state.
@@ -348,7 +352,7 @@ Device cohort and current context. This proves configuration before disable; it 
 fresh formatted physical readback while the effect is disabled. Fader dB
 uses the original tolerance and decimal formatter arithmetic; pan uses its explicit Stereo control
 coordinate. When a selected pan lane follows static pan, the static acknowledgement describes
-that earlier phase, while final Step boundaries/midpoints describe the lane. The final Step read
+that earlier phase, while final samples inside each Step interval describe the lane. The final Step read
 must return the same full Part observation as the earlier note/geometry/cohort verification.
 Other selected static
 controls, Send levels and optional constant Song tempo/meter are inspected at final state. Complete breakpoint/modulation populations, audible judgment

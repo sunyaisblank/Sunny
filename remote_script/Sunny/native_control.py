@@ -100,6 +100,30 @@ def check_native_peer() -> None:
         raise RuntimeError("Native peer generation was revoked before effect entry")
 
 
+class GrooveUnavailable(RuntimeError):
+    """Live gave a Clip a groove that no script can remove."""
+
+
+def assign_property(obj: Any, name: str, value: Any) -> None:
+    """Assign one native property; a Clip without a groove already matches None.
+
+    Live 12.4.5 refuses None for Clip.groove, and Auto Load Groove in the Set's
+    Groove Pool gives every new Clip a groove.
+    """
+    if name != "groove" or value is not None:
+        setattr(obj, name, value)
+        return
+    if obj.has_groove is False:
+        return
+    try:
+        setattr(obj, name, None)
+    except TypeError as error:
+        raise GrooveUnavailable(
+            "Live gave this Clip a groove that a script cannot remove. Turn off "
+            "Auto Load Groove in Live's Groove Pool, then use a new Clip"
+        ) from error
+
+
 def native_call(callback: Any, *args: Any) -> Any:
     """Honor peer revocation in existing authority helpers and offline models."""
     check_native_peer()

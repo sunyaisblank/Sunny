@@ -781,10 +781,21 @@ def test_mixer_display_value_writes_fader_and_send_levels(live):
     assert 0.0 < track.mixer_device.sends[0].value < 1.0
 
 
-def test_clip_groove_clear_uses_null_object_assignment_and_exact_readback(live):
+def test_a_groove_that_live_gave_a_clip_is_reported_with_its_remedy(live):
+    """Live 12.4.5 refuses to clear a groove, so the user must turn off its source."""
+    _, clip = _midi_track_with_clip(live)
+    groove = clip.groove = Groove()
+    response = _native_set(
+        LomHandler(live.surface), "song/tracks/0/clip_slots/0/clip", "groove", None
+    )
+    assert response["success"] is False
+    assert "Auto Load Groove" in response["error"]
+    assert clip.groove is groove
+
+
+def test_clip_without_a_groove_needs_no_native_write(live):
     """A Sunny clip cannot inherit a non-destructive playback groove."""
     _, clip = _midi_track_with_clip(live)
-    clip.groove = Groove()
     handler = LomHandler(live.surface)
 
     assert _native_set(handler, "song/tracks/0/clip_slots/0/clip", "groove", None) == {
@@ -1893,18 +1904,6 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
         "Master",
         "invalid available_output_routing_types",
     )
-    rejected(
-        track,
-        "output_routing_type",
-        RoutingType(("elsewhere",), "Elsewhere", RoutingTypeCategory.external, None),
-        "not in available_output_routing_types",
-    )
-    rejected(
-        track,
-        "input_routing_channel",
-        RoutingChannel(("channel", "Ch. 99"), "Ch. 99"),
-        "not in available_input_routing_channels",
-    )
     for name in ("mute", "solo", "muted_via_solo"):
         rejected(returned, name, 0, f"invalid {name}")
     rejected(mixer, "crossfade_assign", True, "invalid crossfade_assign")
@@ -1971,6 +1970,30 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
     response = handler.handle(request)
     assert response["success"] is False
     assert "outside Sunny bridge protocol" in response["error"]
+
+
+def test_target_snapshot_records_a_route_whose_audio_device_is_disconnected(
+    live, sunny_native_module
+):
+    """Live 12.4.5 keeps the selected route but stops advertising it."""
+    track, _ = _snapshot_fixture(live)
+    handler = LomHandler(live.surface)
+    gone = RoutingType(("elsewhere",), "Ext. In", RoutingTypeCategory.external, None)
+    inject(track, "input_routing_type", gone)
+    inject(track, "input_routing_channel", RoutingChannel(("channel", "Ch. 99"), "Ch. 99"))
+    inject(track, "output_routing_type", gone)
+
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    observed = response["value"]["song"]["tracks"][0]
+    for direction in ("input", "output"):
+        plural = f"available_{direction}_routing_types"
+        assert observed[f"{direction}_routing_type"]["display_name"] == "Ext. In"
+        assert observed[f"{direction}_routing_type"] not in observed[plural][plural]
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(response["value"]))
+    # A route written by Sunny must still be an advertised one afterwards.
+    with pytest.raises(RuntimeError, match="not in available_output_routing_types"):
+        handler._output_routing_snapshot(track)
 
 
 def test_target_snapshot_accepts_live_container_types_for_documented_lists(live):
@@ -2048,6 +2071,14 @@ def test_target_snapshot_rejects_malformed_host_pitch_context(live, owner, name,
     response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
     assert response["success"] is False
     assert "invalid" in response["error"].lower()
+
+
+def test_target_snapshot_of_a_set_without_a_loaded_tuning_system(live):
+    """Live reports no TuningSystem object until the user loads a tuning."""
+    live.song._tuning_system = None
+    response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
+    assert response["success"], response
+    assert response["value"]["song"]["tuning_system"] is None
 
 
 def test_control_surface_schedules_lom_work():

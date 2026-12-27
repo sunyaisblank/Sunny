@@ -277,7 +277,7 @@ def test_existing_public_native_phases_and_lost_reply(portfolio_native):
         lane = native_part(client, 1, "project_realization_author_mix_lane", lane_index=0)
         assert lane["success"] and lane["native_lane_samples_verified"], lane
         envelope = clips[1].automation_envelope(tracks[1].mixer_device.panning)
-        assert [envelope.value_at_time(time) for time in (0, 1, 2, 5, 7)] == [
+        assert [envelope.value_at_time(time) for time in (0.01, 1, 2.01, 5, 7)] == [
             -0.5,
             -0.5,
             0.5,
@@ -290,7 +290,7 @@ def test_existing_public_native_phases_and_lost_reply(portfolio_native):
         replaced = _approved(client, preview["preview"])
         assert replaced["success"], replaced
         envelope = clips[1].automation_envelope(tracks[1].mixer_device.panning)
-        assert [envelope.value_at_time(time) for time in (0, 0.5, 1, 4, 7)] == [
+        assert [envelope.value_at_time(time) for time in (0.01, 0.5, 1.01, 4, 7)] == [
             -0.25,
             -0.25,
             0.25,

@@ -214,7 +214,8 @@ def test_author_creates_native_steps_and_query_samples_independent_values(
     )
     assert all(call[3] == threading.main_thread().ident for call in target.authorizations)
 
-    times = [0.0, 0.999, 1.0, 2.499, 2.5, 3.999]
+    # At the exact time of a step Live still returns the value before it.
+    times = [0.001, 1.0, 1.001, 2.5, 2.501, 3.999]
     response = _request(target.handler, "sunny_get_step_envelope", _query(times))
     assert response["success"], response
     assert response["value"]["has_envelope"] is True

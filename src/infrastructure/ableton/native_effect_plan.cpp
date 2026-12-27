@@ -123,7 +123,7 @@ bool mix_bindings(const MixEffect& effect, const NativeEffectPlanEntry& entry) {
             path = "bands[" + std::to_string(number) + "]." + (suffix == "q" ? "q" : suffix);
             original = std::to_string(number + 1) + (suffix == "frequency" ? " Frequency A"
                                                      : suffix == "gain"    ? " Gain A"
-                                                                           : " Resonance A");
+                                                                           : " Q A");
         } else
             continue;
         const auto found = effect.parameter_map.find(path);
@@ -143,7 +143,7 @@ bool timbre_bindings(const TimbreProfile& profile,
                           std::to_string(number) + "]." + suffix;
         const auto original = std::to_string(number + 1) + (suffix == "frequency" ? " Frequency A"
                                                             : suffix == "gain"    ? " Gain A"
-                                                                                  : " Resonance A");
+                                                                                  : " Q A");
         const auto found = profile.rendering.parameter_map.find(path);
         if (found != profile.rendering.parameter_map.end() &&
             (found->second.device_index != entry.desired_chain_index ||

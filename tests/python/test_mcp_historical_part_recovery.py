@@ -240,7 +240,12 @@ def test_offline_active_part_history_adoption_revises_notes_extent_and_meter(
         assert clip._user_follow_actions == {"next": True}
         if with_initial_pan:
             envelope = clip.automation_envelope(track.mixer_device.panning)
-            assert [envelope.value_at_time(time) for time in (0, 1, 2, 3)] == [-0.5, -0.5, 0.5, 0.5]
+            assert [envelope.value_at_time(time) for time in (0.01, 1, 2.01, 3)] == [
+                -0.5,
+                -0.5,
+                0.5,
+                0.5,
+            ]
         retained = _ok(client, "project_realization_inspect", attempt_id=source_id)
         _assert_terminal_ack(retained["receipt"], terminal)
         source_after = next(

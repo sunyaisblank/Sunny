@@ -376,6 +376,22 @@ def test_listener_failure_closes_idle_worker_without_leaving_a_receiver_alive():
             assert owner.recv(1) == b""
 
 
+@pytest.mark.parametrize("error", [ConnectionResetError, ConnectionAbortedError])
+def test_a_client_that_left_during_a_live_call_is_a_disconnect_not_an_error(error):
+    """Windows reports WSAECONNABORTED once the reply to a departed client has failed."""
+
+    class Departed:
+        def settimeout(self, timeout):
+            assert timeout > 0
+
+        def recv(self, size):
+            raise error(errno.ECONNABORTED, "An established connection was aborted")
+
+    server = TcpServer(port=0)
+    assert server._recv_frame(Departed()) is None
+    assert server._recv_exact(Departed(), 3, time.monotonic() + 1) is None
+
+
 @pytest.mark.parametrize("kernel_failure", [False, True])
 def test_idle_wake_timeout_is_distinct_from_kernel_dead_peer_timeout(kernel_failure):
     """The same Python exception class represents an idle wake and a terminal kernel timeout."""

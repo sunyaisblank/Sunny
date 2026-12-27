@@ -318,6 +318,19 @@ def test_current_baseline_or_handles_change_after_preview_declines_before_setter
     assert calls == [] and state.song.signature_numerator == 4
 
 
+def test_settings_refused_for_an_active_flag_name_that_flag(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live's Automation Arm button blocks the settings, so the reason must be actionable."""
+    monkeypatch.setattr(type(state.song), "session_automation_record", True)
+    state.song.current_song_time = 4.0
+    with pytest.raises(
+        RuntimeError, match="turn off or reset: session_automation_record, current_song_time$"
+    ):
+        state.helper.preview(preview_request(state))
+    assert state.song.tempo == 120.0
+
+
 @pytest.mark.parametrize("version", [(11, 1, 0), (12, 2, 9), (12, 5, 0), (13, 0, 0)])
 def test_unproved_live_versions_are_not_future_compatibility_claims(
     state: Any, version: Any

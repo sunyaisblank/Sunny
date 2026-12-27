@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -198,6 +199,10 @@ def test_update_and_rollback_switch_server_and_paired_bridge_together(packages, 
     )
     launcher = operators.root / "SunnyClient.ps1"
     assert sha256(launcher) == operators.state()["launcher_sha256"]
+    # OneDrive marks the folders that it syncs read-only; a User Library is often inside it.
+    for folder in (library / "Remote Scripts" / ".sunny-managed", operators.root / "versions"):
+        folder.chmod(stat.S_IREAD)
+        assert folder.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
     _, removed, _ = operators.run("Uninstall")
     assert removed["retained"] == [str(operators.workspace)]
     assert not bridge.exists() and not (library / "Remote Scripts" / ".sunny-managed").exists()

@@ -171,7 +171,12 @@ def test_two_part_return_static_lane_combined_revision_and_retirement(whole_publ
             initial_lane
         )
         envelope = clips[1].automation_envelope(tracks[1].mixer_device.panning)
-        assert [envelope.value_at_time(time) for time in (0, 1, 2, 7)] == [-0.5, -0.5, 0.5, 0.5]
+        assert [envelope.value_at_time(time) for time in (0.01, 1, 2.01, 7)] == [
+            -0.5,
+            -0.5,
+            0.5,
+            0.5,
+        ]
         device_cohorts = {part: tuple(tracks[part]._devices) for part in (1, 2)}
         device_writes = {part: copy.deepcopy(_native_writes(tracks[part])) for part in (1, 2)}
         for part in (1, 2):
@@ -205,7 +210,7 @@ def test_two_part_return_static_lane_combined_revision_and_retirement(whole_publ
         replacement = _approved(client, preview["preview"])
         assert replacement["success"], replacement
         envelope = clips[1].automation_envelope(tracks[1].mixer_device.panning)
-        assert [envelope.value_at_time(time) for time in (0, 0.5, 1, 8, 11)] == [
+        assert [envelope.value_at_time(time) for time in (0.01, 0.5, 1.01, 8, 11)] == [
             -0.25,
             -0.25,
             0.25,

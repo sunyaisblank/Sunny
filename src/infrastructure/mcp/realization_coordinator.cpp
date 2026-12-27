@@ -242,6 +242,11 @@ json compact_stopped_result(const json& original) {
         result["receipt"] = {{"outcome", original.at("receipt").at("outcome")}};
     if (original.contains("actual_receipt"))
         result["actual_receipt_outcome"] = original.at("actual_receipt").at("outcome");
+    // Live's reason names the remedy, such as a Set setting to change.
+    for (const auto* name : {"receipt", "actual_receipt"})
+        if (!result.contains("error") && original.contains(name) &&
+            original.at(name).contains("error") && original.at(name).at("error").is_string())
+            result["error"] = original.at(name).at("error");
     return result;
 }
 

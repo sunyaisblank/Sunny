@@ -181,6 +181,12 @@ a channel from the newly advertised list. Return Pre/Post policy remains unavail
 enabled per-Aux requests decline before any write. A new Return updates all affected Part guards
 and requires fresh Mixer approval. Existing flat native Groups can be explicitly adopted against
 their complete owning membership; grouped Parts then need their own current Clip approval.
+Live puts a Return's letter before its name, so a new Return reads `C-Sunny|...|return`.
+
+Before creating Parts, turn off Auto Load Groove in the Set's Groove Pool. While it is on, Live
+gives every new Clip a groove that a script cannot remove. Creation is then declined with that
+reason, the Track just made is removed, and the Part can be created once the switch is off. Also turn off Automation Arm before applying Song settings.
+
 ## Reopen and recover
 
 After a Live or bridge restart, `project_realization_preview_adoption` and

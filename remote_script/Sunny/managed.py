@@ -2,8 +2,9 @@
 
 This finite foundation does not adopt ownership from names/indices. MPE,
 Follow Actions and envelope breakpoint populations are unobserved, so complete
-destructive-update/recovery guards remain unavailable. There is no compensating
-deletion or automatic retry after partial mutation.
+destructive-update/recovery guards remain unavailable. There is no automatic
+retry after partial mutation, and no compensating deletion except of the Track that a
+create call has just made when Live gives its Clip a groove that cannot be removed.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from .managed_capacity import (
     guard_note_response_capacity,
     guard_operation_reservation_capacity,
 )
-from .native_control import check_native_peer, native_call
+from .native_control import GrooveUnavailable, assign_property, check_native_peer, native_call
 
 MANAGED_SCHEMA_VERSION = 1
 MANAGED_CALLS = frozenset(
@@ -1643,10 +1644,44 @@ class ManagedRegistry:
         native_call(setattr, record["track"], "arm", False)
         native_call(setattr, record["track"], "implicit_arm", False)
         record["slot"] = record["track"].clip_slots[0]
-        self._fill_clip(record, request, operation)
+        try:
+            self._fill_clip(record, request, operation)
+        except GrooveUnavailable as error:
+            self._remove_created_track(song, binding, before, operation, error)
+            raise
         self._devices.retain_created_track_authority(record)
         self._mixer.retain_created_track_authority(record)
         return self._seal(record)
+
+    def _remove_created_track(
+        self,
+        song: Any,
+        binding: tuple[str, str],
+        before: tuple[Any, ...],
+        operation: dict[str, Any],
+        cause: Exception,
+    ) -> None:
+        """Take back only the Track this call made, so a forced groove is a plain decline.
+
+        Live runs this whole call on its main thread, so the Track holds nothing of the
+        user's. Unless the exact earlier Track list returns, the partial state is retained.
+        """
+        track = self._bindings[binding]["track"]
+        tracks = tuple(song.tracks)
+        others = [item for item in tracks if not self._same(item, track)]
+        if len(tracks) != len(before) + 1 or not self._same_tracks(others, before):
+            return
+        index = next(i for i, item in enumerate(tracks) if self._same(item, track))
+        try:
+            native_call(song.delete_track, index)
+        except Exception as error:
+            raise RuntimeError(f"{cause}. The new Track could not be removed: {error}") from error
+        if self._same_tracks(tuple(song.tracks), before):
+            del self._bindings[binding]
+            operation["native_mutation_started"] = False
+
+    def _same_tracks(self, first: Any, second: Any) -> bool:
+        return len(first) == len(second) and all(map(self._same, first, second))
 
     def _fill_clip(
         self, record: dict[str, Any], request: dict[str, Any], operation: dict[str, Any]
@@ -1659,6 +1694,7 @@ class ManagedRegistry:
         clip = record["clip"]
         if clip is None:
             raise RuntimeError("Native Clip creation did not return an occupied slot")
+        native_call(assign_property, clip, "groove", None)
         native_call(setattr, clip, "name", record["clip_tag"])
         native_call(setattr, clip, "looping", False)
         native_call(setattr, clip, "start_marker", 0.0)
@@ -1670,7 +1706,6 @@ class ManagedRegistry:
         native_call(setattr, clip, "legato", False)
         native_call(setattr, clip, "velocity_amount", 0.0)
         native_call(setattr, clip, "muted", False)
-        native_call(setattr, clip, "groove", None)
         record["requested_clip"] = {
             "end_marker": float(request["clip_end"]),
             "signature_numerator": request["signature_numerator"],

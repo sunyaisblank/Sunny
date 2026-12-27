@@ -10,7 +10,7 @@ inline nlohmann::json managed_device_modes_fixture() {
   "project_key": "project_a",
   "binding_key": "part_a",
   "expected_content_fingerprint": "9d1aa37fbfd7ce3cd993330d402bb268b19121f5113c9f96a241133c96f84fde",
-  "expected_device_identity_fingerprint": "c8407ec4be655f249a4b17c390943fb6a0e16a56f42da797a3bc147da304caaf",
+  "expected_device_identity_fingerprint": "b476578594aa3d0805e58a5094282dfb4628d751ad84055ee27958c8b28cec95",
   "device_key": "effect",
   "device": {
    "browser_name": "EQ Eight",
@@ -423,8 +423,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "Output Gain",
-       "original_name": "Output Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -510,8 +510,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "1 Resonance A",
-       "original_name": "1 Resonance A",
+       "name": "1 Q A",
+       "original_name": "1 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -597,8 +597,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "2 Resonance A",
-       "original_name": "2 Resonance A",
+       "name": "2 Q A",
+       "original_name": "2 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -684,8 +684,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "3 Resonance A",
-       "original_name": "3 Resonance A",
+       "name": "3 Q A",
+       "original_name": "3 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -771,8 +771,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "4 Resonance A",
-       "original_name": "4 Resonance A",
+       "name": "4 Q A",
+       "original_name": "4 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -858,8 +858,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "5 Resonance A",
-       "original_name": "5 Resonance A",
+       "name": "5 Q A",
+       "original_name": "5 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -945,8 +945,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "6 Resonance A",
-       "original_name": "6 Resonance A",
+       "name": "6 Q A",
+       "original_name": "6 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -1032,8 +1032,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "7 Resonance A",
-       "original_name": "7 Resonance A",
+       "name": "7 Q A",
+       "original_name": "7 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -1119,8 +1119,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "8 Resonance A",
-       "original_name": "8 Resonance A",
+       "name": "8 Q A",
+       "original_name": "8 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -1143,7 +1143,7 @@ inline nlohmann::json managed_device_modes_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "b10fdb0ca5cec5c2cfccfb5805ee6400ad029df54b915ec94c5b46722e58e0c4",
+  "device_identity_fingerprint": "c96e91c52af17a3d41139a2b502bc5da7113035c3c9aa08d4a0b6ebee8140731",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_mode_update": {
@@ -1506,8 +1506,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "Output Gain",
-         "original_name": "Output Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -1593,8 +1593,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "1 Resonance A",
-         "original_name": "1 Resonance A",
+         "name": "1 Q A",
+         "original_name": "1 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -1680,8 +1680,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "2 Resonance A",
-         "original_name": "2 Resonance A",
+         "name": "2 Q A",
+         "original_name": "2 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -1767,8 +1767,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "3 Resonance A",
-         "original_name": "3 Resonance A",
+         "name": "3 Q A",
+         "original_name": "3 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -1854,8 +1854,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "4 Resonance A",
-         "original_name": "4 Resonance A",
+         "name": "4 Q A",
+         "original_name": "4 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -1941,8 +1941,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "5 Resonance A",
-         "original_name": "5 Resonance A",
+         "name": "5 Q A",
+         "original_name": "5 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -2028,8 +2028,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "6 Resonance A",
-         "original_name": "6 Resonance A",
+         "name": "6 Q A",
+         "original_name": "6 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -2115,8 +2115,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "7 Resonance A",
-         "original_name": "7 Resonance A",
+         "name": "7 Q A",
+         "original_name": "7 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -2202,8 +2202,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "8 Resonance A",
-         "original_name": "8 Resonance A",
+         "name": "8 Q A",
+         "original_name": "8 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -2226,7 +2226,7 @@ inline nlohmann::json managed_device_modes_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "c8407ec4be655f249a4b17c390943fb6a0e16a56f42da797a3bc147da304caaf"
+    "device_identity_fingerprint": "b476578594aa3d0805e58a5094282dfb4628d751ad84055ee27958c8b28cec95"
    },
    "before_device_identity": {
     "schema_version": 1,
@@ -2425,8 +2425,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "Output Gain",
-        "original_name": "Output Gain",
+        "name": "Output",
+        "original_name": "Output",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -2512,8 +2512,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "1 Resonance A",
-        "original_name": "1 Resonance A",
+        "name": "1 Q A",
+        "original_name": "1 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -2599,8 +2599,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "2 Resonance A",
-        "original_name": "2 Resonance A",
+        "name": "2 Q A",
+        "original_name": "2 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -2686,8 +2686,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "3 Resonance A",
-        "original_name": "3 Resonance A",
+        "name": "3 Q A",
+        "original_name": "3 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -2773,8 +2773,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "4 Resonance A",
-        "original_name": "4 Resonance A",
+        "name": "4 Q A",
+        "original_name": "4 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -2860,8 +2860,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "5 Resonance A",
-        "original_name": "5 Resonance A",
+        "name": "5 Q A",
+        "original_name": "5 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -2947,8 +2947,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "6 Resonance A",
-        "original_name": "6 Resonance A",
+        "name": "6 Q A",
+        "original_name": "6 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -3034,8 +3034,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "7 Resonance A",
-        "original_name": "7 Resonance A",
+        "name": "7 Q A",
+        "original_name": "7 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -3121,8 +3121,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "8 Resonance A",
-        "original_name": "8 Resonance A",
+        "name": "8 Q A",
+        "original_name": "8 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -3145,7 +3145,7 @@ inline nlohmann::json managed_device_modes_fixture() {
     ],
     "opaque_state_observed": false
    },
-   "before_device_identity_fingerprint": "c8407ec4be655f249a4b17c390943fb6a0e16a56f42da797a3bc147da304caaf",
+   "before_device_identity_fingerprint": "b476578594aa3d0805e58a5094282dfb4628d751ad84055ee27958c8b28cec95",
    "device_key": "effect",
    "admitted_modes": [
     {
@@ -3446,7 +3446,7 @@ inline nlohmann::json managed_device_modes_fixture() {
   "project_key": "project_a",
   "binding_key": "part_a",
   "expected_content_fingerprint": "9d1aa37fbfd7ce3cd993330d402bb268b19121f5113c9f96a241133c96f84fde",
-  "expected_device_identity_fingerprint": "b10fdb0ca5cec5c2cfccfb5805ee6400ad029df54b915ec94c5b46722e58e0c4",
+  "expected_device_identity_fingerprint": "c96e91c52af17a3d41139a2b502bc5da7113035c3c9aa08d4a0b6ebee8140731",
   "device_key": "effect",
   "device": {
    "browser_name": "EQ Eight",
@@ -3822,8 +3822,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "Output Gain",
-       "original_name": "Output Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -3909,8 +3909,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "1 Resonance A",
-       "original_name": "1 Resonance A",
+       "name": "1 Q A",
+       "original_name": "1 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -3996,8 +3996,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "2 Resonance A",
-       "original_name": "2 Resonance A",
+       "name": "2 Q A",
+       "original_name": "2 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4083,8 +4083,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "3 Resonance A",
-       "original_name": "3 Resonance A",
+       "name": "3 Q A",
+       "original_name": "3 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4170,8 +4170,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "4 Resonance A",
-       "original_name": "4 Resonance A",
+       "name": "4 Q A",
+       "original_name": "4 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4257,8 +4257,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "5 Resonance A",
-       "original_name": "5 Resonance A",
+       "name": "5 Q A",
+       "original_name": "5 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4344,8 +4344,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "6 Resonance A",
-       "original_name": "6 Resonance A",
+       "name": "6 Q A",
+       "original_name": "6 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4431,8 +4431,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "7 Resonance A",
-       "original_name": "7 Resonance A",
+       "name": "7 Q A",
+       "original_name": "7 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4518,8 +4518,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "8 Resonance A",
-       "original_name": "8 Resonance A",
+       "name": "8 Q A",
+       "original_name": "8 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -4542,7 +4542,7 @@ inline nlohmann::json managed_device_modes_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "020ac0912085f91904eadc84532fe408ea9cd66a96491b469f1beb99eca0a92a",
+  "device_identity_fingerprint": "830d6954f783f59fd9dff962456fd4a6a147c742e3043c5ad4072da89f58ce1a",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_update": {
@@ -4905,8 +4905,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "Output Gain",
-         "original_name": "Output Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -4992,8 +4992,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "1 Resonance A",
-         "original_name": "1 Resonance A",
+         "name": "1 Q A",
+         "original_name": "1 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5079,8 +5079,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "2 Resonance A",
-         "original_name": "2 Resonance A",
+         "name": "2 Q A",
+         "original_name": "2 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5166,8 +5166,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "3 Resonance A",
-         "original_name": "3 Resonance A",
+         "name": "3 Q A",
+         "original_name": "3 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5253,8 +5253,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "4 Resonance A",
-         "original_name": "4 Resonance A",
+         "name": "4 Q A",
+         "original_name": "4 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5340,8 +5340,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "5 Resonance A",
-         "original_name": "5 Resonance A",
+         "name": "5 Q A",
+         "original_name": "5 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5427,8 +5427,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "6 Resonance A",
-         "original_name": "6 Resonance A",
+         "name": "6 Q A",
+         "original_name": "6 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5514,8 +5514,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "7 Resonance A",
-         "original_name": "7 Resonance A",
+         "name": "7 Q A",
+         "original_name": "7 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5601,8 +5601,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "8 Resonance A",
-         "original_name": "8 Resonance A",
+         "name": "8 Q A",
+         "original_name": "8 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5625,7 +5625,7 @@ inline nlohmann::json managed_device_modes_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "b10fdb0ca5cec5c2cfccfb5805ee6400ad029df54b915ec94c5b46722e58e0c4"
+    "device_identity_fingerprint": "c96e91c52af17a3d41139a2b502bc5da7113035c3c9aa08d4a0b6ebee8140731"
    },
    "before_device_identity": {
     "schema_version": 1,
@@ -5824,8 +5824,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "Output Gain",
-        "original_name": "Output Gain",
+        "name": "Output",
+        "original_name": "Output",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -5911,8 +5911,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "1 Resonance A",
-        "original_name": "1 Resonance A",
+        "name": "1 Q A",
+        "original_name": "1 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -5998,8 +5998,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "2 Resonance A",
-        "original_name": "2 Resonance A",
+        "name": "2 Q A",
+        "original_name": "2 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6085,8 +6085,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "3 Resonance A",
-        "original_name": "3 Resonance A",
+        "name": "3 Q A",
+        "original_name": "3 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6172,8 +6172,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "4 Resonance A",
-        "original_name": "4 Resonance A",
+        "name": "4 Q A",
+        "original_name": "4 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6259,8 +6259,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "5 Resonance A",
-        "original_name": "5 Resonance A",
+        "name": "5 Q A",
+        "original_name": "5 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6346,8 +6346,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "6 Resonance A",
-        "original_name": "6 Resonance A",
+        "name": "6 Q A",
+        "original_name": "6 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6433,8 +6433,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "7 Resonance A",
-        "original_name": "7 Resonance A",
+        "name": "7 Q A",
+        "original_name": "7 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6520,8 +6520,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "8 Resonance A",
-        "original_name": "8 Resonance A",
+        "name": "8 Q A",
+        "original_name": "8 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -6544,7 +6544,7 @@ inline nlohmann::json managed_device_modes_fixture() {
     ],
     "opaque_state_observed": false
    },
-   "before_device_identity_fingerprint": "b10fdb0ca5cec5c2cfccfb5805ee6400ad029df54b915ec94c5b46722e58e0c4",
+   "before_device_identity_fingerprint": "c96e91c52af17a3d41139a2b502bc5da7113035c3c9aa08d4a0b6ebee8140731",
    "inserted": false,
    "device_key": "effect",
    "resolutions": [
@@ -6624,8 +6624,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "Scale"
        },
        {
-        "name": "Output Gain",
-        "original_name": "Output Gain"
+        "name": "Output",
+        "original_name": "Output"
        },
        {
         "name": "1 Filter On A",
@@ -6644,8 +6644,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "1 Gain A"
        },
        {
-        "name": "1 Resonance A",
-        "original_name": "1 Resonance A"
+        "name": "1 Q A",
+        "original_name": "1 Q A"
        },
        {
         "name": "2 Filter On A",
@@ -6664,8 +6664,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "2 Gain A"
        },
        {
-        "name": "2 Resonance A",
-        "original_name": "2 Resonance A"
+        "name": "2 Q A",
+        "original_name": "2 Q A"
        },
        {
         "name": "3 Filter On A",
@@ -6684,8 +6684,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "3 Gain A"
        },
        {
-        "name": "3 Resonance A",
-        "original_name": "3 Resonance A"
+        "name": "3 Q A",
+        "original_name": "3 Q A"
        },
        {
         "name": "4 Filter On A",
@@ -6704,8 +6704,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "4 Gain A"
        },
        {
-        "name": "4 Resonance A",
-        "original_name": "4 Resonance A"
+        "name": "4 Q A",
+        "original_name": "4 Q A"
        },
        {
         "name": "5 Filter On A",
@@ -6724,8 +6724,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "5 Gain A"
        },
        {
-        "name": "5 Resonance A",
-        "original_name": "5 Resonance A"
+        "name": "5 Q A",
+        "original_name": "5 Q A"
        },
        {
         "name": "6 Filter On A",
@@ -6744,8 +6744,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "6 Gain A"
        },
        {
-        "name": "6 Resonance A",
-        "original_name": "6 Resonance A"
+        "name": "6 Q A",
+        "original_name": "6 Q A"
        },
        {
         "name": "7 Filter On A",
@@ -6764,8 +6764,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "7 Gain A"
        },
        {
-        "name": "7 Resonance A",
-        "original_name": "7 Resonance A"
+        "name": "7 Q A",
+        "original_name": "7 Q A"
        },
        {
         "name": "8 Filter On A",
@@ -6784,8 +6784,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         "original_name": "8 Gain A"
        },
        {
-        "name": "8 Resonance A",
-        "original_name": "8 Resonance A"
+        "name": "8 Q A",
+        "original_name": "8 Q A"
        }
       ],
       "formatter_calls": 31,
@@ -7042,7 +7042,7 @@ inline nlohmann::json managed_device_modes_fixture() {
   "project_key": "project_a",
   "binding_key": "part_a",
   "expected_content_fingerprint": "9d1aa37fbfd7ce3cd993330d402bb268b19121f5113c9f96a241133c96f84fde",
-  "expected_device_identity_fingerprint": "020ac0912085f91904eadc84532fe408ea9cd66a96491b469f1beb99eca0a92a",
+  "expected_device_identity_fingerprint": "830d6954f783f59fd9dff962456fd4a6a147c742e3043c5ad4072da89f58ce1a",
   "device_key": "effect",
   "device": {
    "browser_name": "EQ Eight",
@@ -7418,8 +7418,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "Output Gain",
-       "original_name": "Output Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -7505,8 +7505,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "1 Resonance A",
-       "original_name": "1 Resonance A",
+       "name": "1 Q A",
+       "original_name": "1 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -7592,8 +7592,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "2 Resonance A",
-       "original_name": "2 Resonance A",
+       "name": "2 Q A",
+       "original_name": "2 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -7679,8 +7679,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "3 Resonance A",
-       "original_name": "3 Resonance A",
+       "name": "3 Q A",
+       "original_name": "3 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -7766,8 +7766,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "4 Resonance A",
-       "original_name": "4 Resonance A",
+       "name": "4 Q A",
+       "original_name": "4 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -7853,8 +7853,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "5 Resonance A",
-       "original_name": "5 Resonance A",
+       "name": "5 Q A",
+       "original_name": "5 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -7940,8 +7940,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "6 Resonance A",
-       "original_name": "6 Resonance A",
+       "name": "6 Q A",
+       "original_name": "6 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -8027,8 +8027,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "7 Resonance A",
-       "original_name": "7 Resonance A",
+       "name": "7 Q A",
+       "original_name": "7 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -8114,8 +8114,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "8 Resonance A",
-       "original_name": "8 Resonance A",
+       "name": "8 Q A",
+       "original_name": "8 Q A",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -8138,7 +8138,7 @@ inline nlohmann::json managed_device_modes_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "ec82ea2a55fc5277f214c569165fda86991a7aedbd32cc32a35d737a1f8fd11c",
+  "device_identity_fingerprint": "78408de951e511485db28407519e3a6954b979d3cca57c0151760a9c4b8ba75b",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_mode_update": {
@@ -8502,8 +8502,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "Output Gain",
-         "original_name": "Output Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -8589,8 +8589,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "1 Resonance A",
-         "original_name": "1 Resonance A",
+         "name": "1 Q A",
+         "original_name": "1 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -8676,8 +8676,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "2 Resonance A",
-         "original_name": "2 Resonance A",
+         "name": "2 Q A",
+         "original_name": "2 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -8763,8 +8763,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "3 Resonance A",
-         "original_name": "3 Resonance A",
+         "name": "3 Q A",
+         "original_name": "3 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -8850,8 +8850,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "4 Resonance A",
-         "original_name": "4 Resonance A",
+         "name": "4 Q A",
+         "original_name": "4 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -8937,8 +8937,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "5 Resonance A",
-         "original_name": "5 Resonance A",
+         "name": "5 Q A",
+         "original_name": "5 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -9024,8 +9024,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "6 Resonance A",
-         "original_name": "6 Resonance A",
+         "name": "6 Q A",
+         "original_name": "6 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -9111,8 +9111,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "7 Resonance A",
-         "original_name": "7 Resonance A",
+         "name": "7 Q A",
+         "original_name": "7 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -9198,8 +9198,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "8 Resonance A",
-         "original_name": "8 Resonance A",
+         "name": "8 Q A",
+         "original_name": "8 Q A",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -9222,7 +9222,7 @@ inline nlohmann::json managed_device_modes_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "020ac0912085f91904eadc84532fe408ea9cd66a96491b469f1beb99eca0a92a"
+    "device_identity_fingerprint": "830d6954f783f59fd9dff962456fd4a6a147c742e3043c5ad4072da89f58ce1a"
    },
    "before_device_identity": {
     "schema_version": 1,
@@ -9421,8 +9421,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "Output Gain",
-        "original_name": "Output Gain",
+        "name": "Output",
+        "original_name": "Output",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -9508,8 +9508,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "1 Resonance A",
-        "original_name": "1 Resonance A",
+        "name": "1 Q A",
+        "original_name": "1 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -9595,8 +9595,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "2 Resonance A",
-        "original_name": "2 Resonance A",
+        "name": "2 Q A",
+        "original_name": "2 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -9682,8 +9682,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "3 Resonance A",
-        "original_name": "3 Resonance A",
+        "name": "3 Q A",
+        "original_name": "3 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -9769,8 +9769,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "4 Resonance A",
-        "original_name": "4 Resonance A",
+        "name": "4 Q A",
+        "original_name": "4 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -9856,8 +9856,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "5 Resonance A",
-        "original_name": "5 Resonance A",
+        "name": "5 Q A",
+        "original_name": "5 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -9943,8 +9943,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "6 Resonance A",
-        "original_name": "6 Resonance A",
+        "name": "6 Q A",
+        "original_name": "6 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -10030,8 +10030,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "7 Resonance A",
-        "original_name": "7 Resonance A",
+        "name": "7 Q A",
+        "original_name": "7 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -10117,8 +10117,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "8 Resonance A",
-        "original_name": "8 Resonance A",
+        "name": "8 Q A",
+        "original_name": "8 Q A",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -10141,7 +10141,7 @@ inline nlohmann::json managed_device_modes_fixture() {
     ],
     "opaque_state_observed": false
    },
-   "before_device_identity_fingerprint": "020ac0912085f91904eadc84532fe408ea9cd66a96491b469f1beb99eca0a92a",
+   "before_device_identity_fingerprint": "830d6954f783f59fd9dff962456fd4a6a147c742e3043c5ad4072da89f58ce1a",
    "device_key": "effect",
    "admitted_modes": [
     {
@@ -10552,8 +10552,8 @@ inline nlohmann::json managed_device_modes_fixture() {
         }
        },
        {
-        "name": "Gain",
-        "original_name": "Gain",
+        "name": "Output",
+        "original_name": "Output",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -10658,7 +10658,7 @@ inline nlohmann::json managed_device_modes_fixture() {
     ],
     "opaque_state_observed": false
    },
-   "device_identity_fingerprint": "6514d6d6608bc3e82e718ace161b5092039102586428cd2492a3c6f784132497"
+   "device_identity_fingerprint": "e63de01715c34785f2ef7d216fcaa627c842f8cb03ff5da4ee3acd3786cb160e"
   },
   "devices": [
    {
@@ -11035,8 +11035,8 @@ inline nlohmann::json managed_device_modes_fixture() {
          }
         },
         {
-         "name": "Gain",
-         "original_name": "Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -11141,7 +11141,7 @@ inline nlohmann::json managed_device_modes_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "6514d6d6608bc3e82e718ace161b5092039102586428cd2492a3c6f784132497"
+    "device_identity_fingerprint": "e63de01715c34785f2ef7d216fcaa627c842f8cb03ff5da4ee3acd3786cb160e"
    },
    "devices": [
     {
@@ -11511,8 +11511,8 @@ inline nlohmann::json managed_device_modes_fixture() {
        }
       },
       {
-       "name": "Gain",
-       "original_name": "Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -11617,12 +11617,12 @@ inline nlohmann::json managed_device_modes_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "6514d6d6608bc3e82e718ace161b5092039102586428cd2492a3c6f784132497",
+  "device_identity_fingerprint": "e63de01715c34785f2ef7d216fcaa627c842f8cb03ff5da4ee3acd3786cb160e",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_adoption": {
    "preview_token": "ceaa7ca18e224eefa0e88cf5dd09619d",
-   "preview_fingerprint": "f9f2d7003afc92811b37d32b5fb8a8f2d9a8d309c9b09723654a76305c27680f",
+   "preview_fingerprint": "91cc74cf87b4c468672717a31d22b0249a345f78072404f8e8f2d67b54304392",
    "authority_origin": "explicit_current_device_adoption",
    "native_mutation_started": false,
    "current_values_match_approved_intent": true,

@@ -313,12 +313,14 @@ class ManagedSongSettings:
 
     @staticmethod
     def _idle(snapshot: dict[str, Any], desired: dict[str, Any]) -> None:
-        if snapshot["current_song_time"] != 0.0 or any(
-            snapshot["flags"][name] for name in IDLE_FLAGS
-        ):
+        # Live's Automation Arm button is session_automation_record.
+        active = [name for name in IDLE_FLAGS if snapshot["flags"][name]]
+        if snapshot["current_song_time"] != 0.0:
+            active.append("current_song_time")
+        if active:
             raise RuntimeError(
                 "SongSettingsUnavailable: initial settings require stopped origin/"
-                "no recording/Link/Follower/nudge"
+                "no recording/Link/Follower/nudge; turn off or reset: " + ", ".join(active)
             )
         if any(scene["is_triggered"] for scene in snapshot["scenes"]) or any(
             slot["clip"] is not None and any(slot["clip"][name] for name in CLIP_FLAGS)

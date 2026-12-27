@@ -58,6 +58,11 @@ def _text(value: Any) -> bool:
         return False
 
 
+def _return_named(name: Any, index: int, tag: str) -> bool:
+    """Live puts a Return Track's letter before the name it was given."""
+    return name == tag or (0 <= index < 26 and name == f"{chr(ord('A') + index)}-{tag}")
+
+
 def valid_intent(value: Any) -> bool:
     """Closed source-supported requests; no arbitrary callback/property name."""
     if type(value) is not dict or value.get("kind") not in KINDS:
@@ -459,8 +464,13 @@ class ManagedRouting:
                     "RoutingUnavailable: Aux already retains a current native Return"
                 )
             name = f"Sunny|{request['project_key']}|{intent['aux_key']}|return"
-            if not _text(name) or any(
-                track.name == name for track in (*song.tracks, *song.return_tracks)
+            if (
+                not _text(name)
+                or any(track.name == name for track in song.tracks)
+                or any(
+                    _return_named(track.name, index, name)
+                    for index, track in enumerate(song.return_tracks)
+                )
             ):
                 raise RuntimeError("RoutingUnavailable: new Return tag conflicts")
             return {"return_tag": name}, None
@@ -1447,10 +1457,15 @@ class ManagedRouting:
     def _desired(self, body: Any, record: Any, objects: Any, song: Any) -> bool:
         kind = body["intent"]["kind"]
         if kind in ("create_return", "adopt_return"):
-            selected = objects
-            return (
-                any(self.registry._same(selected, item) for item in song.return_tracks)
-                and selected.name == body["selected"]["return_tag"]
+            tag = body["selected"]["return_tag"]
+            return any(
+                self.registry._same(objects, item)
+                and (
+                    _return_named(item.name, index, tag)
+                    if kind == "create_return"
+                    else item.name == tag
+                )
+                for index, item in enumerate(song.return_tracks)
             )
         if kind == "adopt_group":
             self._verify_group(objects, song)

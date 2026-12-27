@@ -38,9 +38,9 @@ class EqDevice(Device):
                 fixture.enum("Device On", ("Off", "On"), 1),
                 fixture.enum("Adaptive Q", ("On", "Off"), 0),
                 fixture.Parameter(
-                    "Scale", lambda value: f"{200 * value * value:.2f} %", value=0.25
+                    "Scale", lambda value: f"{100 * value:.2f} %", minimum=-2, maximum=2, value=0.5
                 ),
-                fixture.Parameter("Output Gain", lambda value: f"{24 * value - 12:.2f} dB"),
+                fixture.Parameter("Output", lambda value: f"{24 * value - 12:.2f} dB"),
             ]
             + [
                 parameter
@@ -67,7 +67,7 @@ class EqDevice(Device):
                     ),
                     fixture.Parameter(f"{band} Gain A", lambda value: f"{24 * value - 12:.2f} dB"),
                     fixture.Parameter(
-                        f"{band} Resonance A", lambda value: f"{0.5 + 4 * value * value:.2f}"
+                        f"{band} Q A", lambda value: f"{0.5 + 4 * value * value:.2f}"
                     ),
                 )
             ]
@@ -176,8 +176,7 @@ def test_eq_mode_phase_proves_native_property_labels_and_following_physical_valu
     updated["operation_id"] = "scale"
     physical = fixture.apply(target, updated, insert=False)
     assert physical["device_update"]["readbacks"][0]["display"] == "100.00 %"
-    assert abs(device._parameters[2].value ** 2 - 0.5) < 0.0001
-    assert device._parameters[2].value != 0.5
+    assert abs(device._parameters[2].value - 1.0) < 0.0001
 
 
 def test_every_mode_choice_is_admitted_before_any_property_or_enum_setter(

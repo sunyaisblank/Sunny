@@ -144,10 +144,10 @@ def _assert_native_effect_values(track, *, width_square=0.625, frequency_square=
     ]
     trim, width, eq = track._devices[1:]
     trim_values, width_values, eq_values = map(_parameters, (trim, width, eq))
-    assert trim_values["Gain"].value == 0.1875  # 24*0.1875 -12 = -7.5 dB.
+    assert trim_values["Output"].value == 0.1875  # 24*0.1875 -12 = -7.5 dB.
     assert abs(trim_values["Stereo Width"].value ** 2 - 0.5) < 0.0001
     assert trim_values["Balance"].value == 0.5
-    assert width_values["Gain"].value == 0.5
+    assert width_values["Output"].value == 0.5
     assert abs(width_values["Stereo Width"].value ** 2 - width_square) < 0.0001
     assert width_values["Stereo Width"].value != width_square
     assert width_values["Balance"].value == 0.5
@@ -161,8 +161,8 @@ def _assert_native_effect_values(track, *, width_square=0.625, frequency_square=
         )
     assert eq.global_mode == 0 and eq.edit_mode is False and eq.oversample is False
     assert eq_values["Adaptive Q"].value == 1.0
-    assert abs(eq_values["Scale"].value ** 2 - 0.5) < 0.0001
-    assert eq_values["Output Gain"].value == 0.5
+    assert abs(eq_values["Scale"].value - 1.0) < 0.0001
+    assert eq_values["Output"].value == 0.5
     assert eq_values["1 Filter On A"].value == 0.0
     assert eq_values["1 Filter Type A"].value == 3.0  # Bell is actual index3.
     assert abs(eq_values["1 Frequency A"].value ** 2 - frequency_square) < 0.0001
@@ -247,7 +247,7 @@ def test_owning_trim_width_eq_phases_then_revision_retain_notes_and_devices(effe
         # Admission promises .01 displayed units, not an arbitrary internal-knob
         # error. Its literal curves must also lie within that error plus half
         # the .01 display quantum; the normalized gain/Q substitutes fail both.
-        gain, resonance = eq_values["1 Gain A"], eq_values["1 Resonance A"]
+        gain, resonance = eq_values["1 Gain A"], eq_values["1 Q A"]
         assert abs(Decimal(gain.str_for_value(gain.value).removesuffix(" dB")) + 5) <= Decimal(
             ".01"
         )
@@ -285,7 +285,7 @@ def test_owning_trim_width_eq_phases_then_revision_retain_notes_and_devices(effe
         _assert_native_effect_values(track, width_square=0.75, frequency_square=0.25)
         assert eq_values["1 Frequency A"].value == 0.5
         assert eq_values["1 Gain A"].value == 0.625
-        assert eq_values["1 Resonance A"].value == 0.75
+        assert eq_values["1 Q A"].value == 0.75
         assert all(clip._notes[note_id] is note for note_id, note in notes.items())
         assert clip._user_mpe_expression == {1: {"pressure": [0.1, 0.8]}}
         assert clip._user_follow_actions == {"next": True}

@@ -7,7 +7,9 @@ control/readback contract, never actual Live DSP or saved Set persistence.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 from test_mcp_native_effect_workflow import _assert_native_effect_values, _native_writes
@@ -39,6 +41,9 @@ from test_mcp_workspace_workflow import _call as _ok
 def coordinator_workflow(request):
     """Run selected project phases against the routing provider."""
     return request.getfixturevalue("routing_workflow")
+
+
+KIT = Path(__file__).resolve().parents[2] / "tools/live_qualification"
 
 
 def _selection(client, authored, *, initial=True, lane=True):
@@ -78,6 +83,22 @@ def _selection(client, authored, *, initial=True, lane=True):
 
 def _plan(client, selection):
     return client.call("project_realization_plan", **selection)
+
+
+def _require_kit_origin(client, plan, monkeypatch):
+    """The qualification kit accepts an actual plan for its own epoch and no other."""
+    monkeypatch.syspath_prepend(str(KIT))
+    spec = importlib.util.spec_from_file_location("coordinator_kit", KIT / "host_runner.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    session = client.call("doctor_ableton")["session"]
+    approval = {
+        "scratch_bridge_instance": session["bridge_instance"],
+        "scratch_document_token": session["document_token"],
+    }
+    runner.require_plan_origin(plan, approval)
+    with pytest.raises(RuntimeError, match="original scratch approval"):
+        runner.require_plan_origin(plan, {**approval, "scratch_document_token": "c" * 32})
 
 
 def _apply(client, plan, **overrides):
@@ -170,7 +191,9 @@ def _refused(workflow, result, before, diagnostic):
     assert _snapshot(workflow) == before
 
 
-def test_one_owning_project_plan_initial_joint_revision_and_retired_part(coordinator_workflow):
+def test_one_owning_project_plan_initial_joint_revision_and_retired_part(
+    coordinator_workflow, monkeypatch
+):
     """One authored revision preserves tied/triplet notes, objects and selected controls."""
     workflow = coordinator_workflow
     with workflow.process() as client:
@@ -183,6 +206,7 @@ def test_one_owning_project_plan_initial_joint_revision_and_retired_part(coordin
         assert planned["success"] and planned["mutation_dispatched"] is False, planned
         assert _snapshot(workflow) == before
         assert planned["plan"]["selection"] == selection
+        _require_kit_origin(client, planned["plan"], monkeypatch)
         initial = _succeeded(workflow, _apply(client, planned["plan"]))
         assert initial["project_revision"] == selection["expected_project_revision"]
         assert _revision(client) == selection["expected_project_revision"]
@@ -228,7 +252,12 @@ def test_one_owning_project_plan_initial_joint_revision_and_retired_part(coordin
         assert tracks[2].solo is False and tracks[2].mute is False
         assert tracks[1].mixer_device.sends[1].value == 0.25
         envelope = clips[1].automation_envelope(tracks[1].mixer_device.panning)
-        assert [envelope.value_at_time(time) for time in (0, 1, 2, 7)] == [-0.5, -0.5, 0.5, 0.5]
+        assert [envelope.value_at_time(time) for time in (0.01, 1, 2.01, 7)] == [
+            -0.5,
+            -0.5,
+            0.5,
+            0.5,
+        ]
         # Static pan is forbidden once the selected pan lane exists.
         unchanged = _snapshot(workflow)
         _refused(workflow, _plan(client, selection), unchanged, "pan")
@@ -245,6 +274,7 @@ def test_one_owning_project_plan_initial_joint_revision_and_retired_part(coordin
             3,
             1,
         ]
+        _require_kit_origin(client, revised_plan["plan"], monkeypatch)
         revised = _succeeded(workflow, _apply(client, revised_plan["plan"]))
         revised_records = [
             item
@@ -274,7 +304,7 @@ def test_one_owning_project_plan_initial_joint_revision_and_retired_part(coordin
         assert tracks[1].solo is False and tracks[2].muted_via_solo is False
         revised_envelope = clips[1].automation_envelope(tracks[1].mixer_device.panning)
         assert revised_envelope is not None and revised_envelope is not envelope
-        assert [revised_envelope.value_at_time(time) for time in (0, 0.5, 1, 8, 11)] == [
+        assert [revised_envelope.value_at_time(time) for time in (0.01, 0.5, 1.01, 8, 11)] == [
             -0.25,
             -0.25,
             0.25,
@@ -307,6 +337,28 @@ def test_one_owning_project_plan_initial_joint_revision_and_retired_part(coordin
         assert tuple(tracks[2]._devices) == devices[2]
         assert _revision(client) == third_selection["expected_project_revision"]
         _ok(client, "workspace_save", path=workflow.server_workspace)
+
+
+def test_a_part_that_live_forces_a_groove_on_stops_with_the_remedy_and_can_be_applied_later(
+    coordinator_workflow,
+):
+    """The project reply carries the reason; nothing remains in Live to clean up."""
+    workflow = coordinator_workflow
+    with workflow.process() as client:
+        authored = author_complete_portfolio(client, workflow)
+        author_pan(client)
+        _ok(client, "workspace_save", path=workflow.server_workspace)
+        planned = _plan(client, _selection(client, authored))
+        tracks = tuple(workflow.live.song.tracks)
+        workflow.live.song.auto_load_groove = True
+        refused = _apply(client, planned["plan"])
+        assert refused["success"] is False
+        assert refused["receipt"]["outcome"] == "declined"
+        assert "Auto Load Groove" in refused["error"]
+        assert tuple(workflow.live.song.tracks) == tracks
+        workflow.live.song.auto_load_groove = False
+        again = _plan(client, _selection(client, authored))
+        _succeeded(workflow, _apply(client, again["plan"]))
 
 
 @pytest.mark.parametrize(

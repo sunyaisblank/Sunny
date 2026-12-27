@@ -35,6 +35,9 @@ except ImportError as framework_error:
             def schedule_message(self, delay, callback):
                 callback()
 
+            def update_display(self):
+                pass
+
             def disconnect(self):
                 pass
 
@@ -63,6 +66,8 @@ logger = logging.getLogger("sunny.remote_script")
 # cancelled. Mirrored by SUNNY_REMOTE_SCRIPT_SCHEDULING_DEADLINE in the native
 # transport, whose response deadline must exceed it (test_bridge_lifecycle.py).
 LOM_REQUEST_TIMEOUT_SECONDS = 10.0
+# After this long in one tick no further request starts on Live's main thread.
+TICK_SECONDS = 0.05
 
 
 def _server_configuration() -> tuple[str, int]:
@@ -108,7 +113,8 @@ class SunnyControlSurface(ControlSurface):
     def _initialise_request_lifecycle(self) -> None:
         self._request_lock = threading.Lock()
         self._disconnected = False
-        self._pending_requests: set[Callable[[str], None]] = set()
+        # Cancellation and execution of each request that Live has not started.
+        self._pending_requests: dict[Callable[[str], None], Callable[[], None]] = {}
 
     def _start_server(self) -> None:
         """Start the TCP server in a background thread."""
@@ -189,23 +195,19 @@ class SunnyControlSurface(ControlSurface):
             # All phase transitions and pending-set access hold _request_lock.
             state["phase"] = "cancelled"
             outcome["response"] = {"success": False, "error": reason}
-            self._pending_requests.discard(cancel)
+            self._pending_requests.pop(cancel, None)
             completed.set()
-
-        with self._request_lock:
-            if self._disconnected:
-                return {"success": False, "error": "Sunny Remote Script disconnected"}
-            self._pending_requests.add(cancel)
 
         def handle_on_main_thread() -> None:
             with self._request_lock:
-                if state["phase"] == "cancelled":
+                # Both Live's scheduler and this tick may offer the same request.
+                if state["phase"] != "queued":
                     return
                 if peer is not None and not peer.check():
                     cancel("Native peer disconnected; queued request cancelled")
                     return
                 state["phase"] = "started"
-                self._pending_requests.discard(cancel)
+                self._pending_requests.pop(cancel, None)
             try:
                 with peer_scope(peer):
                     outcome["response"] = self._handler.handle(request)
@@ -216,6 +218,11 @@ class SunnyControlSurface(ControlSurface):
                 with self._request_lock:
                     state["phase"] = "completed"
                 completed.set()
+
+        with self._request_lock:
+            if self._disconnected:
+                return {"success": False, "error": "Sunny Remote Script disconnected"}
+            self._pending_requests[cancel] = handle_on_main_thread
 
         try:
             self.schedule_message(0, handle_on_main_thread)
@@ -245,6 +252,27 @@ class SunnyControlSurface(ControlSurface):
                         "request cancelled"
                     )
         return outcome["response"]
+
+    def update_display(self) -> None:
+        """Called by Live on every tick; run scheduled work, then the socket worker.
+
+        A request that arrives now runs now. Waiting for Live's scheduler would cost
+        a client that sends one request after another two or three ticks for each.
+        """
+        super().update_display()
+        server = getattr(self, "_server", None)
+        if server is None:
+            return
+        deadline = time.monotonic() + TICK_SECONDS
+        served = False
+        while True:
+            server.share_interpreter(lambda: bool(self._pending_requests), served)
+            with self._request_lock:
+                run = next(iter(self._pending_requests.values()), None)
+            if run is None or time.monotonic() >= deadline:
+                return
+            run()
+            served = True
 
     def disconnect(self) -> None:
         """Called by Ableton when the script is unloaded."""

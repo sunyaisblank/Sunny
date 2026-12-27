@@ -749,7 +749,7 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     encoded = valid_snapshot();
     encoded["song"]["tracks"][0]["available_input_routing_types"]["available_input_routing_types"] =
         json::array({routing_dictionary("No Input", "no_input")});
-    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    CHECK(target_snapshot_from_json(encoded).has_value());
 
     encoded = valid_snapshot();
     encoded["song"]["tracks"][0].erase("input_meter_level");
@@ -827,12 +827,12 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     encoded["song"]["tracks"][0]["available_output_routing_types"]
            ["available_output_routing_types"] =
                json::array({routing_dictionary("Group 1", "group_1")});
-    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    CHECK(target_snapshot_from_json(encoded).has_value());
 
     encoded = valid_snapshot();
     encoded["song"]["return_tracks"][0]["available_output_routing_channels"]
            ["available_output_routing_channels"] = json::array();
-    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    CHECK(target_snapshot_from_json(encoded).has_value());
 
     encoded = valid_snapshot();
     encoded["song"]["tracks"][0]["back_to_arranger"] = 0;
@@ -1095,4 +1095,11 @@ TEST_CASE("target snapshot pitch, groove, and Arrangement/Take Lane topology ava
 
     encoded["song"]["tuning_system"] = {{"name", "12-TET"}, {"pseudo_octave_in_cents", 1200.0}};
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+
+    // Live 12.1 and later report no tuning system until one is loaded.
+    encoded = valid_snapshot();
+    encoded["song"]["tuning_system"] = nullptr;
+    const auto untuned = target_snapshot_from_json(encoded);
+    REQUIRE(untuned.has_value());
+    CHECK(untuned->song_state.at("tuning_system").is_null());
 }

@@ -451,8 +451,10 @@ bool desired_match(const json& preview, const json& after, const json& readback)
         const auto index = kind == "create_return"
                                ? after.at("song").at("return_tracks").size() - 1
                                : preview.at("intent").at("return_index").get<std::size_t>();
-        return after.at("song").at("return_tracks").at(index).at("name") ==
-               preview.at("selected").at("return_tag");
+        const auto name =
+            after.at("song").at("return_tracks").at(index).at("name").get<std::string>();
+        const auto tag = preview.at("selected").at("return_tag").get<std::string>();
+        return kind == "create_return" ? return_track_named(name, index, tag) : name == tag;
     }
     if (kind == "send_level") return readback.at("matches_intent").get<bool>();
     const auto& routing = after.at("mixers").at(anchor_index(preview)).at("routing");

@@ -24,9 +24,7 @@ def test_changed_selected_bypassed_eq_authors_new_physical_values_before_final_b
         native = workflow.live.song.tracks[1]._devices[3]
         parameters = _parameters(native)
         assert native.is_active is False
-        old = tuple(
-            parameters[name].value for name in ("1 Frequency A", "1 Gain A", "1 Resonance A")
-        )
+        old = tuple(parameters[name].value for name in ("1 Frequency A", "1 Gain A", "1 Q A"))
         assert old != (0.5, 0.625, 0.75)
         _ok(
             client,
@@ -40,12 +38,10 @@ def test_changed_selected_bypassed_eq_authors_new_physical_values_before_final_b
             },
         )
         revised = _effects(client, effects)
-        actual = tuple(
-            parameters[name].value for name in ("1 Frequency A", "1 Gain A", "1 Resonance A")
-        )
+        actual = tuple(parameters[name].value for name in ("1 Frequency A", "1 Gain A", "1 Q A"))
         displays = tuple(
             Decimal(parameters[name].oracle(parameters[name].value).split()[0])
-            for name in ("1 Frequency A", "1 Gain A", "1 Resonance A")
+            for name in ("1 Frequency A", "1 Gain A", "1 Q A")
         )
         diagnostic = {
             "success": revised.get("success"),

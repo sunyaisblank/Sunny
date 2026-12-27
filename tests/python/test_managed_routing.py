@@ -121,7 +121,7 @@ def test_return_appends_one_preserves_notes_and_original_send_and_revokes_mixer(
     assert [
         len(track.mixer_device.sends) for track in (*state.song.tracks, *state.song.return_tracks)
     ] == [2, 2, 2]
-    assert state.song.return_tracks[1].name == "Sunny|project_a|aux_room|return"
+    assert state.song.return_tracks[1].name == "B-Sunny|project_a|aux_room|return"
     assert state.clip._notes == notes
     assert state.clip._user_mpe_expression == {41: {"pressure": [0.1, 0.8]}}
     assert invalidated == [state.registry._bindings[("project_a", "part_a")]]

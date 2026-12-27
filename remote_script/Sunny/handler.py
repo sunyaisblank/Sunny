@@ -21,7 +21,7 @@ import os
 from typing import Any
 
 from .build_identity import BRIDGE_SOURCE_SHA256
-from .native_control import native_call
+from .native_control import assign_property, native_call
 
 logger = logging.getLogger("sunny.remote_script.handler")
 
@@ -837,7 +837,7 @@ class LomHandler:
                     return {"success": False, "error": "Set requests require exactly one arg"}
                 getattr(obj, name)
                 requested = args[0]
-                native_call(setattr, obj, name, requested)
+                native_call(assign_property, obj, name, requested)
                 observed = getattr(obj, name)
                 return {
                     "success": True,
@@ -1302,7 +1302,8 @@ class LomHandler:
         return matches[0]
 
     @classmethod
-    def _output_routing_snapshot(cls, track: Any) -> dict[str, Any]:
+    def _output_routing_snapshot(cls, track: Any, *, advertised: bool = True) -> dict[str, Any]:
+        """Read the selected route; Live retains one whose audio device is disconnected."""
         selected_type = cls._routing_dictionary(track.output_routing_type, "output_routing_type")
         selected_channel = cls._routing_dictionary(
             track.output_routing_channel, "output_routing_channel"
@@ -1313,11 +1314,13 @@ class LomHandler:
         available_channels = cls._routing_collection(
             track.available_output_routing_channels, "available_output_routing_channels"
         )
-        if selected_type not in available_types["available_output_routing_types"]:
+        if advertised and (selected_type not in available_types["available_output_routing_types"]):
             raise RuntimeError(
                 "Track selected output_routing_type is not in available_output_routing_types"
             )
-        if selected_channel not in available_channels["available_output_routing_channels"]:
+        if advertised and (
+            selected_channel not in available_channels["available_output_routing_channels"]
+        ):
             raise RuntimeError(
                 "Track selected output_routing_channel is not in available_output_routing_channels"
             )
@@ -1335,7 +1338,7 @@ class LomHandler:
             "display_name": requested_type["display_name"],
             "identifier": requested_type["identifier"],
         }
-        before = cls._output_routing_snapshot(track)
+        before = cls._output_routing_snapshot(track, advertised=False)
         native_call(
             setattr,
             track,
@@ -1367,7 +1370,7 @@ class LomHandler:
             "display_name": requested_channel["display_name"],
             "identifier": requested_channel["identifier"],
         }
-        before = cls._output_routing_snapshot(track)
+        before = cls._output_routing_snapshot(track, advertised=False)
         if before["output_routing_type"] != expected:
             raise RuntimeError("Track output routing type changed before channel mutation")
         native_call(
@@ -1411,14 +1414,6 @@ class LomHandler:
         available_channels = cls._routing_collection(
             track.available_input_routing_channels, "available_input_routing_channels"
         )
-        if selected_type not in available_types["available_input_routing_types"]:
-            raise RuntimeError(
-                "Track selected input_routing_type is not in available_input_routing_types"
-            )
-        if selected_channel not in available_channels["available_input_routing_channels"]:
-            raise RuntimeError(
-                "Track selected input_routing_channel is not in available_input_routing_channels"
-            )
         return {
             "input_routing_type": selected_type,
             "input_routing_channel": selected_channel,
@@ -1459,7 +1454,7 @@ class LomHandler:
     @classmethod
     def _return_track_snapshot(cls, track: Any) -> dict[str, Any]:
         result = cls._track_like_snapshot(track, crossfade_assign_available=True)
-        result.update(cls._output_routing_snapshot(track))
+        result.update(cls._output_routing_snapshot(track, advertised=False))
         for property_name in ("mute", "solo", "muted_via_solo"):
             value = getattr(track, property_name)
             if not isinstance(value, bool):
@@ -1468,9 +1463,16 @@ class LomHandler:
         return result
 
     @staticmethod
-    def _mixer_parameter_snapshot(parameter: Any) -> dict[str, Any]:
+    def _mixer_parameter_snapshot(
+        parameter: Any, *, display_required: bool = True
+    ) -> dict[str, Any]:
         value = parameter.value
-        display_value = parameter.display_value
+        try:
+            display_value = parameter.display_value
+        except (AttributeError, RuntimeError):
+            if display_required:
+                raise
+            display_value = None
         minimum = parameter.min
         maximum = parameter.max
         is_quantized = parameter.is_quantized
@@ -1479,8 +1481,9 @@ class LomHandler:
         is_enabled = parameter.is_enabled
         if not isinstance(value, float) or not math.isfinite(value):
             raise RuntimeError("Mixer DeviceParameter returned invalid value")
-        if not isinstance(display_value, float) or not math.isfinite(display_value):
-            raise RuntimeError("Mixer DeviceParameter returned invalid display_value")
+        if display_value is not None or display_required:
+            if not isinstance(display_value, float) or not math.isfinite(display_value):
+                raise RuntimeError("Mixer DeviceParameter returned invalid display_value")
         if not isinstance(minimum, float) or not math.isfinite(minimum):
             raise RuntimeError("Mixer DeviceParameter returned invalid minimum")
         if not isinstance(maximum, float) or not math.isfinite(maximum) or maximum < minimum:
@@ -1786,7 +1789,7 @@ class LomHandler:
                 **cls._track_meter_snapshot(
                     track, audio_or_midi_track, output_state["has_audio_output"]
                 ),
-                **cls._output_routing_snapshot(track),
+                **cls._output_routing_snapshot(track, advertised=False),
                 **input_state,
                 **output_state,
                 "is_frozen": is_frozen,
@@ -1882,9 +1885,14 @@ class LomHandler:
         return result
 
     @classmethod
-    def _tuning_snapshot(cls, song: Any) -> dict[str, Any]:
-        """Retain documented TuningSystem state without guessing dictionary members."""
+    def _tuning_snapshot(cls, song: Any) -> dict[str, Any] | None:
+        """Retain documented TuningSystem state without guessing dictionary members.
+
+        A Set without a loaded tuning system has none.
+        """
         tuning = song.tuning_system
+        if tuning is None:
+            return None
         name = tuning.name
         pseudo_octave = tuning.pseudo_octave_in_cents
         if type(name) is not str:
@@ -2365,7 +2373,7 @@ class LomHandler:
         if command["type"] == "get":
             return self._serialise(getattr(obj, name))
         if command["type"] == "set":
-            phase("property_set", setattr, obj, name, args[0])
+            phase("property_set", assign_property, obj, name, args[0])
             observed = self._serialise(getattr(obj, name))
             if not _request_allowed("set", path, name, [observed]):
                 raise RuntimeError("Native property readback is outside its closed scalar domain")
@@ -2438,7 +2446,7 @@ class LomHandler:
         if name == "insert_device":
             return self._insert_device(obj, *args, phase=phase)
         if name in {"sunny_set_output_routing_type", "sunny_set_output_routing_channel"}:
-            before = self._output_routing_snapshot(obj)
+            before = self._output_routing_snapshot(obj, advertised=False)
             if before != prepared["extra"]["routing"]:
                 raise RuntimeError("Prepared native routing before-state changed")
             channel = name.endswith("_channel")

@@ -522,6 +522,12 @@ Result<void> record_property_write(const LomPath& path,
                                    MixCompilationResult& result) {
     auto deployment = set_property_with_readback(path, property, value, transport);
     if (!deployment) return std::unexpected(deployment.error());
+    const auto& segments = path.segments;
+    if (property == "name" && deployment->observed && segments.size() == 3 &&
+        segments[1] == "return_tracks")
+        deployment->verified = return_track_named(deployment->observed->get<std::string>(),
+                                                  std::stoul(segments[2]),
+                                                  deployment->requested.get<std::string>());
     result.property_writes++;
     if (deployment->verified) {
         result.property_writes_verified++;

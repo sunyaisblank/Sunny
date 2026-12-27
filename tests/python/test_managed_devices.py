@@ -94,7 +94,7 @@ def device(browser: str) -> Device:
         result = Device("Utility", "StereoGain", DeviceType.audio_effect)
         parameters = [
             enum("Device On", ("Off", "On"), 1),
-            Parameter("Gain", lambda v: f"{24 * v - 12:.2f} dB"),
+            Parameter("Output", lambda v: f"{24 * v - 12:.2f} dB"),
             Parameter(
                 "Balance",
                 lambda v: "C"

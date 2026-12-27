@@ -82,6 +82,24 @@ def _adopt(client, preview, explicit=True):
     )
 
 
+def test_a_part_refused_for_a_forced_groove_can_be_created_once_it_is_off(request):
+    """The saved history of the refusal does not block the Part."""
+    workflow = request.getfixturevalue("population_workflow")
+    with workflow.process() as client:
+        _author(client, workflow)
+        tracks = tuple(workflow.live.song.tracks)
+        workflow.live.song.auto_load_groove = True
+        refused = _realize(client, "project_realization_create")
+        assert refused["success"] is False
+        assert refused["receipt"]["outcome"] == "declined"
+        assert "Auto Load Groove" in json.dumps(refused)
+        assert tuple(workflow.live.song.tracks) == tracks
+        workflow.live.song.auto_load_groove = False
+        created = _realize(client, "project_realization_create")
+        assert created["success"], created
+        assert len(workflow.live.song.tracks) == len(tracks) + 1
+
+
 def test_fresh_current_adoption_retains_unknown_epoch_history_and_revises_new_ids(
     request,
 ):

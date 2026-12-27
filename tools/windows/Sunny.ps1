@@ -312,6 +312,12 @@ function Move-SunnyDirectory([string]$From, [string]$To) {
     [IO.Directory]::Move($From, $To)
 }
 
+function Remove-SunnyEmptyFolder([string]$Path) {
+    # OneDrive marks the folders that it syncs read-only, and Windows then refuses to remove them.
+    [IO.File]::SetAttributes($Path, ([IO.File]::GetAttributes($Path) -band -bnot [IO.FileAttributes]::ReadOnly))
+    [IO.Directory]::Delete($Path)
+}
+
 function Remove-SunnyTree([string]$Path, $Metadata, [switch]$Partial) {
     if (Test-Path -LiteralPath $Path) {
         Assert-SunnyTree $Path $Metadata.files -Partial:$Partial
@@ -777,7 +783,7 @@ function Remove-SunnyVersionTree($Paths, [string]$Id, [switch]$Unverified) {
     }
     if (Test-Path -LiteralPath $manifestPath) { [IO.File]::Delete($manifestPath) }
     foreach ($folder in @(Get-ChildItem -LiteralPath $directory -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending) + @(Get-Item -LiteralPath $directory)) {
-        if (-not @(Get-ChildItem -LiteralPath $folder.FullName -Force).Count) { [IO.Directory]::Delete($folder.FullName) }
+        if (-not @(Get-ChildItem -LiteralPath $folder.FullName -Force).Count) { Remove-SunnyEmptyFolder $folder.FullName }
     }
     if (Test-Path -LiteralPath $directory) { return $directory }
     return $null
@@ -794,7 +800,7 @@ function Remove-SunnyStaging($Paths, [string]$Name) {
         Remove-Item -LiteralPath $directory -Recurse -Force
     }
     if ((Test-Path -LiteralPath $Paths.staging) -and -not @(Get-ChildItem -LiteralPath $Paths.staging -Force).Count) {
-        [IO.Directory]::Delete($Paths.staging)
+        Remove-SunnyEmptyFolder $Paths.staging
     }
 }
 
@@ -884,7 +890,7 @@ function Remove-SunnyLibraryManagement([string]$Library) {
         $file = Join-Path $paths.managed $name
         if (Test-Path -LiteralPath $file) { [IO.File]::Delete($file) }
     }
-    if (-not @(Get-ChildItem -LiteralPath $paths.managed -Force).Count) { [IO.Directory]::Delete($paths.managed); return $null }
+    if (-not @(Get-ChildItem -LiteralPath $paths.managed -Force).Count) { Remove-SunnyEmptyFolder $paths.managed; return $null }
     return $paths.managed
 }
 
@@ -1171,7 +1177,7 @@ function Uninstall-SunnyNative($Paths, $State, [bool]$RemoveWorkspace) {
         if ($left) { $retained.Add($left) }
     }
     if (Test-Path -LiteralPath $Paths.staging) { $retained.Add($Paths.staging) }
-    if ((Test-Path -LiteralPath $Paths.versions) -and -not @(Get-ChildItem -LiteralPath $Paths.versions -Force).Count) { [IO.Directory]::Delete($Paths.versions) }
+    if ((Test-Path -LiteralPath $Paths.versions) -and -not @(Get-ChildItem -LiteralPath $Paths.versions -Force).Count) { Remove-SunnyEmptyFolder $Paths.versions }
     if (Test-Path -LiteralPath $Paths.launcher) {
         if ($State.launcher_sha256 -and (Get-SunnyFileHash $Paths.launcher) -ceq $State.launcher_sha256) { [IO.File]::Delete($Paths.launcher) }
         else { $retained.Add($Paths.launcher) }
@@ -1260,7 +1266,7 @@ function Invoke-SunnyNative([string]$Operation, [string]$Root, [string]$Package,
         $lock.Dispose()
         if ($removeRoot) {
             [IO.File]::Delete($paths.lock)
-            if (-not @(Get-ChildItem -LiteralPath $paths.root -Force).Count) { [IO.Directory]::Delete($paths.root) }
+            if (-not @(Get-ChildItem -LiteralPath $paths.root -Force).Count) { Remove-SunnyEmptyFolder $paths.root }
         }
     }
 }

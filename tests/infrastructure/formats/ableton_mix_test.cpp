@@ -140,6 +140,9 @@ class MixReadbackTransport final : public LomTransport {
             std::visit([](const auto& value) { return nlohmann::json(value); }, request.args.at(0));
         auto observed = requested;
         if (diverge_mute && request.property_or_method == "mute") observed = !requested.get<bool>();
+        if (!return_letter.empty() && request.property_or_method == "name" &&
+            request.path.to_string().starts_with("song/return_tracks/"))
+            observed = return_letter + "-" + requested.get<std::string>();
         return {true,
                 nlohmann::json{{"property", request.property_or_method},
                                {"requested", requested},
@@ -167,6 +170,7 @@ class MixReadbackTransport final : public LomTransport {
     }
 
     std::vector<LomRequest> requests;
+    std::string return_letter;
     std::optional<std::uint32_t> existing_return_track_count = 0;
     std::uint32_t return_track_count_reads = 0;
     bool omit_property_evidence = false;
@@ -712,6 +716,23 @@ TEST_CASE("return tracks created for aux buses", "[ableton][mix]") {
         if (e->request.property_or_method == "create_return_track") found = true;
     }
     CHECK(found);
+}
+
+TEST_CASE("a return track name is verified with the letter that Live puts before it",
+          "[ableton][mix][return-gate]") {
+    auto graph = make_full_graph();
+    for (const auto& [letter, verified] : {std::pair{"A", true}, std::pair{"B", false}}) {
+        MixReadbackTransport transport;
+        transport.return_letter = letter;
+        const auto result =
+            compile_mix_to_ableton(graph, consecutive_part_tracks(graph), transport);
+        REQUIRE(result.has_value());
+        const auto name = std::ranges::find_if(result->property_deployments, [](const auto& item) {
+            return item.property == "name" && item.path == "song/return_tracks/0";
+        });
+        REQUIRE(name != result->property_deployments.end());
+        CHECK(name->verified == verified);
+    }
 }
 
 TEST_CASE("generated aux returns receive an explicit audible Stereo Pan gate",

@@ -19,6 +19,7 @@ import errno
 import json
 import logging
 import math
+import select
 import socket
 import struct
 import threading
@@ -82,6 +83,12 @@ def _versioned_response(response: object) -> dict:
     return result
 
 
+# Longest pause of Live's main thread per tick while the socket worker is runnable.
+INTERPRETER_SHARE_SECONDS = 0.01
+# Longest wait for the reply to leave and the same client's next request to arrive.
+FOLLOW_UP_SECONDS = 0.02
+
+
 class TcpServer:
     """Single-client TCP server; a surface reload creates a fresh instance."""
 
@@ -102,6 +109,7 @@ class TcpServer:
         self._client_socket: socket.socket | None = None
         self._client_thread: threading.Thread | None = None
         self._request_in_progress = False
+        self._awaiting_frame = False
         self._started = False
         self._lock = threading.Lock()
         self._ready = threading.Event()
@@ -201,6 +209,34 @@ class TcpServer:
             # shutdown. Idle/partial receives are interrupted by shutdown().
             if worker is not None:
                 worker.join()
+
+    def share_interpreter(self, queued: Callable[[], bool], follow_up: bool = False) -> None:
+        """Let the socket worker run during one tick of Live's main thread.
+
+        Live keeps the interpreter lock between its ticks, so each blocking
+        socket step would otherwise wait for another tick. Sleeping releases the
+        lock. This returns at once without a client or received data, as soon as
+        the worker has queued work for the main thread, and after the budget.
+        After a served request it also waits, within a second budget, for the
+        client's follow-up.
+        """
+        deadline = time.monotonic() + (
+            FOLLOW_UP_SECONDS if follow_up else INTERPRETER_SHARE_SECONDS
+        )
+        while not self._stop_requested.is_set() and not queued():
+            client = self._client_socket
+            if client is None:
+                return
+            if self._awaiting_frame:
+                try:
+                    readable, _, _ = select.select([client], [], [], 0)
+                except (OSError, ValueError):
+                    return  # The worker closed this socket.
+                if not readable and self._awaiting_frame and not follow_up:
+                    return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.001)
 
     def _log_refused_listener(self, error: OSError) -> None:
         """Say in Live's log why this Sunny accepts no connections."""
@@ -359,6 +395,7 @@ class TcpServer:
         """
         client.settimeout(IDLE_WAKE_SECONDS)
         while not self._stop_requested.is_set():
+            self._awaiting_frame = True
             try:
                 first = client.recv(1)
             except socket.timeout as exc:
@@ -367,8 +404,11 @@ class TcpServer:
                 if exc.errno is not None:
                     return None
                 continue
-            except ConnectionResetError:
+            except (ConnectionResetError, ConnectionAbortedError):
+                # Windows reports a peer that left during a long Live call as aborted.
                 return None
+            finally:
+                self._awaiting_frame = False
             return first or None
         return None
 
@@ -417,7 +457,7 @@ class TcpServer:
             sock.settimeout(remaining)
             try:
                 chunk = sock.recv(n - len(buf))
-            except (socket.timeout, ConnectionResetError):
+            except (socket.timeout, ConnectionResetError, ConnectionAbortedError):
                 return None
             if not chunk:
                 return None

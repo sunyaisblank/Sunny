@@ -112,17 +112,17 @@ def _descriptor(parameter: Any, *, quantized: bool, eligible: bool) -> dict[str,
 
 def _policy(device_class: str, original_name: str, unit: str) -> dict[str, Any]:
     if device_class == "StereoGain":
-        units = {"Gain": "Decibels", "Balance": "StereoBalance", "Stereo Width": "Percent"}
+        units = {"Output": "Decibels", "Balance": "StereoBalance", "Stereo Width": "Percent"}
         if units.get(original_name) != unit:
             _fail("UnknownCapability", "Utility identity/unit is outside the finite registry")
         return {"Channel Mode": "Stereo", "Mono": "Off", "Mute": "Off"}
     if device_class == "Eq8":
-        if (original_name == "Output Gain" and unit == "Decibels") or (
+        if (original_name == "Output" and unit == "Decibels") or (
             original_name == "Scale" and unit == "Percent"
         ):
             return {"global_mode": 0}
-        match = re.fullmatch(r"([1-8]) (Frequency|Gain|Resonance) A", original_name)
-        units = {"Frequency": "Hertz", "Gain": "Decibels", "Resonance": "QualityFactor"}
+        match = re.fullmatch(r"([1-8]) (Frequency|Gain|Q) A", original_name)
+        units = {"Frequency": "Hertz", "Gain": "Decibels", "Q": "QualityFactor"}
         if match and units[match.group(2)] == unit:
             return {"global_mode": 0, match.group(1) + " Filter On A": "On"}
     if device_class == "Drift":
@@ -149,7 +149,7 @@ def _registered_context(capability_id: str) -> tuple[str, str, str, dict[str, An
     if type(capability_id) is not str:
         _fail("InvalidIntent", "Capability ID must be a string")
     utility = {
-        "utility.gain": ("Gain", "Decibels"),
+        "utility.gain": ("Output", "Decibels"),
         "utility.balance": ("Balance", "StereoBalance"),
         "utility.width": ("Stereo Width", "Percent"),
     }
@@ -168,13 +168,13 @@ def _registered_context(capability_id: str) -> tuple[str, str, str, dict[str, An
     if capability_id == "eq8.scale":
         return "Eq8", "Scale", "Percent", _policy("Eq8", "Scale", "Percent")
     if capability_id == "eq8.output_gain":
-        return "Eq8", "Output Gain", "Decibels", _policy("Eq8", "Output Gain", "Decibels")
+        return "Eq8", "Output", "Decibels", _policy("Eq8", "Output", "Decibels")
     match = re.fullmatch(r"eq8\.band\.([1-8])\.(frequency|gain|q)", capability_id)
     if match:
         control, unit = {
             "frequency": ("Frequency", "Hertz"),
             "gain": ("Gain", "Decibels"),
-            "q": ("Resonance", "QualityFactor"),
+            "q": ("Q", "QualityFactor"),
         }[match.group(2)]
         original_name = match.group(1) + " " + control + " A"
         return "Eq8", original_name, unit, _policy("Eq8", original_name, unit)
@@ -535,6 +535,7 @@ def _search_parameter_display(
     target: float,
     tolerance: float,
     gain_infinity: bool = False,
+    signed_percent: bool = False,
     supplemental_observation: Any = None,
 ) -> dict[str, Any]:
     """Sole bounded search; adapters own actual-object context and unit policy."""
@@ -595,7 +596,9 @@ def _search_parameter_display(
                 )
                 if unit in ("Hertz", "QualityFactor") and physical <= 0:
                     _fail("UnsupportedDisplay", "Native display violates its positive unit domain")
-                if unit in ("Percent", "Milliseconds") and physical < 0:
+                if physical < 0 and (
+                    unit == "Milliseconds" or (unit == "Percent" and not signed_percent)
+                ):
                     _fail("UnsupportedDisplay", "Width/time display must be nonnegative")
                 reading = (value, raw, physical, increment)
                 for previous in readings:
@@ -775,7 +778,8 @@ def resolve_native_display_value(
             unit=unit,
             target=target,
             tolerance=tolerance,
-            gain_infinity=device_class_name == "StereoGain" and parameter_original_name == "Gain",
+            gain_infinity=device_class_name == "StereoGain" and parameter_original_name == "Output",
+            signed_percent=device_class_name == "Eq8",
             supplemental_observation=observe_scale if device_class_name == "Eq8" else None,
         )
         scale_display = result.pop("_supplemental_observation")

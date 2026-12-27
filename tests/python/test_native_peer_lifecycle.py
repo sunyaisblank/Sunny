@@ -61,7 +61,7 @@ def test_disconnected_queued_callback_never_enters_native_handler():
         released(server)
         queued[0]()
         assert calls == []
-        assert surface._pending_requests == set()
+        assert not surface._pending_requests
 
 
 def test_started_disconnect_releases_socket_and_preserves_original_journal(monkeypatch):

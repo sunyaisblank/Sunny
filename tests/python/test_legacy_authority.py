@@ -938,6 +938,62 @@ def _fresh_scope(target):
     target.scope["scope_id"], target.revision = captured["scope_id"], 0
 
 
+def test_parameter_without_a_native_display_value_is_captured_and_written(target, monkeypatch):
+    """Live 12.4.5 refuses the display value of, for example, Delay's "LFO Synced"."""
+    track = target.live.song.tracks[0]
+    track.insert_device("Delay")
+    device = next(member for member in track.devices if member is not track.mixer_device)
+    parameter = next(member for member in device.parameters if member.name == "Feedback")
+    descriptor = DeviceParameter.display_value
+    original = descriptor._getter
+
+    def refuse(obj):
+        if obj is parameter:
+            raise RuntimeError("Invalid display value")
+        return original(obj)
+
+    monkeypatch.setattr(descriptor, "_getter", refuse)
+    _fresh_scope(target)
+
+    def write(number, field, value):
+        return intent(
+            target,
+            number,
+            {
+                "type": "call",
+                "path": "song/tracks/0/devices/0",
+                "name": "sunny_set_device_parameter",
+                "args": ["Feedback", value, field, 0.0, 1.0],
+            },
+        )
+
+    for number, value in enumerate((0.25, 0.75), 1):
+        result = execute(target, write(number, "value", value))
+        assert result["outcome"] == "acknowledged", result
+        assert parameter.value == value
+    refused = write(3, "display_value", 0.5)
+    result = call(target, "sunny_legacy_prepare", refused)
+    if result["outcome"] == "prepared":
+        result = call(target, "sunny_legacy_execute", token(refused))
+    assert result["outcome"] == "declined", result
+    assert result["native_mutation_started"] is False and result["started_calls"] == 0
+    assert parameter.value == 0.75
+
+
+@pytest.mark.parametrize("member", ["value", "name"])
+def test_other_refused_parameter_getters_still_decline_the_capture(target, monkeypatch, member):
+    """Only the optional display value may be unavailable."""
+
+    def refuse(_obj):
+        raise RuntimeError("Native getter failed")
+
+    monkeypatch.setattr(getattr(DeviceParameter, member), "_getter", refuse)
+    call(target, "sunny_legacy_finish", target.scope)
+    captured = call(target, "sunny_legacy_scope", {**target.scope, "scope_id": None})
+    assert captured["outcome"] == "declined"
+    assert captured["error"] == "Native getter failed"
+
+
 @pytest.mark.parametrize("running", [False, True])
 def test_guarded_new_cue_records_exact_four_phases_without_start_stop(target, monkeypatch, running):
     """Running P0 freezes at execute; this model supplies no actual Live timing proof."""

@@ -144,7 +144,7 @@ def _target(
             _enum("Adaptive Q", ("On", "Off"), 1),
         ]
         modes = {"global_mode": 0}
-        if original != "Output Gain":
+        if original != "Output":
             name = original.split()[0] + " Filter On A"
             parameters.append(_enum(name, ("On", "Off"), 0))
             modes[name] = "On"
@@ -319,7 +319,7 @@ def test_drift_observed_mode_change_revokes_the_read_only_candidate(control) -> 
 def test_nonlinear_db_inversion_preserves_native_value_and_literal_display() -> None:
     """Invert a cubic test oracle on -3..7 without borrowing a native gain formula."""
     fixture = _target(
-        "Gain",
+        "Output",
         "Decibels",
         lambda value: f"{-40 + 75 * ((value + 3) / 10) ** 3:.2f} dB",
         minimum=-3,
@@ -369,7 +369,7 @@ def test_hertz_prefix_conversion_and_decimal_precision_are_literal(band: int) ->
     assert len(_parameter(fixture, "Scale").calls) == 1
 
 
-@pytest.mark.parametrize("original", [f"{band} Gain A" for band in range(1, 9)] + ["Output Gain"])
+@pytest.mark.parametrize("original", [f"{band} Gain A" for band in range(1, 9)] + ["Output"])
 def test_eq_gain_and_output_gain_use_the_registered_db_identity(original: str) -> None:
     """Every finite gain identity resolves a literal 3 dB value on a foreign internal domain."""
     fixture = _target(
@@ -390,7 +390,7 @@ def test_eq_gain_and_output_gain_use_the_registered_db_identity(original: str) -
 def test_q_is_dimensionless_only_under_its_exact_registered_identity(band: int) -> None:
     """A squared test oracle has Q=4 at internal 2; no normalized Q scale is guessed."""
     fixture = _target(
-        f"{band} Resonance A",
+        f"{band} Q A",
         "QualityFactor",
         lambda value: f"{value * value:.2f}",
         device_class="Eq8",
@@ -454,7 +454,7 @@ def test_balance_calibration_observes_full_scale_and_center_without_hardcoding_5
 def test_infinity_bound_and_plateaus_are_usable_without_infinite_json_values() -> None:
     """Finite -20 dB remains reachable above a native display's -inf plateau."""
     fixture = _target(
-        "Gain",
+        "Output",
         "Decibels",
         lambda value: "-inf dB" if value <= -7 else f"{(value + 7) * 2 - 30:.2f} dB",
         minimum=-10,
@@ -484,7 +484,7 @@ def test_explicit_tolerance_is_not_enlarged_to_hide_a_display_gap() -> None:
 
 def test_native_search_pins_half_even_without_changing_ambient_context() -> None:
     """A literal near-tie has the producer's fixed110-digit half-even outcome."""
-    fixture = _target("Gain", "Decibels", lambda value: "-0.5 dB" if value < 0.5 else "0.5 dB")
+    fixture = _target("Output", "Decibels", lambda value: "-0.5 dB" if value < 0.5 else "0.5 dB")
     with localcontext() as context:
         context.prec = 3
         context.rounding = ROUND_UP
@@ -531,7 +531,7 @@ def test_unavailable_ineligible_and_foreign_parameters_never_reach_formatter(
     change: Any, reason: str
 ) -> None:
     """Admission fails before sampling or writing when native facts are unsuitable."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     change(fixture)
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, 0.5)
@@ -543,7 +543,7 @@ def test_unavailable_ineligible_and_foreign_parameters_never_reach_formatter(
 
 def test_mode_policy_is_registered_and_cannot_be_bypassed_by_caller() -> None:
     """A caller cannot omit Mute or request a non-Stereo mode to weaken policy."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     fixture.modes.pop("Mute")
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, 0.5)
@@ -633,7 +633,7 @@ def test_descriptor_mode_and_identity_drift_decline_without_compensating_writes(
 
 def test_display_drift_is_detected_by_the_required_anchor_repeats() -> None:
     """An endpoint changes its text only on the repeat, despite unchanged internal state."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     fixture.parameter.oracle = lambda value: (
         "0.00 dB" if value == 0 and len(fixture.parameter.calls) <= 17 else f"{value + 0.01:.2f} dB"
     )
@@ -664,9 +664,9 @@ def test_nonmonotonic_and_constant_display_domains_are_not_invented(
 
 def test_ambiguous_alias_and_wrong_registered_units_decline_before_sampling() -> None:
     """An alias collision and Hz intent on Gain cannot silently select another identity."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     other = _NativeParameter("Other")
-    other.name = "Gain"
+    other.name = "Output"
     other.canonical_parent = fixture.device
     fixture.device.parameters += (other,)
     with pytest.raises(NativeUnitError) as raised:
@@ -685,7 +685,7 @@ def test_runtime_formatter_failure_is_a_precise_read_only_decline() -> None:
     def unavailable(_: float) -> str:
         raise RuntimeError("native argument unavailable")
 
-    fixture = _target("Gain", "Decibels", unavailable)
+    fixture = _target("Output", "Decibels", unavailable)
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, 0.5)
     assert raised.value.reason == "ObservationUnavailable"
@@ -698,7 +698,7 @@ def test_runtime_formatter_failure_is_a_precise_read_only_decline() -> None:
 )
 def test_invalid_intents_never_touch_the_native_formatter(target: Any, tolerance: Any) -> None:
     """Only finite explicit numeric targets and nonnegative tolerances are admitted."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, target, tolerance)
     assert raised.value.reason == "InvalidIntent"
@@ -735,7 +735,7 @@ def test_malformed_native_descriptors_are_never_normalized(
     field: str, value: Any, reason: str
 ) -> None:
     """Typed native facts are validated before invoking the display oracle."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     setattr(fixture.parameter, field, value)
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, 0.5)
@@ -747,7 +747,7 @@ def test_mode_label_and_parameter_collections_are_bounded_even_when_malformed() 
     """An infinite native-looking collection is stopped at the declared finite boundary."""
     import itertools
 
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     _parameter(fixture, "Mono").value_items = itertools.repeat("Off")
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, 0.5)
@@ -798,7 +798,7 @@ def test_missing_eq_coupling_evidence_and_disabled_band_do_not_default() -> None
 
 def test_native_identity_cannot_be_replaced_with_a_duck_typed_wrapper() -> None:
     """Matching names and numeric fields do not prove the native parameter type."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     fixture.parameter = SimpleNamespace(**fixture.parameter.__dict__)
     with pytest.raises(NativeUnitError) as raised:
         _resolve(fixture, 0.5)
@@ -844,7 +844,7 @@ def _wire_request(
 def test_handler_resolves_closed_capability_on_reviewed_minor_versions(monkeypatch, version, path):
     """Reviewed minor versions retain display evidence without a native write."""
     fixture = _target(
-        "Gain", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
+        "Output", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
     )
     result = _handler(fixture, monkeypatch, version).handle(_wire_request(path=path))
     assert result["success"] is True
@@ -885,10 +885,17 @@ def test_handler_resolves_closed_capability_on_reviewed_minor_versions(monkeypat
             1200.0,
             "1200.0 Hz",
         ),
-        ("gain", "Gain", "Decibels", lambda value: f"{-12 + 48 * value**2:.2f} dB", 0.0, "0.00 dB"),
+        (
+            "gain",
+            "Gain",
+            "Decibels",
+            lambda value: f"{-12 + 48 * value**2:.2f} dB",
+            0.0,
+            "0.00 dB",
+        ),
         (
             "q",
-            "Resonance",
+            "Q",
             "QualityFactor",
             lambda value: f"{0.25 + 3 * value**2:.2f}",
             1.0,
@@ -922,7 +929,7 @@ def test_registered_eq_band_dispatch_derives_identity_unit_and_policy(
 @pytest.mark.parametrize("version", [(11, 3, 0), (12, 2, 99), (12, 5, 0), (13, 0, 0)])
 def test_handler_declines_unreviewed_minor_before_native_formatting(monkeypatch, version):
     """Unknown minor coverage does not probe or substitute a fake mapping."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     result = _handler(fixture, monkeypatch, version).handle(_wire_request())
     assert result["success"] is True
     assert result["value"]["outcome"] == "declined"
@@ -946,14 +953,14 @@ def test_handler_preserves_precise_native_decline_and_call_count(
 ):
     """Malformed or drifting native observations survive as explicit declines."""
     fixture = _target(
-        "Gain", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
+        "Output", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
     )
     if corruption == "locale":
         fixture.parameter.oracle = lambda value: "-6,00 dB"
     elif corruption == "mode":
         _parameter(fixture, "Mono")._value = 0.0  # On in observed reversed labels.
     elif corruption == "alias":
-        alias = _NativeParameter("Gain")
+        alias = _NativeParameter("Output")
         alias.original_name = "Other Gain"
         alias.canonical_parent = fixture.device
         fixture.device.parameters += (alias,)
@@ -991,7 +998,7 @@ def test_handler_preserves_precise_native_decline_and_call_count(
 )
 def test_closed_wire_validation_rejects_caller_policy_and_noncontinuous_ids(monkeypatch, query):
     """Protocol callers cannot override unit identities or mode admission."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     request = _wire_request()
     request["args"] = [query]
     assert valid_native_display_request(query) is False
@@ -1024,7 +1031,7 @@ def test_closed_wire_validation_rejects_caller_policy_and_noncontinuous_ids(monk
         ),
         (
             "eq8.output_gain",
-            "Output Gain",
+            "Output",
             "Decibels",
             "Eq8",
             lambda value: f"{-12 + 48 * value**2:.2f} dB",
@@ -1048,7 +1055,7 @@ def test_handler_selects_remaining_continuous_identities(
 
 def test_registered_entry_point_cannot_resolve_public_alias_as_original_identity():
     """A matching public alias cannot promote the legacy native identity."""
-    fixture = _target("Gain", "Decibels", lambda value: f"{value:.2f} dB")
+    fixture = _target("Output", "Decibels", lambda value: f"{value:.2f} dB")
     fixture.parameter.original_name = "Gain (Legacy)"
     with pytest.raises(NativeUnitError) as error:
         resolve_registered_native_display_value(fixture.device, "utility.gain", 0.5, 0)
@@ -1059,7 +1066,7 @@ def test_registered_entry_point_cannot_resolve_public_alias_as_original_identity
 def test_handler_detects_application_version_change_during_read_only_query(monkeypatch):
     """The enclosing operation also requires a stable observed application version."""
     fixture = _target(
-        "Gain", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
+        "Output", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
     )
     handler = _handler(fixture, monkeypatch)
     application = sys.modules["Live"].Application.get_application()
@@ -1122,7 +1129,7 @@ def test_actual_mcp_transport_handler_native_display_resolution(native_unit_brid
         capability, target = "eq8.band.7.frequency", 1200.0
     else:
         fixture = _target(
-            "Gain", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
+            "Output", "Decibels", lambda value: f"{-40 + 272 * value**3:.2f} dB", value=0.375
         )
     if scenario == "locale":
         fixture.parameter.oracle = lambda value: "-6,00 dB"

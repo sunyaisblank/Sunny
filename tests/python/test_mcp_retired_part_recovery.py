@@ -75,7 +75,7 @@ def test_removed_part_new_epoch_clip_and_mute_adoption_never_resurrects_authorin
             assert initial["success"] and initial["native_lane_samples_verified"], initial
             assert initial["receipt"]["request"]["name"] == "sunny_managed_author_envelope"
             old_envelope = clip.automation_envelope(track.mixer_device.panning)
-            assert [old_envelope.value_at_time(time) for time in (0, 1, 2, 3)] == [
+            assert [old_envelope.value_at_time(time) for time in (0.01, 1, 2.01, 3)] == [
                 -0.5,
                 -0.5,
                 0.5,
@@ -124,7 +124,7 @@ def test_removed_part_new_epoch_clip_and_mute_adoption_never_resurrects_authorin
     current_envelope = clip.automation_envelope(track.mixer_device.panning)
     if with_initial_pan:
         assert current_envelope is not old_envelope
-        assert [current_envelope.value_at_time(time) for time in (0, 1, 2, 3)] == [
+        assert [current_envelope.value_at_time(time) for time in (0.01, 1, 2.01, 3)] == [
             -0.5,
             -0.5,
             0.5,
@@ -224,7 +224,7 @@ def test_removed_part_new_epoch_clip_and_mute_adoption_never_resurrects_authorin
         assert len(workflow.live.song.tracks) == native_count
         assert clip.automation_envelope(track.mixer_device.panning) is current_envelope
         if with_initial_pan:
-            assert [current_envelope.value_at_time(time) for time in (0, 1, 2, 3)] == [
+            assert [current_envelope.value_at_time(time) for time in (0.01, 1, 2.01, 3)] == [
                 -0.5,
                 -0.5,
                 0.5,

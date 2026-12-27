@@ -262,7 +262,8 @@ parse_candidate(const LomRequest& request, const json& intent, const json& value
                                                     intent.at("target"),
                                                     intent.at("tolerance"),
                                                     entry->id == "utility.gain",
-                                                    entry->device_class_name == "Eq8" ? 1 : 0);
+                                                    entry->device_class_name == "Eq8" ? 1 : 0,
+                                                    entry->id == "eq8.scale");
     if (!numeric) return malformed();
     NativeDisplayCandidate result;
     result.device_path = request.path.to_string();

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -310,14 +311,11 @@ def selection(client, state, initial):
 
 def require_plan_origin(plan, config):
     """Check every native context against original approval before dispatching a plan."""
-    expected = {"schema_version": 1, **approved_origin(config)}
+    # Plans carry exactly this pair, unlike the versioned session of the doctor.
+    expected = approved_origin(config)
 
     def check(context):
-        if (
-            not isinstance(context, dict)
-            or type(context.get("schema_version")) is not int
-            or context != expected
-        ):
+        if not isinstance(context, dict) or context != expected:
             raise RuntimeError("Plan native identity differs from original scratch approval")
 
     check(plan.get("native_context"))
@@ -386,8 +384,11 @@ def save_binding_state(state, result):
 
 
 def direct_samples(config, log, state, revised=False):
-    """Read the selected native envelope samples without parameter setters."""
-    times = [0.0, 0.5, 1.0, 2.0, 7.0] if not revised else [0.0, 0.5, 1.0, 8.0, 11.0]
+    """Read the selected native envelope samples without parameter setters.
+
+    At the exact time of a step Live returns the value before it, so sample both sides.
+    """
+    times = [0.001, 1.0, 1.999, 2.001, 7.0] if not revised else [0.001, 0.999, 1.001, 8.0, 11.0]
     result = diagnostic(
         config,
         log,
@@ -672,7 +673,7 @@ def independent_physical(config, log, state):
             raise AssertionError("Actual Part2 static stereo pan coordinate differs")
         if part == "1":
             for device, gain, width in ((devices[1], -7.5, 100.0), (devices[2], 0.0, 125.0)):
-                check(device, "Gain", gain, config["effect_tolerances"]["decibels"], "dB")
+                check(device, "Output", gain, config["effect_tolerances"]["decibels"], "dB")
                 check(device, "Stereo Width", width, config["effect_tolerances"]["percent"], "%")
                 enum(device, "Device On", "On")
                 enum(device, "Channel Mode", "Stereo")
@@ -689,10 +690,10 @@ def independent_physical(config, log, state):
                     enum(eq, str(band) + " Filter On A", "On" if band == 1 else "Off")
                 for name, target, tolerance, unit in (
                     ("Scale", 100.0, config["effect_tolerances"]["percent"], "%"),
-                    ("Output Gain", 0.0, config["effect_tolerances"]["decibels"], "dB"),
+                    ("Output", 0.0, config["effect_tolerances"]["decibels"], "dB"),
                     ("1 Frequency A", 733.0, config["effect_tolerances"]["hertz"], "Hz"),
                     ("1 Gain A", -5.0, config["effect_tolerances"]["decibels"], "dB"),
-                    ("1 Resonance A", 1.75, config["effect_tolerances"]["quality_factor"], "Q"),
+                    ("1 Q A", 1.75, config["effect_tolerances"]["quality_factor"], "Q"),
                 ):
                     check(eq, name, target, tolerance, unit)
             send = track["mixer"]["sends"][-1]["actual_str_for_value"]["value"]
@@ -701,8 +702,43 @@ def independent_physical(config, log, state):
     return capture
 
 
+# Live 12.4.5 rounds the last digits of 32-bit Device parameter values when it saves.
+SAVED_PARAMETER_RELATIVE_ROUNDING = 2.0**-22
+
+
 def compare_saved_native(saved, current):
-    """Independent exact finite persistence; native IDs/types may change on reopen."""
+    """Independent finite persistence; native IDs/types may change on reopen.
+
+    Everything is exact except Device parameter values, which may differ by the
+    stated rounding. Returns each such difference, for the record.
+    """
+    rounded = []
+
+    def accept_rounding(before, after):
+        for name in before.keys() & after.keys() - {"__song__"}:
+            for index, (old, new) in enumerate(
+                zip(before[name]["devices"], after[name]["devices"], strict=False)
+            ):
+                pairs = zip(old["parameters"], new["parameters"], strict=False)
+                for number, ((label, value), (other, observed)) in enumerate(pairs):
+                    if (
+                        label == other
+                        and type(value) is type(observed) is float
+                        and value != observed
+                        and math.isclose(
+                            value, observed, rel_tol=SAVED_PARAMETER_RELATIVE_ROUNDING, abs_tol=0.0
+                        )
+                    ):
+                        new["parameters"][number] = (label, value)
+                        rounded.append(
+                            {
+                                "track": name,
+                                "device": index,
+                                "parameter": label,
+                                "saved": value,
+                                "reopened": observed,
+                            }
+                        )
 
     def normalize(capture):
         result = {}
@@ -779,10 +815,13 @@ def compare_saved_native(saved, current):
         }
         return result
 
-    if normalize(saved) != normalize(current):
+    before, after = normalize(saved), normalize(current)
+    accept_rounding(before, after)
+    if before != after:
         raise AssertionError(
             "Saved native finite controls/notes/Clip geometry changed after actual host reopen"
         )
+    return rounded
 
 
 def main():
@@ -1076,11 +1115,12 @@ def main():
                         log,
                         {"op": "inventory", "track_names": list(state["track_tags"].values())},
                     )
-                    compare_saved_native(saved, current)
+                    rounded = compare_saved_native(saved, current)
                     record(
                         log,
                         "save_reopen_finite_native_values_equal",
                         result=True,
+                        parameter_values_rounded_by_live=rounded,
                         note_ids_may_change=True,
                         complete_envelope_population_observed=False,
                         mpe_and_follow_actions_observed=False,

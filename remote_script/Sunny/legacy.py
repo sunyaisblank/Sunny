@@ -303,6 +303,16 @@ class NativeGraph:
                 value = getattr(obj, name)
             except AttributeError:
                 value = _UNAVAILABLE
+            except RuntimeError:
+                # Live 12.4.5 raises "Invalid display value" for some Device
+                # parameters, among them Delay's "LFO Synced", and "Main track
+                # has no crossfader assignment!" for that Track's mixer.
+                if name != "display_value" and (path, name) != (
+                    "song/master_track/mixer_device",
+                    "crossfade_assign",
+                ):
+                    raise
+                value = _UNAVAILABLE
             try:
                 self._charge({name: None if value is _UNAVAILABLE else value})
             except (TypeError, ValueError):
@@ -511,10 +521,6 @@ class NativeGraph:
         if capture:
             self._claim_nodes(len(channels))
         selected_type, selected_channel = track.output_routing_type, track.output_routing_channel
-        if not any(_same(selected_type, item) for item in types) or not any(
-            _same(selected_channel, item) for item in channels
-        ):
-            raise RuntimeError("Native routing selection is outside its advertised population")
         return {
             "types": types,
             "channels": channels,
@@ -524,7 +530,7 @@ class NativeGraph:
             "selected_target": getattr(selected_type, "attached_object", None),
             "audio": track.has_audio_output,
             "midi": track.has_midi_output,
-            "snapshot": self.owner._handler._output_routing_snapshot(track),
+            "snapshot": self.owner._handler._output_routing_snapshot(track, advertised=False),
         }
 
     @staticmethod
@@ -1587,7 +1593,10 @@ class LegacyAuthority:
     def _retain_parameter_pair(self, node: Any) -> None:
         """Retain only the exact written parameter's verified coupled readback."""
         parameter = node["object"]
-        observed = self.owner._handler._mixer_parameter_snapshot(parameter)
+        # A native value write also succeeds where Live has no display value.
+        observed = self.owner._handler._mixer_parameter_snapshot(
+            parameter, display_required=node["before"]["display_value"] is not _UNAVAILABLE
+        )
         for field, observed_field in (
             ("min", "minimum"),
             ("max", "maximum"),
@@ -1596,8 +1605,9 @@ class LegacyAuthority:
         ):
             if observed[observed_field] != node["before"][field]:
                 raise RuntimeError("Unrelated parameter domain changed during native write")
-        for field in ("value", "display_value"):
-            node["before"][field] = observed[field]
+        node["before"]["value"] = observed["value"]
+        display = observed["display_value"]
+        node["before"]["display_value"] = _UNAVAILABLE if display is None else display
 
     def _cue_flags(self, graph: NativeGraph) -> None:
         before = graph.node("song")["before"]

@@ -18,7 +18,7 @@ json utility_candidate() {
     // curve. These expected readings are not produced by either unit parser.
     auto result = json::parse(R"JSON({
       "schema_version":1,"device_class_name":"StereoGain",
-      "parameter_original_name":"Gain","parameter_index":2,"unit":"Decibels",
+      "parameter_original_name":"Output","parameter_index":2,"unit":"Decibels",
       "target":-6.0,"display_tolerance":0.0,"internal_value":0.5,
       "display":"-6.00 dB","display_value":-6.0,"display_increment":0.01,
       "absolute_display_error":0.0,"balance_full_scale":null,
@@ -38,7 +38,7 @@ json utility_candidate() {
       "eq8_scale_display":null,
       "population":[{"name":"Device On","original_name":"Device On"},
         {"name":"Channel Mode","original_name":"Channel Mode"},
-        {"name":"Output level","original_name":"Gain"},
+        {"name":"Output level","original_name":"Output"},
         {"name":"Mono","original_name":"Mono"},
         {"name":"Mute","original_name":"Mute"}],
       "formatter_calls":20,"samples":[],
@@ -126,7 +126,7 @@ void replace_readings(json& candidate,
 json eq_candidate(bool q = false) {
     auto candidate = utility_candidate();
     candidate["device_class_name"] = "Eq8";
-    candidate["parameter_original_name"] = q ? "7 Resonance A" : "7 Frequency A";
+    candidate["parameter_original_name"] = q ? "7 Q A" : "7 Frequency A";
     candidate["unit"] = q ? "QualityFactor" : "Hertz";
     candidate["display_increment"] = q ? 0.01 : 10.0;
     candidate["formatter_calls"] = 21;
@@ -571,14 +571,14 @@ TEST_CASE("Native EQ band and output gain use finite dB evidence without gain "
                                                   envelope("eq8.band.7.gain", candidate));
     REQUIRE(parsed);
     CHECK(parsed->candidate->display_value == -6.0);
-    candidate["parameter_original_name"] = "Output Gain";
-    candidate["population"][2]["original_name"] = "Output Gain";
+    candidate["parameter_original_name"] = "Output";
+    candidate["population"][2]["original_name"] = "Output";
     candidate["population"].erase(candidate["population"].begin() + 4);
     candidate["modes"].erase("7 Filter On A");
     parsed = parse_native_display_resolution(request("eq8.output_gain", -6),
                                              envelope("eq8.output_gain", candidate));
     REQUIRE(parsed);
-    CHECK(parsed->candidate->parameter_original_name == "Output Gain");
+    CHECK(parsed->candidate->parameter_original_name == "Output");
 }
 
 TEST_CASE("Native unit domains retain doubles beyond float bounds", "[ableton][native-units]") {
@@ -683,7 +683,7 @@ TEST_CASE("Native unit parser rejects changed populations ambiguous aliases "
           "and mode gates",
           "[ableton][native-units]") {
     auto candidate = utility_candidate();
-    candidate["population"].push_back({{"name", "Gain"}, {"original_name", "Other"}});
+    candidate["population"].push_back({{"name", "Output"}, {"original_name", "Other"}});
     CHECK_FALSE(parse_native_display_resolution(request(), envelope("utility.gain", candidate)));
     candidate = utility_candidate();
     candidate["population"].erase(candidate["population"].begin() + 3);

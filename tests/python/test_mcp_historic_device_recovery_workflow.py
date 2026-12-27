@@ -70,7 +70,7 @@ def _old_physical(track):
     assert Decimal(source["LP Freq"].oracle(source["LP Freq"].value).split()[0]) == 1200
     _assert_native_effect_values(track)
     eq = _parameters(track._devices[3])
-    for name, target in (("1 Frequency A", "733"), ("1 Gain A", "-5"), ("1 Resonance A", "1.75")):
+    for name, target in (("1 Frequency A", "733"), ("1 Gain A", "-5"), ("1 Q A", "1.75")):
         observed = Decimal(eq[name].oracle(eq[name].value).split()[0])
         assert abs(observed - Decimal(target)) <= Decimal("0.01")
 
@@ -79,14 +79,14 @@ def _final_physical(track):
     """Check literal native display curves within the caller's physical tolerances."""
     expected = (
         (("LP Freq", "2450", "0.05"),),
-        (("Gain", "3", "0.01"), ("Stereo Width", "100", "0.01")),
-        (("Gain", "0", "0.01"), ("Stereo Width", "150", "0.01")),
+        (("Output", "3", "0.01"), ("Stereo Width", "100", "0.01")),
+        (("Output", "0", "0.01"), ("Stereo Width", "150", "0.01")),
         (
             ("Scale", "100", "0.01"),
-            ("Output Gain", "0", "0.01"),
+            ("Output", "0", "0.01"),
             ("1 Frequency A", "1200", "0.01"),
             ("1 Gain A", "3", "0.01"),
-            ("1 Resonance A", "2.75", "0.01"),
+            ("1 Q A", "2.75", "0.01"),
         ),
     )
     for native, controls in zip(track._devices, expected):
@@ -384,9 +384,9 @@ def test_offline_score_source_and_effect_edits_recover_saved_intent_then_apply_f
         )
         _final_physical(track)
         trim, eq = _parameters(natives[1]), _parameters(natives[3])
-        assert trim["Gain"].value == 0.625
+        assert trim["Output"].value == 0.625
         assert eq["1 Frequency A"].value == 0.5
-        assert eq["1 Gain A"].value == 0.625 and eq["1 Resonance A"].value == 0.75
+        assert eq["1 Gain A"].value == 0.625 and eq["1 Q A"].value == 0.75
         assert _native_writes(track) != writes
         assert tuple(track._devices) == natives and len(workflow.live.song.tracks) == note_count
         assert _literal_notes(clip) == _FINAL_NOTES and track.clip_slots[0].clip is clip
@@ -425,12 +425,12 @@ def test_historical_device_preview_refuses_native_or_current_logical_prefix_conf
             # final intent. These are deliberately not bridge setters or
             # authoring grants: saved1200/-7.5/125/733,-5,1.75 still differs.
             _parameters(track._devices[0])["LP Freq"]._value = 0.75
-            _parameters(track._devices[1])["Gain"]._value = 0.625
+            _parameters(track._devices[1])["Output"]._value = 0.625
             _parameters(track._devices[2])["Stereo Width"]._value = math.sqrt(0.75)
             eq = _parameters(track._devices[3])
             eq["1 Frequency A"]._value = 0.5
             eq["1 Gain A"]._value = 0.625
-            eq["1 Resonance A"]._value = 0.75
+            eq["1 Q A"]._value = 0.75
             _final_physical(track)
             assert (
                 Decimal(_parameters(track._devices[0])["LP Freq"].oracle(0.75).split()[0]) == 2450

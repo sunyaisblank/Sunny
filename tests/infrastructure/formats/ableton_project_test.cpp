@@ -870,14 +870,18 @@ TEST_CASE("project plans retain route assumptions and final snapshots verify exa
     CHECK(divergent->track_gates[0].output_routing.source_target_identity_mapped);
     CHECK_FALSE(divergent->track_gates[0].output_routing.verified);
 
-    // A selection that Live does not offer is not a coherent observation.
+    // Live 12.4.5 retains a selection that it no longer offers; it is observed, never verified.
     auto unavailable_snapshot = make_post_snapshot(score, mix);
     unavailable_snapshot.song_state["tracks"][0]["available_output_routing_channels"] = {
         {"available_output_routing_channels",
          nlohmann::json::array({{{"display_name", "1"}, {"identifier", "mono_1"}}})}};
     const auto unavailable = evaluate_project_ableton_postconditions(
         project, attempt.compilation->part_tracks, unavailable_snapshot, &*attempt.compilation);
-    CHECK_FALSE(unavailable.has_value());
+    REQUIRE(unavailable.has_value());
+    const auto& retained = unavailable->track_gates.at(0).output_routing;
+    CHECK(retained.selected_output_observed);
+    CHECK_FALSE(retained.selected_channel_available_verified);
+    CHECK_FALSE(retained.verified);
 }
 
 TEST_CASE("project postconditions expose Track output and external solo gating",

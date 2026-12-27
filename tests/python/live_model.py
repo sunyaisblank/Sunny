@@ -609,13 +609,13 @@ NATIVE_DEVICES: dict[str, tuple[str, DeviceType, tuple[str, ...]]] = {
     "Simpler": ("OriginalSimpler", _INSTRUMENT, ("Filter Freq", "Volume")),
     "Collision": ("Collision", _INSTRUMENT, ("Volume",)),
     "Drift": ("Drift", _INSTRUMENT, ("Filter Freq", "Volume")),
-    "EQ Eight": ("Eq8", _AUDIO_EFFECT, ("1 Frequency A", "1 Gain A", "Output Gain")),
+    "EQ Eight": ("Eq8", _AUDIO_EFFECT, ("1 Frequency A", "1 Gain A", "Output")),
     "Compressor": ("Compressor2", _AUDIO_EFFECT, ("Threshold", "Ratio", "Dry/Wet")),
     "Gate": ("Gate", _AUDIO_EFFECT, ("Threshold",)),
     "Limiter": ("Limiter", _AUDIO_EFFECT, ("Ceiling", "Gain")),
     "Multiband Dynamics": ("MultibandDynamics", _AUDIO_EFFECT, ("Output Gain", "Amount")),
     "Saturator": ("Saturator", _AUDIO_EFFECT, ("Drive", "Dry/Wet")),
-    "Utility": ("StereoGain", _AUDIO_EFFECT, ("Gain", "Stereo Width")),
+    "Utility": ("StereoGain", _AUDIO_EFFECT, ("Output", "Stereo Width")),
     "Delay": ("Delay", _AUDIO_EFFECT, ("Feedback", "Dry/Wet")),
     "Reverb": ("Reverb", _AUDIO_EFFECT, ("Decay Time", "Dry/Wet")),
     "Chorus-Ensemble": ("Chorus2", _AUDIO_EFFECT, ("Rate", "Dry/Wet")),
@@ -678,13 +678,13 @@ class MixerDevice:
     def crossfade_assign(self) -> CrossfadeAssignment:
         if not self._crossfade_assignable:
             # The Main track has no crossfader assignment.
-            raise AttributeError("crossfade_assign")
+            raise RuntimeError("Main track has no crossfader assignment!")
         return self._crossfade_assign
 
     @crossfade_assign.setter
     def crossfade_assign(self, value: Any) -> None:
         if not self._crossfade_assignable:
-            raise AttributeError("crossfade_assign")
+            raise RuntimeError("Main track has no crossfader assignment!")
         self._crossfade_assign = _enum_setter(CrossfadeAssignment)(value)  # type: ignore[assignment]
 
     @live_property
@@ -746,12 +746,12 @@ class AutomationEnvelope:
         self._steps = sorted(retained + [(start, stop, value)])
 
     def value_at_time(self, time: Any) -> float:
-        """Read the model's half-open interval value independently of requests."""
+        """Return the value before a step at its exact time, as Live 12.4.5 does."""
         time = _float(time)
         if not math.isfinite(time) or time < 0.0:
             raise ArgumentError("value_at_time requires a finite non-negative time")
         for start, stop, value in self._steps:
-            if start <= time < stop:
+            if start < time <= stop:
                 return value
         # A fixture convention outside authored intervals, not a documented
         # assertion about native envelope extrapolation.
@@ -1049,8 +1049,8 @@ class Clip:
 
     @groove.setter
     def groove(self, value: Any) -> None:
-        # Assigning None as the clearing idiom is unsettled (#22).
-        if value is not None and not isinstance(value, Groove):
+        # Observed on Live 12.4.5: None does not match the C++ signature.
+        if not isinstance(value, Groove):
             raise ArgumentError(f"expected Groove, got {type(value).__name__}")
         self._groove = value
 
@@ -1149,6 +1149,8 @@ class ClipSlot:
             python_envelope_api=self._track._song._python_envelope_api,
         )
         self._clip._canonical_parent = self
+        if self._track._song.auto_load_groove:
+            self._clip._groove = Groove()
 
     def delete_clip(self) -> None:
         if self._clip is None:
@@ -1291,7 +1293,10 @@ class Track:
 
     @live_property
     def name(self) -> str:
-        return self._name
+        if self._kind != "return" or self not in self._song._return_tracks:
+            return self._name
+        # Live puts the Return Track's letter before the name it was given.
+        return f"{chr(ord('A') + self._song._return_tracks.index(self))}-{self._name}"
 
     @name.setter
     def name(self, value: Any) -> None:
@@ -1452,9 +1457,7 @@ class Track:
         ]
         for track in self._song._return_tracks:
             if track is not self:
-                options.append(
-                    (("track", id(track)), track._name, RoutingTypeCategory.track, track)
-                )
+                options.append((("track", id(track)), track.name, RoutingTypeCategory.track, track))
         return options
 
     def _output_channels(self, type_key: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
@@ -1710,6 +1713,8 @@ class Song:
 
     def __init__(self, application: Application, scene_count: int = 1) -> None:
         self._application = application
+        # Groove Pool switch of the Set; Live's API does not expose it.
+        self.auto_load_groove = False
         self._tempo = 120.0
         self._numerator = 4
         self._denominator = 4
@@ -1877,10 +1882,16 @@ class Song:
         self._tracks.insert(position, track)
         return track
 
+    def delete_track(self, index: Any) -> None:
+        # Live keeps at least one Track in the Set.
+        if len(self._tracks) < 2:
+            raise RuntimeError("Can't delete the last Track")
+        del self._tracks[index]
+
     def create_return_track(self) -> Track:
         # Live appends Return Tracks and gives every track a send to the new return.
         letter = chr(ord("A") + len(self._return_tracks))
-        track = Track(self, f"{letter}-Return", "return")
+        track = Track(self, "Return", "return")
         self._return_tracks.append(track)
         for existing in self._tracks:
             existing._mixer._add_send(f"Send {letter}")

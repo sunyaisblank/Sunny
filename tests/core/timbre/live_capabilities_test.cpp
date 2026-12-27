@@ -53,7 +53,7 @@ LiveNativeDeviceProbe utility() {
     device.can_have_chains = false;
     device.parameter_population_observed = true;
     device.parameters = {enumeration("Device On", {"Off", "On"}, 1.0),
-                         continuous("Gain"),
+                         continuous("Output"),
                          continuous("Balance", -1.0, 1.0, 0.0),
                          continuous("Stereo Width", 0.0, 4.0, 1.0),
                          enumeration("Channel Mode", {"Left", "Stereo", "Right", "Swap"}, 1.0),
@@ -77,7 +77,7 @@ LiveNativeDeviceProbe eq8() {
         device.parameters.push_back(enumeration(prefix + "Filter On A", {"Off", "On"}, 1.0));
         device.parameters.push_back(continuous(prefix + "Frequency A", 0.0, 1.0, 0.5));
         device.parameters.push_back(continuous(prefix + "Gain A", -1.0, 1.0, 0.0));
-        device.parameters.push_back(continuous(prefix + "Resonance A", 0.0, 1.0, 0.5));
+        device.parameters.push_back(continuous(prefix + "Q A", 0.0, 1.0, 0.5));
         device.parameters.push_back(enumeration(prefix + "Filter Type A",
                                                 {"HighCut48",
                                                  "Bell",
@@ -89,7 +89,7 @@ LiveNativeDeviceProbe eq8() {
                                                  "LowCut48"},
                                                 1.0));
     }
-    device.parameters.push_back(continuous("Output Gain", -1.0, 1.0, 0.0));
+    device.parameters.push_back(continuous("Output", -1.0, 1.0, 0.0));
     device.integer_properties["global_mode"] = 0;
     return device;
 }
@@ -198,12 +198,12 @@ TEST_CASE("Drift registry requires actual instrument role and observed native vo
 TEST_CASE("Utility preflight preserves actual internal values and localized public names",
           "[timbre][live-capabilities]") {
     auto device = utility();
-    parameter(device, "Gain").name = "Verstärkung";
+    parameter(device, "Output").name = "Verstärkung";
     auto result =
         preflight_live_native_parameter("utility.gain", LiveNativeInternalValue{0.73}, device, 3);
     REQUIRE(result.candidate);
     CHECK(result.disposition == Disposition::CandidateReady);
-    CHECK(result.candidate->parameter_original_name == "Gain");
+    CHECK(result.candidate->parameter_original_name == "Output");
     CHECK(result.candidate->observed_parameter_index == 1);
     CHECK(result.candidate->device_chain_index == 3);
     CHECK(result.candidate->internal_value == 0.73);
@@ -338,27 +338,27 @@ TEST_CASE("original names resolve uniquely and refuse legacy or public aliases",
           "[timbre][live-capabilities]") {
     auto device = utility();
     SECTION("same original name twice") {
-        device.parameters.push_back(continuous("Gain"));
+        device.parameters.push_back(continuous("Output"));
         expect_decline(preflight_live_native_parameter(
                            "utility.gain", LiveNativeInternalValue{0.4}, device, 3),
                        Disposition::AmbiguousParameter);
     }
     SECTION("another public name collides with the bridge selector") {
         auto alias = continuous("Other Gain");
-        alias.name = "Gain";
+        alias.name = "Output";
         device.parameters.push_back(alias);
         expect_decline(preflight_live_native_parameter(
                            "utility.gain", LiveNativeInternalValue{0.4}, device, 3),
                        Disposition::AmbiguousParameter);
     }
     SECTION("public name alone cannot masquerade as original identity") {
-        parameter(device, "Gain").original_name = "Gain (Legacy)";
+        parameter(device, "Output").original_name = "Gain (Legacy)";
         expect_decline(preflight_live_native_parameter(
                            "utility.gain", LiveNativeInternalValue{0.4}, device, 3),
                        Disposition::ParameterMismatch);
     }
     SECTION("a decorated proxy is not a native DeviceParameter") {
-        parameter(device, "Gain").actual_device_parameter = false;
+        parameter(device, "Output").actual_device_parameter = false;
         expect_decline(preflight_live_native_parameter(
                            "utility.gain", LiveNativeInternalValue{0.4}, device, 3),
                        Disposition::ParameterMismatch);
@@ -368,7 +368,7 @@ TEST_CASE("original names resolve uniquely and refuse legacy or public aliases",
 TEST_CASE("actual parameter observations reject missing invalid inactive or automated domains",
           "[timbre][live-capabilities]") {
     auto device = utility();
-    auto& target = parameter(device, "Gain");
+    auto& target = parameter(device, "Output");
     const auto check = [&](Disposition disposition) {
         expect_decline(preflight_live_native_parameter(
                            "utility.gain", LiveNativeInternalValue{0.4}, device, 3),

@@ -190,7 +190,7 @@ std::span<const LiveNativeParameterCapability> live_native_parameter_registry() 
         std::vector<LiveNativeParameterCapability> result;
         result.reserve(59);
         for (const auto& [id, parameter, unit] :
-             std::array{std::tuple{"utility.gain", "Gain", Unit::Decibels},
+             std::array{std::tuple{"utility.gain", "Output", Unit::Decibels},
                         std::tuple{"utility.balance", "Balance", Unit::StereoBalance},
                         std::tuple{"utility.width", "Stereo Width", Unit::Percent}})
             result.push_back(
@@ -256,7 +256,7 @@ std::span<const LiveNativeParameterCapability> live_native_parameter_registry() 
         const std::array controls{
             BandControl{"frequency", "Frequency A", Kind::Continuous, std::nullopt, Unit::Hertz},
             BandControl{"gain", "Gain A", Kind::Continuous, std::nullopt, Unit::Decibels},
-            BandControl{"q", "Resonance A", Kind::Continuous, std::nullopt, Unit::QualityFactor},
+            BandControl{"q", "Q A", Kind::Continuous, std::nullopt, Unit::QualityFactor},
             BandControl{"enabled", "Filter On A", Kind::Quantized, 2, std::nullopt},
             BandControl{"type", "Filter Type A", Kind::Quantized, 8, std::nullopt}};
         for (std::uint8_t band = 1; band <= 8; ++band)
@@ -277,7 +277,7 @@ std::span<const LiveNativeParameterCapability> live_native_parameter_registry() 
         result.push_back({"eq8.output_gain",
                           "EQ Eight",
                           "Eq8",
-                          "Output Gain",
+                          "Output",
                           Kind::Continuous,
                           std::nullopt,
                           Unit::Decibels,

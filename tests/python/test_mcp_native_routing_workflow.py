@@ -13,7 +13,7 @@ import math
 import threading
 
 import pytest
-from live_model import RoutingTypeCategory, Song, Track
+from live_model import RoutingTypeCategory, Song, Track, inject
 from test_managed_devices import Parameter
 from test_mcp_native_effect_workflow import effect_workflow as effect_workflow
 from test_mcp_native_mixer_workflow import (
@@ -490,7 +490,7 @@ def test_identical_main_name_with_foreign_attached_target_confers_no_authority(r
     with workflow.process() as client:
         track, _ = _create_source(client, workflow)
         foreign = workflow.live.song.return_tracks[0]
-        foreign._name = "Master"
+        inject(foreign, "name", "Master")
         # This is a current unrelated user edit. Explicit current Clip refresh
         # preserves it; it still cannot turn the selected Return into Main.
         _refresh_clip(client)

@@ -48,22 +48,24 @@ EQ Eight numbers1..8.
 | `drift.env.1.attack` | `Drift` | `Env 1 Attack` | ms | Instrument type1; native voice mode/count retained |
 | `drift.env.1.decay` | `Drift` | `Env 1 Decay` | ms | Same |
 | `drift.env.1.release` | `Drift` | `Env 1 Release` | ms | Same |
-| `utility.gain` | `StereoGain` | `Gain` | dB | Stereo channel, Mono off, Mute off |
+| `utility.gain` | `StereoGain` | `Output` | dB | Stereo channel, Mono off, Mute off |
 | `utility.balance` | `StereoGain` | `Balance` | Stereo balance | Same |
 | `utility.width` | `StereoGain` | `Stereo Width` | Percent | Same; actual Width present/active, no active Mid/Side substitute |
 | `eq8.band.N.frequency` | `Eq8` | `N Frequency A` | Hz | Native global mode0, band on |
 | `eq8.band.N.gain` | `Eq8` | `N Gain A` | dB | Same; parameter itself active |
-| `eq8.band.N.q` | `Eq8` | `N Resonance A` | Q | Same |
+| `eq8.band.N.q` | `Eq8` | `N Q A` | Q | Same |
 | `eq8.band.N.enabled` | `Eq8` | `N Filter On A` | Exact advertised two-choice enum | Native global mode0 |
 | `eq8.band.N.type` | `Eq8` | `N Filter Type A` | Exact advertised eight-choice enum | Native global mode0, band on |
 | `utility.enabled/channel_mode/mono/mute/left_invert/right_invert/bass_mono/dc_filter` | `StereoGain` | Actual named Device On/channel/mono/polarity/bass/DC controls | Exact native enum labels | Full unchanged current cohort |
 | `eq8.enabled/adaptive_q` | `Eq8` | `Device On` / `Adaptive Q` | Exact native two-choice labels | Full observed native EQ modes |
-| `eq8.scale` | `Eq8` | `Scale` | Percent | Native Stereo mode, actual unchanged EQ properties |
-| `eq8.output_gain` | `Eq8` | `Output Gain` | dB | Native global mode0 |
+| `eq8.scale` | `Eq8` | `Scale` | Percent, −200 to 200 in Live 12.4.5 | Native Stereo mode, actual unchanged EQ properties |
+| `eq8.output_gain` | `Eq8` | `Output` | dB | Native global mode0 |
 
 The [official effect manual](https://www.ableton.com/en/live-manual/12/live-audio-effect-reference/)
 defines Utility Width versus Mid/Side behavior and the distinct Gain and Balance
-controls. EQ Eight has eight bands and eight response choices; some filter types
+controls. In the Live 12.4.5 host the gain parameters of both devices are named
+`Output`, and an EQ band's Q is `N Q A`; the table uses these observed names.
+EQ Eight has eight bands and eight response choices; some filter types
 disable gain adjustment. Parameter state must therefore be observed. The registry
 does not infer exact GUI labels or internal scales from these descriptions.
 
@@ -182,7 +184,7 @@ EQ, linear phase, automatic gain and fractional wet intent are unavailable.
 Input trim is a dedicated Utility before Mix effects; it never changes the output
 fader. Utility setup observes Stereo/mono/mute/polarity/bass/DC controls and neutral
 Gain/Balance/Width. EQ setup observes actual `global_mode`, `edit_mode` and
-`oversample`, requests Stereo and Adaptive Q Off, and sets Scale100%/Output Gain0dB
+`oversample`, requests Stereo and Adaptive Q Off, and sets Scale100%/Output0dB
 before band resolution. These are native knob intentions, without DSP equivalence.
 
 Each insertion, enabling, setup, physical and bypass phase receives a separate

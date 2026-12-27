@@ -40,6 +40,25 @@ TEST_CASE("Literal native routing producer closes immutable previews and "
         REQUIRE(detail::partial_valid(fixture.at("applied_request"), journal));
     }
 }
+TEST_CASE("A created Return is accepted with the letter that Live puts before its name",
+          "[ableton][managed][routing]") {
+    const auto fixture = managed_routing_fixture().at("create");
+    const auto& request = fixture.at("applied_request");
+    const std::string tag = "Sunny|project_a|aux_room|return";
+    const auto observed_as = [&](const std::string& name) {
+        auto result = fixture.at("result");
+        auto after = result["routing"]["after"].dump();
+        for (std::size_t at = 0; (at = after.find('"' + tag + '"', at)) != std::string::npos;
+             at += name.size() + 2)
+            after.replace(at, tag.size() + 2, '"' + name + '"');
+        result["routing"]["after"] = json::parse(after);
+        return detail::result_matches_request(request, result);
+    };
+    REQUIRE(observed_as(tag));
+    REQUIRE(observed_as("B-" + tag));
+    REQUIRE_FALSE(observed_as("A-" + tag));
+    REQUIRE_FALSE(observed_as("B-" + tag + " 2"));
+}
 TEST_CASE("Group-only grants cannot forge Clip authority or native mutation",
           "[ableton][managed][routing]") {
     const auto fixture = managed_routing_fixture().at("group");

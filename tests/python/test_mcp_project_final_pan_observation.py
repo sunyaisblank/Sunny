@@ -62,7 +62,7 @@ def test_final_pan_samples_refuse_actual_note_drift_without_new_history_or_write
             (ids[1], 67, 2.0, 0.5, 72.0),
         ]
         envelope = clip.automation_envelope(pan)
-        assert [envelope.value_at_time(t) for t in (0, 1, 2, 3)] == [-0.5, -0.5, 0.5, 0.5]
+        assert [envelope.value_at_time(t) for t in (0.01, 1, 2.01, 3)] == [-0.5, -0.5, 0.5, 0.5]
         original_attempts = copy.deepcopy(_snapshot(workflow)["attempts"])
         selection["parts"] = [{"part_id": 1, "pan_lane": {"lane_index": 0, "mode": "replace"}}]
         planned = _plan(client, selection)
@@ -114,7 +114,12 @@ def test_final_pan_samples_refuse_actual_note_drift_without_new_history_or_write
         assert clip._notes[ids[0]].velocity == 17.0
         assert clip._notes[ids[1]].velocity == 72.0
         current_envelope = clip.automation_envelope(pan)
-        assert [current_envelope.value_at_time(t) for t in (0, 1, 2, 3)] == [-0.5, -0.5, 0.5, 0.5]
+        assert [current_envelope.value_at_time(t) for t in (0.01, 1, 2.01, 3)] == [
+            -0.5,
+            -0.5,
+            0.5,
+            0.5,
+        ]
         assert evidence["samples"]["has_envelope"] is True
         if completed.get("success") is True:
             # The old implementation explicitly returns contradictory actual evidence.

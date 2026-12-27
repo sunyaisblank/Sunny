@@ -1129,8 +1129,8 @@ inline nlohmann::json managed_device_fixture() {
        }
       },
       {
-       "name": "Gain",
-       "original_name": "Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -1236,7 +1236,7 @@ inline nlohmann::json managed_device_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "7980a95282286a29db8bb0aadbab1c321b08b1b08acffef48a1a4c03dbe23033",
+  "device_identity_fingerprint": "1c4b62396990a3723a39687e5a39f33c71c02c612fe54e727a447fb31e6d966c",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_update": {
@@ -1691,7 +1691,7 @@ inline nlohmann::json managed_device_fixture() {
      "candidate": {
       "schema_version": 1,
       "device_class_name": "StereoGain",
-      "parameter_original_name": "Gain",
+      "parameter_original_name": "Output",
       "parameter_index": 1,
       "unit": "Decibels",
       "target": 0.0,
@@ -1765,8 +1765,8 @@ inline nlohmann::json managed_device_fixture() {
         "original_name": "Device On"
        },
        {
-        "name": "Gain",
-        "original_name": "Gain"
+        "name": "Output",
+        "original_name": "Output"
        },
        {
         "name": "Balance",
@@ -1973,7 +1973,7 @@ inline nlohmann::json managed_device_fixture() {
   "project_key": "project_a",
   "binding_key": "part_a",
   "expected_content_fingerprint": "9d1aa37fbfd7ce3cd993330d402bb268b19121f5113c9f96a241133c96f84fde",
-  "expected_device_identity_fingerprint": "7980a95282286a29db8bb0aadbab1c321b08b1b08acffef48a1a4c03dbe23033",
+  "expected_device_identity_fingerprint": "1c4b62396990a3723a39687e5a39f33c71c02c612fe54e727a447fb31e6d966c",
   "device_key": "effect",
   "device": {
    "browser_name": "Utility",
@@ -2317,8 +2317,8 @@ inline nlohmann::json managed_device_fixture() {
        }
       },
       {
-       "name": "Gain",
-       "original_name": "Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -2423,7 +2423,7 @@ inline nlohmann::json managed_device_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "7980a95282286a29db8bb0aadbab1c321b08b1b08acffef48a1a4c03dbe23033",
+  "device_identity_fingerprint": "1c4b62396990a3723a39687e5a39f33c71c02c612fe54e727a447fb31e6d966c",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_update": {
@@ -2753,8 +2753,8 @@ inline nlohmann::json managed_device_fixture() {
          }
         },
         {
-         "name": "Gain",
-         "original_name": "Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -2859,7 +2859,7 @@ inline nlohmann::json managed_device_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "7980a95282286a29db8bb0aadbab1c321b08b1b08acffef48a1a4c03dbe23033"
+    "device_identity_fingerprint": "1c4b62396990a3723a39687e5a39f33c71c02c612fe54e727a447fb31e6d966c"
    },
    "before_device_identity": {
     "schema_version": 1,
@@ -3025,8 +3025,8 @@ inline nlohmann::json managed_device_fixture() {
         }
        },
        {
-        "name": "Gain",
-        "original_name": "Gain",
+        "name": "Output",
+        "original_name": "Output",
         "descriptor": {
          "minimum": 0.0,
          "maximum": 1.0,
@@ -3131,7 +3131,7 @@ inline nlohmann::json managed_device_fixture() {
     ],
     "opaque_state_observed": false
    },
-   "before_device_identity_fingerprint": "7980a95282286a29db8bb0aadbab1c321b08b1b08acffef48a1a4c03dbe23033",
+   "before_device_identity_fingerprint": "1c4b62396990a3723a39687e5a39f33c71c02c612fe54e727a447fb31e6d966c",
    "inserted": false,
    "device_key": "effect",
    "resolutions": [
@@ -3144,7 +3144,7 @@ inline nlohmann::json managed_device_fixture() {
      "candidate": {
       "schema_version": 1,
       "device_class_name": "StereoGain",
-      "parameter_original_name": "Gain",
+      "parameter_original_name": "Output",
       "parameter_index": 1,
       "unit": "Decibels",
       "target": 0.0,
@@ -3218,8 +3218,8 @@ inline nlohmann::json managed_device_fixture() {
         "original_name": "Device On"
        },
        {
-        "name": "Gain",
-        "original_name": "Gain"
+        "name": "Output",
+        "original_name": "Output"
        },
        {
         "name": "Balance",
@@ -3639,7 +3639,7 @@ inline nlohmann::json managed_device_fixture() {
   "project_key": "project_a",
   "binding_key": "part_a",
   "preview_token": "2f3253e29f15425fa479995165b6876b",
-  "preview_fingerprint": "4127061657c076514398f66446a982b51e9191cd95d9d9fe6ea25d726ff96f84",
+  "preview_fingerprint": "b965ccbb581e43a5a00680d37e8d9197225afdc09b3e220041cadbcde3881e15",
   "preview": {
    "schema_version": 1,
    "binding_observation": {
@@ -3968,8 +3968,8 @@ inline nlohmann::json managed_device_fixture() {
          }
         },
         {
-         "name": "Gain",
-         "original_name": "Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -4074,7 +4074,7 @@ inline nlohmann::json managed_device_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "69fe47bd09f4fc7be9d57b35c5f934d0ffadf357c90285ab31bb99d103143e9b"
+    "device_identity_fingerprint": "79fa117392477a03110c9ddaafe09773184fe5bd0fff1376870177262fe87382"
    },
    "devices": [
     {
@@ -4386,7 +4386,7 @@ inline nlohmann::json managed_device_fixture() {
      "candidate": {
       "schema_version": 1,
       "device_class_name": "StereoGain",
-      "parameter_original_name": "Gain",
+      "parameter_original_name": "Output",
       "parameter_index": 1,
       "unit": "Decibels",
       "target": 0.0,
@@ -4460,8 +4460,8 @@ inline nlohmann::json managed_device_fixture() {
         "original_name": "Device On"
        },
        {
-        "name": "Gain",
-        "original_name": "Gain"
+        "name": "Output",
+        "original_name": "Output"
        },
        {
         "name": "Balance",
@@ -4994,8 +4994,8 @@ inline nlohmann::json managed_device_fixture() {
          }
         },
         {
-         "name": "Gain",
-         "original_name": "Gain",
+         "name": "Output",
+         "original_name": "Output",
          "descriptor": {
           "minimum": 0.0,
           "maximum": 1.0,
@@ -5100,7 +5100,7 @@ inline nlohmann::json managed_device_fixture() {
      ],
      "opaque_state_observed": false
     },
-    "device_identity_fingerprint": "69fe47bd09f4fc7be9d57b35c5f934d0ffadf357c90285ab31bb99d103143e9b"
+    "device_identity_fingerprint": "79fa117392477a03110c9ddaafe09773184fe5bd0fff1376870177262fe87382"
    },
    "devices": [
     {
@@ -5412,7 +5412,7 @@ inline nlohmann::json managed_device_fixture() {
      "candidate": {
       "schema_version": 1,
       "device_class_name": "StereoGain",
-      "parameter_original_name": "Gain",
+      "parameter_original_name": "Output",
       "parameter_index": 1,
       "unit": "Decibels",
       "target": 0.0,
@@ -5486,8 +5486,8 @@ inline nlohmann::json managed_device_fixture() {
         "original_name": "Device On"
        },
        {
-        "name": "Gain",
-        "original_name": "Gain"
+        "name": "Output",
+        "original_name": "Output"
        },
        {
         "name": "Balance",
@@ -6012,8 +6012,8 @@ inline nlohmann::json managed_device_fixture() {
        }
       },
       {
-       "name": "Gain",
-       "original_name": "Gain",
+       "name": "Output",
+       "original_name": "Output",
        "descriptor": {
         "minimum": 0.0,
         "maximum": 1.0,
@@ -6118,12 +6118,12 @@ inline nlohmann::json managed_device_fixture() {
    ],
    "opaque_state_observed": false
   },
-  "device_identity_fingerprint": "69fe47bd09f4fc7be9d57b35c5f934d0ffadf357c90285ab31bb99d103143e9b",
+  "device_identity_fingerprint": "79fa117392477a03110c9ddaafe09773184fe5bd0fff1376870177262fe87382",
   "observed_notes_match_request": true,
   "observed_clip_properties_match_request": true,
   "device_adoption": {
    "preview_token": "2f3253e29f15425fa479995165b6876b",
-   "preview_fingerprint": "4127061657c076514398f66446a982b51e9191cd95d9d9fe6ea25d726ff96f84",
+   "preview_fingerprint": "b965ccbb581e43a5a00680d37e8d9197225afdc09b3e220041cadbcde3881e15",
    "authority_origin": "explicit_current_device_adoption",
    "native_mutation_started": false,
    "current_values_match_approved_intent": true,

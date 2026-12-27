@@ -102,16 +102,14 @@ bool valid_routing_dictionary(const json& routing) {
            routing.at("display_name").is_string() && routing.at("identifier").is_string();
 }
 
-bool valid_routing_collection(const json& collection,
-                              std::string_view field,
-                              const json& selected) {
+// The selection need not be listed: Live retains one whose audio device is disconnected.
+bool valid_routing_collection(const json& collection, std::string_view field) {
     const auto key = std::string(field);
     if (!collection.is_object() || collection.size() != 1 || !collection.contains(key) ||
         !collection.at(key).is_array())
         return false;
     const auto& options = collection.at(key);
-    return std::all_of(options.begin(), options.end(), valid_routing_dictionary) &&
-           std::find(options.begin(), options.end(), selected) != options.end();
+    return std::all_of(options.begin(), options.end(), valid_routing_dictionary);
 }
 
 bool valid_input_routing_state(const json& track) {
@@ -127,11 +125,9 @@ bool valid_input_routing_state(const json& track) {
     return valid_routing_dictionary(track.at("input_routing_type")) &&
            valid_routing_dictionary(track.at("input_routing_channel")) &&
            valid_routing_collection(track.at("available_input_routing_types"),
-                                    "available_input_routing_types",
-                                    track.at("input_routing_type")) &&
+                                    "available_input_routing_types") &&
            valid_routing_collection(track.at("available_input_routing_channels"),
-                                    "available_input_routing_channels",
-                                    track.at("input_routing_channel"));
+                                    "available_input_routing_channels");
 }
 
 bool valid_track_meter_state(const json& track) {
@@ -423,11 +419,9 @@ bool valid_track(const json& track,
         !valid_routing_dictionary(track.at("output_routing_type")) ||
         !valid_routing_dictionary(track.at("output_routing_channel")) ||
         !valid_routing_collection(track.at("available_output_routing_types"),
-                                  "available_output_routing_types",
-                                  track.at("output_routing_type")) ||
+                                  "available_output_routing_types") ||
         !valid_routing_collection(track.at("available_output_routing_channels"),
-                                  "available_output_routing_channels",
-                                  track.at("output_routing_channel")) ||
+                                  "available_output_routing_channels") ||
         !track.at("has_audio_output").is_boolean() || !track.at("has_midi_output").is_boolean() ||
         !track.at("is_frozen").is_boolean() || !track.at("arm").is_boolean() ||
         !track.at("implicit_arm").is_boolean() || !track.at("back_to_arranger").is_boolean() ||
@@ -487,11 +481,9 @@ bool valid_return_track(const json& track) {
            valid_routing_dictionary(track.at("output_routing_type")) &&
            valid_routing_dictionary(track.at("output_routing_channel")) &&
            valid_routing_collection(track.at("available_output_routing_types"),
-                                    "available_output_routing_types",
-                                    track.at("output_routing_type")) &&
+                                    "available_output_routing_types") &&
            valid_routing_collection(track.at("available_output_routing_channels"),
-                                    "available_output_routing_channels",
-                                    track.at("output_routing_channel")) &&
+                                    "available_output_routing_channels") &&
            track.at("mute").is_boolean() && track.at("solo").is_boolean() &&
            track.at("muted_via_solo").is_boolean();
 }
@@ -587,9 +579,9 @@ bool valid_song_state(const json& song, const AbletonTargetProfile& profile) {
     if (scale_available != !song.at("scale").is_null() ||
         (scale_available && !valid_scale_state(song.at("scale"))))
         return false;
-    const bool tuning_available = profile.live_version.at_least(12, 1);
-    if (tuning_available != !song.at("tuning_system").is_null() ||
-        (tuning_available && !valid_tuning_state(song.at("tuning_system"))))
+    // A Set without a loaded tuning system has none on any version.
+    if (!song.at("tuning_system").is_null() &&
+        (!profile.live_version.at_least(12, 1) || !valid_tuning_state(song.at("tuning_system"))))
         return false;
 
     const auto scene_count = song.at("scene_count").get<std::uint32_t>();

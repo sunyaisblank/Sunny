@@ -119,7 +119,7 @@ def test_whole_selected_bypassed_effect_configures_new_targets_before_off_and_fi
         for name, expected in (
             ("1 Frequency A", "1200"),
             ("1 Gain A", "3"),
-            ("1 Resonance A", "2.75"),
+            ("1 Q A", "2.75"),
         ):
             actual = Decimal(eq_controls[name].oracle(eq_controls[name].value).split()[0])
             assert abs(actual - Decimal(expected)) <= Decimal("0.01")

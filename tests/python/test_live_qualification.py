@@ -461,3 +461,28 @@ def test_effect_capable_probe_cannot_expose_plain_tcp_outside_numeric_loopback(
     monkeypatch.delenv("SUNNY_PROBE_PORT", raising=False)
     with pytest.raises(ValueError):
         endpoint()
+
+
+def test_envelope_samples_need_no_live_helper_and_skip_an_invalid_envelope(probe):
+    """Live 12.4.5 has no Live.Base.liveobj_valid; a dead wrapper equals None."""
+
+    class Dead:
+        def __eq__(self, other):
+            return other is None
+
+        __hash__ = None
+
+    envelopes = [SimpleNamespace(value_at_time=lambda time: time / 4), Dead()]
+    clip = SimpleNamespace(name="Clip", automation_envelope=lambda _: envelopes.pop(0))
+    track = SimpleNamespace(
+        name="Owned",
+        clip_slots=[SimpleNamespace(clip=clip)],
+        mixer_device=SimpleNamespace(panning=object()),
+    )
+    probe.song = lambda: SimpleNamespace(tracks=[track])
+    request = {"op": "envelope_samples", "track_name": "Owned", "times": [1.0]}
+    valid = probe._dispatch(request)
+    assert valid["envelope_valid"] is True
+    assert valid["samples"][0]["value"]["value"] == 0.25
+    dead = probe._dispatch(request)
+    assert dead["envelope_valid"] is False and dead["samples"] == []

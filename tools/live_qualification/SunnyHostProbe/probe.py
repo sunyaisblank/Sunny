@@ -763,7 +763,8 @@ class HostProbe(ControlSurface):
             clip = track.clip_slots[request.get("slot", 0)].clip
             parameter = track.mixer_device.panning
             envelope = clip.automation_envelope(parameter)
-            valid = Live.Base.liveobj_valid(envelope)
+            # Live's own scripts test a wrapper for validity by native equality with None.
+            valid = envelope != None  # noqa: E711
             return {
                 "track_name": track.name,
                 "clip_name": clip.name,

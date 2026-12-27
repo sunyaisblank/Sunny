@@ -57,14 +57,16 @@ def test_owning_step_pan_lane_uses_quarter_beats_retained_ids_and_durable_fence(
         assert outcome["complete_envelope_population_observed"] is False
         assert outcome["complete_project_realization"] is False
         assert outcome["native_lane_observation"]["envelope"]["samples"] == [
-            {"time": 0.0, "value": -0.5},
+            {"time": 1 / 1024, "value": -0.5},
             {"time": 1.0, "value": -0.5},
-            {"time": 2.0, "value": 0.5},
+            {"time": 2 - 1 / 1024, "value": -0.5},
+            {"time": 2 + 1 / 1024, "value": 0.5},
             {"time": 3.0, "value": 0.5},
+            {"time": 4 - 1 / 1024, "value": 0.5},
         ]
         envelope = clip.automation_envelope(track.mixer_device.panning)
         assert envelope is not None
-        assert [envelope.value_at_time(time) for time in (0.0, 1.0, 2.0, 3.0)] == [
+        assert [envelope.value_at_time(time) for time in (0.01, 1.0, 2.01, 3.0)] == [
             -0.5,
             -0.5,
             0.5,

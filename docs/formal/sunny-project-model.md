@@ -355,8 +355,9 @@ The aggregate model assumes only the target operations admitted by the bridge co
   identifiers and the complete advertised type/channel option arrays. Every option is an exact
   `(display_name, identifier)` pair; `selected_type_available_verified` and
   `selected_channel_available_verified` require full-pair membership, and
-  `selected_output_available_verified` is their conjunction. `selected_output_observed` and all
-  three membership facts become true after a coherent final snapshot, but
+  `selected_output_available_verified` is their conjunction. `selected_output_observed` becomes true
+  after a coherent final snapshot. The membership facts stay false for a selection that Live retains
+  without advertising it, for example while its audio device is disconnected, and
   `source_target_identity_mapped` and route `verified` remain false because the public LOM
   publishes no portable semantic Main/Group identifier. Exact selection and option-set state
   participate in stale-plan equality; narrower Track/Return gain gates do not misrepresent Live
@@ -391,7 +392,8 @@ The aggregate model assumes only the target operations admitted by the bridge co
   remains unobserved and dormant while `looping = false`; admitting looping would require exact
   loop-start/end evidence. On Live 11+, each generated
   Clip additionally receives null `groove` association with immediate readback and final
-  `has_groove = false` evidence. It also receives Trigger launch mode, no clip quantization,
+  `has_groove = false` evidence. Live 12.4.5 refuses to clear a groove, so a Clip without one needs
+  no write and a Clip that Live gave one, through Auto Load Groove, fails that operation. It also receives Trigger launch mode, no clip quantization,
   Legato off, and zero launch-velocity scaling with immediate/final evidence. Those scalar facts
   produce `launch_behavior_verified`; the public Clip LOM does not expose Follow Actions, so
   `follow_actions_observed`, `one_shot_playback_verified`, rendered timing, and rendered velocity

@@ -114,7 +114,8 @@ inline std::optional<NumericalDisplayProof> numerical_display_proof(const nlohma
                                                                     double expected_target,
                                                                     double expected_tolerance,
                                                                     bool gain_infinity,
-                                                                    std::size_t extra_calls = 0) {
+                                                                    std::size_t extra_calls = 0,
+                                                                    bool signed_percent = false) {
     using namespace proof_detail;
     try {
         if (!std::isfinite(expected_target) || !std::isfinite(expected_tolerance) ||
@@ -192,7 +193,8 @@ inline std::optional<NumericalDisplayProof> numerical_display_proof(const nlohma
                           : !finite(sample.at("display_value"))) ||
                 (!infinity &&
                  !arithmetic_equal(reading->value / full_scale, sample.at("display_value"))) ||
-                (!infinity && (unit == Unit::Percent || unit == Unit::Milliseconds) &&
+                (!infinity &&
+                 ((unit == Unit::Percent && !signed_percent) || unit == Unit::Milliseconds) &&
                  reading->value < 0.0))
                 return std::nullopt;
             std::optional<double> amount;
