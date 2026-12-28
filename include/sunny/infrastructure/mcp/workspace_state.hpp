@@ -76,12 +76,20 @@ struct WorkspaceSaveResult {
     std::string error;
 };
 
+/** Whether a save may replace a file that this session neither opened nor wrote. */
+enum class WorkspaceReplacement { OwnFilesOnly, AnyFile };
+
+/** Why a save to an admitted path is refused, or nothing if it may proceed. */
+[[nodiscard]] std::optional<std::string>
+workspace_replacement_refusal(const McpSession& session, const std::filesystem::path& owned_path);
+
 /** Checked exclusive temp, file sync, atomic replacement, then directory sync. */
 [[nodiscard]] WorkspaceSaveResult
 save_workspace(const McpSession& session,
                const std::filesystem::path& path,
                const WorkspaceIoFault& fault = {},
-               const NativeWorkspaceMetadata* publication = nullptr);
+               const NativeWorkspaceMetadata* publication = nullptr,
+               WorkspaceReplacement replacement = WorkspaceReplacement::OwnFilesOnly);
 
 /** Validate the explicit .bak source; preview does not mutate files or session. */
 [[nodiscard]] WorkspaceResult<nlohmann::json>

@@ -140,6 +140,10 @@ struct NativeRealizationSession {
      * A save keeps the previous file as the backup without decoding it again
      * only when the file still has this identity. */
     std::string verified_workspace;
+    /** Files that hold an earlier state of the current stores: the one opened or
+     * recovered, and every one saved since. A save replaces no other file
+     * unless the caller asks for it. */
+    std::set<std::filesystem::path> workspace_files;
     std::shared_ptr<RealizationStore> store;
     std::optional<std::string> history_error;
 };

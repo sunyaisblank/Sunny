@@ -23,6 +23,7 @@
 #include <sunny/infrastructure/mcp/score_tools.hpp>
 #include <sunny/infrastructure/mcp/timbre_tools.hpp>
 #include <sunny/infrastructure/mcp/workspace_state.hpp>
+#include <sunny/infrastructure/mcp/workspace_tools.hpp>
 #include <vector>
 
 using namespace sunny::core;
@@ -1186,4 +1187,54 @@ TEST_CASE("Writer lock replacement before atomic publication preserves the main 
     CHECK(bytes(path) == before);
     CHECK(bytes(fs::path{path.string() + ".bak"}) == before);
     no_temporaries(directory);
+}
+
+TEST_CASE("Workspace save never replaces a file of another origin unasked",
+          "[mcp][workspace][persistence]") {
+    Directory directory;
+    const auto path = directory.path / "workspace.json";
+    {
+        Fixture owner;
+        REQUIRE(save_workspace(owner.session, path).success);
+        REQUIRE(save_workspace(owner.session, path).success);
+    }
+    const auto original = bytes(path);
+
+    McpServer server;
+    McpSession fresh;
+    register_workspace_tools(server, fresh);
+    // Twice, because the second save would also replace the backup.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto refused = call(server, "workspace_save", {{"path", path.string()}});
+        CHECK(refused.at("error").get<std::string>().find("overwrite=true") != std::string::npos);
+        CHECK(bytes(path) == original);
+        CHECK_FALSE(fresh.realization->store);
+    }
+    CHECK_FALSE(save_workspace(fresh, path).committed);
+    CHECK(bytes(path) == original);
+
+    SECTION("overwrite replaces it and keeps it as the backup") {
+        const auto saved =
+            call(server, "workspace_save", {{"path", path.string()}, {"overwrite", true}});
+        CHECK(saved.at("success") == true);
+        auto backup = path;
+        backup += ".bak";
+        CHECK(bytes(backup) == original);
+        // From here on the file is this session's own.
+        CHECK(call(server, "workspace_save", {{"path", path.string()}}).at("success") == true);
+    }
+    SECTION("a file becomes this session's by opening it, and stops with the next open") {
+        const auto other = directory.path / "other.json";
+        REQUIRE_FALSE(call(server, "workspace_open", {{"path", path.string()}}).contains("error"));
+        CHECK(call(server, "workspace_save", {{"path", path.string()}}).at("success") == true);
+        CHECK(call(server, "workspace_save", {{"path", other.string()}}).at("success") == true);
+        CHECK(call(server, "workspace_save", {{"path", path.string()}}).at("success") == true);
+        REQUIRE_FALSE(call(server, "workspace_open", {{"path", other.string()}}).contains("error"));
+        CHECK(call(server, "workspace_save", {{"path", path.string()}}).contains("error"));
+    }
+    SECTION("importing a file does not make it this session's") {
+        REQUIRE_FALSE(
+            call(server, "workspace_import", {{"path", path.string()}}).contains("error"));
+        CHECK(call(server, "workspace_save", {{"path", path.string()}}).contains("error"));
+    }
 }

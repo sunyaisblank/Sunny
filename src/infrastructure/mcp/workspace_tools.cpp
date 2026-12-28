@@ -13,11 +13,11 @@ json error(const WorkspaceError& failure) {
     return {{"success", false}, {"error", failure.message}};
 }
 
-json path_schema(bool recovery = false) {
+json path_schema(const char* option = nullptr) {
     json schema = {{"type", "object"},
                    {"properties", {{"path", {{"type", "string"}, {"minLength", 1}}}}},
                    {"required", {"path"}}};
-    if (recovery) schema["properties"]["apply"] = {{"type", "boolean"}, {"default", false}};
+    if (option) schema["properties"][option] = {{"type", "boolean"}, {"default", false}};
     return schema;
 }
 
@@ -27,13 +27,22 @@ void register_workspace_tools(McpServer& server, const McpSession& session) {
     auto domain = server.registration_scope(McpDocumentDomain::None);
     server.register_tool(
         "workspace_save",
-        "Save all authored documents and owning bindings; preserve the previous valid file as .bak",
-        path_schema(),
+        "Save all authored documents and owning bindings; preserve the previous valid file as "
+        ".bak. An existing file that this session neither opened nor saved is replaced only with "
+        "overwrite=true",
+        path_schema("overwrite"),
         [session](const json& params) {
             const auto admission =
                 acquire_workspace_writer(session, params.at("path").get<std::string>());
             if (!admission) return error(admission.error());
             const auto& path = *admission;
+            const auto replacement = params.value("overwrite", false)
+                                         ? WorkspaceReplacement::AnyFile
+                                         : WorkspaceReplacement::OwnFilesOnly;
+            // Refused before a history is established beside a file of another origin.
+            if (replacement == WorkspaceReplacement::OwnFilesOnly)
+                if (const auto refusal = workspace_replacement_refusal(session, path))
+                    return error({*refusal});
             std::optional<std::string> source_path = std::filesystem::absolute(path).string();
             auto metadata = session.realization->metadata;
             // Establish history while the namespace is provably fresh. Once a
@@ -52,7 +61,7 @@ void register_workspace_tools(McpServer& server, const McpSession& session) {
             if (session.realization->store)
                 metadata.history_base_directory =
                     session.realization->store->directory().parent_path().string();
-            const auto saved = save_workspace(session, path, {}, &metadata);
+            const auto saved = save_workspace(session, path, {}, &metadata, replacement);
             if (saved.committed) {
                 session.realization->metadata.workspace_namespace.swap(
                     metadata.workspace_namespace);
@@ -101,7 +110,7 @@ void register_workspace_tools(McpServer& server, const McpSession& session) {
     server.register_tool("workspace_recover_backup",
                          "Validate the explicit .bak source; preview by default, apply=true "
                          "replaces authored state without repairing the main file",
-                         path_schema(true),
+                         path_schema("apply"),
                          [session](const json& params) -> json {
                              auto recovered =
                                  recover_workspace_backup(session,

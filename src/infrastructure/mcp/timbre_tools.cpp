@@ -179,6 +179,31 @@ std::optional<SoundSourceData> build_source(const json& params) {
     return src;
 }
 
+/// The fields of one effect, as add_effect and replace_timbre_effect take them.
+json effect_properties() {
+    return {{"effect_type",
+             {{"type", "string"},
+              {"description", "distortion|delay|reverb|chorus|phaser|flanger|eq|compressor"}}},
+            {"enabled", {{"type", "boolean"}, {"description", "Effect enabled state"}}},
+            {"mix", {{"type", "number"}, {"description", "Dry/wet mix 0-1"}}},
+            {"drive", {{"type", "number"}, {"description", "Distortion drive"}}},
+            {"tone", {{"type", "number"}, {"description", "Distortion tone"}}},
+            {"delay_ms", {{"type", "number"}, {"description", "Delay time ms"}}},
+            {"feedback", {{"type", "number"}, {"description", "Delay/flanger feedback"}}},
+            {"decay", {{"type", "number"}, {"description", "Reverb decay time"}}},
+            {"pre_delay", {{"type", "number"}, {"description", "Reverb pre-delay ms"}}},
+            {"damping", {{"type", "number"}, {"description", "Reverb damping"}}},
+            {"size", {{"type", "number"}, {"description", "Reverb room size"}}},
+            {"rate", {{"type", "number"}, {"description", "Modulation rate Hz"}}},
+            {"depth", {{"type", "number"}, {"description", "Modulation depth"}}},
+            {"stages", {{"type", "integer"}, {"description", "Phaser stages"}}},
+            {"threshold", {{"type", "number"}, {"description", "Compressor threshold dB"}}},
+            {"ratio", {{"type", "number"}, {"description", "Compressor ratio"}}},
+            {"attack", {{"type", "number"}, {"description", "Compressor attack ms"}}},
+            {"release", {{"type", "number"}, {"description", "Compressor release ms"}}},
+            {"bands", {{"type", "array"}, {"description", "EQ bands array"}}}};
+}
+
 /// Build an Effect from JSON parameters
 std::optional<Effect> build_effect(const json& params, std::uint64_t effect_id) {
     Effect effect;
@@ -352,33 +377,13 @@ void register_timbre_tools(McpServer& server, std::shared_ptr<TimbreSession> ses
     // =========================================================================
     // add_effect
     // =========================================================================
+    auto add_effect_fields = effect_properties();
+    add_effect_fields["profile_id"] = {{"type", "integer"}, {"description", "TimbreProfile ID"}};
     server.register_tool(
         "add_effect",
         "Add an effect to the insert chain",
         {{"type", "object"},
-         {"properties",
-          {{"profile_id", {{"type", "integer"}, {"description", "TimbreProfile ID"}}},
-           {"effect_type",
-            {{"type", "string"},
-             {"description", "distortion|delay|reverb|chorus|phaser|flanger|eq|compressor"}}},
-           {"enabled", {{"type", "boolean"}, {"description", "Effect enabled state"}}},
-           {"mix", {{"type", "number"}, {"description", "Dry/wet mix 0-1"}}},
-           {"drive", {{"type", "number"}, {"description", "Distortion drive"}}},
-           {"tone", {{"type", "number"}, {"description", "Distortion tone"}}},
-           {"delay_ms", {{"type", "number"}, {"description", "Delay time ms"}}},
-           {"feedback", {{"type", "number"}, {"description", "Delay/flanger feedback"}}},
-           {"decay", {{"type", "number"}, {"description", "Reverb decay time"}}},
-           {"pre_delay", {{"type", "number"}, {"description", "Reverb pre-delay ms"}}},
-           {"damping", {{"type", "number"}, {"description", "Reverb damping"}}},
-           {"size", {{"type", "number"}, {"description", "Reverb room size"}}},
-           {"rate", {{"type", "number"}, {"description", "Modulation rate Hz"}}},
-           {"depth", {{"type", "number"}, {"description", "Modulation depth"}}},
-           {"stages", {{"type", "integer"}, {"description", "Phaser stages"}}},
-           {"threshold", {{"type", "number"}, {"description", "Compressor threshold dB"}}},
-           {"ratio", {{"type", "number"}, {"description", "Compressor ratio"}}},
-           {"attack", {{"type", "number"}, {"description", "Compressor attack ms"}}},
-           {"release", {{"type", "number"}, {"description", "Compressor release ms"}}},
-           {"bands", {{"type", "array"}, {"description", "EQ bands array"}}}}},
+         {"properties", std::move(add_effect_fields)},
          {"required", json::array({"profile_id", "effect_type"})}},
         [session](const json& params) -> json {
             const auto profile_id =
@@ -1196,8 +1201,9 @@ void register_timbre_tools(McpServer& server, std::shared_ptr<TimbreSession> ses
            {"effect_id", {{"type", "integer"}}},
            {"configuration",
             {{"type", "object"},
-             {"properties", {{"effect_type", {{"type", "string"}}}}},
-             {"required", {"effect_type"}}}}}},
+             {"properties", effect_properties()},
+             {"required", {"effect_type"}},
+             {"additionalProperties", false}}}}},
          {"required", {"profile_id", "effect_id", "configuration"}}},
         [session](const json& params) -> json {
             const auto id =

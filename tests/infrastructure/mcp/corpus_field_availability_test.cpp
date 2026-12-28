@@ -67,7 +67,8 @@ TEST_CASE("batch ingestion preserves successful receipts across malformed entrie
                           {"tags", {7}},
                           {"midi_base64", "AA=="},
                           {"data", "AQ=="},
-                          {"quantise_grid", "16"}};
+                          {"quantise_grid", "16"},
+                          {"compozer", "misspelt"}};
     for (const auto& [key, value] : invalid.items()) {
         auto malformed = work;
         malformed[key] = value;
@@ -257,6 +258,16 @@ TEST_CASE("MCP profile fields distinguish no observations from measured zero",
     CHECK(rubato["fully_qualified"] == false);
     CHECK(rubato["status"] == "unavailable");
     CHECK(response["availability"]["melodic"]["fields"]["ornament_density"]["available"] == false);
+    // Two entries of one work count once, under the better evidence.
+    for (auto& [_, work] : session->corpus.works)
+        work.revise([](IngestedWork& next) { next.metadata.work_identifier = "page 1"; });
+    const auto joined = field_call(server, "query_style_profile", {{"composer_id", 1}});
+    const auto& melodic = joined["availability"]["melodic"];
+    CHECK(melodic["computed_works"] == 1);
+    CHECK(melodic["fields"]["conjunct_proportion"]["computed_works"] == 1);
+    CHECK(melodic["fields"]["conjunct_proportion"]["unavailable_works"] == 0);
+    CHECK(joined["availability"]["rhythmic"]["fields"]["rubato_tendency"]["unavailable_works"] ==
+          1);
     const auto inspected = field_call(server, "get_work_analysis", {{"work_id", 2}});
     CHECK(inspected["availability"]["melodic"]["unavailable_fields"] ==
           json::array({"lanes_with_fewer_than_two_attacks.conjunct_proportion"}));

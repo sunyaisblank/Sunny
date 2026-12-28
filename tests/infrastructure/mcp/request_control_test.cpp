@@ -434,7 +434,7 @@ TEST_CASE("Closed legacy caller pins do not rebind the session or fall back on m
     register_sunny_tools(server, orchestrator, dispatcher);
     server.register_tool("legacy_ableton_request",
                          "Observe only admission",
-                         json::object(),
+                         {{"type", "object"}, {"additionalProperties", true}},
                          [](const json&) { return json{{"origin", origin_json()}}; });
     server.register_tool("origin", "Observe pin", json::object(), [](const json&) {
         return json{{"origin", origin_json()}};

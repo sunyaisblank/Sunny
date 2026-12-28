@@ -358,6 +358,9 @@ nlohmann::json normalise_input_schema(const nlohmann::json& schema) {
         if (!normalised["properties"].is_object() || !normalised["required"].is_array()) {
             throw std::invalid_argument("MCP tool input schema has invalid properties or required");
         }
+        // A misspelt argument is refused, not ignored.
+        if (!normalised.contains("additionalProperties"))
+            normalised["additionalProperties"] = false;
         return normalised;
     }
 
@@ -376,7 +379,10 @@ nlohmann::json normalise_input_schema(const nlohmann::json& schema) {
             if (!optional) required.push_back(name);
         }
     }
-    return {{"type", "object"}, {"properties", properties}, {"required", required}};
+    return {{"type", "object"},
+            {"properties", properties},
+            {"required", required},
+            {"additionalProperties", false}};
 }
 
 /// JSON Schema 2020-12 validation section 6.1.1: an integer is any number

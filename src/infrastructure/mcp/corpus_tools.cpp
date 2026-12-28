@@ -10,6 +10,7 @@
 
 #include "evidence_encoding.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <map>
@@ -159,10 +160,36 @@ json analysis_availability(const IngestedWork& work) {
     return result;
 }
 
+/// Counts distinct works by how far their analyses serve a domain or field. Entries
+/// that share a work identifier are one work, counted under its best evidence.
+class WorkCounts {
+  public:
+    void add(const IngestedWork& work, AnalysisEvidenceKind kind) {
+        const auto rank = kind == AnalysisEvidenceKind::Unavailable   ? 0
+                          : kind == AnalysisEvidenceKind::Unqualified ? 1
+                                                                      : 2;
+        const auto& identifier = work.metadata.work_identifier;
+        const auto [found, inserted] = ranks_.try_emplace(
+            {identifier.has_value(), identifier ? *identifier : std::to_string(work.id.value)},
+            rank);
+        if (!inserted) found->second = std::max(found->second, rank);
+    }
+    [[nodiscard]] std::uint64_t unavailable() const { return count(0); }
+    [[nodiscard]] std::uint64_t unqualified() const { return count(1); }
+    [[nodiscard]] std::uint64_t computed() const { return count(2); }
+
+  private:
+    [[nodiscard]] std::uint64_t count(int rank) const {
+        return static_cast<std::uint64_t>(std::ranges::count_if(
+            ranks_, [rank](const auto& entry) { return entry.second == rank; }));
+    }
+    std::map<std::pair<bool, std::string>, int> ranks_;
+};
+
 json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& composer) {
     json result = json::object();
     for (const auto* domain : analysis_domains) {
-        std::uint64_t computed = 0, unavailable = 0, unqualified = 0;
+        WorkCounts counts;
         std::set<std::string> methods;
         std::set<std::uint64_t> seen;
         for (const auto id : composer.works) {
@@ -170,16 +197,16 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
             const auto found = corpus.works.find(id.value);
             if (found == corpus.works.end() || !found->second->analysis_complete) continue;
             const auto evidence = found->second->analysis.evidence.find(domain);
-            if (evidence == found->second->analysis.evidence.end() ||
-                evidence->second.kind == AnalysisEvidenceKind::Unqualified) {
-                ++unqualified;
-            } else if (evidence->second.kind == AnalysisEvidenceKind::Unavailable) {
-                ++unavailable;
-            } else {
-                ++computed;
+            const auto kind = evidence == found->second->analysis.evidence.end()
+                                  ? AnalysisEvidenceKind::Unqualified
+                                  : evidence->second.kind;
+            counts.add(*found->second, kind);
+            if (kind != AnalysisEvidenceKind::Unqualified &&
+                kind != AnalysisEvidenceKind::Unavailable)
                 methods.insert(evidence->second.method);
-            }
         }
+        const auto computed = counts.computed(), unavailable = counts.unavailable(),
+                   unqualified = counts.unqualified();
         result[domain] = {{"computed_works", computed},
                           {"unavailable_works", unavailable},
                           {"unqualified_works", unqualified},
@@ -188,7 +215,7 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
                           {"fields", json::object()}};
     }
     for (const auto field : style_profile_fields()) {
-        std::uint64_t computed = 0, unavailable = 0, unqualified = 0;
+        WorkCounts counts;
         std::set<std::string> methods;
         std::set<std::uint64_t> seen;
         for (const auto id : composer.works) {
@@ -197,12 +224,7 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
             if (found == corpus.works.end() || !found->second->analysis_complete) continue;
             const auto kind =
                 style_profile_field_evidence(found->second->analysis, field.domain, field.name);
-            if (kind == AnalysisEvidenceKind::Unavailable)
-                ++unavailable;
-            else if (kind == AnalysisEvidenceKind::Unqualified)
-                ++unqualified;
-            else
-                ++computed;
+            counts.add(*found->second, kind);
             if (kind != AnalysisEvidenceKind::Unavailable) {
                 for (const auto source : style_profile_field_sources(field.domain, field.name)) {
                     const auto evidence =
@@ -213,6 +235,8 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
                 }
             }
         }
+        const auto computed = counts.computed(), unavailable = counts.unavailable(),
+                   unqualified = counts.unqualified();
         json sources = json::array();
         for (const auto source : style_profile_field_sources(field.domain, field.name))
             sources.push_back({{"domain", source.domain}, {"path", source.path}});
@@ -421,6 +445,22 @@ json with_metadata_fields(json schema) {
                     "(optional)"},
                    {"tags", "array of strings (optional)"}});
     return schema;
+}
+
+/// A field that no batch entry has, so that a misspelt one is refused, not ignored.
+std::optional<std::string> unknown_batch_field(const json& entry) {
+    static const auto known = with_metadata_fields({{"title", ""},
+                                                    {"composer_id", ""},
+                                                    {"format", ""},
+                                                    {"midi_base64", ""},
+                                                    {"data", ""},
+                                                    {"musicxml", ""},
+                                                    {"source_format", ""},
+                                                    {"quantise_grid", ""}});
+    if (!entry.is_object()) return std::nullopt;
+    for (const auto& [name, value] : entry.items())
+        if (!known.contains(name)) return name;
+    return std::nullopt;
 }
 
 bool read_metadata_fields(const json& params, WorkMetadata& metadata, std::string& error) {
@@ -1184,7 +1224,11 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                 json receipt;
                 try {
                     const auto format = entry.is_object() ? entry.value("format", "") : "";
-                    receipt = ingestion.add(entry, format, true);
+                    const auto unknown = unknown_batch_field(entry);
+                    receipt =
+                        unknown
+                            ? error_response("works entry has the unknown field '" + *unknown + "'")
+                            : ingestion.add(entry, format, true);
                 } catch (const json::exception& error) {
                     receipt = error_response(error.what());
                 }

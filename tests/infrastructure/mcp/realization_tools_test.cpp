@@ -534,8 +534,8 @@ TEST_CASE("Legacy backup recovery retains the migrated native namespace and disp
             std::ofstream previous(workspace);
             previous << legacy->dump();
         }
-        REQUIRE(fixture.call("workspace_save", {{"path", workspace.string()}}).at("success") ==
-                true);
+        REQUIRE(fixture.call("workspace_save", {{"path", workspace.string()}, {"overwrite", true}})
+                    .at("success") == true);
         namespace_id = fixture.session.realization->metadata.workspace_namespace;
         std::ifstream backup(workspace.string() + ".bak");
         const auto migrated = json::parse(backup);

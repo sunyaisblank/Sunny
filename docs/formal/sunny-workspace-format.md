@@ -79,8 +79,9 @@ Every SHA-256 is lowercase hexadecimal. `digest` is the SHA-256 of these lines, 
 newline: the SHA-256 of the second line's content as an object (with its braces), then
 `<id> <sha256>` for each record in order. A reader refuses the file unless the fixed lines match
 byte for byte, each record matches its hash and names the ID in front of it, IDs ascend, the
-digest matches and nothing follows it. Duplicate fields, unknown fields and non-finite numbers are
-refused in the second line and in every record. The second line takes at most 1 GiB and a record at
+digest matches and nothing follows it. Duplicate fields and non-finite numbers are refused in the
+second line and in every record, and unknown fields in the envelope. Sunny writes no unknown field;
+one added inside a document or record with every hash made afresh is ignored. The second line takes at most 1 GiB and a record at
 most 256 MiB. The hashes detect damage and incomplete edits; they are not a signature.
 
 Records are hashed and decoded on several threads, at most one for each hardware thread. The error
@@ -122,6 +123,10 @@ an in-process open cannot reuse an observed version for older content, while res
 persisted document identity and configuration.
 
 ## 3. Durable replacement and recovery
+
+An existing file is replaced only if it holds an earlier state of the current stores: the file last
+opened or recovered, and those saved since. `overwrite: true` lifts this for one call; a valid file
+is still kept as `.bak`. The refusal happens before anything is written, native history included.
 
 `workspace_save` first validates the live state and encodes what it will write. A record is kept
 with the unchanged work value that it encodes, so an unchanged work is not encoded again; each

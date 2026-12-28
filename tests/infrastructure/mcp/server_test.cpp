@@ -631,7 +631,10 @@ class TestMcpServer : public McpServer {
     json dispatch(const json& request) { return process_request(request); }
 
     void add_tool(const std::string& name, McpToolHandler handler) {
-        register_tool(name, "test tool", json::object(), std::move(handler));
+        register_tool(name,
+                      "test tool",
+                      {{"type", "object"}, {"additionalProperties", true}},
+                      std::move(handler));
     }
 };
 
@@ -1240,6 +1243,7 @@ TEST_CASE("all public tools advertise object-shaped JSON Schemas", "[mcp][tools]
         const auto& schema = tool["inputSchema"];
         REQUIRE(schema.is_object());
         CHECK(schema["type"] == "object");
+        CHECK(schema["additionalProperties"] == false);
         REQUIRE(schema["properties"].is_object());
         REQUIRE(schema["required"].is_array());
         for (const auto& required_name : schema["required"]) {
@@ -1410,10 +1414,17 @@ TEST_CASE("Explicitly closed tool inputs reject unknown fields before handler ex
     }
     CHECK(call_tool(server, "closed", valid, 3).at("success") == true);
     CHECK(invocations == 1);
-    // Schemas that omit closure continue accepting useful undeclared fields.
+    // A schema that does not mention undeclared fields refuses them too; only
+    // one that says so accepts them.
+    server.register_tool("silent", "silent input", {{"type", "object"}}, [&](const json&) -> json {
+        ++invocations;
+        return json::object();
+    });
+    CHECK(call_tool(server, "silent", {{"extra", 1}}, 4).contains("error"));
+    CHECK(invocations == 1);
     server.register_tool("open",
                          "open input",
-                         {{"type", "object"}, {"properties", json::object()}},
+                         {{"type", "object"}, {"additionalProperties", true}},
                          [&invocations](const json&) -> json {
                              ++invocations;
                              return {{"success", true}};
@@ -2144,6 +2155,15 @@ TEST_CASE("get_scale_notes returns exactly the scale's notes for every built-in 
     const auto major =
         call_tool(server, "get_scale_notes", {{"root", "C"}, {"scale", "major"}}, 60);
     CHECK(major["notes"] == json::array({60, 62, 64, 65, 67, 69, 71}));
+
+    // Cb4 is one semitone below C4 (60), B#4 one octave above it.
+    CHECK(call_tool(server, "get_scale_notes", {{"root", "Cb"}, {"scale", "major"}}, 57)["notes"] ==
+          json::array({59, 61, 63, 64, 66, 68, 70}));
+    CHECK(call_tool(server, "get_scale_notes", {{"root", "B#"}, {"scale", "major"}}, 58)["notes"] ==
+          json::array({72, 74, 76, 77, 79, 81, 83}));
+    CHECK(
+        call_tool(server, "get_scale_notes", {{"root", "G"}, {"scale", "major"}, {"octave", 9}}, 59)
+            .contains("error"));
 
     const auto names = sunny::core::list_scale_names();
     REQUIRE(names.size() == 38);

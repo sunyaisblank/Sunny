@@ -1612,7 +1612,9 @@ WorkspaceResult<json> open_workspace(const McpSession& session, const std::files
         guard_native_namespace_transition(session, *state);
         const auto still_owned = acquire_workspace_writer(session, owned_path);
         if (!still_owned) return std::unexpected(still_owned.error());
+        std::set<std::filesystem::path> files{owned_path};
         publish(session, *state);
+        session.realization->workspace_files.swap(files);
         session.realization->verified_workspace.swap(state->source_identity);
         session.realization->namespace_saved_durably = !native_error;
         if (native_error) session.realization->history_error.swap(native_error);
@@ -1730,7 +1732,9 @@ recover_workspace_backup(const McpSession& session, const std::filesystem::path&
             guard_native_namespace_transition(session, *state);
             const auto still_owned = acquire_workspace_writer(session, owned_path);
             if (!still_owned) return std::unexpected(still_owned.error());
+            std::set<std::filesystem::path> files{owned_path};
             publish(session, *state);
+            session.realization->workspace_files.swap(files);
             session.realization->verified_workspace.swap(state->source_identity);
             session.realization->namespace_saved_durably = !native_error;
             if (native_error) session.realization->history_error.swap(native_error);
@@ -1864,10 +1868,21 @@ BackupCopy copy_verified(const std::filesystem::path& previous,
 
 } // anonymous namespace
 
+std::optional<std::string> workspace_replacement_refusal(const McpSession& session,
+                                                         const std::filesystem::path& owned_path) {
+    std::error_code failure;
+    if (!std::filesystem::exists(owned_path, failure) && !failure) return std::nullopt;
+    if (session.realization->workspace_files.contains(owned_path)) return std::nullopt;
+    return "This session neither opened nor saved the existing file " + owned_path.string() +
+           ", so its content would be lost. Nothing was written. Save to a new path, open the file "
+           "with workspace_open first, or pass overwrite=true to replace it";
+}
+
 WorkspaceSaveResult save_workspace(const McpSession& session,
                                    const std::filesystem::path& path,
                                    const WorkspaceIoFault& fault,
-                                   const NativeWorkspaceMetadata* publication) {
+                                   const NativeWorkspaceMetadata* publication,
+                                   WorkspaceReplacement replacement) {
     WorkspaceSaveResult result;
     try {
         const auto admission = acquire_workspace_writer(session, path);
@@ -1881,6 +1896,12 @@ WorkspaceSaveResult save_workspace(const McpSession& session,
             if (!checked) return checked.error().message;
             return std::nullopt;
         };
+        if (replacement == WorkspaceReplacement::OwnFilesOnly)
+            if (auto refusal = workspace_replacement_refusal(session, owned_path)) {
+                result.error = std::move(*refusal);
+                return result;
+            }
+        std::set<std::filesystem::path> files{owned_path};
         auto prepared = prepare_workspace(session, publication);
         std::error_code exists_error;
         const bool exists = std::filesystem::exists(owned_path, exists_error);
@@ -1945,7 +1966,10 @@ WorkspaceSaveResult save_workspace(const McpSession& session,
         result.durability_confirmed = saved.durable;
         result.error = saved.error;
         result.success = saved.committed && saved.error.empty();
-        if (saved.committed) session.realization->verified_workspace.swap(prepared.digest);
+        if (saved.committed) {
+            session.realization->verified_workspace.swap(prepared.digest);
+            session.realization->workspace_files.merge(files);
+        }
         return result;
     } catch (const std::exception& exception) {
         result.error = exception.what();

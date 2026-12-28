@@ -513,10 +513,14 @@ void register_sunny_tools(McpServer& server,
 
             int octave =
                 sunny::core::detail::checked_integer_or<int>(params, "octave", 4, "octave");
+            // Cb4 is the note below C4, not the B above it.
+            if (octave >= sunny::core::Constants::OCTAVE_MIN &&
+                octave <= sunny::core::Constants::OCTAVE_MAX)
+                octave += *sunny::core::note_octave_offset(params.at("root").get<std::string>());
             auto notes =
                 sunny::core::generate_scale_notes(*root_result, scale_def->get_intervals(), octave);
             if (!notes) {
-                return {{"error", "Scale generation failed"}};
+                return {{"error", "The scale does not fit MIDI notes 0-127 in that octave"}};
             }
 
             json note_array = json::array();
@@ -537,7 +541,7 @@ void register_sunny_tools(McpServer& server,
           {{"chord_notes",
             {{"type", "array"},
              {"items", {{"type", "integer"}}},
-             {"description", "Pitch classes of the chord (0-11)"}}},
+             {"description", "Pitch classes of the chord (0-11), at least two different ones"}}},
            {"key_root", {{"type", "integer"}, {"description", "Key root pitch class (0-11)"}}},
            {"is_minor", {{"type", "boolean"}, {"description", "Whether the key is minor"}}}}},
          {"required", json::array({"chord_notes", "key_root"})}},
@@ -556,6 +560,9 @@ void register_sunny_tools(McpServer& server,
             auto key_root = sunny::core::PitchClass::from_int(key_root_val);
             if (!key_root)
                 return {{"error", "key_root must be 0-11, got " + std::to_string(key_root_val)}};
+
+            if (pcs.size() < 2)
+                return {{"error", "A chord needs at least two different pitch classes"}};
 
             auto analysis = sunny::core::analyze_chord_function(
                 pcs, *key_root, params.value("is_minor", false));

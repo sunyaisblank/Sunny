@@ -13,9 +13,11 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
+#include <set>
 #include <string>
 #include <sunny/core/timbre/workflows.hpp>
 #include <sunny/infrastructure/ableton/transport.hpp>
+#include <sunny/infrastructure/mcp/core_tools.hpp>
 #include <sunny/infrastructure/mcp/mix_tools.hpp>
 #include <sunny/infrastructure/mcp/project_tools.hpp>
 #include <sunny/infrastructure/mcp/score_tools.hpp>
@@ -658,4 +660,86 @@ TEST_CASE("Loudness targets take the peak limit and name of their standard",
     CHECK(stored({{"integrated_lufs", -23}, {"standard", 2}}).true_peak_dbfs == -1.0f);
     CHECK(stored({{"integrated_lufs", -14}}).standard == StreamingLoud);
     CHECK(stored({{"integrated_lufs", -18}}).standard == Custom);
+}
+
+TEST_CASE("analyze_harmony and generate_negative_harmony answer only for what is a chord",
+          "[mcp][harmony]") {
+    Orchestrator orchestrator;
+    BridgeDispatcher dispatcher;
+    McpServer server;
+    register_sunny_tools(server, orchestrator, dispatcher);
+    for (const auto& notes : {json::array(), json::array({7}), json::array({7, 7})})
+        CHECK(call_tool(server, "analyze_harmony", {{"chord_notes", notes}, {"key_root", 0}}, 1)
+                  .contains("error"));
+    const auto dominant =
+        call_tool(server, "analyze_harmony", {{"chord_notes", {7, 11, 2, 5}}, {"key_root", 0}}, 2);
+    CHECK(dominant["numeral"] == "V7");
+    // The axis lies between E flat and E in C, so C major becomes C minor and back.
+    const auto minor = call_tool(
+        server, "generate_negative_harmony", {{"chord_notes", {0, 4, 7}}, {"key_root", 0}}, 3);
+    CHECK(minor["notes"].get<std::set<int>>() == std::set{0, 3, 7});
+    const auto major = call_tool(
+        server, "generate_negative_harmony", {{"chord_notes", {0, 3, 7}}, {"key_root", 0}}, 4);
+    CHECK(major["notes"].get<std::set<int>>() == std::set{0, 4, 7});
+    CHECK(
+        call_tool(server, "generate_negative_harmony", {{"chord_notes", {12}}, {"key_root", 0}}, 5)
+            .contains("error"));
+}
+
+TEST_CASE("set_channel_depth changes the depth alone and refuses a value outside 0 to 1",
+          "[mcp][mix]") {
+    McpServer server;
+    register_mix_tools(server);
+    const auto graph =
+        call_tool(server, "create_mix_graph", {{"part_ids", {1}}}, 1).at("graph_id").get<int>();
+    const auto channel = [&] {
+        return call_tool(server, "get_mix_json", {{"graph_id", graph}}, 2)["mix_ir"]["channels"][0];
+    };
+    const auto before = channel();
+    const auto set = [&](double depth) {
+        return call_tool(server,
+                         "set_channel_depth",
+                         {{"graph_id", graph}, {"channel_id", before["id"]}, {"depth", depth}},
+                         3);
+    };
+    CHECK(succeeded(set(0.75)));
+    auto expected = before;
+    expected["spatial"]["depth"] = 0.75;
+    CHECK(channel() == expected);
+    CHECK(set(1.5).contains("error"));
+    CHECK(channel() == expected);
+}
+
+TEST_CASE("Timbre macros and parameter mappings can be removed once", "[mcp][timbre]") {
+    McpServer server;
+    register_timbre_tools(server);
+    const auto profile =
+        call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "Lead"}}, 1)
+            .at("profile_id");
+    REQUIRE(succeeded(call_tool(
+        server, "create_macro", {{"profile_id", profile}, {"index", 2}, {"name", "Bright"}}, 2)));
+    const json macro = {{"profile_id", profile}, {"index", 2}};
+    CHECK(succeeded(call_tool(server, "remove_timbre_macro", macro, 3)));
+    CHECK(call_tool(server, "remove_timbre_macro", macro, 4).contains("error"));
+    const json mapping = {{"profile_id", profile}, {"path", "source.filter.cutoff"}};
+    CHECK(call_tool(server, "remove_timbre_parameter_mapping", mapping, 5).contains("error"));
+}
+
+TEST_CASE("A misspelt argument is refused before the tool runs", "[mcp][server]") {
+    McpServer server;
+    register_timbre_tools(server);
+    const auto profile =
+        call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "Lead"}}, 1)
+            .at("profile_id");
+    const auto before = call_tool(server, "get_timbre_json", {{"profile_id", profile}}, 2);
+    const auto refused = server.process_request(
+        {{"jsonrpc", "2.0"},
+         {"method", "tools/call"},
+         {"params",
+          {{"name", "add_effect"},
+           {"arguments",
+            {{"profile_id", profile}, {"effect_type", "reverb"}, {"dampening", 0.2}}}}},
+         {"id", 3}});
+    CHECK(refused.dump().find("dampening is not an advertised property") != std::string::npos);
+    CHECK(call_tool(server, "get_timbre_json", {{"profile_id", profile}}, 4) == before);
 }

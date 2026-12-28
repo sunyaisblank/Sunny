@@ -22,10 +22,15 @@
  * Diagnostics go to stderr; stdout carries only the MCP protocol.
  */
 
+#include <chrono>
+#include <ctime>
 #include <exception>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <nlohmann/json.hpp>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -42,8 +47,34 @@
 #include <sunny/infrastructure/mcp/workspace_state.hpp>
 #include <sunny/infrastructure/orchestrator.hpp>
 #include <sunny/infrastructure/runtime_configuration.hpp>
+#include <sunny/version.hpp>
 
 namespace {
+/** One line of the server log: a JSON object on standard error, the stream that
+ * an MCP client collects. Standard output carries the protocol only. */
+void log_event(const char* severity, const char* event, const std::string& message) {
+    const auto now =
+        std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+    const auto seconds = std::chrono::system_clock::to_time_t(now);
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &seconds);
+#else
+    gmtime_r(&seconds, &utc);
+#endif
+    std::ostringstream time;
+    time << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << '.' << std::setw(3) << std::setfill('0')
+         << now.time_since_epoch().count() % 1000 << 'Z';
+    const nlohmann::ordered_json line = {{"time", time.str()},
+                                         {"severity", severity},
+                                         {"component", "sunny-mcp"},
+                                         {"version", sunny::SUNNY_VERSION},
+                                         {"event", event},
+                                         {"message", message}};
+    std::cerr << line.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace)
+              << std::endl;
+}
+
 std::filesystem::path utf8_path(std::string_view value) {
     return std::filesystem::path(std::u8string(value.begin(), value.end()));
 }
@@ -56,10 +87,11 @@ int run_server(const sunny::infrastructure::ClientRuntimeConfiguration& configur
     McpServer server;
     McpSession session;
 
-    std::cerr << "sunny-mcp: configuration contract: "
-              << (configuration.legacy_environment ? "legacy_environment"
-                                                   : SUNNY_CONFIGURATION_CONTRACT)
-              << "\n";
+    log_event("info",
+              "configuration_loaded",
+              std::string{"configuration contract: "} + (configuration.legacy_environment
+                                                             ? "legacy_environment"
+                                                             : SUNNY_CONFIGURATION_CONTRACT));
     if (configuration.workspace) {
         const auto admission = acquire_workspace_writer(session, configuration.workspace->path);
         if (!admission) throw std::runtime_error(admission.error().message);
@@ -70,18 +102,23 @@ int run_server(const sunny::infrastructure::ClientRuntimeConfiguration& configur
             if (!restored)
                 throw std::runtime_error("Workspace backup recovery failed: " +
                                          restored.error().message);
-            std::cerr << "sunny-mcp: restored explicit backup for " << path
-                      << "; main file remains unchanged until workspace_save\n";
+            log_event("warning",
+                      "workspace_backup_restored",
+                      "restored explicit backup for " + path.string() +
+                          "; main file remains unchanged until workspace_save");
         } else if (std::filesystem::exists(path)) {
             const auto opened = open_workspace(session, path);
             if (!opened)
                 throw std::runtime_error(
                     "Workspace startup open failed: " + opened.error().message +
                     "; inspect the file or explicitly select backup recovery in the configuration");
-            std::cerr << "sunny-mcp: restored authored workspace from " << path << "\n";
+            log_event(
+                "info", "workspace_opened", "restored authored workspace from " + path.string());
         } else {
-            std::cerr << "sunny-mcp: new workspace; use workspace_save with path " << path
-                      << " to retain authored state\n";
+            log_event("info",
+                      "workspace_new",
+                      "new workspace; use workspace_save with path " + path.string() +
+                          " to retain authored state");
         }
     }
 
@@ -90,18 +127,21 @@ int run_server(const sunny::infrastructure::ClientRuntimeConfiguration& configur
         const auto& config = *configuration.transport;
         physical_transport = std::make_unique<TcpTransport>(config);
         if (physical_transport->connect()) {
-            std::cerr << "sunny-mcp: connected to Ableton at " << config.host << ":" << config.port
-                      << "\n";
+            log_event("info",
+                      "ableton_connected",
+                      "connected to Ableton at " + config.host + ":" + std::to_string(config.port));
         } else {
-            std::cerr << "sunny-mcp: could not connect to Ableton at " << config.host << ":"
-                      << config.port;
+            std::ostringstream message;
+            message << "could not connect to Ableton at " << config.host << ":" << config.port;
             if (const auto failure = physical_transport->last_connect_failure())
-                std::cerr << " (" << describe(*failure) << ")";
-            std::cerr << "; each Ableton tool call will try to connect again\n";
+                message << " (" << describe(*failure) << ")";
+            message << "; each Ableton tool call will try to connect again";
+            log_event("warning", "ableton_unavailable", message.str());
         }
     } else {
-        std::cerr << "sunny-mcp: running offline "
-                  << "(theory and IR tools available, Ableton tools decline)\n";
+        log_event("info",
+                  "running_offline",
+                  "running offline (theory and IR tools available, Ableton tools decline)");
     }
 
     // Every native writer consults the current serialized session, including
@@ -182,9 +222,9 @@ int main(int argc, char** argv) noexcept {
         const auto configuration = load_client_configuration(runtime_environment());
         return run_server(configuration);
     } catch (const std::exception& error) {
-        std::cerr << "sunny-mcp: fatal error: " << error.what() << "\n";
+        log_event("error", "fatal", std::string{"fatal error: "} + error.what());
     } catch (...) {
-        std::cerr << "sunny-mcp: fatal unknown error\n";
+        log_event("error", "fatal", "fatal unknown error");
     }
     return 1;
 }
