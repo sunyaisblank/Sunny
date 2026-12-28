@@ -1151,7 +1151,7 @@ Pattern search is limited to `get_progression_examples` and `find_examples`.
 |------|-------------|
 | `ingest_midi` | Ingest a MIDI file into the corpus |
 | `ingest_musicxml` | Ingest a MusicXML file |
-| `ingest_batch` | Ingest an explicit array of MIDI/MusicXML work payloads |
+| `ingest_batch` | Ingest an explicit array of MIDI, MusicXML or metadata-only work payloads |
 | `create_composer_profile` | Create a new ComposerProfile |
 | `create_ingested_work` | Create a metadata-only work entry |
 | `remove_ingested_work` | Remove a work plus all composer/period reverse references without reusing its session id |
@@ -1194,7 +1194,7 @@ Pattern search is limited to `get_progression_examples` and `find_examples`.
 
 1. **Collect**: Gather MIDI or MusicXML files for a composer.
 2. **Create profile**: `create_composer_profile("Sergei Rachmaninov", birth_year=1873, death_year=1943)`.
-3. **Ingest** with `ingest_batch`. Each object in `works` carries `title`, `composer_id`, and either `format: "midi"` with `midi_base64` or `format: "musicxml"` with `musicxml`. Batch MIDI accepts the legacy key `data` in place of `midi_base64`. Supplying both is an error. MIDI can include `quantise_grid` in divisions per whole note (1–65535).
+3. **Ingest** with `ingest_batch`. Each object in `works` carries `title`, `composer_id`, and either `format: "midi"` with `midi_base64` or `format: "musicxml"` with `musicxml`. Batch MIDI accepts the legacy key `data` in place of `midi_base64`. Supplying both is an error. A catalogue entry without a score has `format: "metadata"` and a `source_format`; it adds nothing to a style profile. MIDI can include `quantise_grid` in divisions per whole note (1–65535).
 4. **Inspect the receipts** in input order. Successful entries receive consecutive work IDs, join their composers and are analysed automatically. Rejected entries report an error and consume no IDs. The accepted set is published together after the affected profiles have been refreshed. Single and batch imports and `set_work_metadata` accept `opus`, `year_composed`, `instrumentation`, `genre`, `source_description`, `is_reduction`, `original_instrumentation`, `movement` and `tags`. Record the source edition in `source_description`.
 5. **Assign periods** (optional): `assign_work_to_period(work_id, composer_id, "Early")`, etc.
 6. **Review evidence** with `get_work_analysis(work_id)`. An explicit `analyze_work(work_id)` repeats the analytical decomposition (§2) and refreshes composer and period aggregates.
@@ -1264,7 +1264,9 @@ validation contract and therefore skip C15. Version 5 adds required per-domain m
 evidence and nullable exact melodic voice identities and thematic end positions. Versions 1–4
 retain supplied analysis values with absent evidence and voice/end provenance; they do not invent
 voice zero or a passage end. A standalone work from version 5 on also rejects contradictory C17
-evidence. Version 6 changes no field. It weighs each melodic lane of a style profile by its note
+evidence. Version 6 omits the `analysis` of a work that has none and the `style_profile` of a
+composer without statistics, so a catalogue of many unanalysed works stays small; a reader takes
+each as empty, and still requires the analysis of a work marked complete. It also weighs each melodic lane of a style profile by its note
 count, so a load of versions 3–5 derives the profile statistics again from the stored work analyses,
 keeping signature patterns, before it validates them.
 Writers emit v6 only. A supported-schema document round-trips every value represented by that

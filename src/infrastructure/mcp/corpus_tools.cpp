@@ -469,7 +469,7 @@ class WorkIngestion {
         if (!params.is_object()) return error_response("work entry must be an object");
         const auto title = params.value("title", "");
         if (title.empty()) return error_response("title is required");
-        const bool metadata_only = !batch && format == "metadata";
+        const bool metadata_only = format == "metadata";
         if (!metadata_only && format != "midi" && format != "musicxml")
             return error_response("unknown format: " + std::string(format));
         WorkMetadata metadata;
@@ -585,7 +585,8 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
         {{"name", "string"},
          {"birth_year", "integer 0..65535 (optional)"},
          {"death_year", "integer 0..65535 (optional)"},
-         {"tradition", "string (optional)"}},
+         {"tradition", "string (optional)"},
+         {"tags", "array of strings, such as catalogue facts and their source (optional)"}},
         [session](const json& params) -> json {
             auto name = params.value("name", "");
             if (name.empty()) return error_response("name is required");
@@ -610,6 +611,8 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             profile.death_year = death_year;
             if (params.contains("tradition"))
                 profile.tradition = params["tradition"].get<std::string>();
+            if (params.contains("tags"))
+                profile.tags = params["tags"].get<std::vector<std::string>>();
 
             json response = {{"composer_id", id.value}, {"name", name}};
             (void)response.dump();
@@ -903,7 +906,7 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                     {"confidence", sp->confidence},
                     {"confidence_interpretation",
                      "sample-size heuristic, not calibrated analytical accuracy"},
-                    {"profile", composer_profile_to_json(composer).at("style_profile")},
+                    {"profile", style_profile_to_json(composer.style_profile)},
                     {"availability", profile_availability(session->corpus, composer)},
                     {"harmonic_vocabulary_size", sp->harmonic_profile.chord_vocabulary_size},
                     {"signature_pattern_count", sp->signature_patterns.size()}};
@@ -1087,6 +1090,7 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                     if (profile.birth_year) item["birth_year"] = *profile.birth_year;
                     if (profile.death_year) item["death_year"] = *profile.death_year;
                     if (profile.tradition) item["tradition"] = *profile.tradition;
+                    if (!profile.tags.empty()) item["tags"] = profile.tags;
                     return item;
                 });
         });
@@ -1154,8 +1158,9 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
         "ingest_batch",
         "Ingest multiple works. Each receipt names the new work or the entry's error.",
         {{"works",
-          "array of {title, composer_id, format (midi or musicxml), midi_base64 (legacy data) or "
-          "musicxml, quantise_grid?, instrumentation?, opus?, year_composed?, genre?, "
+          "array of {title, composer_id, format (midi, musicxml or metadata), midi_base64 (legacy "
+          "data), musicxml or, for a catalogue entry without a score, source_format; "
+          "quantise_grid?, instrumentation?, opus?, year_composed?, genre?, "
           "source_description?, is_reduction?, original_instrumentation?, movement?, tags?}"}},
         [session](const json& params) -> json {
             WorkIngestion ingestion(*session);

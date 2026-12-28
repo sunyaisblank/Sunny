@@ -164,6 +164,51 @@ TEST_CASE("corpus discovery uses exclusive identity cursors and excludes embedde
     }
 }
 
+TEST_CASE("a batch of catalogue entries stays small and adds no style evidence",
+          "[mcp][corpus][catalogue]") {
+    auto session = std::make_shared<CorpusSession>();
+    McpServer server;
+    register_corpus_tools(server, session);
+    const json tags = {"nationality: Danish", "source: a catalogue"};
+    REQUIRE(field_call(server, "create_composer_profile", {{"name", "Listed"}, {"tags", tags}})
+                .contains("composer_id"));
+    const json entry = {{"title", "Song"},
+                        {"composer_id", 1},
+                        {"format", "metadata"},
+                        {"source_format", "catalogue"}};
+    auto unnamed = entry;
+    unnamed.erase("source_format");
+    auto batch =
+        field_call(server, "ingest_batch", {{"works", json::array({entry, unnamed, entry})}});
+    CHECK(batch["results"][0]["work_id"] == 1);
+    CHECK(batch["results"][1].contains("error"));
+    CHECK(batch["results"][2]["work_id"] == 2);
+    const auto listed = field_call(server, "list_composer_profiles", json::object());
+    CHECK(listed["composers"][0]["tags"] == tags);
+    CHECK(listed["composers"][0]["work_count"] == 2);
+    CHECK(listed["composers"][0]["sample_size"] == 0);
+    const auto style = field_call(server, "query_style_profile", {{"composer_id", 1}});
+    CHECK(style["sample_size"] == 0);
+    CHECK(style["profile"].contains("melodic_profile"));
+    CHECK(field_call(server, "get_work_analysis", {{"work_id", 1}})["analysis_complete"] == false);
+
+    const auto saved = corpus_to_json(session->corpus);
+    CHECK_FALSE(saved["works"]["1"].contains("analysis"));
+    CHECK_FALSE(saved["composers"]["1"].contains("style_profile"));
+    CHECK(saved["works"]["1"].dump().size() < 1000);
+    const auto loaded = corpus_from_json(saved);
+    REQUIRE(loaded);
+    CHECK(corpus_to_json(*loaded) == saved);
+
+    // Only a work without a finished analysis, in the current schema, may omit it.
+    auto complete = saved;
+    complete["works"]["1"]["analysis_complete"] = true;
+    CHECK_FALSE(corpus_from_json(complete));
+    auto older = saved;
+    older["works"]["1"]["schema_version"] = 5;
+    CHECK_FALSE(corpus_from_json(older));
+}
+
 TEST_CASE("MCP profile fields distinguish no observations from measured zero",
           "[mcp][corpus][field-evidence]") {
     WorkAnalysis two;

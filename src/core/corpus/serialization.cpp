@@ -1847,6 +1847,10 @@ bool version_out_of_range(int version) {
 // Public API
 // =============================================================================
 
+json style_profile_to_json(const StyleProfile& profile) {
+    return style_profile_j_v3(profile);
+}
+
 json work_analysis_to_json(const WorkAnalysis& analysis) {
     return work_analysis_j_v3(analysis);
 }
@@ -1872,9 +1876,12 @@ json composer_profile_to_json(const ComposerProfile& profile) {
               {"id", profile.id.value},
               {"name", profile.name},
               {"works", work_ids},
-              {"style_profile", style_profile_j_v3(profile.style_profile)},
               {"period_profiles", periods},
               {"tags", profile.tags}};
+    // A composer without an analysed work has no statistics to store.
+    static const json no_statistics = style_profile_j_v3(StyleProfile{});
+    if (auto style = style_profile_j_v3(profile.style_profile); style != no_statistics)
+        j["style_profile"] = std::move(style);
     if (profile.birth_year) j["birth_year"] = *profile.birth_year;
     if (profile.death_year) j["death_year"] = *profile.death_year;
     if (profile.active_period)
@@ -1932,7 +1939,8 @@ Result<ComposerProfile> composer_profile_from_json(const json& j) {
             for (const auto& id : j.at("works"))
                 profile.works.push_back(
                     IngestedWorkId{detail::checked_integer<std::uint64_t>(id, "composer work id")});
-            profile.style_profile = style_profile_f_v3(j.at("style_profile"));
+            if (version < 6 || j.contains("style_profile"))
+                profile.style_profile = style_profile_f_v3(j.at("style_profile"));
             for (const auto& pp : j.at("period_profiles"))
                 profile.period_profiles.push_back(period_profile_f_v3(pp));
             profile.tags = j.at("tags").get<std::vector<std::string>>();
@@ -1948,8 +1956,12 @@ json ingested_work_to_json(const IngestedWork& work) {
               {"id", work.id.value},
               {"metadata", metadata_j(work.metadata)},
               {"ingestion_confidence", confidence_j(work.ingestion_confidence)},
-              {"analysis", work_analysis_j_v3(work.analysis)},
               {"analysis_complete", work.analysis_complete}};
+    // A catalogue entry has no analysis to store.
+    static const json no_analysis = work_analysis_j_v3(WorkAnalysis{});
+    if (auto analysis = work_analysis_j_v3(work.analysis);
+        work.analysis_complete || analysis != no_analysis)
+        j["analysis"] = std::move(analysis);
     if (work.score) j["score"] = score_to_json(*work.score);
     return j;
 }
@@ -1996,8 +2008,9 @@ Result<IngestedWork> ingested_work_from_json(const json& j) {
         } else {
             work.metadata = metadata_f_v2(j.at("metadata"));
             work.ingestion_confidence = confidence_f_v4(j.at("ingestion_confidence"));
-            work.analysis = work_analysis_f_v3(j.at("analysis"), version);
             work.analysis_complete = j.at("analysis_complete").get<bool>();
+            if (version < 6 || work.analysis_complete || j.contains("analysis"))
+                work.analysis = work_analysis_f_v3(j.at("analysis"), version);
             if (j.contains("score")) {
                 auto score_result = score_from_json(j["score"]);
                 if (!score_result) return std::unexpected(score_result.error());
