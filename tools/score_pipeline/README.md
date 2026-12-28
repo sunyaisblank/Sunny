@@ -146,8 +146,8 @@ found 13 of 33 starts (14–76%); at 0.5, the level now shown, 18 of 86 and 18 o
 Automatic splitting returns only if a sealed test shows at least 90% precision at the lower 95% limit.
 
 **Systems.** Staves are grouped into systems by the lines and braces between them. On 82 printed pages not used to
-build the rule, 321 of 357 systems had the right number of staves (90%, 95% 83–96%) and 69 pages were right
-throughout. Most errors are pages where a line down the margin joins every system, and large orchestral scores.
+build the rule, 321 of 356 systems had the right number of staves (90%, 95% 83–96%) and 70 pages were right
+throughout. One rater counted the systems; a second count of 54 pages by the same rater changed one system. Most errors are pages where a line down the margin joins every system, and large orchestral scores.
 
 **Parts.** Agreement of marks is evidence that bars line up, not proof.
 
