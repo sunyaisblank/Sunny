@@ -228,3 +228,29 @@ def test_a_plain_bar_line_that_is_dropped_is_named():
     ]
     repair.join_bars(bar, other)
     assert any("could not keep bar-style" in c for c in bar.changes)
+
+
+def test_a_voice_with_notes_that_sound_together_gets_no_rhythm_change():
+    # the dot that makes this bar too long is left: the voice holds a second line under one number
+    long = (
+        placed("CDEF", [4, 4, 4, 6])
+        + "<backup><duration>18</duration></backup>"
+        + placed("GA", [4, 4])
+    )
+    bars = (START + quarters("CDEF"), long, quarters("CDEF"))
+    before = walk(score(*bars))
+    root = score(*bars)
+    bar = repair.repair(root)["bars"][1]
+    assert bar["state"] == "doubtful" and not bar["changes"]
+    assert any("sound together" in d for d in bar["doubts"])
+    assert walk(root)[1] == before[1]
+
+
+def test_cutting_a_bar_again_keeps_together_what_sounded_together():
+    two = quarters("CD") + "<backup><duration>8</duration></backup>" + quarters("GA")
+    bar = repair.Bar(score(START + two).find("part/measure"), 1)
+    events = next(iter(bar.voices.values()))
+    for e, x in zip(events, [100, 200, 100, 200]):
+        e.x = x
+    cut = repair.recut([bar], [])
+    assert [e.onset for e in next(iter(cut[0].voices.values()))] == [0, 1, 0, 1]

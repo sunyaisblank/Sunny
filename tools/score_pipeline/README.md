@@ -91,6 +91,8 @@ again). A decision records who, when and the hash of the score. Changing the sco
    own output is kept beside the repaired one with a list of changes. A bar whose notes do not move is written back
    element by element; in a changed bar, directions, harmonies, clef changes and other elements stay with the note
    they stood before, or at their time, and anything that cannot is named in the list.
+   A whole-bar rest is set to the bar's length without being listed: it means the whole bar whatever its duration
+   says. A voice holding notes that sound together gets no rhythm change; its bar is `doubtful`.
 7. **Decide**. 8. **Ingest** in `ingest_batch` requests under 4 MiB; a tag `sp:<hash>` stops repeats.
 
 Outcomes: `ACCEPTED`, `REVIEW`, `UNREADABLE`, `REFUSED`, `DUPLICATE`. Bar states `consistent`, `repaired` and

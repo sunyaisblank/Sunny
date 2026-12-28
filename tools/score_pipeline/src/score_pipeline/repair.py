@@ -460,14 +460,21 @@ def recut(chunk, cuts):
             for e in evs:
                 last = e.target if e.target is not None else last
                 out[last].voices.setdefault(k, []).append(e)
+    together = {}  # notes of an old voice that sound together keep their times against one another
+    for n, voice in enumerate(v for old in chunk for v in old.voices.values()):
+        if overlapping(voice):
+            together.update((id(e), n) for e in voice)
     for b in out:
         for k, evs in b.voices.items():
-            pos = F(0)
+            pos, shift = F(0), {}
             for e in evs:
-                e.pre = [(pos + t - e.onset, el) for t, el in e.pre]
-                e.onset = pos
+                at = pos
+                if id(e) in together:
+                    at = max(e.onset + shift.setdefault(together[id(e)], pos - e.onset), F(0))
+                e.pre = [(at + t - e.onset, el) for t, el in e.pre]
+                e.onset = at
                 if not e.grace:
-                    pos += e.dur
+                    pos = max(pos, at + e.dur)
     keep_outside_notes(chunk, out)
     return out
 
@@ -602,6 +609,16 @@ def edits_for(evs):
                 )
             )
     return out
+
+
+def overlapping(evs) -> bool:
+    """Whether notes of one voice sound together: an engine may give two lines one voice number."""
+    end = F(0)
+    for e in sorted((e for e in evs if not e.grace), key=lambda e: e.onset):
+        if e.onset < end:
+            return True
+        end = e.onset + e.dur
+    return False
 
 
 def with_durations(evs, changes, insert=None):
@@ -878,6 +895,13 @@ def repair_rhythm(parts, lengths):
                 q == p and kk[0] == k[0] and kk != k and held[q, kk] == target
                 for q, _, kk in voices
             ):
+                continue
+            # the edits below assume one note follows another
+            if overlapping(evs):
+                b.doubts.append(
+                    "a voice holds notes that sound together, so its rhythm is left as read "
+                    "(voice holds %s, bar %s)" % (end, target)
+                )
                 continue
             others = [
                 (e.onset, e.x)
