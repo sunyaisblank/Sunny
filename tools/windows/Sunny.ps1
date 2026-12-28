@@ -872,7 +872,7 @@ function Invoke-SunnyLibraryChange([string]$Library, [string]$Kind, $Release) {
         } elseif ($Kind -ceq 'rollback') {
             if ($null -eq $state.previous) { throw 'The User Library has no previous Sunny bridge.' }
             $state = Set-SunnyRelease $paths $state ([ordered]@{ source = $paths.previous; metadata = $state.previous }) -AllowUnconfirmed
-        } elseif ($null -ne $state.active) {
+        } elseif ($Kind -ceq 'uninstall' -and $null -ne $state.active) {
             $state = Set-SunnyRelease $paths $state $null
         }
         return $state
@@ -933,6 +933,12 @@ function Recover-SunnyNative($Paths, $State) {
     # return the paired library to its bridge and discard the incoming files.
     if ($pending.library) {
         $library = Get-SunnyLibraryPackages $pending.library
+        if ($library.pending) {
+            # The library's own record names the earlier bridge until its commit,
+            # although its folders may already have moved.
+            $null = Invoke-SunnyLibraryChange $pending.library 'recover' $null
+            $library = Get-SunnyLibraryPackages $pending.library
+        }
         if ($library.active -cne $pending.library_before) {
             $kind = if ($null -eq $pending.library_before) { 'uninstall' } else { 'rollback' }
             $null = Invoke-SunnyLibraryChange $pending.library $kind $null
@@ -1147,6 +1153,56 @@ function Set-SunnyNativeConfiguration($Paths, $State, [string]$Workspace, [strin
     return $State
 }
 
+function Get-SunnyWorkspaceNamespaces([string]$Path) {
+    # The native history folder of a workspace is named by its namespace.
+    $found = [Collections.Generic.HashSet[string]]::new()
+    $pattern = [Regex]::new('"workspace_namespace"\s*:\s*"([0-9a-f]{32})"')
+    $reader = [IO.StreamReader]::new($Path)
+    try {
+        $buffer = [char[]]::new(4194304)
+        $tail = ''
+        while (($count = $reader.ReadBlock($buffer, 0, $buffer.Length)) -gt 0) {
+            $text = $tail + [string]::new($buffer, 0, $count)
+            foreach ($match in $pattern.Matches($text)) { $null = $found.Add($match.Groups[1].Value) }
+            $tail = $text.Substring([Math]::Max(0, $text.Length - 128))
+        }
+    } finally { $reader.Dispose() }
+    return @($found)
+}
+
+function Remove-SunnyWorkspace([string]$Folder) {
+    # Remove the configured workspace, its backup, locks and native history.
+    # Anything else in the folder belongs to the user; return the folder if it stays.
+    $null = Assert-SunnyPhysicalPath $Folder
+    $names = @('workspace.sunny.json', 'workspace.sunny.json.bak')
+    $files = [Collections.Generic.List[string]]::new()
+    foreach ($name in $names) {
+        $file = Join-Path $Folder $name
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            foreach ($namespace in (Get-SunnyWorkspaceNamespaces $file)) {
+                $history = Join-Path $Folder $namespace
+                if (-not (Test-Path -LiteralPath $history -PathType Container)) { continue }
+                $null = Assert-SunnyPhysicalPath $history
+                foreach ($entry in @(Get-ChildItem -LiteralPath $history -Force -File)) {
+                    if ($entry.Name -in @('ledger.json', '.lock') -or $entry.Name.StartsWith('.ledger-tmp-', [StringComparison]::Ordinal)) {
+                        [IO.File]::Delete($entry.FullName)
+                    }
+                }
+                if (-not @(Get-ChildItem -LiteralPath $history -Force).Count) { Remove-SunnyEmptyFolder $history }
+            }
+            $files.Add($file)
+        }
+        $files.Add((Join-Path $Folder ('.' + $name + '.sunny-writer.lock')))
+        foreach ($entry in @(Get-ChildItem -LiteralPath $Folder -Force -File)) {
+            if ($entry.Name.StartsWith('.' + $name + '.sunny-tmp-', [StringComparison]::Ordinal)) { $files.Add($entry.FullName) }
+        }
+    }
+    foreach ($file in $files) { [IO.File]::Delete($file) }
+    if (@(Get-ChildItem -LiteralPath $Folder -Force).Count) { return $Folder }
+    Remove-SunnyEmptyFolder $Folder
+    return $null
+}
+
 function Uninstall-SunnyNative($Paths, $State, [bool]$RemoveWorkspace) {
     $retained = [Collections.Generic.List[string]]::new()
     $State.pending = [ordered]@{ phase = 'uninstalling'; started_at = [DateTime]::UtcNow.ToString('o') }
@@ -1167,8 +1223,8 @@ function Uninstall-SunnyNative($Paths, $State, [bool]$RemoveWorkspace) {
             else { $retained.Add($Paths.configuration) }
         }
         if ($RemoveWorkspace -and (Test-Path -LiteralPath $configured.workspace_directory)) {
-            $null = Assert-SunnyPhysicalPath $configured.workspace_directory
-            Remove-Item -LiteralPath $configured.workspace_directory -Recurse -Force
+            $left = Remove-SunnyWorkspace $configured.workspace_directory
+            if ($left) { $retained.Add($left) }
         } elseif (Test-Path -LiteralPath $configured.workspace_directory) { $retained.Add($configured.workspace_directory) }
     }
     foreach ($metadata in @($State.current, $State.previous)) {

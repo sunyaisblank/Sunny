@@ -146,6 +146,77 @@ def test_install_configure_run_and_uninstall_remove_exactly_what_was_installed(p
     assert not operators.root.exists()
 
 
+def test_removing_the_workspace_keeps_other_files_of_its_folder(packages, operators):
+    """A workspace may be configured in a folder that already holds the user's own music."""
+    song = operators.workspace / "Takes" / "song.als"
+    song.parent.mkdir(parents=True)
+    song.write_text("my song")
+    operators.install(packages["a"])
+    operators.configure()
+    server = operators.root / "versions" / operators.state()["current"]["id"] / "bin"
+    path = operators.workspace / "workspace.sunny.json"
+    lines = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "workspace_save", "arguments": {"path": str(path)}},
+        },
+    ]
+    completed = subprocess.run(
+        [str(server / "sunny-mcp.exe")],
+        input="".join(json.dumps(line) + "\n" for line in lines),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=operators.environment,
+    )
+    assert completed.returncode == 0 and path.is_file(), completed.stdout + completed.stderr
+    assert len(list(operators.workspace.iterdir())) > 2  # The history folder and the locks.
+    foreign = operators.workspace / ("f" * 32)  # Named like a history, but of no known workspace.
+    foreign.mkdir()
+    (foreign / "ledger.json").write_text("other history")
+    _, removed, _ = operators.run("Uninstall", "-RemoveWorkspace")
+    assert removed["retained"] == [str(operators.workspace)]
+    assert removed["workspace_removed"] is True
+    assert song.read_text() == "my song"
+    assert (foreign / "ledger.json").read_text() == "other history"
+    assert sorted(entry.name for entry in operators.workspace.iterdir()) == ["Takes", "f" * 32]
+
+
+def test_recovery_restores_a_bridge_whose_rollback_was_interrupted(packages, operators):
+    """The library's own unfinished change is recovered, not only its recorded version."""
+    library = operators.base / "User Library"
+    library.mkdir()
+    bridge = library / "Remote Scripts" / "Sunny"
+    managed = library / "Remote Scripts" / ".sunny-managed"
+    operators.install(packages["a"], "-UserLibraryPath", str(library))
+    operators.install(packages["b"], action="Update")
+    held = next(path for path in (managed / "previous").iterdir() if path.is_file())
+    with held.open("rb"):  # An open file keeps its folder from being moved.
+        code, _, error = operators.run("Rollback", check=False)
+        assert code == 1, error
+    _, recovered, _ = operators.run("Recover")
+    assert recovered["pending"] is None
+    assert recovered["current"]["package_sha256"] == packages["b"][1]
+    assert recovered["user_library_bridges"] == {
+        "active": packages["b"][1],
+        "previous": packages["a"][1],
+        "pending": False,
+    }
+    assert (bridge / "source.sha256").is_file()
+    _, rolled, _ = operators.run("Rollback")
+    assert rolled["current"]["package_sha256"] == packages["a"][1]
+    operators.run("Uninstall")
+    assert not bridge.exists()
+
+
 def test_configure_refuses_foreign_entries_and_synchronized_workspaces(packages, operators):
     """Neither a user's own 'sunny' entry nor a OneDrive workspace is overwritten or used."""
     operators.install(packages["a"])

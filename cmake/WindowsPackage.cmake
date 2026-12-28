@@ -42,9 +42,14 @@ install(FILES
         "${PROJECT_SOURCE_DIR}/tools/windows/SunnyRemote.ps1"
         "${PROJECT_SOURCE_DIR}/tools/windows/SunnyTransfer.ps1"
     DESTINATION installer/windows COMPONENT SunnyRuntime)
-install(FILES "${PROJECT_SOURCE_DIR}/README.md" DESTINATION operator COMPONENT SunnyRuntime)
+install(FILES
+        "${PROJECT_SOURCE_DIR}/README.md"
+        "${PROJECT_SOURCE_DIR}/LICENSE"
+        "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+    DESTINATION operator COMPONENT SunnyRuntime)
 install(FILES
         "${PROJECT_SOURCE_DIR}/docs/authoring.md"
+        "${PROJECT_SOURCE_DIR}/docs/development.md"
         "${PROJECT_SOURCE_DIR}/docs/operations.md"
         "${PROJECT_SOURCE_DIR}/docs/qualification.md"
     DESTINATION operator/docs COMPONENT SunnyRuntime)

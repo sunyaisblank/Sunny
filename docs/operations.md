@@ -148,7 +148,9 @@ pwsh -File $sunny -Native -Action Confirm `
 
 `-Action Uninstall` removes the versions, launcher, configuration and state it created, the MCP
 entry if unchanged, and a paired Remote Script; it keeps the workspace unless you add
-`-RemoveWorkspace`, and reports anything else it kept. Remove Sunny from its Live Control Surface
+`-RemoveWorkspace`, and reports anything else it kept. `-RemoveWorkspace` removes the configured
+workspace file, its backup, its lock files and its Live history; other files in that folder stay, and
+the folder is then reported as kept. Remove Sunny from its Live Control Surface
 slot afterwards.
 
 ## The paired offline release
@@ -509,7 +511,9 @@ together; missing history blocks native writes. Process-local undo stacks and te
 not survive restart. Samples and external preset files must also be backed up separately.
 
 Every process reserves its configured workspace and backup before restore/admission. A second
-writer is refused; open/save/applied recovery reserve their destinations too. Independent workspace
+writer is refused; open/save/applied recovery reserve their destinations too. `workspace_save`
+replaces an existing file only if this session opened, recovered or saved it since the last open;
+for any other file it answers with an error and writes nothing, unless `overwrite` is true. Independent workspace
 paths remain independent. Stop the owner before replacing a container or restoring data. OS locks
 release after exit/crash. Keep stable hidden `.sunny-writer.lock` sidecars; replacement/deletion revokes
 publication until restart. Parent-directory aliases share ownership, while final-file symlinks and
@@ -716,7 +720,8 @@ malformed complete UTF-8 fails. `-IncludeMessages` deliberately includes at most
 redacted lines; project content may remain. `SunnyRemote.ps1 -Action Info`/`Log` expose those fixed
 read-only operations over the approved final SSH connection. In-bridge logging shares the command
 channel and cannot diagnose a missing bridge or service another request while one is running.
-MCP diagnostics go to stderr; container logs do not replace independent native evidence.
+The server log goes to stderr, one JSON object a line with the UTC `time`, `severity`, `component`,
+`version`, `event` and `message`; the MCP client collects it. Container logs do not replace independent native evidence.
 
 The release's `operator/doctor.py` is a separate developer option requiring Python. It admits
 direct attached `docker run -i` with explicit external JSON or a native command, owns its
