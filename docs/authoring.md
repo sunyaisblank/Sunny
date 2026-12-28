@@ -111,7 +111,9 @@ Documents reach Live only as a project: a Score, one Timbre profile for each of 
 Mix graph. `project_plan_to_ableton` records a snapshot of the Live Set and the exact list of
 changes without musical mutation. `project_apply_ableton_plan` applies that plan once, refuses if
 the observed Set properties have changed in the meantime, and returns a journal of every change it attempted,
-including after a partial failure. `project_compile_to_ableton` does both in one call. Both place
+including after a partial failure. When Live has no room left for another plan's record of the Set,
+it lets go of the oldest plans that were not applied; applying one of those is refused, and the
+project can be planned again. `project_compile_to_ableton` does both in one call. Both place
 the clips in the first Scene, name it after the Score and turn off its tempo and meter overrides, so
 they refuse a Set whose first Scene has another name or has either override on. Values
 Live cannot represent, such as a fader above +6 dB, are refused before anything is sent.

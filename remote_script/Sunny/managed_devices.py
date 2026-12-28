@@ -1075,6 +1075,8 @@ class ManagedDevices:
             raise
         finally:
             self._seal_context = None
+        # The approval is spent; a later adoption needs a current preview.
+        del self._previews[request["preview_token"]]
         result["device_adoption"] = supplement
         return result
 

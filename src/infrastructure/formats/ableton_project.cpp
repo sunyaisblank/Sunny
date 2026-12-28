@@ -2028,6 +2028,14 @@ plan_project_to_ableton(const ProjectView& project,
 
     auto authority = transport.capture_legacy_authority();
     if (!authority) return std::unexpected(authority.error());
+    // A plan keeps the graph it was made from until it is applied; a failure lets it go.
+    struct Release {
+        LomTransport& transport;
+        bool active = true;
+        ~Release() {
+            if (active) static_cast<void>(transport.finish_legacy_workflow(false));
+        }
+    } release{transport};
     auto target = inspect_target(transport);
     if (!target) return std::unexpected(target.error());
     if (first_scene_is_in_use(*target, project.score.metadata.title))
@@ -2055,6 +2063,7 @@ plan_project_to_ableton(const ProjectView& project,
     plan.diagnostics = std::move(diagnostics);
     plan.preview = std::move(*preview);
     plan.mutations = planned_mutations_from_journal(recorder.journal());
+    release.active = false;
     return plan;
 }
 

@@ -204,11 +204,11 @@ def _objects(value: Any, limit: int = MAX_NODES) -> tuple[Any, ...]:
     if isinstance(value, (str, bytes, bytearray, dict)) or not hasattr(type(value), "__len__"):
         raise RuntimeError("Native identity population is not a sized collection")
     if len(value) > limit:
-        raise RuntimeError("Native identity population capacity exhausted")
+        raise ScopeCapacityError("Native identity population capacity exhausted")
     result = []
     for item in value:
         if len(result) >= limit:
-            raise RuntimeError("Native identity population capacity exhausted")
+            raise ScopeCapacityError("Native identity population capacity exhausted")
         result.append(item)
     if len(result) != len(value):
         raise RuntimeError("Native identity population changed during observation")
@@ -243,9 +243,9 @@ class NativeGraph:
         self.claimed_nodes = 0
         self.owned_clip = owned_clip
         if node_limit < 1 or byte_limit < 1:
-            raise RuntimeError("Combined retained native graph capacity exhausted")
+            raise ScopeCapacityError("Combined retained native graph capacity exhausted")
         if byte_limit < len(_bytes({"binding": "0" * 32, "path": "song", "kind": "song"})):
-            raise RuntimeError("Combined retained native graph byte capacity exhausted")
+            raise ScopeCapacityError("Combined retained native graph byte capacity exhausted")
         self.previous = previous
         self.aliases = aliases or (lambda path: path)
         self.song = owner._ensure_document()
@@ -284,11 +284,11 @@ class NativeGraph:
 
     def _require_bytes(self, size: int) -> None:
         if size < 0 or self.encoded_bytes + size > self.byte_limit:
-            raise RuntimeError("Retained native before-state capacity exhausted")
+            raise ScopeCapacityError("Retained native before-state capacity exhausted")
 
     def _claim_nodes(self, count: int) -> None:
         if count < 0 or self.claimed_nodes + count > self.node_limit:
-            raise RuntimeError("Combined native graph identity capacity exhausted")
+            raise ScopeCapacityError("Combined native graph identity capacity exhausted")
         self.claimed_nodes += count
 
     def _add(self, path: str, obj: Any, kind: str, parent: Any = None) -> None:
@@ -677,6 +677,10 @@ class NativeGraph:
         return size
 
 
+class ScopeCapacityError(RuntimeError):
+    """The retained scopes leave no room for another."""
+
+
 class LegacyAuthority:
     """Scopes plus original-token journals in the shared registry ID domain."""
 
@@ -694,7 +698,7 @@ class LegacyAuthority:
 
     def _reserve(self, count: int) -> None:
         if count < 0 or self.used_bytes + count > MAX_BYTES:
-            raise RuntimeError("Combined retained legacy byte capacity exhausted")
+            raise ScopeCapacityError("Combined retained legacy byte capacity exhausted")
         self.used_bytes += count
 
     @staticmethod
@@ -1017,38 +1021,54 @@ class LegacyAuthority:
             except Exception as error:
                 self._close_scope(scope)
                 return self._scope_reply(request, "declined", error=error)
+        while True:
+            try:
+                return self._scope_reply(request, "ready", self._new_scope())
+            except ScopeCapacityError as error:
+                if not self._release_idle_scopes():
+                    return self._scope_reply(request, "declined", error=error)
+            except Exception as error:
+                return self._scope_reply(request, "declined", error=error)
+
+    def _release_idle_scopes(self) -> bool:
+        """Close the older half of the scopes that no operation has used.
+
+        Each belongs to a plan that was not applied, or not yet. Applying one of these
+        plans afterwards is declined, and the project can be planned again.
+        """
+        idle = [scope for scope in self.scopes.values() if scope["workflow"] is None]
+        for scope in idle[: (len(idle) + 1) // 2]:
+            self._close_scope(scope)
+        return bool(idle)
+
+    def _new_scope(self) -> dict[str, Any]:
         if len(self.scopes) >= MAX_SCOPES:
-            return self._scope_reply(
-                request, "declined", error="Retained native scope capacity exhausted"
-            )
-        graph = None
+            raise ScopeCapacityError("Retained native scope capacity exhausted")
+        graph = NativeGraph(
+            self.owner,
+            node_limit=MAX_NODES - self.used_nodes - self.reserved_nodes,
+            byte_limit=MAX_BYTES - self.used_bytes,
+        )
         try:
-            graph = NativeGraph(
-                self.owner,
-                node_limit=MAX_NODES - self.used_nodes - self.reserved_nodes,
-                byte_limit=MAX_BYTES - self.used_bytes,
-            )
             if self.used_nodes + self.reserved_nodes + graph.identity_count > MAX_NODES:
-                raise RuntimeError("Combined native graph node capacity exhausted")
+                raise ScopeCapacityError("Combined native graph node capacity exhausted")
             self._reserve(graph.encoded_bytes)
-            self.used_nodes += graph.identity_count
-            scope_id = uuid.uuid4().hex
-            scope = {
-                "id": scope_id,
-                "graph": graph,
-                "revision": 0,
-                "workflow": None,
-                "next": 1,
-                "previous": None,
-                "closed": False,
-                "poisoned": False,
-            }
-            self.scopes[scope_id] = scope
-            return self._scope_reply(request, "ready", scope)
-        except Exception as error:
-            if graph is not None:
-                graph.close()
-            return self._scope_reply(request, "declined", error=error)
+        except Exception:
+            graph.close()
+            raise
+        self.used_nodes += graph.identity_count
+        scope = {
+            "id": uuid.uuid4().hex,
+            "graph": graph,
+            "revision": 0,
+            "workflow": None,
+            "next": 1,
+            "previous": None,
+            "closed": False,
+            "poisoned": False,
+        }
+        self.scopes[scope["id"]] = scope
+        return scope
 
     def _read(self, request: Any) -> dict[str, Any]:
         reply = {

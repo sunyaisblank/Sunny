@@ -736,6 +736,8 @@ def test_combined_capture_capacity_stops_before_unreserved_target_getters(
     from Sunny import legacy
 
     authority = target.registry._legacy
+    # A scope that an operation has used is not released to make room.
+    authority.scopes[target.scope["scope_id"]]["workflow"] = "a" * 32
     observed = []
     descriptor = type(target.live.song).tempo if capacity != "one_node" else Track.name
     original = descriptor._getter
@@ -756,6 +758,33 @@ def test_combined_capture_capacity_stops_before_unreserved_target_getters(
     assert result["outcome"] == "declined"
     assert observed == []
     assert (authority.used_nodes, authority.used_bytes, len(authority.scopes)) == used
+
+
+@pytest.mark.parametrize("limit", ["scopes", "nodes", "bytes"])
+def test_plans_that_are_never_applied_do_not_block_new_ones(target, monkeypatch, limit):
+    """The oldest scopes that no operation has used make room for the next."""
+    from Sunny import legacy
+
+    authority = target.registry._legacy
+    used = authority.scopes[target.scope["scope_id"]]
+    used["workflow"] = "a" * 32
+    if limit == "scopes":
+        monkeypatch.setattr(legacy, "MAX_SCOPES", 4)
+    elif limit == "nodes":
+        monkeypatch.setattr(legacy, "MAX_NODES", 4 * authority.used_nodes)
+    else:
+        monkeypatch.setattr(legacy, "MAX_BYTES", 4 * authority.used_bytes + 64)
+    fresh = {**target.scope, "scope_id": None}
+    captured = [call(target, "sunny_legacy_scope", fresh) for _ in range(12)]
+    assert {reply["outcome"] for reply in captured} == {"ready"}
+    assert len(authority.scopes) <= 4
+    assert authority.scopes[used["id"]] is used
+    assert authority.used_nodes == sum(
+        scope["graph"].identity_count for scope in authority.scopes.values()
+    )
+    first, last = ({**target.scope, "scope_id": captured[index]["scope_id"]} for index in (0, -1))
+    assert call(target, "sunny_legacy_scope", first)["outcome"] == "unknown_scope"
+    assert call(target, "sunny_legacy_scope", last)["outcome"] == "ready"
 
 
 def test_structural_candidate_shares_original_baselines_and_uses_reserved_delta(target):

@@ -9,7 +9,11 @@ from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any
 
 from .managed import _digest, _fingerprint, _key
-from .managed_capacity import guard_managed_response_capacity, require_response_capacity
+from .managed_capacity import (
+    guard_managed_response_capacity,
+    release_consumed,
+    require_response_capacity,
+)
 from .native_control import check_native_peer, native_call
 from .native_mixer_units import _MixerObservation, resolve_native_mixer_display_value
 from .native_units import _parse
@@ -483,6 +487,7 @@ class ManagedMixer:
 
     def preview(self, request: dict[str, Any]) -> dict[str, Any]:
         """Read selected controls for separate approval, without any native setter."""
+        release_consumed(self._previews)
         if len(self._previews) >= MAX_PREVIEWS:
             raise RuntimeError("StaticMixerUnavailable: preview capacity256")
         preview, record, cohort = self._readonly_capture(request, inspection=False)

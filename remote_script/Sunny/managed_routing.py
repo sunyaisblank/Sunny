@@ -14,7 +14,7 @@ import uuid
 from typing import Any
 
 from .managed import _digest, _fingerprint, _key
-from .managed_capacity import guard_managed_response_capacity
+from .managed_capacity import guard_managed_response_capacity, release_consumed
 from .managed_song_settings import ManagedSongSettings
 from .native_control import check_native_peer, native_call
 
@@ -701,6 +701,8 @@ class ManagedRouting:
         if request["intent"]["kind"] == "adopt_group":
             raise RuntimeError("RoutingUnavailable: use separate current Group bootstrap preview")
         song = self._current(request)
+        if not inspection:
+            release_consumed(self._previews)
         if not inspection and len(self._previews) >= MAX_PREVIEWS:
             raise RuntimeError("RoutingUnavailable: preview capacity exhausted")
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
@@ -906,6 +908,7 @@ class ManagedRouting:
         if not valid_request(GROUP_PREVIEW_METHOD, request):
             raise RuntimeError("RoutingUnavailable: malformed current Group preview")
         song = self._current(request)
+        release_consumed(self._previews)
         if len(self._previews) >= MAX_PREVIEWS:
             raise RuntimeError("RoutingUnavailable: preview capacity exhausted")
         selected, objects = self._group_objects(request, song)

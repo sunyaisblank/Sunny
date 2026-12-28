@@ -266,3 +266,9 @@ def guard_creation_response_capacity(
     }
     future = {**operation, "outcome": "acknowledged", "result": result}
     return require_response_capacity({"success": True, "value": future}, overrides)
+
+
+def release_consumed(previews: dict[str, Any]) -> None:
+    """Drop used previews: their tokens are refused with or without a record."""
+    for token in [token for token, retained in previews.items() if retained["used"]]:
+        del previews[token]

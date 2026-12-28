@@ -12,7 +12,11 @@ import uuid
 from typing import Any
 
 from .managed import _digest, _fingerprint, _key
-from .managed_capacity import guard_managed_response_capacity, require_response_capacity
+from .managed_capacity import (
+    guard_managed_response_capacity,
+    release_consumed,
+    require_response_capacity,
+)
 
 ADOPTION_SCHEMA_VERSION = 1
 MAX_ADOPTION_PREVIEWS = 256
@@ -256,6 +260,7 @@ class ManagedRecovery:
         if not valid_preview_request(request):
             raise RuntimeError("AdoptionUnavailable: malformed preview request")
         song = self._current(request)
+        release_consumed(self._previews)
         if len(self._previews) >= MAX_ADOPTION_PREVIEWS:
             raise RuntimeError("AdoptionUnavailable: preview capacity exhausted")
         record = self._select(song, request)

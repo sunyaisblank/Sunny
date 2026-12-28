@@ -12,7 +12,11 @@ import uuid
 from typing import Any
 
 from .managed import _digest, _fingerprint, _key
-from .managed_capacity import guard_managed_response_capacity, require_response_capacity
+from .managed_capacity import (
+    guard_managed_response_capacity,
+    release_consumed,
+    require_response_capacity,
+)
 from .native_control import check_native_peer, native_call
 
 INSPECTION_METHOD = "sunny_managed_inspect_song_settings"
@@ -371,6 +375,8 @@ class ManagedSongSettings:
         if not valid_request(method, request):
             raise RuntimeError("SongSettingsUnavailable: malformed preview request")
         song = self._current(request)
+        if not inspection:
+            release_consumed(self._previews)
         if not inspection and len(self._previews) >= MAX_PREVIEWS:
             raise RuntimeError("SongSettingsUnavailable: preview capacity exhausted")
         record, observation = self._binding(request)

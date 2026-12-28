@@ -353,11 +353,14 @@ def test_selector_rejects_invalid_domains(selector: Any) -> None:
 def test_exhausted_preview_capacity_preserves_existing_tokens(current: Any) -> None:
     """A bounded no-eviction preview registry cannot silently transfer stale handles."""
     preview = current.recovery.preview(request())
-    current.recovery._previews.update({f"{i:032x}": {"used": True} for i in range(255)})
+    current.recovery._previews.update({f"{i:032x}": {"used": False} for i in range(255)})
     with pytest.raises(RuntimeError, match="capacity exhausted"):
         current.recovery.preview(request())
     assert current.recovery._previews["a" * 32]["used"] is False
     assert adopt(current, preview)["adoption"]["approved_note_ids"] == [41, 99]
+    # The adopted preview no longer counts towards the capacity.
+    current.recovery.preview(request())
+    assert len(current.recovery._previews) == 256
 
 
 def test_random_preview_token_collision_never_overwrites_prior_selection(current: Any) -> None:
