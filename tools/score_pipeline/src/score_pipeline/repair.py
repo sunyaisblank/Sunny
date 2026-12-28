@@ -482,7 +482,7 @@ def keep_outside_notes(chunk, out):
         for el in inner:
             if el.tag != "barline":
                 first.marks.append((F(0), el))
-            elif any(c.tag != "bar-style" for c in el):
+            elif len(el):
                 first.changes.append(
                     "could not keep %s of a bar line that was cut again" % named(el[-1])
                 )
@@ -522,7 +522,7 @@ def join_bars(a, b):
     a.marks = [(whole if t is None else t, el) for t, el in a.marks]
     a.marks += [(None if t is None else t + whole, el) for t, el in b.marks]
     for el in a.tail:
-        if any(c.tag != "bar-style" for c in el):
+        if len(el):
             a.changes.append("could not keep %s of the false bar line" % named(el[-1]))
     a.tail = b.tail
     a.changes.append("joined with the next bar (false bar line)")
@@ -974,7 +974,8 @@ def written_from_voices(b) -> list:
             continue
         go(F(0))
         for e in evs:
-            if e.onset > cursor:
+            # back as well as forward: one voice number may hold notes that sound together
+            if e.onset != cursor:
                 go(e.onset)
             for t, el in e.pre:
                 out.append(el)
@@ -1058,6 +1059,7 @@ def repair(root, log=""):
                             for c in h.findall("clef"):
                                 if c.get("number") == "2":
                                     h.remove(c)
+                                    b.changes.append("could not keep the clef of the second staff")
                             for c in h.findall("staves"):
                                 h.remove(c)
         parts.append(bars)

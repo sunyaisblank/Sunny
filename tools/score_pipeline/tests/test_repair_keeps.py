@@ -183,3 +183,48 @@ def test_a_split_bar_keeps_words_in_the_half_they_stood_in():
     assert [[w.text for w in m.iter("words")] for m in halves] == [[], ["late", "end"]]
     words = [[el.tag for el in m if el.tag in ("direction", "note")] for m in halves]
     assert words[1] == ["direction", "note", "note", "note", "note", "direction"]
+
+
+def test_notes_that_share_a_voice_and_sound_together_stay_together():
+    # the second staff writes two lines under one voice number; the first staff needs a repair
+    long = (
+        placed("CDEF", [4, 4, 4, 6])
+        + "<backup><duration>18</duration></backup>"
+        + BELOW
+        + "<backup><duration>16</duration></backup>"
+        + BELOW.replace("<step>G</step>", "<step>B</step>")
+    )
+
+    def times(root):
+        bar = walk(root)[1]
+        return [(t, x.split("<step>")[1][0]) for t, x in bar if "<step>" in x]
+
+    bars = (START + quarters("CDEF"), long, quarters("CDEF"))
+    before = times(score(*bars))
+    root = score(*bars)
+    states = repair.repair(root)["bars"]
+    assert states[1]["changes"]
+    assert times(root) == before
+
+
+def test_a_dropped_clef_of_the_second_staff_is_named():
+    # the second staff is filled in one system of three: one staff read as two, so it is unfolded
+    staves = START.replace("</time>", "</time><staves>2</staves>").replace(
+        "</clef>", '</clef><clef number="2"><sign>F</sign><line>4</line></clef>'
+    )
+    system = '<print new-system="yes"/>'
+    two = system + quarters("CDEF") + "<backup><duration>16</duration></backup>" + BELOW
+    root = score(staves + quarters("CDEF"), two, system + quarters("CDEF"))
+    states = repair.repair(root)["bars"]
+    assert not root.findall(".//clef[@number='2']")
+    assert any("clef of the second staff" in c for s in states for c in s["changes"])
+
+
+def test_a_plain_bar_line_that_is_dropped_is_named():
+    bar = repair.Bar(score(START + quarters("CD") + "").find("part/measure"), 1)
+    other = repair.Bar(score(quarters("EF")).find("part/measure"), bar.div)
+    bar.tail = [
+        etree.fromstring('<barline location="right"><bar-style>heavy</bar-style></barline>')
+    ]
+    repair.join_bars(bar, other)
+    assert any("could not keep bar-style" in c for c in bar.changes)
