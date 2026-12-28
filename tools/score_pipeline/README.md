@@ -140,10 +140,11 @@ from that set, not from the one in the table above.
 turn of 90° 124, 180° 109, 270° 125 of 132. Of 528 trials, 13 were wrong without an "uncertain" flag. The held-out figures were seen once while this rule was being set, so they are not strictly blind.
 
 **Movements are not split automatically.** A score is split only where the source record names movements or a
-reviewer records a start. A rule with hand-set weights lists places that may be one, with a score. It is weak: on 12
-works (12 pages each, 33 movement starts) at a score of 0.8 or more it was right 13 of 23 times (95% 29–78%) and
-found 13 of 33 starts (14–76%); at 0.5, the level now shown, 18 of 86 and 18 of 33.
-Automatic splitting returns only if a sealed test shows at least 90% precision at the lower 95% limit.
+reviewer records a start. A fitted score over the page layout lists places that may be one. On 19 printed works not
+used to build it (26 movement starts, about the first 18 pages of music each), 24 of 28 suggestions were right (86%,
+95% by work 76–96%) and 24 of 26 starts were found (92%, 80–100%). One reader labelled the starts and also made the
+second count of seven of the works. Those figures are for pages measured as scanned. The package prepares a page
+first; on the 46 works the score was fitted on, that changed one of 98 suggestions. Automatic splitting returns only if a sealed test shows at least 90% precision at the lower 95% limit.
 
 **Systems.** Staves are grouped into systems by the lines and braces between them. On 82 printed pages not used to
 build the rule, 321 of 356 systems had the right number of staves (90%, 95% 83–96%) and 70 pages were right

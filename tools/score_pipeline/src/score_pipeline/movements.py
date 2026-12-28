@@ -1,8 +1,9 @@
 """Where one movement or work ends and the next begins, judged from the page itself.
 
 A page is cut into systems; each system is scored as the start of something new from what is drawn
-around it: an indented first system, a final barline just before, a heading in the space above and a
-change in the number of staves. Bar numbers are not read. A boundary always falls between systems.
+around it: an indented first system, a heavy closing barline just before, lettering where a tempo mark
+stands, the top of a page, and a little from a heading and the space above. Bar numbers are not read.
+A boundary always falls between systems.
 """
 
 from __future__ import annotations
@@ -10,8 +11,18 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-# Logistic weights of the start score, over `evidence`.
-WEIGHTS = dict(bias=-4.0, indent=3.2, final_before=2.6, heading=1.6, staves_change=1.8, room=0.6)
+# Logistic weights of the start score, over `evidence`; fitted on 46 printed works with no weight
+# allowed below zero.
+WEIGHTS = dict(
+    bias=-7.78,
+    indent=4.03,
+    final_before=2.07,
+    heading=0.34,
+    staves_change=0.0,
+    room=0.22,
+    tempo=1.83,
+    page_top=1.94,
+)
 # Logistic weights of "these two staves belong to one system", over `pair`; fitted on 69 printed
 # pages. See README for how often the grouping is right.
 JOIN = dict(
@@ -26,8 +37,8 @@ JOIN = dict(
     brace=2.17,
 )
 UNEVEN = 1.0  # what an uneven grouping pays against an even one (natural log of the odds)
-# The score is too weak to split anything by itself (see README): it only suggests.
-ASK = 0.5  # at or above: shown to the reviewer as a possible boundary
+# Not sure enough to split anything by itself (see README): it only suggests.
+ASK = 0.189  # at or above: shown to the reviewer as a possible boundary
 
 
 def systems(ink, staves) -> list[dict]:
@@ -40,6 +51,7 @@ def systems(ink, staves) -> list[dict]:
         groups.append(staves[at : at + size])
         at += size
     out, previous_bottom = [], None
+    page_space = float(np.median([s["space"] for s in staves]))
     for group in groups:
         space = float(np.median([s["space"] for s in group]))
         top, bottom = group[0]["top"], group[-1]["bottom"]
@@ -53,11 +65,12 @@ def systems(ink, staves) -> list[dict]:
                 left=round(left / w, 4),
                 right=round(right / w, 4),
                 staves=len(group),
-                final=_heavy_end(ink, group[0]),
+                final=_closing_barline(ink, group),
                 heading=_heading(ink, previous_bottom, top, space, left, right),
                 gap=None if gap is None else round(gap, 2),
             )
         )
+        out[-1]["tempo"] = round(_tempo(ink, out[-1], page_space), 3)
         previous_bottom = bottom
     return out
 
@@ -149,18 +162,43 @@ def _barlines(ink, staff) -> np.ndarray:
     )
 
 
-def _heavy_end(ink, staff) -> bool:
-    """A thick upright stroke at the right end of the staff, as a final or repeat barline has."""
-    space = staff["space"]
-    x0, x1 = max(0, int(staff["right"] - 2.5 * space)), int(staff["right"] + space)
-    band = ink[int(staff["top"]) : int(staff["bottom"]) + 1, x0:x1]
-    if not band.size:
-        return False
-    columns = np.flatnonzero((band > 0).mean(axis=0) > 0.9)
-    if not len(columns):
-        return False
-    runs = np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1)
-    return any(0.35 * space <= len(r) <= 1.2 * space for r in runs)
+def _closing_barline(ink, group) -> bool:
+    """A thick upright stroke near the right end of at least half the staves of a system."""
+    votes = 0
+    for staff in group:
+        space = staff["space"]
+        x0, x1 = max(0, int(staff["right"] - 4 * space)), int(staff["right"] + 1.5 * space)
+        band = ink[int(staff["top"]) : int(staff["bottom"]) + 1, x0:x1]
+        if not band.size:
+            continue
+        # widened by a column each way, so a slightly slanted stroke still covers the height
+        share = (cv2.dilate(band, np.ones((1, 3), np.uint8)) > 0).mean(axis=0)
+        columns = np.flatnonzero(share > 0.85)
+        if len(columns):
+            runs = np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1)
+            # less the two columns the widening added
+            votes += any(0.55 * space <= len(r) - 2 <= 1.4 * space for r in runs)
+    return votes >= 0.5 * len(group)
+
+
+def _tempo(ink, system, space) -> float:
+    """Lettering just above the left part of a system, where a tempo mark or movement title stands
+    (0 none, 1 eight letters or more)."""
+    h, w = ink.shape
+    top, left = int(system["top"] * h), int(system["left"] * w)
+    band = ink[
+        max(0, int(top - 4.5 * space)) : max(0, int(top - 0.7 * space)),
+        max(0, left - int(2 * space)) : left + int(22 * space),
+    ]
+    if band.size == 0:
+        return 0.0
+    _, _, stats, _ = cv2.connectedComponentsWithStats((band > 0).astype(np.uint8), connectivity=8)
+    letters = sum(
+        1
+        for _, _, bw, bh, area in stats[1:]
+        if 0.5 * space <= bh <= 2.8 * space and bw <= 4 * space and area > 0.15 * space * space
+    )
+    return min(letters / 8, 1.0)
 
 
 def _heading(ink, previous_bottom, top, space, left, right) -> float:
@@ -182,8 +220,9 @@ def _heading(ink, previous_bottom, top, space, left, right) -> float:
     return round(min(1.0, widths / (10 * space)), 3)
 
 
-def evidence(system, previous, lefts, gaps) -> dict:
-    """What speaks for a new start at `system`. `previous` is the system before it, on any page."""
+def evidence(system, previous, lefts, gaps, page_top) -> dict:
+    """What speaks for a new start at `system`. `previous` is the system before it, on any page;
+    `page_top` says that `system` is the first on its page."""
     indent = max(0.0, system["left"] - min(lefts)) if lefts else 0.0
     room = 0.0
     if system["gap"] is not None and gaps:
@@ -194,6 +233,8 @@ def evidence(system, previous, lefts, gaps) -> dict:
         heading=system["heading"],
         staves_change=float(bool(previous and previous["staves"] != system["staves"])),
         room=room,
+        tempo=system.get("tempo", 0.0),
+        page_top=float(page_top),
     )
 
 
@@ -218,7 +259,7 @@ def starts(pages: list[tuple]) -> dict:
         if len(lefts) < 2:
             lefts = [s["left"] for _, _, s, _ in every]
         gaps = [s["gap"] for s in page if s["gap"] is not None]
-        out[(key, n)] = round(score(evidence(system, previous, lefts, gaps)), 3)
+        out[(key, n)] = score(evidence(system, previous, lefts, gaps, n == 0))
     return out
 
 

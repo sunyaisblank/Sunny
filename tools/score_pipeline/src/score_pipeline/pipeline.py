@@ -90,11 +90,15 @@ class Pipeline:
             if password:
                 self._passwords[entry["sha"]] = password
             q["files"][key] = entry
-        unmatched = sorted(set(manifest.get("files", {})) - {e["rel"] for e in q["files"].values()})
-        for rel in unmatched:
-            q["not_queued"][f"{base.as_posix()}/{rel}"] = (
-                "named in the source records but not found"
-            )
+            q["not_queued"].pop(key, None)
+        absent = "named in the source records but not found"
+        here = f"{base.as_posix()}/"
+        for key, reason in list(q["not_queued"].items()):
+            if reason == absent and key.startswith(here):
+                del q["not_queued"][key]
+        for rel in sorted(manifest.get("files", {})):
+            if here + rel not in q["files"]:
+                q["not_queued"][here + rel] = absent
         self.store.save_queue(q)
 
     @property
@@ -606,7 +610,7 @@ class Pipeline:
                     )
             if g["kind"] == "scan" and g["movement"] is None and len(examined) > 1:
                 unit["flags"].append(
-                    "movements are not split automatically: suggestions miss some and are often wrong, "
+                    "movements are not split automatically: suggestions miss some and can be wrong, "
                     "so check where each begins and record it on the review page"
                 )
             unit["flags"] += [t for r in g["rows"] for t in r.pop("ask", [])]

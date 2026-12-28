@@ -82,6 +82,8 @@ def test_files_not_queued_are_listed(env):
         "named in the source records but not found",
         "source records, not a score",
     ]
+    env.put("missing.pdf", fx.pdf_bytes(fx.printed()))
+    assert list(env.run()["not_queued"].values()) == ["source records, not a score"]
 
 
 # ---- rights

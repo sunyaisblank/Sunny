@@ -12,18 +12,72 @@ from score_pipeline.review import Review
 
 
 def page_with_new_movement(at=3, seed=2):
-    """A page whose system `at` (from 0) is indented and follows a final barline."""
+    """A page whose system `at` (from 0) is indented, follows a final barline and has a tempo mark."""
     im = fx.printed(seed=seed)
     d = ImageDraw.Draw(im)
     bottom_of = lambda s: (160 + s * 220, 160 + s * 220 + 4 * fx.SPACE)  # noqa: E731
     top, bottom = bottom_of(at - 1)
-    d.rectangle([fx.W - 108, top, fx.W - 101, bottom], fill=0)
+    d.rectangle([fx.W - 112, top, fx.W - 101, bottom], fill=0)
     top, bottom = bottom_of(at)
     d.rectangle([0, top - 20, 210, bottom + 20], fill=255)
     for k in range(5):
         d.line([(190, top + k * fx.SPACE), (230, top + k * fx.SPACE)], fill=0, width=2)
     d.ellipse([200, top - 8, 225, bottom + 8], outline=0, width=5)
+    lettering(d, 200, top - 3 * fx.SPACE)
     return im
+
+
+def lettering(d, x, y, letters=8):
+    """Blocks the size of letters, standing where a tempo mark does."""
+    for k in range(letters):
+        d.rectangle([x + k * 20, y, x + k * 20 + 11, y + fx.SPACE], fill=0)
+
+
+def one_system(strokes, staves=2, space=16):
+    """Ink of one system: `strokes` gives the width of the closing stroke on each staff."""
+    ink = np.zeros((400, 800), np.uint8)
+    group = []
+    for n in range(staves):
+        top = 80 + n * 120
+        for line in range(5):
+            ink[top + line * space, 100:700] = 255
+        if strokes[n]:
+            ink[top : top + 4 * space + 1, 700 - strokes[n] : 700] = 255
+        group.append(dict(top=top, bottom=top + 4 * space, left=100, right=699, space=space))
+    return ink, group
+
+
+def test_a_closing_barline_is_heavy_and_on_half_the_staves():
+    assert movements._closing_barline(*one_system([11, 11]))
+    assert movements._closing_barline(*one_system([11, 0]))
+    assert not movements._closing_barline(*one_system([2, 2]))
+    assert not movements._closing_barline(*one_system([40, 40]))
+    assert not movements._closing_barline(*one_system([11, 0, 0], staves=3))
+
+
+def test_lettering_above_a_system_counts_as_a_tempo_mark():
+    system = dict(top=200 / 600, left=100 / 800)
+    ink = np.zeros((600, 800), np.uint8)
+    assert movements._tempo(ink, system, 16) == 0.0
+    for k in range(4):
+        ink[150:167, 120 + k * 20 : 132 + k * 20] = 255
+    assert movements._tempo(ink, system, 16) == 0.5
+    for k in range(4, 10):
+        ink[150:167, 120 + k * 20 : 132 + k * 20] = 255
+    assert movements._tempo(ink, system, 16) == 1.0
+
+
+def test_the_score_weighs_tempo_mark_and_page_top():
+    before = dict(left=0.1, final=True, heading=0.0, staves=2, gap=2.0, tempo=0.0)
+    start = dict(before, left=0.2, tempo=1.0)
+    found = movements.evidence(start, before, [0.1], [2.0], False)
+    assert set(found) == set(movements.WEIGHTS) - {"bias"}
+    assert (found["tempo"], found["page_top"]) == (1.0, 0.0)
+    assert movements.score(found) >= movements.ASK
+    unmarked = movements.evidence(dict(start, tempo=0.0), before, [0.1], [2.0], False)
+    assert movements.score(unmarked) < movements.ASK
+    on_top = movements.evidence(dict(start, tempo=0.0), before, [0.1], [2.0], True)
+    assert movements.score(on_top) >= movements.ASK  # the top of a page does what the mark did
 
 
 def test_segments_cover_every_system_once():
