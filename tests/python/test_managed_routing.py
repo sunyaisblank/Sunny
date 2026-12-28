@@ -7,7 +7,7 @@ import math
 from typing import Any
 
 import pytest
-from live_model import Device, DeviceType, Song, Track
+from live_model import Device, DeviceType, RoutingType, RoutingTypeCategory, Song, Track
 from Sunny.managed import _digest
 from Sunny.managed_routing import APPLY_METHOD, ManagedRouting, valid_intent
 from test_managed_devices import Parameter
@@ -461,6 +461,153 @@ def test_current_group_bootstrap_grants_only_exact_hierarchy_and_no_part_binding
     assert state.helper.verify_group_selection("project_a", "part_a", track)
     assert not state.helper.verify_group_selection("foreign_project", "part_a", track)
     assert state.track is track and state.clip is clip and state.track.group_track is group
+
+
+def grouped_part(state: Any) -> Any:
+    """Put the Part in a Group that Live then selects, approve both, and return the Group."""
+    group = state.song.group_tracks(state.track)
+    group.canonical_parent = state.song
+    while len(group.mixer_device.sends) < len(state.song.return_tracks):
+        group._mixer._add_send("Existing return send")
+    state.registry._bindings.clear()
+    state.registry._routing = state.helper
+    wanted = group_request()
+    wanted["intent"]["track_index"] = 0
+    wanted["selector"]["track_index"] = 1
+    apply(state, state.helper.preview_group(wanted))
+    state.recovery._previews.clear()  # The fixture issues one fixed preview token.
+    adopt(state, state.recovery.preview(request({"track_index": 1, "slot_index": 0})))
+    return group
+
+
+def group_route(track: Any) -> Any:
+    """Find the row by Live's category, since Live names no attached object on it."""
+    [row] = [
+        item
+        for item in track.available_output_routing_types
+        if item.category == RoutingTypeCategory.parent_group_track
+    ]
+    assert row.attached_object is None and int(row.category) == 5
+    return row
+
+
+def output_intent(kind: str, route: Any, group_key: Any = "group_strings") -> Any:
+    """Select one advertised output or channel for the approved Group, or for Main."""
+    return {
+        "kind": kind,
+        "destination": "group" if group_key else "main",
+        "group_key": group_key,
+        "route_identifier": str(hash(route)),
+    }
+
+
+def test_output_to_its_own_group_is_found_and_read_back_without_an_attached_object(
+    state: Any,
+) -> None:
+    """Live 12.4.5 gives the Group's row category 5 and no attached_object (#28)."""
+    group = grouped_part(state)
+    track = state.track
+    row = group_route(track)
+    assert track.output_routing_type == row
+    channel = track.available_output_routing_channels[0]
+    preview = state.helper.preview(preview_request(state, output_intent("output_channel", channel)))
+    routing = preview["preview"]["before"]["mixers"][1]["routing"]
+    assert routing["output_type"]["attached_target"] == {"kind": "track", "index": 0}
+
+    state.helper._previews.clear()
+    track.output_routing_type = track.available_output_routing_types[0]
+    assert track.output_routing_type.attached_object is state.song.master_track
+    state.registry._seal(state.registry._bindings[("project_a", "part_a")])
+    preview = state.helper.preview(preview_request(state, output_intent("output_type", row)))
+    target = preview["preview"]["selected"]["route"]["attached_target"]
+    assert target == {"kind": "track", "index": 0}
+    payload = {**approved(preview), "operation_id": "route_b"}
+    operation = {"request": payload, "name": APPLY_METHOD, "native_mutation_started": False}
+    result = state.helper.apply(("project_a", "part_a"), payload, operation)
+    assert result["routing"]["desired_match"] is True
+    assert track.output_routing_type == row and track.group_track is group
+
+
+def test_write_to_a_group_is_read_back_as_that_same_group(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row alone does not state its Group, so the readback asks the Track again."""
+    grouped_part(state)
+    row = group_route(state.track)
+    body = {"intent": {"kind": "output_type"}}
+    record = {"track": state.track}
+    other = Track(state.song, "Other strings", "group")
+    other.canonical_parent = state.song
+    assert state.helper._desired(body, record, (row, state.track.group_track), state.song)
+    assert not state.helper._desired(body, record, (row, other), state.song)
+    monkeypatch.setattr(state.track, "_group", other)
+    monkeypatch.setattr(state.track, "_output_type", ("group", id(other)))
+    moved = state.track.output_routing_type
+    assert not state.helper._desired(body, record, (moved, other), state.song)
+
+
+@pytest.mark.parametrize("fault", ["two rows", "not grouped", "foreign Group", "named like it"])
+def test_an_uncertain_parent_group_output_is_refused(
+    state: Any, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Only one row of category 5 on a grouped Track, whose Group is in the Set, is evidence."""
+    group = grouped_part(state)
+    native = Track._output_types
+    parent = RoutingTypeCategory.parent_group_track
+
+    def options(track: Any) -> Any:
+        rows = native(track)
+        if track is state.track and fault == "two rows":
+            rows.append((("second",), "Outer strings", parent, None))
+        if track is state.track and fault == "named like it":
+            rows = [
+                (key, name, RoutingTypeCategory.none if category == parent else category, target)
+                for key, name, category, target in rows
+            ]
+        return rows
+
+    monkeypatch.setattr(Track, "_output_types", options)
+    row = next(
+        item
+        for item in state.track.available_output_routing_types
+        if item.display_name == group.name
+    )
+    assert isinstance(row, RoutingType) and row.attached_object is None
+    outside = Track(state.song, group.name, "group")
+    outside.canonical_parent = state.song
+    if fault == "not grouped":
+        monkeypatch.setattr(Track, "is_grouped", property(lambda track: False))
+    elif fault == "foreign Group":
+        monkeypatch.setattr(Track, "group_track", property(lambda track: outside))
+    destination = outside if fault == "foreign Group" else group
+    monkeypatch.setattr(state.helper, "_destination", lambda request, song: destination)
+    record = {"track": state.track}
+    for kind in ("output_type", "output_channel"):
+        route = row if kind == "output_type" else state.track.available_output_routing_channels[0]
+        with pytest.raises(RuntimeError, match="TargetAssociationUnavailable"):
+            state.helper._select(
+                {"project_key": "project_a", "intent": output_intent(kind, route)},
+                state.song,
+                record,
+            )
+    assert not state.helper._desired(
+        {"intent": {"kind": "output_type"}}, record, (row, destination), state.song
+    )
+    # Such a Track still does not hide the outputs of the other Tracks.
+    frame, _ = state.helper._frame(state.song)
+    assert frame["mixers"][1]["routing"]["output_type"]["attached_target"] is None
+
+
+def test_a_nested_group_output_names_only_the_immediate_parent(state: Any) -> None:
+    """Assumed, not measured: a nested Track is offered the Group that holds it."""
+    inner = state.song.group_tracks(state.track)
+    outer = state.song.group_tracks(inner)
+    for group in (inner, outer):
+        group.canonical_parent = state.song
+    assert state.song.tracks.index(outer) == 0 and state.song.tracks.index(inner) == 1
+    for track, parent in ((state.track, inner), (inner, outer)):
+        found = state.helper._output_target(track, group_route(track), state.song)
+        assert found is parent
 
 
 def test_current_group_same_name_replacement_cannot_inherit_approved_members(

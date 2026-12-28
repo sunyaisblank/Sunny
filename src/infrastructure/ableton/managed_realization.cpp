@@ -1344,10 +1344,12 @@ bool note_update_boundary(const json& manifest, const json& observation) {
 }
 } // namespace
 
-Result<ManagedBindingObservation> observe_managed_binding(const ManagedBridgeContext& expected,
-                                                          const std::string& project,
-                                                          const std::string& binding,
-                                                          LomTransport& transport) {
+Result<ManagedBindingObservation>
+observe_managed_binding(const ManagedBridgeContext& expected,
+                        const std::string& project,
+                        const std::string& binding,
+                        LomTransport& transport,
+                        std::optional<std::string>* native_reason) {
     if (!context_valid(expected) || !key(project) || !key(binding))
         return std::unexpected(ErrorCode::ProtocolError);
     const auto request = LomProtocol::call_method(LomPaths::song(),
@@ -1356,8 +1358,10 @@ Result<ManagedBindingObservation> observe_managed_binding(const ManagedBridgeCon
                                                         {"project_key", project},
                                                         {"binding_key", binding}}});
     const auto response = transport.send(request);
-    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value))
+    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
+        if (native_reason) *native_reason = response.error;
         return std::unexpected(ErrorCode::ProtocolError);
+    }
     return parse_observation(expected, project, binding, std::get<json>(*response.value));
 }
 
@@ -1377,12 +1381,14 @@ managed_observed_binding(const ManagedBindingObservation& observation) {
                                  observation.evidence.at("observation")}));
 }
 
-Result<ManagedEnvelopeObservation> sample_managed_envelope(const ManagedBridgeContext& expected,
-                                                           const std::string& project,
-                                                           const std::string& binding,
-                                                           const json& parameter,
-                                                           const std::vector<double>& times,
-                                                           LomTransport& transport) {
+Result<ManagedEnvelopeObservation>
+sample_managed_envelope(const ManagedBridgeContext& expected,
+                        const std::string& project,
+                        const std::string& binding,
+                        const json& parameter,
+                        const std::vector<double>& times,
+                        LomTransport& transport,
+                        std::optional<std::string>* native_reason) {
     if (!context_valid(expected) || !key(project) || !key(binding))
         return std::unexpected(ErrorCode::ProtocolError);
     const auto request = LomProtocol::call_method(LomPaths::song(),
@@ -1394,8 +1400,10 @@ Result<ManagedEnvelopeObservation> sample_managed_envelope(const ManagedBridgeCo
                                                         {"sample_times", times}}});
     if (!LomProtocol::validate_request(request)) return std::unexpected(ErrorCode::ProtocolError);
     const auto response = transport.send(request);
-    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value))
+    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
+        if (native_reason) *native_reason = response.error;
         return std::unexpected(ErrorCode::ProtocolError);
+    }
     const auto raw = std::get<json>(*response.value);
     auto wrapper = raw;
     if (wrapper.is_object()) wrapper.erase("envelope");

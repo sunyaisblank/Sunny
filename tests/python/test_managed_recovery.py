@@ -150,7 +150,7 @@ def test_preview_has_no_authority_and_literal_current_ids(current: Any) -> None:
     # Independent fixed cross-language fixture (not recomputed from the helper).
     assert (
         preview["preview_fingerprint"]
-        == "1a5530ee906da455fc5d019a7b6d96c36910dfd773e534a159ba08de166ba56c"
+        == "072ed3a65496ca754d6942fbd401db9e65cdcf8435ecc17b96657825e4037f26"
     )
 
 
@@ -836,11 +836,11 @@ def test_current_ids_without_named_population_approval_do_not_authorize_deletion
     [
         (
             ("existing_note_updates", "absent_mixer_step_lanes"),
-            "18b377a5af2a6b3839e58003363177d2217925b444c1faaccf0e6dc4aefa4273",
+            "1f6021ce9f9070858837b13afcb48d13df6f173f9b56a712bceaa8496d3c4c8b",
         ),
         (
             ("existing_note_updates", "note_population_updates", "absent_mixer_step_lanes"),
-            "075133e8c2da6c6a9d3cc983d000e479ab3b1e39c791e03db9127d9892fdecc3",
+            "6f07f16d9f5dda69074495db7be508e52be467e727f5936db544a1471816dfab",
         ),
     ],
 )

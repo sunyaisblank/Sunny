@@ -18,11 +18,13 @@ struct ManagedEnvelopeReplacementPreview {
 make_managed_envelope_replacement_preview_request(const ManagedBridgeContext& context,
                                                   const ManagedBindingReceipt& binding,
                                                   const nlohmann::json& lane);
+/// native_reason receives the bridge's own error when Live refused the read.
 [[nodiscard]] sunny::core::Result<ManagedEnvelopeReplacementPreview>
 preview_managed_envelope_replacement(const ManagedBridgeContext& context,
                                      const ManagedBindingReceipt& binding,
                                      const nlohmann::json& lane,
-                                     LomTransport& transport);
+                                     LomTransport& transport,
+                                     std::optional<std::string>* native_reason = nullptr);
 [[nodiscard]] sunny::core::Result<ManagedEnvelopeReplacementPreview>
 managed_envelope_replacement_preview_from_json(const nlohmann::json& value);
 /// Explicit whole selected-parameter overwrite, including unknown unsampled

@@ -588,8 +588,13 @@ TEST_CASE("Managed SHA256 matches independent standard vectors and literal Pytho
               json{{"name", receipt.request.property_or_method},
                    {"request", std::get<json>(receipt.request.args[0])}}) ==
           "555afd544844f3d89e1c17892c830105ea7ff1e91a45f4ba5b2f64c27eda93f5");
-    CHECK(managed_detail::managed_digest(observation().at("manifest")) ==
+    auto manifest = observation().at("manifest");
+    CHECK(managed_detail::managed_digest(manifest) ==
           "b37c538c439e4641dd5ea19ccbb5cbb8d7568e643b8fe4a598ee43e84303c622");
+    // The Python model now numbers an absent output as Live 12.4.5 does.
+    manifest["routing"]["output_routing_type"]["identifier"] = "6:No Output";
+    CHECK(managed_detail::managed_digest(manifest) ==
+          "1b5abb0cd3013a0b69b4b6ec8c60686412e4a6b7d495edca0f29902cee2481b5");
     CHECK(managed_detail::canonical_managed_bytes(
               json::parse(R"({"a":[null,false,true,1,1.0,-0.0,"é"]})")) ==
           "SM1;O1:{S1:a;A7:[N;F;T;I1;D3ff0000000000000;D8000000000000000;S2:é;]}");
@@ -937,6 +942,16 @@ TEST_CASE("Managed read observation retains exact actual context tags and native
     CHECK(peer.requests[0].property_or_method == "sunny_managed_observe");
     CHECK(guarded.journal().empty());
     CHECK_FALSE(guarded.plan_diverged());
+}
+
+TEST_CASE("A refused observation hands the bridge's own reason to its caller",
+          "[managed][lom][observation][regression]") {
+    const std::string refusal = "Managed Track requires an exact current Group grant";
+    Peer peer;
+    peer.responses.push_back({false, std::nullopt, refusal});
+    std::optional<std::string> reason;
+    CHECK_FALSE(observe_managed_binding(context, "project_a", "part_a", peer, &reason));
+    CHECK(reason == refusal);
 }
 
 TEST_CASE("Read observations reject foreign logical context and contradictory native ID evidence",

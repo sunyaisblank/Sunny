@@ -411,9 +411,11 @@ The aggregate model assumes only the target operations admitted by the bridge co
   take-lane API is unqualified there. Null does not verify false identity or content absence.
   An unlooped Clip plays from `loop_start` to `loop_end`: Live derives length and `end_time` from
   them, keeps `start_marker` at `loop_start`, and lets `end_marker` differ. The snapshot retains all
-  four points. For a MIDI Clip it refuses values that this rule cannot produce. For an audio Clip it
-  checks only finite values and their order, because an unwarped Clip may state its extent in
-  seconds; that case is not measured. For the required unlooped state, public `end_time` of a MIDI
+  four points. Live 12.4.5 lets an unlooped Clip start past its `end_marker`, so only a looped Clip
+  must have `end_marker >= start_marker`; every Clip must have `loop_end > loop_start`. For a MIDI
+  Clip the snapshot refuses values that this rule cannot produce. For an audio Clip it checks only
+  finite values and that order, because an unwarped Clip states its markers and loop points in
+  seconds but its length and `end_time` in beats. For the required unlooped state, public `end_time` of a MIDI
   Clip must independently equal the requested End Marker through `playback_end_verified`; neither derived equality is a playback trace.
   The containing Track independently retains the complete ordered ClipSlot vector, including empty
   cells. Exact cardinality/index order and exact equality between `has_clip` occupancy and the

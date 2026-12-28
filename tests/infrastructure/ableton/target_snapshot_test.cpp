@@ -353,7 +353,21 @@ TEST_CASE("target snapshot takes the end of an unlooped Clip from its loop point
         CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
     }
 
-    // Assumed, not measured: unwarped audio with its loop points in seconds.
+    // Live 12.4.5 lets an unlooped Clip start past its end marker, which it does not play to.
+    encoded = valid;
+    auto& past = encoded["song"]["tracks"][0]["clips"][0];
+    past["end_marker"] = 0.5;
+    CHECK(target_snapshot_from_json(encoded).has_value());
+    past["end_marker"] = nullptr;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    past["end_marker"] = 0.5;
+    past["looping"] = nullptr;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    // A looped Clip never does.
+    past["looping"] = true;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+
+    // Unwarped audio states its loop points in seconds, but its length in beats.
     encoded = valid;
     auto& audio = encoded["song"]["tracks"][0]["clips"][0];
     audio["length"] = 6.0;
@@ -956,6 +970,7 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
 
     encoded = valid_snapshot();
+    encoded["song"]["tracks"][0]["clips"][0]["looping"] = true;
     encoded["song"]["tracks"][0]["clips"][0]["end_marker"] = -1.0;
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
 

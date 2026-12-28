@@ -79,7 +79,7 @@ def test_actual_acknowledgement_has_literal_typed_fingerprints(target: Any) -> N
     )
     assert (
         acknowledged["result"]["content_fingerprint"]
-        == "b37c538c439e4641dd5ea19ccbb5cbb8d7568e643b8fe4a598ee43e84303c622"
+        == "1b5abb0cd3013a0b69b4b6ec8c60686412e4a6b7d495edca0f29902cee2481b5"
     )
 
 

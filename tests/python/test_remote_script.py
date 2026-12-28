@@ -1320,6 +1320,32 @@ def test_impossible_clip_markers_are_refused_before_any_change(live, looping, na
     assert journal["started_calls"] == 0 and _clip_extent(clip) == before
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("start_marker", 1.0, (1.0, 2.0, 1.0, 4.0)),
+        ("end_marker", 3.5, (3.0, 3.5, 3.0, 3.5)),
+        ("end_marker", 4.0, (3.0, 4.0, 3.0, 4.0)),
+        ("start_marker", 2.5, None),
+        ("end_marker", 2.5, None),
+    ],
+)
+def test_a_clip_that_starts_past_its_end_marker_can_be_repaired(live, name, value, expected):
+    """Live 12.4.5 accepts such an unlooped Clip; a marker moves exactly or is refused."""
+    _, clip = _midi_track_with_clip(live)
+    clip.looping = False
+    clip.end_marker = 2.0
+    clip.loop_start = 3.0
+    before = tuple(_clip_extent(clip).values())
+    assert before == (3.0, 2.0, 3.0, 4.0)
+    command = {"type": "set", "path": CLIP_PATH, "name": name, "args": [value]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == ("acknowledged" if expected else "declined"), journal
+    assert tuple(_clip_extent(clip).values()) == (expected or before)
+    if expected is None:
+        assert "this Clip's" in journal["error"] and journal["started_calls"] == 0
+
+
 def test_a_looped_clip_start_beyond_its_loop_is_refused(live):
     """Live folds such a start into the loop, so the readback would differ."""
     _, clip = _midi_track_with_clip(live)
@@ -2093,8 +2119,35 @@ def test_target_snapshot_reads_every_track_kind_as_live_exposes_it(live, sunny_n
     assert slot["is_group_slot"] and slot["controls_other_clips"] and not slot["has_clip"]
 
 
+def test_target_snapshot_accepts_an_unlooped_clip_that_starts_past_its_end_marker(
+    live, sunny_native_module
+):
+    """One such Clip must not block the whole Set; a looped Clip can never be so."""
+    _, clip = _midi_track_with_clip(live)
+    audio = live.song.create_audio_track(-1).clip_slots[0].hold_audio_clip(8.0)
+    for held in (clip, audio):
+        held.looping = False
+        held.end_marker = 2.0
+        held.loop_start = 3.0
+    handler = LomHandler(live.surface)
+
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    accepted = response["value"]
+    states = [state for track in accepted["song"]["tracks"] for state in track["clips"]]
+    assert [(state["start_marker"], state["end_marker"]) for state in states] == [(3.0, 2.0)] * 2
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(accepted))
+
+    states[1]["looping"] = True
+    with pytest.raises(ValueError, match="violates"):
+        sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(accepted))
+    inject(audio, "looping", True)
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert "inverted start/end markers" in response["error"], response
+
+
 def test_target_snapshot_accepts_an_unwarped_audio_clip_in_other_units(live, sunny_native_module):
-    """Assumed, not measured: length and end_time are not in the unit of the loop points."""
+    """Live 12.4.5 gives its markers in seconds, but its length and end_time in beats."""
     song = live.song
     clip = song.create_audio_track(-1).clip_slots[0].hold_audio_clip(16.0)
     for name, beats in (("length", 32.0), ("end_time", 32.0)):

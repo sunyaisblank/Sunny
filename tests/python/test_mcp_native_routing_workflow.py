@@ -40,7 +40,6 @@ def routing_workflow(request, monkeypatch):
     workflow.routing_type_clamp = False
     original_create = Song.create_return_track
     original_midi_create = Song.create_midi_track
-    original_types = Track._output_types
     type_property, channel_property = Track.output_routing_type, Track.output_routing_channel
 
     class NativeSend(Parameter):
@@ -100,24 +99,14 @@ def routing_workflow(request, monkeypatch):
         complete_sends(current, protected)
         return result
 
-    def output_types(track):
-        result = original_types(track)
-        if track.has_audio_output:
-            result += [
-                (
-                    ("current_group", id(group)),
-                    group.name,
-                    RoutingTypeCategory.parent_group_track,
-                    group,
-                )
-                for group in track._song.tracks
-                if group._kind == "group" and group is not track
-            ]
-        return result
+    def destination(track, value):
+        # Live names no attached_object on the output to a Track's own Group.
+        parent = value.category == RoutingTypeCategory.parent_group_track
+        return track.group_track if parent else value.attached_object
 
     def write_type(track, value):
         assert threading.get_ident() == workflow.main_thread._thread.ident
-        workflow.native_route_calls.append((track, "output_type", value.attached_object))
+        workflow.native_route_calls.append((track, "output_type", destination(track, value)))
         if not workflow.routing_type_clamp:
             type_property.__set__(track, value)
 
@@ -128,7 +117,6 @@ def routing_workflow(request, monkeypatch):
 
     monkeypatch.setattr(Song, "create_return_track", create)
     monkeypatch.setattr(Song, "create_midi_track", create_midi)
-    monkeypatch.setattr(Track, "_output_types", output_types)
     monkeypatch.setattr(
         Track,
         "output_routing_type",
@@ -263,7 +251,7 @@ def _native_group(workflow, members, name="Current native strings"):
     group = Track(song, name, "group")
     song._tracks.append(group)
     for member in members:
-        member._group = group
+        member._join_group(group)
     return group
 
 
@@ -545,16 +533,20 @@ def test_group_bootstrap_grants_only_hierarchy_then_separate_clip_adoption(routi
             expected_project_revision=_revision(client),
         )
         assert ordinary["success"] is False and workflow.native_apply_calls == [], ordinary
-        _refresh_clip(client)
+        # Live selected the Group when the Track entered it; let the Track leave that output first.
+        _external_baseline(client, track)
         group_route_id = _destination_id(
             _routing_candidates(client), "track", workflow.live.song.tracks.index(group)
         )
         preview = _routing_preview(client, "output_type", route_identifier=group_route_id)
         applied = _routing_apply(client, "output_type", preview, route_identifier=group_route_id)
         _, evidence = _evidence(applied)
-        assert (
-            evidence["desired_match"] is True and track.output_routing_type.attached_object is group
-        )
+        assert evidence["desired_match"] is True and workflow.native_route_calls == [
+            (track, "output_type", group)
+        ]
+        selected = track.output_routing_type
+        assert selected.category == RoutingTypeCategory.parent_group_track
+        assert selected.attached_object is None and track.group_track is group
         assert _literal_notes(clip) == notes and tuple(track._devices) == devices
         # Equal name/index does not transfer this private Group grant to a
         # replacement native object, even after a previous successful ACK.
@@ -567,6 +559,40 @@ def test_group_bootstrap_grants_only_hierarchy_then_separate_clip_adoption(routi
         denied = _route(client, "preview", "adopt_group", **arguments)
         assert denied["success"] is False and "replacement" in denied["error"], denied
         assert len(workflow.native_route_calls) == 1 and workflow.native_return_calls == []
+
+
+def test_a_native_refusal_reaches_the_caller_with_its_reason(routing_workflow):
+    """The product's own message once stood in place of what the bridge had said (#30)."""
+    workflow = routing_workflow
+    with workflow.process() as client:
+        track, clip = _create_source(client, workflow)
+        mute = {"part_id": 1, "static_mixer": {"domains": ["mute"]}}
+
+        def refused(tool):
+            if tool == "plan":
+                result = client.call(
+                    "project_realization_plan",
+                    score_id=1,
+                    expected_project_revision=_revision(client),
+                    parts=[mute],
+                    routing=[],
+                )
+            else:
+                result = _preview(client) if tool == "adoption" else _mixer_preview(client, tool)
+            assert result["success"] is False, result
+            return result["error"]
+
+        inject(clip, "looping", 1)
+        reason = "invalid Boolean looping"
+        for tool in ("plan", "adoption", ["mute"]):
+            assert reason in refused(tool), tool
+        inspected = _ok(client, "project_realization_inspect", score_id=1, part_id=1)
+        assert reason in inspected["native_observation_error"], inspected
+        inject(clip, "looping", False)
+
+        _native_group(workflow, (track,))
+        for tool in ("adoption", ["mute"]):
+            assert "exact current Group grant" in refused(tool), tool
 
 
 def test_explicit_new_group_association_retires_stale_private_cohort_not_history(routing_workflow):

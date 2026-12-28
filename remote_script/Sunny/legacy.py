@@ -812,12 +812,16 @@ class LegacyAuthority:
             and command["name"] == "name"
             and record["target"]["kind"] in {"track", "return_track"}
         ):
+            from .managed_routing import parent_group, route_target
+
             target = record["target"]["object"]
             for path, before in tuple(graph.routing.items()):
-                after = graph.routing_state(graph.node(path)["object"])
+                track = graph.node(path)["object"]
+                after = graph.routing_state(track)
+                group = parent_group(track, before["types"])
                 expected = copy.deepcopy(before["snapshot"])
                 for index, option in enumerate(before["types"]):
-                    if _same(getattr(option, "attached_object", None), target):
+                    if _same(route_target(option, group), target):
                         descriptor = self.owner._handler._routing_dictionary(
                             after["types"][index], "available_output_routing_types"
                         )

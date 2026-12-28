@@ -323,11 +323,14 @@ bool valid_clip(const json& clip,
         !valid_finite_number(clip.at("end_time")) || !valid_finite_number(clip.at("loop_start")) ||
         !valid_finite_number(clip.at("loop_end")) ||
         clip.at("loop_end").get<double>() <= clip.at("loop_start").get<double>() ||
-        clip.at("end_marker").get<double>() < clip.at("start_marker").get<double>() ||
-        !clip.at("looping").is_boolean() || !clip.at("muted").is_boolean() ||
-        !clip.at("has_envelopes").is_boolean() || !clip.at("is_playing").is_boolean() ||
-        !clip.at("is_recording").is_boolean() || !clip.at("is_overdubbing").is_boolean() ||
-        !clip.at("is_triggered").is_boolean() || !clip.at("will_record_on_start").is_boolean() ||
+        !clip.at("looping").is_boolean() ||
+        // Live lets an unlooped Clip start past its end_marker, which it does not play to.
+        (clip.at("looping").get<bool>() &&
+         clip.at("end_marker").get<double>() < clip.at("start_marker").get<double>()) ||
+        !clip.at("muted").is_boolean() || !clip.at("has_envelopes").is_boolean() ||
+        !clip.at("is_playing").is_boolean() || !clip.at("is_recording").is_boolean() ||
+        !clip.at("is_overdubbing").is_boolean() || !clip.at("is_triggered").is_boolean() ||
+        !clip.at("will_record_on_start").is_boolean() ||
         (live_11_content_state_available
              ? (!clip.at("is_session_clip").is_boolean() ||
                 !clip.at("is_session_clip").get<bool>() || !valid_u32(clip.at("launch_mode")) ||
@@ -348,7 +351,7 @@ bool valid_clip(const json& clip,
         (live_11_content_state_available ? !clip.at("has_groove").is_boolean()
                                          : !clip.at("has_groove").is_null()))
         return false;
-    // Unwarped audio may state its extent in seconds, so audio is exempt.
+    // Unwarped audio states its markers in seconds but its length in beats, so audio is exempt.
     if (clip.at("is_midi_clip").get<bool>() && !clip.at("looping").get<bool>() &&
         !valid_unlooped_extent(clip))
         return false;

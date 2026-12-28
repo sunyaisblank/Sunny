@@ -44,12 +44,15 @@ Result<ManagedEnvelopeReplacementPreview>
 preview_managed_envelope_replacement(const ManagedBridgeContext& context,
                                      const ManagedBindingReceipt& binding,
                                      const json& lane,
-                                     LomTransport& transport) {
+                                     LomTransport& transport,
+                                     std::optional<std::string>* native_reason) {
     auto request = make_managed_envelope_replacement_preview_request(context, binding, lane);
     if (!request) return std::unexpected(request.error());
     const auto response = transport.send(*request);
-    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value))
+    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
+        if (native_reason) *native_reason = response.error;
         return std::unexpected(ErrorCode::ProtocolError);
+    }
     auto preview = managed_envelope_replacement_preview_from_json(std::get<json>(*response.value));
     if (!preview || preview->context.bridge_instance != context.bridge_instance ||
         preview->context.document_token != context.document_token ||

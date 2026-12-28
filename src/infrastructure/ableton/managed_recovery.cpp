@@ -161,12 +161,15 @@ Result<ManagedAdoptionPreview> preview_managed_adoption(const ManagedBridgeConte
                                                         const std::string& project,
                                                         const std::string& binding,
                                                         const json& selector,
-                                                        LomTransport& transport) {
+                                                        LomTransport& transport,
+                                                        std::optional<std::string>* native_reason) {
     const auto request = make_managed_adoption_preview_request(context, project, binding, selector);
     if (!request) return std::unexpected(request.error());
     const auto response = transport.send(*request);
-    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value))
+    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
+        if (native_reason) *native_reason = response.error;
         return std::unexpected(ErrorCode::ProtocolError);
+    }
     const auto parsed = managed_adoption_preview_from_json(std::get<json>(*response.value));
     if (!parsed || parsed->context.bridge_instance != context.bridge_instance ||
         parsed->context.document_token != context.document_token ||

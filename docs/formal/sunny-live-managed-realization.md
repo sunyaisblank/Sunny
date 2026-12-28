@@ -176,7 +176,9 @@ managed operations write and read back both `loop_end` and `end_marker`, for gro
 shrinkage. An earlier Sunny moved `end_marker` alone; its geometry receipts stay valid history. A
 retained Clip whose played end differs from `clip_end` is reported as
 `played_end_repair_required`, refuses new Step envelopes, and is repaired by the next update even
-when its requested geometry otherwise matches.
+when its requested geometry otherwise matches. Live lets an unlooped Clip start past its
+`end_marker`. Such a Clip is observed like any other, but it does not start at beat 0, so managed
+operations and Step envelopes refuse it, and it alone.
 
 ## 4. Source evidence and host obligations
 

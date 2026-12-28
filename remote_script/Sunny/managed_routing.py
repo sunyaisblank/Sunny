@@ -25,6 +25,8 @@ GROUP_PREVIEW_METHOD = "sunny_managed_preview_group"
 APPLY_METHOD = "sunny_managed_apply_routing"
 MAX_PREVIEWS = 256
 MAX_TRACKS = 256
+# RoutingTypeCategory of the output to a Track's own Group, measured in Live 12.4.5.
+PARENT_GROUP_CATEGORY = 5
 KINDS = (
     "create_return",
     "adopt_return",
@@ -48,6 +50,33 @@ def _hash_id(value: Any) -> bool:
         type(value) is str
         and re.fullmatch(r"0|-?[1-9][0-9]{0,18}", value)
         and -(1 << 63) <= int(value) < (1 << 63)
+    )
+
+
+def parent_group(track: Any, types: Any) -> Any:
+    """Return the Group behind the one advertised output that Live marks as the parent Group.
+
+    Live names no attached_object on that output (#28), so the Track's own group_track
+    states which Group it is. The name of the output is never evidence.
+    """
+    rows = [item for item in types if _is_parent_group(item)]
+    if len(rows) != 1 or track.is_grouped is not True:
+        return None
+    return track.group_track
+
+
+def route_target(route: Any, group: Any) -> Any:
+    """Return the Track that an output names, or that parent_group() found for it."""
+    attached = getattr(route, "attached_object", None)
+    return group if attached is None and _is_parent_group(route) else attached
+
+
+def _is_parent_group(route: Any) -> bool:
+    category = getattr(route, "category", None)
+    return (
+        isinstance(category, int)
+        and not isinstance(category, bool)
+        and category == PARENT_GROUP_CATEGORY
     )
 
 
@@ -259,10 +288,23 @@ class ManagedRouting:
         found = named(destinations.get(getattr(attached, "_live_ptr", None), ()))
         return found or named(entry for entries in destinations.values() for entry in entries)
 
+    def _parent_group(self, track: Any, types: Any, song: Any, destinations: Any) -> Any:
+        """Return the immediate parent Group of a Track, only if it is a Track of this Set."""
+        group = parent_group(track, types)
+        if group is None:
+            return None
+        named = self._named_destinations(group, destinations)
+        return group if [item["kind"] for item in named] == ["track"] else None
+
+    def _output_target(self, track: Any, route: Any, song: Any) -> Any:
+        """Return the Track that one output of this Track feeds, or None if Live names none."""
+        types = self._objects(track.available_output_routing_types)
+        return route_target(route, self._parent_group(track, types, song, self._destinations(song)))
+
     def _route(
-        self, value: Any, *, channel: bool, song: Any, destinations: Any = None
+        self, value: Any, *, channel: bool, song: Any, group: Any = None, destinations: Any = None
     ) -> dict[str, Any]:
-        """Hash is in-epoch selection only; target identity uses attached_object."""
+        """Hash is in-epoch selection only; target identity uses route_target()."""
         name = value.display_name
         identifier = str(hash(value))
         wire = self.registry._handler._routing_dictionary(
@@ -278,10 +320,7 @@ class ManagedRouting:
             raise RuntimeError("RoutingUnavailable: actual native route descriptor is invalid")
         target = None
         if not channel:
-            try:
-                attached = value.attached_object
-            except AttributeError:
-                attached = None
+            attached = route_target(value, group)
             if attached is not None:
                 import Live
 
@@ -305,11 +344,15 @@ class ManagedRouting:
     def _routes(
         self, track: Any, song: Any, destinations: Any
     ) -> tuple[dict[str, Any], tuple[Any, ...]]:
-        def route(value: Any, channel: bool) -> dict[str, Any]:
-            return self._route(value, channel=channel, song=song, destinations=destinations)
-
         types = self._objects(track.available_output_routing_types)
         channels = self._objects(track.available_output_routing_channels)
+        group = self._parent_group(track, types, song, destinations)
+
+        def route(value: Any, channel: bool) -> dict[str, Any]:
+            return self._route(
+                value, channel=channel, song=song, group=group, destinations=destinations
+            )
+
         if not any(
             self.registry._same(track.output_routing_type, item) for item in types
         ) or not any(self.registry._same(track.output_routing_channel, item) for item in channels):
@@ -514,7 +557,7 @@ class ManagedRouting:
                     item for item in types if str(hash(item)) == intent["route_identifier"]
                 ]
                 if len(candidates) != 1 or not self.registry._same(
-                    getattr(candidates[0], "attached_object", None), destination
+                    self._output_target(track, candidates[0], song), destination
                 ):
                     raise RuntimeError(
                         "TargetAssociationUnavailable: actual advertised route "
@@ -523,7 +566,7 @@ class ManagedRouting:
                 selected = candidates[0]
             else:
                 if not self.registry._same(
-                    getattr(track.output_routing_type, "attached_object", None), destination
+                    self._output_target(track, track.output_routing_type, song), destination
                 ):
                     raise RuntimeError(
                         "TargetAssociationUnavailable: current actual output destination differs"
@@ -536,10 +579,10 @@ class ManagedRouting:
                 if len(candidates) != 1:
                     raise RuntimeError("RoutingUnavailable: current channel absent/ambiguous")
                 selected = candidates[0]
-            return {"route": self._route(selected, channel=kind == "output_channel", song=song)}, (
-                selected,
-                destination,
+            route = self._route(
+                selected, channel=kind == "output_channel", song=song, group=destination
             )
+            return {"route": route}, (selected, destination)
         selected = self._returns.get((request["project_key"], intent["aux_key"]))
         matches = [
             index
@@ -1505,8 +1548,9 @@ class ManagedRouting:
                 record["track"],
                 "output_routing_type" if kind == "output_type" else "output_routing_channel",
             )
+            track = record["track"]
             return self.registry._same(selected, objects[0]) and self.registry._same(
-                getattr(record["track"].output_routing_type, "attached_object", None), objects[1]
+                self._output_target(track, track.output_routing_type, song), objects[1]
             )
         return False
 

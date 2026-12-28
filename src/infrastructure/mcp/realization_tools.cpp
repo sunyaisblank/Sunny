@@ -403,16 +403,25 @@ ManagedDeviceAdoptionSelection effect_inspection_selection(const NativeEffectPla
     return selected;
 }
 
+/** Keep the bridge's own reason beside the product's message, so that neither hides the other. */
+std::string with_native_reason(const std::string& message,
+                               const std::optional<std::string>& reason) {
+    return reason && !reason->empty() ? message + ": " + *reason : message;
+}
+
 std::optional<json>
 inspect_current_device_intent(const ManagedBridgeContext& context,
                               const ManagedBindingReceipt& binding,
                               std::span<const ManagedDeviceAdoptionSelection> selections,
-                              LomTransport& transport) {
+                              LomTransport& transport,
+                              std::optional<std::string>* native_reason = nullptr) {
     const auto request = make_managed_device_inspection_request(context, binding, selections);
     if (!request) return std::nullopt;
     const auto response = transport.send(*request);
-    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value))
+    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
+        if (native_reason) *native_reason = response.error;
         return std::nullopt;
+    }
     const auto& raw = std::get<json>(*response.value);
     const auto parsed = parse_managed_device_inspection(*request, context, raw);
     if (!parsed) return std::nullopt;
@@ -950,8 +959,12 @@ ManagedBindingReceipt current_native_baseline(const RealizationStore& store,
         binding.context.document_token != context.document_token)
         throw std::runtime_error(
             "Explicitly adopt current Clip and selected Device authority after reopening the Set");
-    const auto observed =
-        observe_managed_binding(context, binding.project_key, binding.binding_key, transport);
+    std::optional<std::string> reason;
+    const auto observed = observe_managed_binding(
+        context, binding.project_key, binding.binding_key, transport, &reason);
+    if (reason)
+        throw std::runtime_error(
+            with_native_reason("Actual current native cohort cannot be observed", reason));
     const auto actual =
         observed ? managed_observed_binding(*observed)
                  : Result<ManagedBindingReceipt>{std::unexpected(ErrorCode::ProtocolError)};
@@ -1320,15 +1333,18 @@ json prepare_project_realization(const McpSession& session,
                 std::ranges::find(selected.at("static_mixer").at("domains"), json("pan")) !=
                 selected.at("static_mixer").at("domains").end();
         if (static_pan || selected.contains("pan_lane")) {
+            std::optional<std::string> reason;
             const auto sampled = sample_managed_envelope(*context,
                                                          binding.project_key,
                                                          binding.binding_key,
                                                          {{"kind", "panning"}},
                                                          {0.0},
-                                                         *transport);
+                                                         *transport,
+                                                         &reason);
             if (!sampled || sampled->binding.outcome != ManagedObservationOutcome::Observed)
-                throw std::runtime_error(
-                    "Selected native pan envelope cannot be observed before project admission");
+                throw std::runtime_error(with_native_reason(
+                    "Selected native pan envelope cannot be observed before project admission",
+                    reason));
             const auto sampled_binding = managed_observed_binding(sampled->binding);
             if (!sampled_binding || native_observation_fields(sampled_binding->observation) !=
                                         native_observation_fields(binding.observation))
@@ -1457,7 +1473,8 @@ json prepare_project_realization(const McpSession& session,
         if (!request) throw std::runtime_error("Current Return cohort cannot be inspected");
         const auto response = transport->send(*request);
         if (!response.success || !response.value || !std::holds_alternative<json>(*response.value))
-            throw std::runtime_error("Current Return cohort is unavailable");
+            throw std::runtime_error(
+                with_native_reason("Current Return cohort is unavailable", response.error));
         const auto candidates =
             parse_managed_routing_candidates(*request, *context, std::get<json>(*response.value));
         if (!candidates) throw std::runtime_error("Actual current Return cohort is malformed");
@@ -1783,11 +1800,13 @@ json verify_project_realization(const McpSession& session,
                         proof["current_bypassed_display_verified"] = false;
                     }
                 }
+                std::optional<std::string> reason;
                 const auto inspected =
-                    inspect_current_device_intent(*context, binding, devices, *transport);
+                    inspect_current_device_intent(*context, binding, devices, *transport, &reason);
                 if (!inspected)
-                    throw std::runtime_error(
-                        "Final actual selected Device physical intent differs or is unavailable");
+                    throw std::runtime_error(with_native_reason(
+                        "Final actual selected Device physical intent differs or is unavailable",
+                        reason));
                 proof["device_inspection"] = final_device_inspection(*inspected, binding);
                 proof["active_selected_device_physical_intent_verified"] = true;
                 proof["selected_device_physical_intent_verified"] = !bypassed;
@@ -1813,15 +1832,18 @@ json verify_project_realization(const McpSession& session,
                 const auto& points = lane.at("points");
                 const auto [times, expected] =
                     step_lane_samples(points, desired.projection.clip_end);
+                std::optional<std::string> reason;
                 const auto sampled = sample_managed_envelope(*context,
                                                              binding.project_key,
                                                              binding.binding_key,
                                                              lane.at("parameter"),
                                                              times,
-                                                             *transport);
+                                                             *transport,
+                                                             &reason);
                 if (!sampled || sampled->binding.outcome != ManagedObservationOutcome::Observed ||
                     sampled->evidence.at("envelope").at("has_envelope") != true)
-                    throw std::runtime_error("Final selected pan lane cannot be observed");
+                    throw std::runtime_error(
+                        with_native_reason("Final selected pan lane cannot be observed", reason));
                 const auto sampled_binding = managed_observed_binding(sampled->binding);
                 if (!sampled_binding || native_observation_fields(sampled_binding->observation) !=
                                             native_observation_fields(binding.observation))
@@ -2180,7 +2202,8 @@ void register_project_realization_tools(McpServer& server,
                 auto response = transport->send(*request);
                 if (!response.success || !response.value ||
                     !std::holds_alternative<json>(*response.value))
-                    return decline("Actual static Mixer preview is unavailable");
+                    return decline(with_native_reason("Actual static Mixer preview is unavailable",
+                                                      response.error));
                 const auto& raw = std::get<json>(*response.value);
                 auto preview = parse_managed_static_mixer_preview(*request, *context, raw);
                 if (!preview ||
@@ -2311,7 +2334,8 @@ void register_project_realization_tools(McpServer& server,
                 auto response = transport->send(*request);
                 if (!response.success || !response.value ||
                     !std::holds_alternative<json>(*response.value))
-                    return decline("Actual removed-Part mute preview is unavailable");
+                    return decline(with_native_reason(
+                        "Actual removed-Part mute preview is unavailable", response.error));
                 auto preview = parse_managed_static_mixer_preview(
                     *request, *context, std::get<json>(*response.value));
                 if (!preview || !projection_matches(desired.encoded, preview->observation))
@@ -2552,8 +2576,12 @@ void register_project_realization_tools(McpServer& server,
                 auto candidate = owning_lane(session, arguments, transport);
                 auto context = managed_bridge_context(*transport);
                 if (!context) return decline("Current native context is unavailable");
+                std::optional<std::string> reason;
                 auto preview = preview_managed_envelope_replacement(
-                    *context, candidate.binding, candidate.lane, *transport);
+                    *context, candidate.binding, candidate.lane, *transport, &reason);
+                if (reason)
+                    return decline(
+                        with_native_reason("Current selected lane preview is unavailable", reason));
                 if (!preview || !projection_matches(candidate.desired.encoded,
                                                     preview->evidence.at("observation")))
                     return decline("Current selected lane preview is unavailable or differs from "
@@ -2765,8 +2793,12 @@ void register_project_realization_tools(McpServer& server,
                                                            prior->intent.desired_projection,
                                                            binding.observation));
                 if (projection_matches(desired.encoded, binding.observation)) {
-                    auto observed = observe_managed_binding(
-                        binding.context, binding.project_key, binding.binding_key, *transport);
+                    std::optional<std::string> reason;
+                    auto observed = observe_managed_binding(binding.context,
+                                                            binding.project_key,
+                                                            binding.binding_key,
+                                                            *transport,
+                                                            &reason);
                     auto actual = observed ? managed_observed_binding(*observed)
                                            : Result<ManagedBindingReceipt>{
                                                  std::unexpected(ErrorCode::ProtocolError)};
@@ -2784,6 +2816,7 @@ void register_project_realization_tools(McpServer& server,
                                    {"current_native_state_observed", actual.has_value()},
                                    {"complete_project_realization", false}};
                     if (observed) output["native_observation"] = observed->evidence;
+                    if (reason) output["native_observation_error"] = *reason;
                     return output;
                 }
                 auto context = managed_bridge_context(*transport);
@@ -3122,12 +3155,16 @@ void register_project_realization_tools(McpServer& server,
                 auto desired = recovery_part(session, arguments, *transport);
                 auto context = managed_bridge_context(*transport);
                 if (!context) return decline("Current native context is unavailable");
+                std::optional<std::string> reason;
                 auto preview = preview_managed_adoption(*context,
                                                         project_key(session, desired.score_id),
                                                         binding_key(desired.part_id),
                                                         arguments.at("selector"),
-                                                        *transport);
-                if (!preview) return decline("Current native adoption preview is unavailable");
+                                                        *transport,
+                                                        &reason);
+                if (!preview)
+                    return decline(with_native_reason(
+                        "Current native adoption preview is unavailable", reason));
                 const auto& observation = preview->evidence.at("observation");
                 const bool repair = played_end_needs_repair(desired.encoded, observation);
                 const bool matches = repair || projection_matches(desired.encoded, observation);
@@ -3367,8 +3404,12 @@ void register_project_realization_tools(McpServer& server,
                               "exceeds its owning Clip extent");
                 if (stages->empty()) {
                     auto output = attempt_summary(*prior);
-                    auto observed = observe_managed_binding(
-                        binding.context, binding.project_key, binding.binding_key, *transport);
+                    std::optional<std::string> reason;
+                    auto observed = observe_managed_binding(binding.context,
+                                                            binding.project_key,
+                                                            binding.binding_key,
+                                                            *transport,
+                                                            &reason);
                     auto actual = observed ? managed_observed_binding(*observed)
                                            : Result<ManagedBindingReceipt>{
                                                  std::unexpected(ErrorCode::ProtocolError)};
@@ -3386,6 +3427,7 @@ void register_project_realization_tools(McpServer& server,
                     output["phase_attempt_ids"] = json::array();
                     output["selected_clip_phases_completed"] = unchanged;
                     if (observed) output["native_observation"] = observed->evidence;
+                    if (reason) output["native_observation_error"] = *reason;
                     return output;
                 }
                 // Every stage persists its complete intermediate projection under
@@ -3617,17 +3659,20 @@ void register_project_realization_tools(McpServer& server,
                     output["native_observation_error"] = "Current bridge connection unavailable";
                     return output;
                 }
+                std::optional<std::string> reason;
                 auto observed =
                     observe_managed_binding(attempt->intent.prepared.context,
                                             project_key(session, attempt->intent.score_id.value),
                                             binding_key(attempt->intent.part_id.value),
-                                            *transport);
+                                            *transport,
+                                            &reason);
                 if (observed) {
                     output["native_observation"] = observed->evidence;
                     output["current_native_state_observed"] =
                         observed->outcome == ManagedObservationOutcome::Observed;
                 } else
-                    output["native_observation_error"] = "Current native observation unavailable";
+                    output["native_observation_error"] =
+                        with_native_reason("Current native observation unavailable", reason);
                 return output;
             } catch (const std::exception& failure) {
                 return workflow_failure(failure);

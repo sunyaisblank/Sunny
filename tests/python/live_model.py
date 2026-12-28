@@ -266,18 +266,18 @@ class PanningMode(enum.IntEnum):
 class RoutingTypeCategory(enum.IntEnum):
     """``RoutingType.category``.
 
-    The member names follow Live's ``RoutingTypeCategory``; the numeric values
-    are the model's own, because no public source fixes them (#22). Consumers
-    may rely on the value being a stable ``int`` subclass, not on the numbers.
+    Live 12.4.5 gave 3 for Main, 4 for a Track, 5 for the Track's own Group and 6
+    for ``No Output`` and ``Sends Only``. The other three values were never measured,
+    and no public source fixes them (#22).
     """
 
     external = 0
     rebounce = 1
-    master = 2
-    track = 3
-    parent_group_track = 4
-    none = 5
-    invalid = 6
+    invalid = 2
+    master = 3
+    track = 4
+    parent_group_track = 5
+    none = 6
 
 
 def _enum_setter(enum_type: type[enum.IntEnum]) -> Callable[[Any], enum.IntEnum]:
@@ -1477,6 +1477,13 @@ class Track:
     def group_track(self) -> Track | None:
         return self._group
 
+    def _join_group(self, group: Track) -> None:
+        """Enter a Group. Live then selects the Group as this Track's output."""
+        self._group = group
+        if self.has_audio_output:
+            self._output_type = ("group", id(group))
+            self._output_channel = None
+
     def _members(self) -> list[Track]:
         return [track for track in self._song._tracks if track._group is self]
 
@@ -1590,6 +1597,11 @@ class Track:
             (("master",), "Master", RoutingTypeCategory.master, self._song._master),
             (("external",), "Ext. Out", RoutingTypeCategory.external, None),
         ]
+        if self._group is not None:
+            # Only a member is offered its Group, and Live names no attached_object (#28).
+            group = self._group
+            row = (("group", id(group)), group.name, RoutingTypeCategory.parent_group_track, None)
+            options.insert(1, row)
         for track in self._song._return_tracks:
             if track is not self:
                 options.append((("track", id(track)), track.name, RoutingTypeCategory.track, track))
@@ -2076,7 +2088,7 @@ class Song:
         group = Track(self, f"{position + 1}-Group", "group")
         group._group = members[0]._group
         for member in members:
-            member._group = group
+            member._join_group(group)
         self._tracks.insert(position, group)
         return group
 

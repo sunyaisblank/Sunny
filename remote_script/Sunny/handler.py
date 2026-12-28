@@ -1707,12 +1707,14 @@ class LomHandler:
             loop_start = cls._lom_float(clip.loop_start, "Clip loop_start")
             loop_end = cls._lom_float(clip.loop_end, "Clip loop_end")
             length = cls._lom_float(clip.length, "Clip length")
-            if end_marker < start_marker:
+            # Live lets an unlooped Clip start past its end_marker, which it does not play to.
+            if clip_state["looping"] and end_marker < start_marker:
                 raise RuntimeError("Clip returned inverted start/end markers")
             if loop_end <= loop_start:
                 raise RuntimeError("Clip returned inverted loop points")
             # An unlooped MIDI Clip plays from loop_start to loop_end, whatever its
-            # end_marker. Unwarped audio may state its extent in seconds, so audio is exempt.
+            # end_marker. Unwarped audio states its markers in seconds but its length in beats,
+            # so audio is exempt.
             if (
                 clip_state["is_midi_clip"]
                 and not clip_state["looping"]
@@ -2171,7 +2173,10 @@ class LomHandler:
         start = cls._lom_float(clip.start_marker, "Step envelope clip start")
         end = cls._lom_float(clip.end_marker, "Step envelope clip end")
         if start != 0.0 or end <= start:
-            raise RuntimeError("Step envelopes require the generated marker interval [0, clip_end)")
+            raise RuntimeError(
+                "Step envelopes require the generated marker interval [0, clip_end); Clip "
+                f"{clip.name!r} starts at beat {start:g} and has its end marker at beat {end:g}"
+            )
         if idle:
             for name in (
                 "is_playing",

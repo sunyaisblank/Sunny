@@ -183,6 +183,7 @@ a channel from the newly advertised list. Return Pre/Post policy remains unavail
 enabled per-Aux requests decline before any write. A new Return updates all affected Part guards
 and requires fresh Mixer approval. Existing flat native Groups can be explicitly adopted against
 their complete owning membership; grouped Parts then need their own current Clip approval.
+Live offers a Group as an output only to the Tracks in it, and selects it when a Track is grouped.
 Live puts a Return's letter before its name, so a new Return reads `C-Sunny|...|return`.
 
 Before creating Parts, turn off Auto Load Groove in the Set's Groove Pool. While it is on, Live

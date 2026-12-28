@@ -280,6 +280,13 @@ Read-only routing inspection returns actual current identifiers and attached des
 checked against the retained Part guard and finite native frame. It creates no preview, changes
 no retained baseline and grants no authority. Identifiers are valid only in the observed epoch.
 
+An output's `attached_target` comes from Live's `attached_object`, never from its name. Live 12.4.5
+names no object on the output from a Track to its own Group and marks that output with category 5.
+There the target is the Track's `group_track`, and only if the Track is grouped, exactly one
+advertised output has that category, and the Group is a Track of the Set. Otherwise the target stays
+null and the output cannot be selected. A route to a Group also needs its current Group grant.
+Nested Groups were not measured; only the immediate parent is accepted.
+
 Every routing phase retains the actual Song/Track/Return/mixer/parameter/route cohort. An exact
 Return append preserves old identities, notes, geometry, devices, routes and existing sends;
 validated affected-Part receipts derive later binding guards without a second Store or foreign

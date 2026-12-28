@@ -148,7 +148,7 @@ inline nlohmann::json preview() {
         },
         "output_routing_type": {
           "display_name": "No Output",
-          "identifier": "5:No Output"
+          "identifier": "6:No Output"
         },
         "output_routing_channel": {
           "display_name": "",
@@ -165,7 +165,7 @@ inline nlohmann::json preview() {
       "mpe_note_expression_state_observed": false,
       "follow_actions_state_observed": false
     },
-    "content_fingerprint": "89798824caa96c62e26e10189eae25d325396d8fd8d1ac490058ff40dbd295bb",
+    "content_fingerprint": "c1fe3453b7fad85a69b969864080e2905e97be118c98b06664a3d2aa9613d117",
     "note_identity": {
       "entire_clip_population_observed": true,
       "notes": [
@@ -223,7 +223,7 @@ inline nlohmann::json preview() {
     "existing_envelopes",
     "devices"
   ],
-  "preview_fingerprint": "1a5530ee906da455fc5d019a7b6d96c36910dfd773e534a159ba08de166ba56c"
+  "preview_fingerprint": "072ed3a65496ca754d6942fbd401db9e65cdcf8435ecc17b96657825e4037f26"
 })JSON");
 }
 inline nlohmann::json acknowledgement() {
@@ -355,7 +355,7 @@ inline nlohmann::json acknowledgement() {
       },
       "output_routing_type": {
         "display_name": "No Output",
-        "identifier": "5:No Output"
+        "identifier": "6:No Output"
       },
       "output_routing_channel": {
         "display_name": "",
@@ -372,7 +372,7 @@ inline nlohmann::json acknowledgement() {
     "mpe_note_expression_state_observed": false,
     "follow_actions_state_observed": false
   },
-  "content_fingerprint": "89798824caa96c62e26e10189eae25d325396d8fd8d1ac490058ff40dbd295bb",
+  "content_fingerprint": "c1fe3453b7fad85a69b969864080e2905e97be118c98b06664a3d2aa9613d117",
   "note_identity": {
     "entire_clip_population_observed": true,
     "notes": [
@@ -417,7 +417,7 @@ inline nlohmann::json acknowledgement() {
   "device_identity_fingerprint": "f5b3bc3e201756712c75bc0d5f34d2ea7c280311e1644356fdb9744d06f7d6b5",
   "adoption": {
     "preview_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "preview_fingerprint": "1a5530ee906da455fc5d019a7b6d96c36910dfd773e534a159ba08de166ba56c",
+    "preview_fingerprint": "072ed3a65496ca754d6942fbd401db9e65cdcf8435ecc17b96657825e4037f26",
     "authority_origin": "explicit_adoption",
     "historical_identity_proven": false,
     "allowed_domains": [

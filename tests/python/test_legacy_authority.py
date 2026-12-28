@@ -913,7 +913,8 @@ def _fresh_scope(target):
 def test_a_set_with_a_group_is_captured_and_its_tracks_stay_writable(target):
     """Live refuses to read a Group's arm state, which is then no writable baseline."""
     song = target.live.song
-    group = song.group_tracks(song.tracks[1])
+    # Its audio member is offered the Group as an output, whose name follows the Group's.
+    group = song.group_tracks(song.tracks[1], song.create_audio_track(2))
     position = song.tracks.index(group)
     _fresh_scope(target)
 

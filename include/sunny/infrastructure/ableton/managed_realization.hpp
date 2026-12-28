@@ -124,11 +124,13 @@ struct ManagedBindingObservation {
     nlohmann::json evidence;
 };
 
+/// native_reason receives the bridge's own error when Live refused the read.
 [[nodiscard]] sunny::core::Result<ManagedBindingObservation>
 observe_managed_binding(const ManagedBridgeContext& expected_context,
                         const std::string& project_key,
                         const std::string& binding_key,
-                        LomTransport& transport);
+                        LomTransport& transport,
+                        std::optional<std::string>* native_reason = nullptr);
 [[nodiscard]] sunny::core::Result<ManagedBindingReceipt>
 managed_observed_binding(const ManagedBindingObservation& observation);
 
@@ -141,13 +143,15 @@ struct ManagedEnvelopeObservation {
     nlohmann::json evidence;
 };
 
+/// native_reason receives the bridge's own error when Live refused the read.
 [[nodiscard]] sunny::core::Result<ManagedEnvelopeObservation>
 sample_managed_envelope(const ManagedBridgeContext& expected_context,
                         const std::string& project_key,
                         const std::string& binding_key,
                         const nlohmann::json& parameter,
                         const std::vector<double>& sample_times,
-                        LomTransport& transport);
+                        LomTransport& transport,
+                        std::optional<std::string>* native_reason = nullptr);
 
 [[nodiscard]] sunny::core::Result<ManagedBindingReceipt>
 managed_binding_receipt(const ManagedOperationReceipt& acknowledgement);

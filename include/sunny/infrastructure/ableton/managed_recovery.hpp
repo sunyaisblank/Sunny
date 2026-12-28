@@ -28,12 +28,14 @@ make_managed_adoption_preview_request(const ManagedBridgeContext& context,
                                       const std::string& binding_key,
                                       const nlohmann::json& selector);
 
+/// native_reason receives the bridge's own error when Live refused the read.
 [[nodiscard]] sunny::core::Result<ManagedAdoptionPreview>
 preview_managed_adoption(const ManagedBridgeContext& context,
                          const std::string& project_key,
                          const std::string& binding_key,
                          const nlohmann::json& selector,
-                         LomTransport& transport);
+                         LomTransport& transport,
+                         std::optional<std::string>* native_reason = nullptr);
 
 [[nodiscard]] sunny::core::Result<ManagedAdoptionPreview>
 managed_adoption_preview_from_json(const nlohmann::json& value);
