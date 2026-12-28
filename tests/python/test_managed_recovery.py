@@ -304,8 +304,10 @@ def test_absent_or_ambiguous_tags_and_foreign_names_decline(current: Any) -> Non
             request({"track_tag": current.track.name, "clip_tag": current.clip.name})
         )
     current.track.name = "User piano"
-    with pytest.raises(RuntimeError, match="Sunny names"):
+    with pytest.raises(RuntimeError, match="Sunny names") as refusal:
         current.recovery.preview(request())
+    for name in current.registry._tags("project_a", request()["binding_key"]):
+        assert f"'{name}'" in str(refusal.value)
     assert current.track.name == "User piano" and not current.recovery._previews
 
 
@@ -316,7 +318,7 @@ def test_retained_native_objects_cannot_be_adopted_by_second_binding(current: An
         "track": current.track,
         "clip": current.clip,
     }
-    with pytest.raises(RuntimeError, match="another binding"):
+    with pytest.raises(RuntimeError, match="another binding until Live restarts"):
         adopt(current, preview)
     assert list(current.registry._bindings) == [("other_project", "other_part")]
 

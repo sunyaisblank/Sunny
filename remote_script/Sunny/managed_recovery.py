@@ -147,7 +147,10 @@ class ManagedRecovery:
         # Discovery labels remain actual observed labels in this initial subset.
         # Identical tags on a replacement object still require a fresh adoption.
         if track.name != track_tag or slot.clip.name != clip_tag:
-            raise RuntimeError("AdoptionUnavailable: selected current objects lack the Sunny names")
+            raise RuntimeError(
+                "AdoptionUnavailable: selected current objects lack the Sunny names of this "
+                f"workspace; expected Track '{track_tag}' and Clip '{clip_tag}'"
+            )
         return {
             "track": track,
             "slot": slot,
@@ -356,7 +359,10 @@ class ManagedRecovery:
             if registry._same(retained["track"], record["track"]) or registry._same(
                 retained.get("clip"), record["clip"]
             ):
-                raise RuntimeError("AdoptionUnavailable: current objects belong to another binding")
+                raise RuntimeError(
+                    "AdoptionUnavailable: current objects belong to another binding until Live "
+                    "restarts; save the Set, restart Live and preview again"
+                )
         current = self._capture(song, record)
         if (
             not self._same_devices(record, preview["devices"])

@@ -534,7 +534,17 @@ To continue after that answer:
 1. Reconcile any uncertain operation, then call `workspace_save`.
 2. Start Sunny with a new workspace and load the old one with `workspace_import`.
 3. Save the new workspace in another folder. It receives its own empty history.
-4. Adopt the Parts that are already in Live with `project_realization_preview_adoption`.
+4. Give the Parts that are already in Live the names of the new workspace. Call
+   `project_realization_preview_adoption` for each Part with its Track and slot index. The refusal
+   states the exact Track and Clip names that it expects. Rename both in Live. A Return that Sunny
+   created is named `Sunny|<project key>|<Aux key>|return`: replace its project key, the second
+   field, with the one in the new Track name.
+5. Save the Set and restart Live. Until then, Live's Sunny script keeps the objects for the old
+   workspace and refuses their adoption.
+6. Preview each Part again and adopt it with `project_realization_adopt`. Then approve its Return.
+
+An `attempt_id` from the old history is unknown to the new one. Inspect such an operation with the
+old workspace.
 
 Keep the old folder. It is the only record of the earlier operations.
 

@@ -359,7 +359,7 @@ void validate_ordinary_history(const OrdinaryStoredAttempt& attempt) {
 constexpr const char* capacity_advice =
     "This history stays readable and its operations can still be reconciled. To continue, start "
     "Sunny with a new workspace, load this one with workspace_import, save it in another folder, "
-    "then adopt its Parts from Live with project_realization_preview_adoption.";
+    "then rename and adopt its Parts in Live as docs/operations.md describes.";
 
 RealizationStoredAttempt decode_attempt(json record, const std::string& ns) {
     exact(record,
