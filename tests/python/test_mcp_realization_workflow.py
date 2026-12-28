@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from ledger_records import read_ledger
 from live_model import Clip, LiveSet, MidiNoteVector, Track
 from Sunny import surface as surface_module
 from Sunny.build_identity import BRIDGE_SOURCE_SHA256
@@ -130,7 +131,7 @@ class NativeWorkflow:
                 "sunny_managed_update_static_mixer",
                 "sunny_managed_apply_routing",
             }:
-                records = json.loads(self.history_ledger().read_text())["attempts"]
+                records = read_ledger(self.history_ledger())["attempts"]
                 retained = [
                     record
                     for record in records

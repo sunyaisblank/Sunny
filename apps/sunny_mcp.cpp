@@ -125,9 +125,9 @@ int run_server(const sunny::infrastructure::ClientRuntimeConfiguration& configur
             runtime.store = std::move(*opened);
             runtime.history_error.reset();
         }
-        if (mutation && !runtime.store->native_writes_available())
-            throw std::runtime_error(runtime.store->blocked_reason().value_or(
-                "Native history cannot fence a write durably"));
+        if (mutation)
+            if (const auto refusal = runtime.store->native_write_refusal())
+                throw std::runtime_error(*refusal);
         return runtime.store;
     };
     std::unique_ptr<AuthorityLomTransport> transport;

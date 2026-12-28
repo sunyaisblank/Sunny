@@ -7,9 +7,9 @@ This regression qualifies no actual Live persistence, edition, or DSP behavior.
 from __future__ import annotations
 
 import copy
-import json
 
 import pytest
+from ledger_records import read_ledger
 from test_mcp_native_device_workflow import _source, _timbre
 from test_mcp_native_device_workflow import device_workflow as device_workflow
 from test_mcp_native_effect_workflow import _native_writes
@@ -17,7 +17,7 @@ from test_mcp_realization_workflow import _author, _literal_notes, _ok, _realize
 
 
 def _attempts(workflow):
-    return json.loads(workflow.history_ledger().read_text())["attempts"]
+    return read_ledger(workflow.history_ledger())["attempts"]
 
 
 @pytest.mark.parametrize("changed_source", [False, True])

@@ -186,7 +186,8 @@ class FailAtTransport final : public LomTransport {
                                     0,
                                     std::string(32, '1')});
     }
-    sunny::core::Result<void> activate_legacy_workflow(const LegacyWorkflowRecipe&) override {
+    std::expected<void, std::string>
+    activate_legacy_workflow(const LegacyWorkflowRecipe&) override {
         return {};
     }
 

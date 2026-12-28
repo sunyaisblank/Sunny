@@ -15,8 +15,12 @@
 
 namespace sunny::infrastructure {
 
-inline constexpr int REALIZATION_STORE_SCHEMA_VERSION = 3;
-inline constexpr std::size_t REALIZATION_STORE_MAX_BYTES = 64 * 1024 * 1024;
+inline constexpr int REALIZATION_STORE_SCHEMA_VERSION = 4;
+inline constexpr std::size_t REALIZATION_STORE_MAX_BYTES = 128 * 1024 * 1024;
+/// Space that a fence leaves free, so that the largest admissible evidence of the operation it
+/// permits can still be saved: one complete bridge reply in its stored form, and the small
+/// fields of every receipt and binding that the attempt can hold.
+[[nodiscard]] std::size_t realization_store_evidence_reserve() noexcept;
 inline constexpr std::size_t REALIZATION_STORE_MAX_ATTEMPTS = 4096;
 inline constexpr std::size_t REALIZATION_STORE_MAX_EVIDENCE = 64;
 
@@ -69,6 +73,31 @@ struct RealizationStoredAttempt {
     // authority.
 };
 
+/** What the store keeps in memory for every managed attempt. The complete record is decoded by
+ * RealizationStore::find. The receipt fields describe the last evidence, or the original
+ * request when there is none. */
+struct RealizationAttemptSummary {
+    sunny::core::ScoreId score_id;
+    sunny::core::PartId part_id;
+    std::uint64_t dispatch_ordinal = 0;
+    std::string method;
+    std::string routing_kind; // intent kind of a routing operation, otherwise empty
+    ManagedBridgeContext context;
+    LomDeliveryState delivery = LomDeliveryState::NotSent;
+    ManagedOperationOutcome outcome = ManagedOperationOutcome::Prepared;
+    bool journal_retained = false;
+    bool bound = false;
+
+    [[nodiscard]] bool group_only() const noexcept { return routing_kind == "adopt_group"; }
+    [[nodiscard]] bool no_effect() const noexcept {
+        return outcome == ManagedOperationOutcome::Declined ||
+               (outcome == ManagedOperationOutcome::NotSent &&
+                delivery == LomDeliveryState::NotSent && !journal_retained);
+    }
+};
+[[nodiscard]] RealizationAttemptSummary
+summarize_realization_attempt(const RealizationStoredAttempt& attempt);
+
 /** Returned only after a fresh fence is confirmed durable. Consumed at most
  * once. The product facade owns the one native send using the taken original
  * Prepared receipt. */
@@ -90,6 +119,12 @@ struct OrdinaryStoredAttempt {
     OrdinaryClipReceipt prepared;
     std::uint64_t dispatch_ordinal = 0;
     std::vector<OrdinaryClipReceipt> evidence;
+};
+
+struct OrdinaryAttemptSummary {
+    std::uint64_t dispatch_ordinal = 0;
+    std::string action;
+    OrdinaryClipOutcome outcome = OrdinaryClipOutcome::Prepared; // of the last evidence
 };
 
 /** A restored record cannot produce this one-shot native send capability. */
@@ -117,6 +152,12 @@ struct LegacyStoredWorkflow {
     std::string state = "unresolved";
     std::optional<std::string> disposition = std::nullopt;
     std::vector<LegacyStoredChild> children;
+};
+struct LegacyWorkflowSummary {
+    std::string kind;
+    std::string intent_fingerprint;
+    std::string state;
+    std::vector<std::string> operation_ids; // one for each fenced child, in order
 };
 class LegacyDispatchPermit {
   public:
@@ -164,14 +205,15 @@ class RealizationStore {
 
     [[nodiscard]] const std::string& workspace_namespace() const noexcept;
     [[nodiscard]] const std::filesystem::path& directory() const noexcept;
-    // Views/pointers remain valid until the next successful record publication.
-    [[nodiscard]] const std::map<std::string, RealizationStoredAttempt>& attempts() const noexcept;
-    [[nodiscard]] const RealizationStoredAttempt*
-    find(const std::string& attempt_id) const noexcept;
-    [[nodiscard]] const std::map<std::string, OrdinaryStoredAttempt>&
+    // The summaries remain valid until the next successful record publication. A found record is
+    // decoded for its caller, who may keep it for as long as it is needed.
+    [[nodiscard]] const std::map<std::string, RealizationAttemptSummary>& attempts() const noexcept;
+    [[nodiscard]] std::shared_ptr<const RealizationStoredAttempt>
+    find(const std::string& attempt_id) const;
+    [[nodiscard]] const std::map<std::string, OrdinaryAttemptSummary>&
     ordinary_attempts() const noexcept;
-    [[nodiscard]] const OrdinaryStoredAttempt*
-    find_ordinary(const std::string& attempt_id) const noexcept;
+    [[nodiscard]] std::shared_ptr<const OrdinaryStoredAttempt>
+    find_ordinary(const std::string& attempt_id) const;
     [[nodiscard]] RealizationStoreResult<OrdinaryDispatchPermit>
     fence_ordinary(const OrdinaryClipReceipt& prepared, const RealizationStoreIoFault& fault = {});
     [[nodiscard]] RealizationStoreResult<void>
@@ -180,9 +222,13 @@ class RealizationStore {
                              const RealizationStoreIoFault& fault = {});
     [[nodiscard]] bool native_writes_available() const noexcept;
     [[nodiscard]] const std::optional<std::string>& blocked_reason() const noexcept;
+    // Why no fresh native write can be fenced, and what to do about it; empty when one can.
+    [[nodiscard]] std::optional<std::string> native_write_refusal() const;
     [[nodiscard]] RealizationStoreResult<std::string> new_attempt_id() const;
-    [[nodiscard]] const std::map<std::string, LegacyStoredWorkflow>&
+    [[nodiscard]] const std::map<std::string, LegacyWorkflowSummary>&
     legacy_workflows() const noexcept;
+    [[nodiscard]] std::shared_ptr<const LegacyStoredWorkflow>
+    find_legacy_workflow(const std::string& workflow_id) const;
     [[nodiscard]] bool has_unresolved_legacy_workflow() const noexcept;
     [[nodiscard]] RealizationStoreResult<void> fence_legacy_workflow(
         const std::string&, const LegacyWorkflowRecipe&, const RealizationStoreIoFault& fault = {});

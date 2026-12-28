@@ -133,6 +133,50 @@ A crash after native mutation but before receipt persistence therefore leaves a 
 Uncertain or partial outcomes block another mutation of that binding until reconciliation;
 proven pre-mutation declines retain evidence without permanently preventing later explicit edits.
 
+### Ledger file
+
+`ledger.json` is compact UTF-8 JSON. Schema 4 has exactly these members, written in this order:
+
+| Member | Value |
+|---|---|
+| `format` | `sunny-realization-ledger` |
+| `schema_version` | `4` |
+| `workspace_namespace` | The namespace of the directory |
+| `content` | List of `[digest, value]` entries |
+| `attempts` | Managed records |
+| `ordinary_attempts` | Ordinary Clip records |
+| `legacy_workflows` | Legacy workflow records with their commands |
+
+A value inside a record whose compact text takes 512 bytes or more is stored once in `content`. The
+record holds the reference `{"@": digest}` in its place. The digest is the lowercase SHA-256 of the
+compact text of the stored value. A stored value can hold references too. An ordinary object with one
+key that consists only of `@` characters gains one more `@`, so data never looks like a reference.
+Records, and their lists of evidence, bindings and commands, always stand in their own place.
+
+A reader refuses the file unless every rule holds:
+
+- each entry matches its digest, takes at least 512 bytes and occurs once;
+- each reference names an earlier entry, so references cannot form a cycle;
+- each entry is used;
+- no value of 512 bytes or more stands where a reference belongs;
+- one record expands to at most 256 MiB, 2^26 values and 32 levels;
+- all records together expand to at most 4 GiB and 2^28 values.
+
+The records are then checked in their expanded form. Integers and floating-point numbers stay
+distinct. Schemas 1 to 3 hold complete records without `content`. They open unchanged, and the next
+publication writes schema 4.
+
+One publication validates each new or changed record in full, including the stored form that it
+writes. Other records were validated when the store opened, and the comparison with the bytes last
+read guards them.
+
+The file takes at most 128 MiB, 4,096 operations and 4,096 legacy workflows. Managed records,
+ordinary records and the fenced commands of legacy workflows each count as operations. Before a
+fence is published, the store checks the count. It also checks that the file could still take the
+largest reply of the native transport as evidence. A refused fence changes nothing in the file and
+sends nothing to Live. Evidence that still cannot be saved is reported, and the attempt stays
+query-only.
+
 Opening an older snapshot of the same namespace preserves the live store handle and operational
 history location. A conflicting saved location is refused before authored publication. Import
 merges authored documents into the current native namespace. Saving a copy retains the original

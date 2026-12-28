@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
+from ledger_records import read_ledger
 from test_mcp_realization_workflow import NativeWorkflow, _author, _literal_notes, _ok, _realize
 
 
@@ -159,14 +158,14 @@ def test_existing_chord_cardinality_change_is_declined_before_dispatch(populatio
         _author(client, workflow)
         assert _realize(client, "project_realization_create")["success"]
         clip = workflow.live.song.tracks[1].clip_slots[0].clip
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         _insert(client, "E", {"n": 0, "d": 1}, {"n": 1, "d": 4})
         declined = _realize(client, "project_realization_update")
         assert (
             declined["success"] is False
             and "UnsupportedChordCardinalityRevision" in declined["error"]
         )
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
         assert _literal_notes(clip) == [(1, 60, 0.0, 1.0, 80.0), (2, 67, 2.0, 0.5, 72.0)]
     assert workflow.managed_calls.count("sunny_managed_revise_note_population") == 0
 
@@ -200,6 +199,6 @@ def test_managed_product_version_matrix_rejects_unreviewed_versions_before_fence
             assert len(workflow.live.song.tracks) == 2
         else:
             assert result["success"] is False and "reviewed Live" in result["error"], result
-            assert json.loads(workflow.history_ledger().read_text())["attempts"] == []
+            assert read_ledger(workflow.history_ledger())["attempts"] == []
             assert workflow.managed_calls.count("sunny_managed_create_clip") == 0
             assert len(workflow.live.song.tracks) == 1

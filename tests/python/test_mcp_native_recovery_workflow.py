@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 
+from ledger_records import read_ledger
 from live_model import Clip
 from test_mcp_native_device_workflow import (
     _source,
@@ -123,13 +124,13 @@ def test_fresh_current_adoption_retains_unknown_epoch_history_and_revises_new_id
         assert preview["success"] and preview["eligible_for_explicit_adoption"], preview
         assert preview["authority_granted"] is False and preview["mutation_dispatched"] is False
         assert preview["historical_native_identity_restored"] is False
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         unapproved = _adopt(restarted, preview["preview"], explicit=False)
         assert unapproved["success"] is False
         forged = copy.deepcopy(preview["preview"])
         forged["observation"]["note_identity"]["notes"][0]["note_id"] = 500
         assert _adopt(restarted, forged)["success"] is False
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
         adopted = _adopt(restarted, preview["preview"])
         assert adopted["success"] and adopted["history_saved"], adopted
         assert adopted["receipt"]["journal"]["native_mutation_started"] is False
@@ -183,10 +184,10 @@ def test_same_epoch_native_note_drift_needs_authored_match_and_explicit_refresh(
         clip._notes[1].velocity = 64.0
         mismatch = _preview(client)
         assert mismatch["success"] and mismatch["eligible_for_explicit_adoption"] is False
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         declined = _adopt(client, mismatch["preview"])
         assert declined["success"] is False and "authored Score" in declined["error"]
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
         c_event = _events(client)[0]
         _ok(client, "score_modify_note", score_id=1, event_id=c_event["id"], velocity=64)
         matched = _preview(client)

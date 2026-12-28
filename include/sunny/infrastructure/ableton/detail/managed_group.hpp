@@ -9,6 +9,11 @@
 #include <sunny/infrastructure/ableton/managed_realization.hpp>
 
 namespace sunny::infrastructure::managed_detail {
+/// Whether this observation closes as the current binding of these logical keys.
+[[nodiscard]] bool binding_closed(const ManagedBridgeContext& context,
+                                  const nlohmann::json& project_key,
+                                  const nlohmann::json& binding_key,
+                                  const nlohmann::json& observation);
 
 inline constexpr std::size_t maximum_group_members = 256;
 

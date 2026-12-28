@@ -26,22 +26,22 @@ std::string hexadecimal(std::uint64_t value);
 std::string project_key(const McpSession& session, std::uint64_t score);
 std::string binding_key(std::uint64_t part);
 std::shared_ptr<RealizationStore> history(const McpSession& session, bool mutation);
-const RealizationStoredAttempt*
+std::shared_ptr<const RealizationStoredAttempt>
 latest(const RealizationStore& store, std::uint64_t score, std::uint64_t part);
 const ManagedOperationReceipt& last_receipt(const RealizationStoredAttempt& attempt);
 
-// These pointers borrow from the session's retained store. Explicit adoption
-// establishes a new authority boundary while earlier uncertainty stays queryable.
+// Explicit adoption establishes a new authority boundary while earlier uncertainty
+// stays queryable.
 struct BindingHistory {
-    const RealizationStoredAttempt* acknowledged = nullptr;
-    const RealizationStoredAttempt* unresolved = nullptr;
+    std::shared_ptr<const RealizationStoredAttempt> acknowledged;
+    std::shared_ptr<const RealizationStoredAttempt> unresolved;
 };
 BindingHistory
 binding_history(const RealizationStore& store, std::uint64_t score, std::uint64_t part);
 ManagedBindingReceipt current_binding(const RealizationStore& store,
                                       const RealizationStoredAttempt& prior);
-const RealizationStoredAttempt* global_settings_blocker(const RealizationStore& store,
-                                                        const ManagedBridgeContext& context);
+std::shared_ptr<const RealizationStoredAttempt>
+global_settings_blocker(const RealizationStore& store, const ManagedBridgeContext& context);
 
 // An admitted owning revision, optionally projected from verified history.
 // A projection describes music; it does not authorize native object access.

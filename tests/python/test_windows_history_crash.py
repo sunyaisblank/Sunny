@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import json
 import os
 import re
 import shutil
@@ -16,6 +15,7 @@ import pytest
 if os.name != "nt":
     pytest.skip("Windows durable-call boundaries", allow_module_level=True)
 
+from ledger_records import read_ledger
 from test_live_end_to_end import _McpClient, _sunny_mcp_binary
 from test_mcp_realization_workflow import NativeWorkflow, _author, _ok, _realize, _revision
 from windows_boundaries import Boundaries, Substitutions
@@ -89,7 +89,7 @@ class Session:
 
     def ledger(self) -> dict:
         """Parse the bytes on disk independently of the product reader."""
-        return json.loads(self.workflow.history_ledger().read_bytes())
+        return read_ledger(self.workflow.history_ledger())
 
     def creations(self) -> int:
         """Count native mutations that reached the modelled Live."""

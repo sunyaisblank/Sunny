@@ -97,6 +97,10 @@ reconcile_managed_operation(const ManagedOperationReceipt& receipt,
 [[nodiscard]] nlohmann::json managed_receipt_to_json(const ManagedOperationReceipt& receipt);
 [[nodiscard]] sunny::core::Result<ManagedOperationReceipt>
 managed_receipt_from_json(const nlohmann::json& value);
+/// Decode later evidence of an admitted original. It must repeat the original context and
+/// request exactly, so the request itself is not validated a second time.
+[[nodiscard]] sunny::core::Result<ManagedOperationReceipt>
+managed_evidence_from_json(const ManagedOperationReceipt& original, const nlohmann::json& value);
 
 /// Persistable logical tags + complete actual content, never native pointers or
 /// authorization by index. Incomplete observations can be saved but not rebound.

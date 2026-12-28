@@ -147,9 +147,10 @@ DispatchReport BridgeDispatcher::dispatch(const std::vector<BridgeMessage>& mess
             }
             recipe.intent_fingerprint = *digest;
         }
-        if (!transport_->activate_legacy_workflow(recipe)) {
+        if (const auto activated = transport_->activate_legacy_workflow(recipe); !activated) {
             report.failed = messages.size();
-            report.errors.push_back("Durable batch workflow activation declined");
+            report.errors.push_back("Durable batch workflow activation declined: " +
+                                    activated.error());
             static_cast<void>(transport_->finish_legacy_workflow(false));
             return report;
         }
@@ -274,9 +275,13 @@ DispatchReport BridgeDispatcher::dispatch_clip(const std::vector<BridgeMessage>&
             return refused;
         }
         auto store = ordinary_store_provider_ ? ordinary_store_provider_(true) : nullptr;
-        if (!store || !store->native_writes_available()) {
+        if (!store) {
             refused.errors.push_back(
                 "Ordinary Clip mutation requires durable saved-workspace history");
+            return refused;
+        }
+        if (auto refusal = store->native_write_refusal()) {
+            refused.errors.push_back(std::move(*refusal));
             return refused;
         }
         const auto& ns = store->workspace_namespace();
@@ -395,7 +400,7 @@ DispatchReport BridgeDispatcher::reconcile_clip(const OrdinaryClipReceipt& recei
             return refused;
         }
         const auto id = receipt.intent.at("operation_id").get<std::string>();
-        const auto* retained = store->find_ordinary(id);
+        const auto retained = store->find_ordinary(id);
         if (!retained || retained->prepared.intent.dump() != receipt.intent.dump()) {
             refused.errors.push_back("Original ordinary dispatch fence is unavailable");
             return refused;

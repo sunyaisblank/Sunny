@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <sunny/infrastructure/ableton/detail/managed_devices.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_group.hpp>
@@ -14,6 +15,29 @@ inline bool recovery_fields(const nlohmann::json& value,
                             std::initializer_list<std::string_view> names) {
     return value.is_object() && value.size() == names.size() &&
            std::ranges::all_of(names, [&value](auto name) { return value.contains(name); });
+}
+
+/// Exactly the fields of one complete Part observation, with any device or Group supplement.
+inline bool complete_observation_fields(const nlohmann::json& value) {
+    constexpr std::array required{"track_index",
+                                  "slot_index",
+                                  "manifest",
+                                  "content_fingerprint",
+                                  "note_identity",
+                                  "note_identity_fingerprint",
+                                  "track_tag",
+                                  "clip_tag",
+                                  "structural_boundary_complete",
+                                  "content_boundary_complete",
+                                  "unavailable_reasons"};
+    constexpr std::array supplements{"device_identity",
+                                     "device_identity_fingerprint",
+                                     "group_authority",
+                                     "group_authority_fingerprint"};
+    const auto present = [&value](const auto* name) { return value.contains(name); };
+    return value.is_object() && std::ranges::all_of(required, present) &&
+           value.size() == required.size() + static_cast<std::size_t>(
+                                                 std::ranges::count_if(supplements, present));
 }
 
 inline bool recovery_key(const nlohmann::json& value) {

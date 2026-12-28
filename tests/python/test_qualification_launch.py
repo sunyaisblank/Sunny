@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -473,6 +474,112 @@ def disk_observer(fault_proxy, root, workspace, log):
     observer.environment = dict(os.environ)
     observer.workspace, observer.root = str(workspace), str(root)
     return observer
+
+
+def content_entry(value):
+    """Return the digest and the text of one content entry."""
+    raw = json.dumps(value, separators=(",", ":"))
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    return digest, f'["{digest}",{raw}]'
+
+
+def stored_once(entry):
+    """Move the intent and a twice-used receipt of this record to schema 4 content."""
+    intent, intent_text = content_entry({**entry["intent"], "zz_padding": "p" * 600})
+    receipt, receipt_text = content_entry({"padding": "p" * 600, "value": {"@@": {"@@@": 1e15}}})
+    stored = {**entry, "intent": {"@": intent}, "evidence": [{"@": receipt}, {"@": receipt}]}
+    return [intent_text, receipt_text], stored
+
+
+def write_stored(ledger, content, entries):
+    """Write schema 4 text as the server lays it out."""
+    ledger.write_text(
+        '{"format":"sunny-realization-ledger","schema_version":4,'
+        f'"workspace_namespace":"{"a" * 32}","content":[{",".join(content)}],'
+        f'"attempts":{json.dumps(entries, separators=(",", ":"))},'
+        '"ordinary_attempts":[],"legacy_workflows":[]}\n'
+    )
+
+
+def test_shipped_ledger_reader_expands_schema4_exactly(fault_proxy, tmp_path):
+    """References give back the original values, and data that looks like one stays as it was."""
+    request, entry = fence_fixture()
+    workspace, ledger, _ = private_history(tmp_path, entry)
+    content, stored = stored_once(entry)
+    write_stored(ledger, content, [stored])
+    observer = disk_observer(fault_proxy, tmp_path, workspace, tmp_path / "evidence.jsonl")
+    observed = fault_proxy.observe_fence(observer, request, observer.log, time.monotonic() + 10)
+    intent = dict(observed["intent"])
+    assert intent.pop("zz_padding") == "p" * 600 and intent == entry["intent"]
+    evidence = {"padding": "p" * 600, "value": {"@": {"@@": 1e15}}}
+    assert observed["evidence"] == [evidence, evidence]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "unused",
+        "wrong",
+        "twice",
+        "later",
+        "cyclic",
+        "small",
+        "malformed",
+        "excessive",
+        "deep",
+        "spaced",
+        "trailing",
+        "duplicate_field",
+        "older_schema_number",
+    ],
+)
+def test_shipped_ledger_reader_withholds_inexact_schema4_content(fault_proxy, tmp_path, fault):
+    """Every reference must name one earlier entry that is used, bounded and equal to its digest."""
+    request, entry = fence_fixture()
+    workspace, ledger, _ = private_history(tmp_path, entry)
+    content, stored = stored_once(entry)
+    padding = "p" * 600
+    if fault == "missing":
+        content.pop()
+    elif fault == "unused":
+        content.append(content_entry(padding)[1])
+    elif fault == "wrong":
+        content[0] = content[0].replace("ppp", "ppq", 1)
+    elif fault == "twice":
+        content.append(content[0])
+    elif fault in ("later", "excessive", "deep"):
+        levels, copies = {"later": (1, 1), "excessive": (6, 64), "deep": (40, 1)}[fault]
+        last, text = content_entry(padding)
+        added = [text]
+        for _ in range(levels):
+            last, text = content_entry([{"@": last}] * copies + [padding])
+            added.append(text)
+        content += reversed(added) if fault == "later" else added
+        stored["evidence"].append({"@": last})
+    elif fault == "cyclic":
+        own = "1" * 64
+        content.append(f'["{own}",["{padding}",{{"@":"{own}"}}]]')
+        stored["evidence"].append({"@": own})
+    elif fault == "small":
+        digest, text = content_entry("small")
+        content.append(text)
+        stored["evidence"].append({"@": digest})
+    elif fault == "malformed":
+        stored["evidence"].append({"@": 1})
+    write_stored(ledger, content, [stored])
+    text = ledger.read_text()
+    if fault == "spaced":
+        ledger.write_text(text.replace('"content":[', '"content": [', 1))
+    elif fault == "trailing":
+        ledger.write_text(text + "{}")
+    elif fault == "duplicate_field":
+        ledger.write_text(text.replace('"ordinary_attempts":[]', '"attempts":[]', 1))
+    elif fault == "older_schema_number":
+        ledger.write_text(text.replace('"schema_version":4', '"schema_version":3', 1))
+    observer = disk_observer(fault_proxy, tmp_path, workspace, tmp_path / "evidence.jsonl")
+    with pytest.raises(RuntimeError, match="withheld"):
+        fault_proxy.observe_fence(observer, request, observer.log, time.monotonic() + 10)
 
 
 @pytest.mark.parametrize("nested", [False, True])

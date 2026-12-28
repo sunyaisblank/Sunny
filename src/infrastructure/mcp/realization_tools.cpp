@@ -14,6 +14,7 @@
 #include <sunny/core/score/time.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_routing.hpp>
 #include <sunny/infrastructure/ableton/detail/native_unit_decimal.hpp>
+#include <sunny/infrastructure/ableton/detail/realization_history.hpp>
 #include <sunny/infrastructure/ableton/managed_clip_revision.hpp>
 #include <sunny/infrastructure/ableton/managed_device_recovery.hpp>
 #include <sunny/infrastructure/ableton/managed_devices.hpp>
@@ -289,7 +290,8 @@ SelectedDeviceAdoption selected_device_adoption(const McpSession& session,
     if (arguments.contains("device_history_attempt"))
         scope.expected_device_history_attempt =
             arguments.at("device_history_attempt").get<std::string>();
-    auto folded = fold_managed_device_recovery(store.attempts(), scope);
+    auto folded = fold_managed_device_recovery(
+        store.attempts(), [&store](const std::string& id) { return store.find(id); }, scope);
     if (!folded) throw std::runtime_error(folded.error().reason + ": " + folded.error().diagnostic);
     current_device_prefix(session, owner, source, folded->selections);
     auto selections = folded->selections;
@@ -538,7 +540,7 @@ json owning_step_pan_lane(const McpSession& session,
 struct OwningSongSettings {
     DesiredPart desired;
     std::shared_ptr<RealizationStore> store;
-    const RealizationStoredAttempt* prior;
+    std::shared_ptr<const RealizationStoredAttempt> prior;
     ManagedSongSettings settings;
 };
 
@@ -1072,7 +1074,7 @@ json prepare_project_realization(const McpSession& session,
     const auto context = managed_bridge_context(*transport);
     if (!context) throw std::runtime_error("Current native context is unavailable");
     auto store = history(session, true);
-    if (const auto* blocked = global_settings_blocker(*store, *context))
+    if (const auto blocked = global_settings_blocker(*store, *context))
         throw ReconciliationRequired(*blocked);
 
     json parts = json::array(), retired = json::array(), routes = json::array();
@@ -1444,25 +1446,22 @@ json prepare_project_realization(const McpSession& session,
         const auto& selected = route.at("selection");
         if (selected.at("kind") != "create_return") continue;
         const auto aux_key = "aux_" + hexadecimal(selected.at("aux_id").get<std::uint64_t>());
-        const RealizationStoredAttempt* found = nullptr;
-        for (const auto& [token, attempt] : store->attempts()) {
-            static_cast<void>(token);
-            const auto& receipt = last_receipt(attempt);
-            if (attempt.intent.score_id.value != owner.score_id ||
-                receipt.outcome != ManagedOperationOutcome::Acknowledged ||
-                receipt.context.bridge_instance != context->bridge_instance ||
-                receipt.context.document_token != context->document_token ||
-                receipt.request.property_or_method != "sunny_managed_apply_routing" ||
-                !receipt.journal)
-                continue;
-            const auto& intent = std::get<json>(receipt.request.args.at(0)).at("intent");
-            if ((intent.at("kind") == "create_return" || intent.at("kind") == "adopt_return") &&
-                intent.at("aux_key") == aux_key &&
-                receipt.journal->at("result").at("routing").at("desired_match") == true &&
-                receipt.journal->at("result").at("routing").at(
-                    "untouched_observed_state_preserved") == true &&
-                (!found || attempt.dispatch_ordinal > found->dispatch_ordinal))
-                found = &attempt;
+        std::shared_ptr<const RealizationStoredAttempt> found;
+        for (const auto& id : realization_detail::latest_attempts(*store, [&](const auto& attempt) {
+                 return attempt.score_id.value == owner.score_id &&
+                        (attempt.routing_kind == "create_return" ||
+                         attempt.routing_kind == "adopt_return") &&
+                        realization_detail::approval_context(attempt, &*context);
+             })) {
+            auto attempt = store->find(id);
+            const auto& receipt = last_receipt(*attempt);
+            const auto& routing = receipt.journal->at("result").at("routing");
+            if (std::get<json>(receipt.request.args.at(0)).at("intent").at("aux_key") == aux_key &&
+                routing.at("desired_match") == true &&
+                routing.at("untouched_observed_state_preserved") == true) {
+                found = std::move(attempt);
+                break;
+            }
         }
         if (!found) continue;
         const auto anchor = selected.at("part_id").get<std::uint64_t>();
@@ -1663,7 +1662,8 @@ json final_bypassed_configuration(const RealizationStore& store,
                                   const ManagedDeviceRecoveryScope& scope,
                                   const ManagedBindingReceipt& binding,
                                   const NativeEffectPlan& effects) {
-    auto folded = fold_managed_device_recovery(store.attempts(), scope);
+    auto folded = fold_managed_device_recovery(
+        store.attempts(), [&store](const std::string& id) { return store.find(id); }, scope);
     if (!folded || folded->context.bridge_instance != binding.context.bridge_instance ||
         folded->context.document_token != binding.context.document_token ||
         folded->device_identity_fingerprint !=
@@ -1933,16 +1933,17 @@ void register_project_realization_tools(McpServer& server,
             try {
                 auto store = history(session, false);
                 json attempts = json::array();
-                for (const auto& [id, attempt] : store->ordinary_attempts()) {
+                for (const auto& [id, summary] : store->ordinary_attempts()) {
                     if (arguments.contains("attempt_id") && arguments.at("attempt_id") != id)
                         continue;
+                    const auto attempt = store->find_ordinary(id);
                     json evidence = json::array();
-                    for (const auto& receipt : attempt.evidence)
+                    for (const auto& receipt : attempt->evidence)
                         evidence.push_back(ordinary_receipt_to_json(receipt));
                     attempts.push_back({{"attempt_id", id},
-                                        {"dispatch_ordinal", attempt.dispatch_ordinal},
+                                        {"dispatch_ordinal", summary.dispatch_ordinal},
                                         {"dispatch_state", "may_have_sent"},
-                                        {"prepared", ordinary_receipt_to_json(attempt.prepared)},
+                                        {"prepared", ordinary_receipt_to_json(attempt->prepared)},
                                         {"evidence", evidence}});
                 }
                 return {{"success", true},
@@ -1966,7 +1967,7 @@ void register_project_realization_tools(McpServer& server,
             try {
                 auto store = history(session, false);
                 const auto id = arguments.at("attempt_id").get<std::string>();
-                const auto* attempt = store->find_ordinary(id);
+                const auto attempt = store->find_ordinary(id);
                 if (!attempt)
                     return decline("Original ordinary Clip dispatch fence is unavailable");
                 if (!transport || transport->records_without_execution() ||
@@ -2502,7 +2503,7 @@ void register_project_realization_tools(McpServer& server,
                         store->find(*token))
                         attempts.push_back(*token);
                     if (output.at("success") != true) return false;
-                    const auto* actual = store->find(*token);
+                    const auto actual = store->find(*token);
                     if (!actual || actual->bindings.empty()) {
                         output["success"] = false;
                         output["error"] = "Native phase ACK did not retain its binding; later "
@@ -2780,7 +2781,7 @@ void register_project_realization_tools(McpServer& server,
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
-                const auto* prior = retained.acknowledged;
+                const auto prior = retained.acknowledged;
                 const auto& binding = current_binding(*store, *prior);
                 if (!(projection_matches(prior->intent.desired_projection, binding.observation) ||
                       played_end_needs_repair(prior->intent.desired_projection,
@@ -2916,7 +2917,7 @@ void register_project_realization_tools(McpServer& server,
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
-                const auto* prior = retained.acknowledged;
+                const auto prior = retained.acknowledged;
                 if (!prior) return decline("This Part has no current native binding");
                 const auto& binding = current_binding(*store, *prior);
                 if (!note_changes(*prior, desired, binding).empty())
@@ -3012,7 +3013,7 @@ void register_project_realization_tools(McpServer& server,
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
-                const auto* prior = retained.acknowledged;
+                const auto prior = retained.acknowledged;
                 if (!prior)
                     return decline("Explicitly establish the current native Clip binding first");
                 const auto& binding = current_binding(*store, *prior);
@@ -3080,7 +3081,7 @@ void register_project_realization_tools(McpServer& server,
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
-                const auto* prior = retained.acknowledged;
+                const auto prior = retained.acknowledged;
                 if (!prior)
                     return decline("Explicitly establish the current native Clip binding first");
                 const auto& binding = current_binding(*store, *prior);
@@ -3293,7 +3294,7 @@ void register_project_realization_tools(McpServer& server,
                     return output;
                 }
                 if (!transport || transport->records_without_execution()) {
-                    if (const auto* prior = retained.acknowledged) {
+                    if (const auto prior = retained.acknowledged) {
                         auto output = attempt_summary(*prior);
                         output["success"] = false;
                         output["state"] = "existing_attempt";
@@ -3305,7 +3306,7 @@ void register_project_realization_tools(McpServer& server,
                 }
                 auto desired =
                     desired_part(session, arguments, std::move(owning_input), *transport);
-                if (const auto* prior = retained.acknowledged) {
+                if (const auto prior = retained.acknowledged) {
                     auto output = attempt_summary(*prior);
                     output["current_desired_content_compared"] = true;
                     output["success"] = false;
@@ -3360,7 +3361,7 @@ void register_project_realization_tools(McpServer& server,
                 store = history(session, true);
                 auto desired =
                     desired_part(session, arguments, std::move(owning_input), *transport);
-                const auto* prior = retained.acknowledged;
+                auto prior = retained.acknowledged;
                 if (!prior) return decline("This Part has no native creation attempt");
                 if (last_receipt(*prior).outcome != ManagedOperationOutcome::Acknowledged ||
                     prior->bindings.empty())
@@ -3530,7 +3531,7 @@ void register_project_realization_tools(McpServer& server,
                 store = history(session, true);
                 auto desired =
                     desired_part(session, arguments, std::move(owning_input), *transport);
-                const auto* prior = retained.acknowledged;
+                const auto prior = retained.acknowledged;
                 if (!prior || prior->bindings.empty())
                     return decline("Create and inspect this Part's native clip first");
                 const auto binding = current_binding(*store, *prior);
@@ -3543,18 +3544,17 @@ void register_project_realization_tools(McpServer& server,
                 const auto& selector = lane.at("parameter");
                 const auto& points = lane.at("points");
                 const auto lane_index = arguments.at("lane_index").get<std::uint64_t>();
-                for (const auto& [id, attempt] : store->attempts()) {
-                    static_cast<void>(id);
-                    if (attempt.intent.score_id != ScoreId{desired.score_id} ||
-                        attempt.intent.part_id != PartId{desired.part_id} ||
-                        last_receipt(attempt).outcome != ManagedOperationOutcome::Acknowledged ||
-                        attempt.intent.prepared.request.property_or_method !=
-                            "sunny_managed_author_envelope")
+                for (const auto& [id, summary] : store->attempts()) {
+                    if (summary.score_id != ScoreId{desired.score_id} ||
+                        summary.part_id != PartId{desired.part_id} ||
+                        summary.outcome != ManagedOperationOutcome::Acknowledged ||
+                        summary.method != "sunny_managed_author_envelope")
                         continue;
+                    const auto attempt = store->find(id);
                     const auto& payload =
-                        std::get<json>(attempt.intent.prepared.request.args.at(0));
+                        std::get<json>(attempt->intent.prepared.request.args.at(0));
                     if (payload.at("lane").at("parameter") == selector) {
-                        auto output = attempt_summary(attempt);
+                        auto output = attempt_summary(*attempt);
                         output["success"] = false;
                         output["state"] = "existing_envelope_preserved";
                         output["message"] =
@@ -3636,7 +3636,7 @@ void register_project_realization_tools(McpServer& server,
         [session, transport](const json& arguments) -> json {
             try {
                 auto store = history(session, false);
-                const RealizationStoredAttempt* attempt = nullptr;
+                std::shared_ptr<const RealizationStoredAttempt> attempt;
                 if (arguments.contains("attempt_id")) {
                     if (arguments.contains("score_id") || arguments.contains("part_id"))
                         return decline("Supply attempt_id or the Score/Part pair");
@@ -3688,7 +3688,7 @@ void register_project_realization_tools(McpServer& server,
             try {
                 auto store = history(session, false);
                 const auto token = arguments.at("attempt_id").get<std::string>();
-                const auto* attempt = store->find(token);
+                const auto attempt = store->find(token);
                 if (!attempt) return decline("No retained native attempt exists");
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");

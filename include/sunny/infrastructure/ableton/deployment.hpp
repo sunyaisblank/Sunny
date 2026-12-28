@@ -75,7 +75,7 @@ class JournaledLomTransport final : public LomTransport {
     capture_legacy_authority() override {
         return underlying_.capture_legacy_authority();
     }
-    sunny::core::Result<void>
+    std::expected<void, std::string>
     activate_legacy_workflow(const LegacyWorkflowRecipe& recipe) override {
         return underlying_.activate_legacy_workflow(recipe);
     }

@@ -157,7 +157,8 @@ Result<std::optional<LegacyPlanningAuthority>> AuthorityLomTransport::capture_le
         return std::unexpected(ErrorCode::ProtocolError);
     }
 }
-Result<void> AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflowRecipe& recipe) {
+std::expected<void, std::string>
+AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflowRecipe& recipe) {
     if (records_without_execution()) return {};
     try {
         impl_->admission();
@@ -171,10 +172,10 @@ Result<void> AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflo
             throw std::runtime_error("Original plan epoch changed");
         state.authority = recipe.authority;
         auto store = impl_->provider(true);
-        if (!store || store->workspace_namespace() != recipe.authority.workspace_namespace ||
-            !store->native_writes_available())
+        if (!store || store->workspace_namespace() != recipe.authority.workspace_namespace)
             throw std::runtime_error(
                 "Saved durable current workspace or native history is unavailable");
+        if (const auto refusal = store->native_write_refusal()) throw std::runtime_error(*refusal);
         auto reply = payload(impl_->physical.send(LomProtocol::call_method(
             LomPaths::song(), "sunny_legacy_scope", {recipe.authority.scope})));
         if (!reply || !impl_->scope_ready(*reply, recipe.authority))
@@ -190,8 +191,8 @@ Result<void> AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflo
         state.next = 0;
         state.poisoned = false;
         return {};
-    } catch (...) {
-        return std::unexpected(ErrorCode::ProtocolError);
+    } catch (const std::exception& error) {
+        return std::unexpected(error.what());
     }
 }
 Result<void> AuthorityLomTransport::finish_legacy_workflow(bool completed) {
@@ -309,9 +310,10 @@ LomResponse AuthorityLomTransport::send(const LomRequest& request) {
             recipe.authority = **a;
             recipe.intent_fingerprint = *managed_detail::managed_digest(legacy_command(request));
             recipe.commands.push_back({{"command", legacy_command(request)}, {"phase", 0}});
-            if (!activate_legacy_workflow(recipe)) {
+            if (const auto activated = activate_legacy_workflow(recipe); !activated) {
                 static_cast<void>(finish_legacy_workflow(false));
-                return decline("Durable single-request workflow activation declined");
+                return decline("Durable single-request workflow activation declined: " +
+                               activated.error());
             }
         }
         if (s.poisoned || !s.recipe || s.next >= s.recipe->commands.size() ||

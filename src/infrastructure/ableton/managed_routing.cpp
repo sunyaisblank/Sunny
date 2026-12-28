@@ -1,3 +1,4 @@
+#include <array>
 #include <charconv>
 #include <set>
 #include <sunny/infrastructure/ableton/detail/managed_capacity.hpp>
@@ -16,8 +17,13 @@ using namespace managed_detail;
 namespace {
 constexpr std::size_t maximum_tracks = 256;
 bool equal(const json& first, const json& second) {
-    const auto left = managed_digest(first), right = managed_digest(second);
-    return left && right && left == right;
+    return managed_equal(first, second);
+}
+json without(const json& value, std::string_view excluded) {
+    auto result = json::object();
+    for (const auto& [name, member] : value.get_ref<const json::object_t&>())
+        if (name != excluded) result.emplace(name, member);
+    return result;
 }
 bool finite(const json& value, bool actual = false) {
     return value.is_number() && (!actual || value.is_number_float()) &&
@@ -121,24 +127,8 @@ bool binding_valid(const json& context,
                    const json& binding,
                    const json& observation,
                    bool read_only_group_bootstrap = false) {
-    auto base = observation;
-    base.erase("device_identity");
-    base.erase("device_identity_fingerprint");
-    base.erase("group_authority");
-    base.erase("group_authority_fingerprint");
-    if (!recovery_fields(base,
-                         {"track_index",
-                          "slot_index",
-                          "manifest",
-                          "content_fingerprint",
-                          "note_identity",
-                          "note_identity_fingerprint",
-                          "track_tag",
-                          "clip_tag",
-                          "structural_boundary_complete",
-                          "content_boundary_complete",
-                          "unavailable_reasons"}) ||
-        !recovery_key(project) || !recovery_key(binding) || !recovery_context(context) ||
+    if (!complete_observation_fields(observation) || !recovery_key(project) ||
+        !recovery_key(binding) || !recovery_context(context) ||
         !guard_valid(observation_guard(observation)) ||
         !note_identity_valid(observation.at("note_identity")) ||
         observation.at("note_identity").at("notes").size() > 65536 ||
@@ -168,12 +158,10 @@ bool binding_valid(const json& context,
             !recovery_text(route.at("display_name"), 1024, true) ||
             !recovery_text(route.at("identifier"), 2048, true))
             return false;
-    const ManagedBindingReceipt candidate{
-        {context.at("bridge_instance"), context.at("document_token")},
-        project,
-        binding,
-        observation};
-    return managed_binding_from_json(managed_binding_to_json(candidate)).has_value();
+    return binding_closed({context.at("bridge_instance"), context.at("document_token")},
+                          project,
+                          binding,
+                          observation);
 }
 bool manifest_valid(const json& context,
                     const json& project,
@@ -195,12 +183,10 @@ bool manifest_valid(const json& context,
                            {"structural_boundary_complete", false},
                            {"content_boundary_complete", false},
                            {"unavailable_reasons", json::array()}};
-    const ManagedBindingReceipt candidate{
-        {context.at("bridge_instance"), context.at("document_token")},
-        project,
-        binding,
-        observation};
-    return managed_binding_from_json(managed_binding_to_json(candidate)).has_value();
+    return binding_closed({context.at("bridge_instance"), context.at("document_token")},
+                          project,
+                          binding,
+                          observation);
 }
 const json* anchor(const json& preview) {
     if (preview.contains("group_only")) return nullptr;
@@ -548,8 +534,10 @@ bool frame_valid(const json& value) {
 }
 bool readonly_body_valid(const json& value, bool inspection) {
     try {
-        auto preview = value;
+        json inspected;
         if (inspection) {
+            inspected = value;
+            auto& preview = inspected;
             if (!preview.is_object() || !preview.contains("authority_origin") ||
                 !preview.contains("native_mutation_started") ||
                 !preview.contains("send_readback") || preview.at("authority_origin") != "none" ||
@@ -562,6 +550,7 @@ bool readonly_body_valid(const json& value, bool inspection) {
             preview.erase("native_mutation_started");
             preview.erase("send_readback");
         }
+        const auto& preview = inspection ? inspected : value;
         const bool group = preview.contains("group_only");
         if (inspection && group) return false;
         if (!(group ? recovery_fields(preview,
@@ -577,22 +566,19 @@ bool readonly_body_valid(const json& value, bool inspection) {
                                        "before",
                                        "selected",
                                        "scope"})
-                    : recovery_fields(
-                          [&preview] {
-                              auto fields = preview;
-                              fields.erase("preview_token");
-                              return fields;
-                          }(),
-                          {"schema_version",
-                           "context",
-                           "project_key",
-                           "binding_key",
-                           "intent",
-                           "binding_guard",
-                           "before",
-                           "affected_bindings",
-                           "selected",
-                           "scope"})) ||
+                    : preview.is_object() && preview.size() == (inspection ? 10U : 11U) &&
+                          std::ranges::all_of(
+                              std::array{"schema_version",
+                                         "context",
+                                         "project_key",
+                                         "binding_key",
+                                         "intent",
+                                         "binding_guard",
+                                         "before",
+                                         "affected_bindings",
+                                         "selected",
+                                         "scope"},
+                              [&preview](const auto* name) { return preview.contains(name); })) ||
             !note_integer(preview.at("schema_version"), 1, 1) ||
             (!inspection && !recovery_hex(preview.at("preview_token"), 32)) ||
             !recovery_context(preview.at("context")) || !recovery_key(preview.at("project_key")) ||
@@ -783,9 +769,10 @@ bool request_valid(std::string_view method, const json& payload) {
         return false;
     }
 }
-bool observed_state_preserved(const json& preview, const json& after) {
+namespace {
+/// Judge an admitted preview and frame.
+bool frame_preserved(const json& preview, const json& after) {
     try {
-        if (!preview_valid(preview) || !frame_valid(after)) return false;
         auto normalized = after;
         const auto& before = preview.at("before");
         const auto& kind = preview.at("intent").at("kind");
@@ -832,9 +819,10 @@ bool observed_state_preserved(const json& preview, const json& after) {
         return false;
     }
 }
-bool result_matches_request(const json& payload, const json& result) {
+/// Judge a result against an admitted request.
+bool result_closes(const json& payload, const json& result) {
     try {
-        if (!request_valid(apply_method, payload) || !result.is_object()) return false;
+        if (!result.is_object()) return false;
         const auto& preview = payload.at("approved_preview");
         if (preview.contains("group_only")) {
             if (!recovery_fields(result, {"group_adoption"})) return false;
@@ -860,8 +848,7 @@ bool result_matches_request(const json& payload, const json& result) {
                    value.at("historical_identity_proven") == false;
         }
         if (!result.contains("routing")) return false;
-        auto base = result;
-        base.erase("routing");
+        const auto base = without(result, "routing");
         const auto& routing = result.at("routing");
         if (!binding_valid(preview.at("context"),
                            preview.at("project_key"),
@@ -885,7 +872,7 @@ bool result_matches_request(const json& payload, const json& result) {
             !routing.at("desired_match").is_boolean() ||
             !routing.at("untouched_observed_state_preserved").is_boolean() ||
             routing.at("untouched_observed_state_preserved") !=
-                observed_state_preserved(preview, routing.at("after")) ||
+                frame_preserved(preview, routing.at("after")) ||
             routing.at("untouched_observed_state_preserved") != true ||
             routing.at("tap_policy_observed") != false ||
             routing.at("logical_send_complete") != false ||
@@ -944,6 +931,13 @@ bool result_matches_request(const json& payload, const json& result) {
         return false;
     }
 }
+} // namespace
+bool observed_state_preserved(const json& preview, const json& after) {
+    return preview_valid(preview) && frame_valid(after) && frame_preserved(preview, after);
+}
+bool result_matches_request(const json& payload, const json& result) {
+    return request_valid(apply_method, payload) && result_closes(payload, result);
+}
 bool acknowledged_native_start_valid(const json& payload, const json& result, bool native_started) {
     return result_matches_request(payload, result) &&
            native_started == !expected_phases(payload.at("approved_preview")).empty();
@@ -967,8 +961,7 @@ bool partial_valid(const json& payload, const json& journal) {
         if (acknowledged) {
             if (!journal.contains("result") || journal.contains("routing_partial") ||
                 journal.contains("routing_partial_unavailable") ||
-                !acknowledged_native_start_valid(
-                    payload, journal.at("result"), journal.at("native_mutation_started")))
+                !result_closes(payload, journal.at("result")))
                 return false;
             const auto& result = journal.at("result");
             return equal(progress,

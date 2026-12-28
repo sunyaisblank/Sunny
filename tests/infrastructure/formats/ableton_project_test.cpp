@@ -314,7 +314,10 @@ class ProjectFailureTransport final : public LomTransport {
                                     0,
                                     std::string(32, '1')});
     }
-    Result<void> activate_legacy_workflow(const LegacyWorkflowRecipe&) override { return {}; }
+    std::expected<void, std::string>
+    activate_legacy_workflow(const LegacyWorkflowRecipe&) override {
+        return {};
+    }
 
     explicit ProjectFailureTransport(std::size_t fail_at) : fail_at_(fail_at) {}
 
@@ -390,7 +393,10 @@ class ProjectNoteTransport final : public LomTransport {
                                     0,
                                     std::string(32, '1')});
     }
-    Result<void> activate_legacy_workflow(const LegacyWorkflowRecipe&) override { return {}; }
+    std::expected<void, std::string>
+    activate_legacy_workflow(const LegacyWorkflowRecipe&) override {
+        return {};
+    }
 
     ProjectNoteTransport(AbletonTargetSnapshot before,
                          AbletonTargetSnapshot after,

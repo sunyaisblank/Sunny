@@ -361,8 +361,6 @@ bool notes_match(const json& actual, const json& requested) {
 }
 
 bool result_matches_intent(const json& observation, const json& intent, std::string_view name) {
-    if (name == managed_routing_detail::apply_method)
-        return managed_routing_detail::result_matches_request(intent, observation);
     const auto project = intent.at("project_key").get<std::string>();
     const auto binding = intent.at("binding_key").get<std::string>();
     if (observation.at("track_tag") != "Sunny|" + project + "|" + binding + "|track" ||
@@ -370,10 +368,6 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
         return false;
     if (name == "sunny_managed_adopt_clip")
         return managed_detail::adoption_acknowledgement_valid(intent, observation);
-    if (name == "sunny_managed_apply_song_settings")
-        return managed_song_detail::result_matches_request(intent, observation);
-    if (name == managed_mixer_detail::adopt_method || name == managed_mixer_detail::update_method)
-        return managed_mixer_detail::result_matches_request(name, intent, observation);
     if (name == "sunny_managed_replace_envelope")
         return observation.contains("envelope_replacement") &&
                observation.at("envelope_replacement").contains("before_observation") &&
@@ -687,98 +681,74 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
     }); // Write acknowledgement only; sampled readback remains independent.
 }
 
-Result<ManagedOperationReceipt> observe_journal(ManagedOperationReceipt result,
-                                                const LomResponse& response) {
-    auto malformed = [&result]() -> Result<ManagedOperationReceipt> {
-        result.outcome = ManagedOperationOutcome::Indeterminate;
-        result.journal.reset();
-        result.error =
-            "Malformed or foreign retained managed journal; mutation outcome is uncertain";
-        return result;
-    };
-    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
-        result.journal.reset();
-        result.error =
-            response.error.value_or("Managed operation has no valid retained journal response");
-        // A complete frame may have executed before an error/malformed reply.
-        result.outcome = result.delivery == LomDeliveryState::NotSent
-                             ? ManagedOperationOutcome::NotSent
-                             : ManagedOperationOutcome::Indeterminate;
-        return result;
-    }
-    const auto& journal = std::get<json>(*response.value);
+struct JudgedJournal {
+    ManagedOperationOutcome outcome;
+    std::optional<std::string> error;
+};
+
+/// What a retained journal proves about its original request, or nothing if it is
+/// malformed or foreign.
+std::optional<JudgedJournal>
+judge_journal(const ManagedBridgeContext& context, const LomRequest& request, const json& journal) {
     if (!journal.is_object() || !journal.contains("outcome") ||
         !journal.at("outcome").is_string()) {
-        return malformed();
+        return std::nullopt;
     }
     const auto outcome = journal.at("outcome").get<std::string>();
     if (outcome == "unknown_epoch") {
         if (!journal.contains("document_token") || !key(journal.at("document_token")) ||
-            journal.at("document_token") == result.context.document_token)
-            return malformed();
-        result.outcome = ManagedOperationOutcome::UnknownEpoch;
-        result.journal = journal;
-        return result;
+            journal.at("document_token") == context.document_token)
+            return std::nullopt;
+        return JudgedJournal{ManagedOperationOutcome::UnknownEpoch, std::nullopt};
     }
-    const auto* intent = payload(result.request);
+    const auto* intent = payload(request);
     if (outcome == "unknown_operation") {
         if (!journal.contains("document_token") ||
-            journal.at("document_token") != result.context.document_token || !intent ||
+            journal.at("document_token") != context.document_token || !intent ||
             !journal.contains("operation_id") ||
             journal.at("operation_id") != intent->at("operation_id"))
-            return malformed();
-        result.outcome = ManagedOperationOutcome::UnknownOperation;
-        result.journal = journal;
-        return result;
+            return std::nullopt;
+        return JudgedJournal{ManagedOperationOutcome::UnknownOperation, std::nullopt};
     }
     // Only this exact token, operation and original payload can reconcile this
-    // receipt. JSON dumps preserve the bool/int distinction in persisted data.
+    // receipt. The typed comparison preserves the bool/int distinction in persisted data.
     if (!intent || !journal.contains("document_token") ||
-        journal.at("document_token") != result.context.document_token ||
+        journal.at("document_token") != context.document_token ||
         !journal.contains("operation_id") ||
         journal.at("operation_id") != intent->at("operation_id") || !journal.contains("name") ||
-        journal.at("name") != result.request.property_or_method || !journal.contains("request") ||
-        journal.at("request").dump() != intent->dump() ||
+        journal.at("name") != request.property_or_method || !journal.contains("request") ||
+        !managed_detail::managed_equal(journal.at("request"), *intent) ||
         !journal.contains("request_fingerprint") ||
         !fingerprint(journal.at("request_fingerprint")) ||
         !journal.contains("native_mutation_started") ||
         !journal.at("native_mutation_started").is_boolean())
-        return malformed();
+        return std::nullopt;
     const auto request_digest = managed_detail::managed_digest(
-        json{{"name", result.request.property_or_method}, {"request", *intent}});
-    if (!request_digest || journal.at("request_fingerprint") != *request_digest) return malformed();
-    const bool song_settings =
-        result.request.property_or_method == "sunny_managed_apply_song_settings";
-    const bool routing = result.request.property_or_method == managed_routing_detail::apply_method;
-    if (routing && !managed_routing_detail::partial_valid(*intent, journal)) return malformed();
-    if (song_settings && !managed_song_detail::partial_valid(*intent, journal)) return malformed();
-    const bool static_mixer =
-        result.request.property_or_method == managed_mixer_detail::adopt_method ||
-        result.request.property_or_method == managed_mixer_detail::update_method;
-    if (result.request.property_or_method == managed_mixer_detail::update_method &&
+        json{{"name", request.property_or_method}, {"request", *intent}});
+    if (!request_digest || journal.at("request_fingerprint") != *request_digest)
+        return std::nullopt;
+    const bool song_settings = request.property_or_method == "sunny_managed_apply_song_settings";
+    const bool routing = request.property_or_method == managed_routing_detail::apply_method;
+    if (routing && !managed_routing_detail::partial_valid(*intent, journal)) return std::nullopt;
+    if (song_settings && !managed_song_detail::partial_valid(*intent, journal)) return std::nullopt;
+    const bool static_mixer = request.property_or_method == managed_mixer_detail::adopt_method ||
+                              request.property_or_method == managed_mixer_detail::update_method;
+    if (request.property_or_method == managed_mixer_detail::update_method &&
         outcome != "acknowledged" &&
         (journal.contains("mixer_progress") || journal.at("native_mutation_started") == true) &&
         !managed_mixer_detail::partial_valid(*intent, journal))
-        return malformed();
+        return std::nullopt;
+    JudgedJournal judged{ManagedOperationOutcome::Indeterminate, std::nullopt};
     if (outcome == "acknowledged") {
-        const bool native_mutation =
-            result.request.property_or_method != "sunny_managed_rebind" &&
-            result.request.property_or_method != "sunny_managed_adopt_clip" &&
-            result.request.property_or_method != "sunny_managed_adopt_devices";
+        const bool native_mutation = request.property_or_method != "sunny_managed_rebind" &&
+                                     request.property_or_method != "sunny_managed_adopt_clip" &&
+                                     request.property_or_method != "sunny_managed_adopt_devices";
+        // partial_valid above has judged the complete acknowledged routing or Song settings result.
         const bool native_start_valid =
-            routing && journal.contains("result")
-                ? managed_routing_detail::acknowledged_native_start_valid(
-                      *intent,
-                      journal.at("result"),
-                      journal.at("native_mutation_started").get<bool>())
+            routing || song_settings ? true
             : static_mixer && journal.contains("result")
                 ? managed_mixer_detail::acknowledged_native_start_valid(
-                      result.request.property_or_method,
-                      *intent,
-                      journal.at("result"),
-                      journal.at("native_mutation_started").get<bool>())
-            : song_settings && journal.contains("result")
-                ? managed_song_detail::acknowledged_native_start_valid(
+                      request.property_or_method,
                       *intent,
                       journal.at("result"),
                       journal.at("native_mutation_started").get<bool>())
@@ -788,31 +758,31 @@ Result<ManagedOperationReceipt> observe_journal(ManagedOperationReceipt result,
             (!group_only && (!observation_valid(journal.at("result")) ||
                              !managed_detail::group_context_matches(
                                  journal.at("result"),
-                                 result.context,
+                                 context,
                                  intent->at("project_key").get<std::string>(),
                                  intent->at("binding_key").get<std::string>()))) ||
-            !result_matches_intent(
-                journal.at("result"), *intent, result.request.property_or_method))
-            return malformed();
-        if (result.request.property_or_method == managed_mixer_detail::update_method &&
+            (!routing && !song_settings && !static_mixer &&
+             !result_matches_intent(journal.at("result"), *intent, request.property_or_method)))
+            return std::nullopt;
+        if (request.property_or_method == managed_mixer_detail::update_method &&
             (!journal.contains("mixer_progress") ||
              !fields(journal.at("mixer_progress"), {"started_fields", "returned_fields"}) ||
              journal.at("mixer_progress").at("started_fields") !=
                  journal.at("result").at("mixer_update").at("started_fields") ||
              journal.at("mixer_progress").at("returned_fields") !=
                  journal.at("result").at("mixer_update").at("returned_fields")))
-            return malformed();
+            return std::nullopt;
         if (song_settings && (!journal.contains("song_settings_progress") ||
                               journal.at("song_settings_progress").at("started_fields") !=
                                   journal.at("result").at("song_settings").at("started_fields") ||
                               journal.at("song_settings_progress").at("returned_fields") !=
                                   journal.at("result").at("song_settings").at("returned_fields")))
-            return malformed();
-        if (result.request.property_or_method == "sunny_managed_replace_envelope" &&
+            return std::nullopt;
+        if (request.property_or_method == "sunny_managed_replace_envelope" &&
             (!journal.contains("progress") || !managed_envelope_detail::progress_valid(
                                                   journal.at("result"), journal.at("progress"))))
-            return malformed();
-        if (result.request.property_or_method == "sunny_managed_revise_note_population") {
+            return std::nullopt;
+        if (request.property_or_method == "sunny_managed_revise_note_population") {
             json calls = json::array();
             if (!intent->at("deletions").empty()) calls.push_back("remove_notes_by_id");
             if (!intent->at("changes").empty()) calls.push_back("apply_note_modifications");
@@ -824,33 +794,73 @@ Result<ManagedOperationReceipt> observe_journal(ManagedOperationReceipt result,
                 journal.at("progress").at("returned_calls") != calls ||
                 journal.at("progress").at("returned_added_note_ids") !=
                     journal.at("result").at("note_population_update").at("returned_added_note_ids"))
-                return malformed();
+                return std::nullopt;
         }
-        if (result.request.property_or_method == "sunny_managed_update_clip_geometry") {
+        if (request.property_or_method == "sunny_managed_update_clip_geometry") {
             const auto& properties =
                 journal.at("result").at("clip_geometry_update").at("submitted_properties");
             if (!journal.contains("progress") ||
                 !fields(journal.at("progress"), {"started_properties", "returned_properties"}) ||
                 journal.at("progress").at("started_properties") != properties ||
                 journal.at("progress").at("returned_properties") != properties)
-                return malformed();
+                return std::nullopt;
         }
-        result.outcome = ManagedOperationOutcome::Acknowledged;
+        judged.outcome = ManagedOperationOutcome::Acknowledged;
     } else if (outcome == "declined") {
-        if (journal.at("native_mutation_started").get<bool>()) return malformed();
-        result.outcome = ManagedOperationOutcome::Declined;
+        if (journal.at("native_mutation_started").get<bool>()) return std::nullopt;
+        judged.outcome = ManagedOperationOutcome::Declined;
     } else if (outcome == "indeterminate" || outcome == "pending") {
-        result.outcome = ManagedOperationOutcome::Indeterminate;
+        judged.outcome = ManagedOperationOutcome::Indeterminate;
     } else
-        return malformed();
-    result.journal = journal;
+        return std::nullopt;
     if (journal.contains("error")) {
-        if (!journal.at("error").is_string()) return malformed();
-        result.error = journal.at("error").get<std::string>();
+        if (!journal.at("error").is_string()) return std::nullopt;
+        judged.error = journal.at("error").get<std::string>();
     }
+    return judged;
+}
+
+Result<ManagedOperationReceipt> observe_journal(ManagedOperationReceipt result,
+                                                const LomResponse& response) {
+    if (!response.success || !response.value || !std::holds_alternative<json>(*response.value)) {
+        result.journal.reset();
+        result.error =
+            response.error.value_or("Managed operation has no valid retained journal response");
+        // A complete frame may have executed before an error/malformed reply.
+        result.outcome = result.delivery == LomDeliveryState::NotSent
+                             ? ManagedOperationOutcome::NotSent
+                             : ManagedOperationOutcome::Indeterminate;
+        return result;
+    }
+    const auto& journal = std::get<json>(*response.value);
+    auto judged = judge_journal(result.context, result.request, journal);
+    if (!judged) {
+        result.outcome = ManagedOperationOutcome::Indeterminate;
+        result.journal.reset();
+        result.error =
+            "Malformed or foreign retained managed journal; mutation outcome is uncertain";
+        return result;
+    }
+    result.outcome = judged->outcome;
+    result.journal = journal;
+    if (judged->error) result.error = std::move(judged->error);
     return result;
 }
 } // namespace
+
+bool managed_detail::binding_closed(const ManagedBridgeContext& context,
+                                    const json& project_key,
+                                    const json& binding_key,
+                                    const json& observation) {
+    if (!context_valid(context) || !key(project_key) || !key(binding_key) ||
+        !observation_valid(observation))
+        return false;
+    const auto& project = project_key.get_ref<const std::string&>();
+    const auto& binding = binding_key.get_ref<const std::string&>();
+    return group_context_matches(observation, context, project, binding) &&
+           observation.at("track_tag") == "Sunny|" + project + "|" + binding + "|track" &&
+           observation.at("clip_tag") == "Sunny|" + project + "|" + binding + "|clip";
+}
 
 Result<ManagedClipProjection> managed_clip_projection(const CommandBuffer& recording,
                                                       int planned_track_index) {
@@ -983,15 +993,20 @@ make_managed_clip_request(const ManagedBridgeContext& context,
     return request;
 }
 
+namespace {
+/// Whether an admitted managed mutation belongs to this native context.
+bool joins_context(const ManagedBridgeContext& context, const LomRequest& request) {
+    const auto* value = payload(request);
+    return value && value->at("document_token") == context.document_token &&
+           (request.property_or_method != managed_routing_detail::apply_method ||
+            value->at("approved_preview").at("context") == context_json(context));
+}
+} // namespace
+
 Result<ManagedOperationReceipt> prepare_managed_operation(const ManagedBridgeContext& context,
                                                           const LomRequest& request) {
-    if (!context_valid(context) || !mutation(request) || !LomProtocol::validate_request(request))
-        return std::unexpected(ErrorCode::ProtocolError);
-    const auto* value = payload(request);
-    if (!value || value->at("document_token") != context.document_token)
-        return std::unexpected(ErrorCode::ProtocolError);
-    if (request.property_or_method == managed_routing_detail::apply_method &&
-        value->at("approved_preview").at("context") != context_json(context))
+    if (!context_valid(context) || !mutation(request) || !LomProtocol::validate_request(request) ||
+        !joins_context(context, request))
         return std::unexpected(ErrorCode::ProtocolError);
     return ManagedOperationReceipt{context,
                                    request,
@@ -1086,47 +1101,82 @@ json managed_receipt_to_json(const ManagedOperationReceipt& receipt) {
             {"error", receipt.error ? json(*receipt.error) : json(nullptr)}};
 }
 
-Result<ManagedOperationReceipt> managed_receipt_from_json(const json& value) {
-    if (!value.is_object() || value.size() != 7 || !value.contains("schema_version") ||
-        !value.at("schema_version").is_number_integer() || value.at("schema_version") != 1 ||
-        !value.contains("context") || !value.contains("request") || !value.contains("delivery") ||
-        !value.at("delivery").is_string() || !value.contains("outcome") ||
-        !value.at("outcome").is_string() || !value.contains("journal") ||
-        !value.contains("error") ||
-        !(value.at("journal").is_null() || value.at("journal").is_object()) ||
-        !(value.at("error").is_null() || value.at("error").is_string()))
-        return std::unexpected(ErrorCode::ProtocolError);
-    const auto context = parse_context(value.at("context"));
-    const auto request = LomProtocol::deserialize_request(value.at("request"));
-    if (!context || !request) return std::unexpected(ErrorCode::ProtocolError);
-    auto prepared = prepare_managed_operation(*context, *request);
-    if (!prepared) return prepared;
+namespace {
+bool receipt_fields_valid(const json& value) {
+    return value.is_object() && value.size() == 7 && value.contains("schema_version") &&
+           value.at("schema_version").is_number_integer() && value.at("schema_version") == 1 &&
+           value.contains("context") && value.contains("request") && value.contains("delivery") &&
+           value.at("delivery").is_string() && value.contains("outcome") &&
+           value.at("outcome").is_string() && value.contains("journal") &&
+           value.contains("error") &&
+           (value.at("journal").is_null() || value.at("journal").is_object()) &&
+           (value.at("error").is_null() || value.at("error").is_string());
+}
+
+/// Close the retained delivery, outcome and journal over an admitted original request.
+Result<ManagedOperationReceipt>
+retained_receipt(const ManagedBridgeContext& context, LomRequest request, const json& value) {
+    ManagedOperationReceipt receipt{context,
+                                    std::move(request),
+                                    LomDeliveryState::NotSent,
+                                    ManagedOperationOutcome::Prepared,
+                                    std::nullopt,
+                                    std::nullopt};
     const auto delivery =
         std::ranges::find(delivery_names, value.at("delivery").get<std::string>());
     const auto outcome = std::ranges::find(outcome_names, value.at("outcome").get<std::string>());
     if (delivery == delivery_names.end() || outcome == outcome_names.end())
         return std::unexpected(ErrorCode::ProtocolError);
-    prepared->delivery = static_cast<LomDeliveryState>(delivery - delivery_names.begin());
-    prepared->outcome = static_cast<ManagedOperationOutcome>(outcome - outcome_names.begin());
-    if (!value.at("journal").is_null()) prepared->journal = value.at("journal");
-    if (!value.at("error").is_null()) prepared->error = value.at("error").get<std::string>();
+    receipt.delivery = static_cast<LomDeliveryState>(delivery - delivery_names.begin());
+    receipt.outcome = static_cast<ManagedOperationOutcome>(outcome - outcome_names.begin());
+    if (!value.at("journal").is_null()) receipt.journal = value.at("journal");
+    if (!value.at("error").is_null()) receipt.error = value.at("error").get<std::string>();
     // An unsafe receipt cannot become safe just by changing an outcome label.
-    if ((prepared->outcome == ManagedOperationOutcome::Prepared ||
-         prepared->outcome == ManagedOperationOutcome::NotSent) &&
-        (prepared->delivery != LomDeliveryState::NotSent || prepared->journal))
+    if ((receipt.outcome == ManagedOperationOutcome::Prepared ||
+         receipt.outcome == ManagedOperationOutcome::NotSent) &&
+        (receipt.delivery != LomDeliveryState::NotSent || receipt.journal))
         return std::unexpected(ErrorCode::ProtocolError);
-    if (prepared->journal) {
-        auto checked = observe_journal(
-            *prepared, LomResponse{true, LomValue{*prepared->journal}, std::nullopt});
-        if (!checked || !checked->journal ||
-            checked->journal->dump() != prepared->journal->dump() ||
-            checked->outcome != prepared->outcome)
+    if (receipt.journal) {
+        const auto judged = judge_journal(receipt.context, receipt.request, *receipt.journal);
+        if (!judged || judged->outcome != receipt.outcome)
             return std::unexpected(ErrorCode::ProtocolError);
-    } else if (prepared->outcome != ManagedOperationOutcome::Prepared &&
-               prepared->outcome != ManagedOperationOutcome::NotSent &&
-               prepared->outcome != ManagedOperationOutcome::Indeterminate)
+    } else if (receipt.outcome != ManagedOperationOutcome::Prepared &&
+               receipt.outcome != ManagedOperationOutcome::NotSent &&
+               receipt.outcome != ManagedOperationOutcome::Indeterminate)
         return std::unexpected(ErrorCode::ProtocolError);
-    return prepared;
+    return receipt;
+}
+} // namespace
+
+Result<ManagedOperationReceipt> managed_receipt_from_json(const json& value) {
+    if (!receipt_fields_valid(value)) return std::unexpected(ErrorCode::ProtocolError);
+    const auto context = parse_context(value.at("context"));
+    if (!context) return std::unexpected(ErrorCode::ProtocolError);
+    auto request = LomProtocol::deserialize_request(value.at("request"));
+    // Deserialization has already admitted the request itself.
+    if (!request || !mutation(*request) || !joins_context(*context, *request))
+        return std::unexpected(ErrorCode::ProtocolError);
+    return retained_receipt(*context, std::move(*request), value);
+}
+
+Result<ManagedOperationReceipt> managed_evidence_from_json(const ManagedOperationReceipt& original,
+                                                           const json& value) {
+    if (!receipt_fields_valid(value) || value.at("context") != context_json(original.context))
+        return std::unexpected(ErrorCode::ProtocolError);
+    // An admitted mutation is one call on the Song with one structured argument.
+    const auto& request = value.at("request");
+    if (!fields(request, {"bridge_protocol_version", "type", "path", "name", "args"}) ||
+        !integer(request.at("bridge_protocol_version"),
+                 SUNNY_BRIDGE_PROTOCOL_VERSION,
+                 SUNNY_BRIDGE_PROTOCOL_VERSION) ||
+        request.at("type") != "call" || request.at("path") != original.request.path.to_string() ||
+        request.at("name") != original.request.property_or_method ||
+        !request.at("args").is_array() || request.at("args").size() != 1 ||
+        !managed_detail::managed_equal(request.at("args").front(),
+                                       *payload(original.request),
+                                       std::numeric_limits<std::size_t>::max()))
+        return std::unexpected(ErrorCode::ProtocolError);
+    return retained_receipt(original.context, original.request, value);
 }
 
 Result<ManagedBindingReceipt>
@@ -1134,19 +1184,24 @@ managed_binding_receipt(const ManagedOperationReceipt& acknowledgement) {
     if (acknowledgement.outcome != ManagedOperationOutcome::Acknowledged ||
         !acknowledgement.journal)
         return std::unexpected(ErrorCode::ProtocolError);
-    auto checked = observe_journal(
-        acknowledgement, LomResponse{true, LomValue{*acknowledgement.journal}, std::nullopt});
-    if (!checked || checked->outcome != ManagedOperationOutcome::Acknowledged)
+    const auto judged =
+        judge_journal(acknowledgement.context, acknowledgement.request, *acknowledgement.journal);
+    if (!judged || judged->outcome != ManagedOperationOutcome::Acknowledged)
         return std::unexpected(ErrorCode::ProtocolError);
     const auto& request = *payload(acknowledgement.request);
     if (acknowledgement.request.property_or_method == managed_routing_detail::apply_method &&
         request.at("intent").at("kind") == "adopt_group")
         return std::unexpected(ErrorCode::ProtocolError);
-    ManagedBindingReceipt binding{acknowledgement.context,
-                                  request.at("project_key").get<std::string>(),
-                                  request.at("binding_key").get<std::string>(),
-                                  acknowledgement.journal->at("result")};
-    return managed_binding_from_json(managed_binding_to_json(binding));
+    const auto& observation = acknowledgement.journal->at("result");
+    if (!managed_detail::binding_closed(acknowledgement.context,
+                                        request.at("project_key"),
+                                        request.at("binding_key"),
+                                        observation))
+        return std::unexpected(ErrorCode::ProtocolError);
+    return ManagedBindingReceipt{acknowledgement.context,
+                                 request.at("project_key").get<std::string>(),
+                                 request.at("binding_key").get<std::string>(),
+                                 observation};
 }
 
 json managed_binding_to_json(const ManagedBindingReceipt& binding) {
@@ -1161,20 +1216,17 @@ Result<ManagedBindingReceipt> managed_binding_from_json(const json& value) {
     if (!value.is_object() || value.size() != 5 || !value.contains("schema_version") ||
         !value.at("schema_version").is_number_integer() || value.at("schema_version") != 1 ||
         !value.contains("context") || !value.contains("project_key") ||
-        !key(value.at("project_key")) || !value.contains("binding_key") ||
-        !key(value.at("binding_key")) || !value.contains("observation") ||
-        !observation_valid(value.at("observation")))
+        !value.contains("binding_key") || !value.contains("observation"))
         return std::unexpected(ErrorCode::ProtocolError);
     auto context = parse_context(value.at("context"));
-    if (!context) return std::unexpected(ErrorCode::ProtocolError);
-    const auto project = value.at("project_key").get<std::string>(),
-               binding = value.at("binding_key").get<std::string>();
-    if (!managed_detail::group_context_matches(
-            value.at("observation"), *context, project, binding) ||
-        value.at("observation").at("track_tag") != "Sunny|" + project + "|" + binding + "|track" ||
-        value.at("observation").at("clip_tag") != "Sunny|" + project + "|" + binding + "|clip")
+    if (!context ||
+        !managed_detail::binding_closed(
+            *context, value.at("project_key"), value.at("binding_key"), value.at("observation")))
         return std::unexpected(ErrorCode::ProtocolError);
-    return ManagedBindingReceipt{*context, project, binding, value.at("observation")};
+    return ManagedBindingReceipt{*context,
+                                 value.at("project_key").get<std::string>(),
+                                 value.at("binding_key").get<std::string>(),
+                                 value.at("observation")};
 }
 
 Result<LomRequest> make_managed_rebind_request(const ManagedBridgeContext& new_context,

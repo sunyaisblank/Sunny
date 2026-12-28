@@ -41,30 +41,12 @@ bool mask(const json& value, bool empty = false) {
     return value == expected;
 }
 bool binding_valid(const json& v, const json& metadata) {
-    auto closed = v;
-    closed.erase("device_identity");
-    closed.erase("device_identity_fingerprint");
-    closed.erase("group_authority");
-    closed.erase("group_authority_fingerprint");
-    if (!recovery_fields(closed,
-                         {"track_index",
-                          "slot_index",
-                          "manifest",
-                          "content_fingerprint",
-                          "note_identity",
-                          "note_identity_fingerprint",
-                          "track_tag",
-                          "clip_tag",
-                          "structural_boundary_complete",
-                          "content_boundary_complete",
-                          "unavailable_reasons"}))
-        return false;
-    auto parsed = managed_binding_from_json({{"schema_version", 1},
-                                             {"context", metadata.at("context")},
-                                             {"project_key", metadata.at("project_key")},
-                                             {"binding_key", metadata.at("binding_key")},
-                                             {"observation", v}});
-    if (!parsed ||
+    if (!complete_observation_fields(v)) return false;
+    if (!binding_closed({metadata.at("context").at("bridge_instance"),
+                         metadata.at("context").at("document_token")},
+                        metadata.at("project_key"),
+                        metadata.at("binding_key"),
+                        v) ||
         !group_touched_boundary(v,
                                 {metadata.at("context").at("bridge_instance"),
                                  metadata.at("context").at("document_token")},
@@ -88,7 +70,7 @@ bool matches_before(const json& p, const json& request) {
            p.at("binding_key") == request.at("binding_key") &&
            p.at("purpose") == request.at("purpose") &&
            p.at("selected_domains") == request.at("selected_domains") &&
-           managed_digest(p.at("desired")) == managed_digest(request.at("desired")) &&
+           managed_equal(p.at("desired"), request.at("desired")) &&
            b.at("content_fingerprint") == request.at("expected_content_fingerprint") &&
            b.at("note_identity_fingerprint") == request.at("expected_note_identity_fingerprint");
 }
@@ -227,7 +209,7 @@ bool snapshot_valid(const json& v, const json& metadata, bool require_envelope_a
         const auto& manifest = obs.at("manifest");
         auto track = manifest.at("track");
         track.erase("name");
-        if (managed_digest(track) != managed_digest(v.at("track_context"))) return false;
+        if (!managed_equal(track, v.at("track_context"))) return false;
         const auto& capture = v.at("mixer_capture");
         const auto& native = manifest.at("mixer");
         if (capture.at("panning_mode") != native.at("panning_mode") ||
@@ -280,33 +262,27 @@ bool snapshot_valid(const json& v, const json& metadata, bool require_envelope_a
 }
 bool readonly_body_valid(const json& p, bool inspection) {
     try {
-        auto common = p;
         if (inspection) {
-            if (!common.is_object() || !common.contains("authority_origin") ||
-                !common.contains("native_mutation_started") ||
-                common.at("authority_origin") != "none" ||
-                common.at("native_mutation_started") != false || common.contains("preview_token"))
+            if (!p.is_object() || !p.contains("authority_origin") ||
+                !p.contains("native_mutation_started") || p.at("authority_origin") != "none" ||
+                p.at("native_mutation_started") != false || p.contains("preview_token"))
                 return false;
-            common.erase("authority_origin");
-            common.erase("native_mutation_started");
-        } else {
-            if (!common.contains("preview_token") || !recovery_hex(common.at("preview_token"), 32))
-                return false;
-            common.erase("preview_token");
-        }
-        if (!recovery_fields(common,
-                             {"schema_version",
-                              "context",
-                              "project_key",
-                              "binding_key",
-                              "purpose",
-                              "selected_domains",
-                              "desired",
-                              "before",
-                              "candidates",
-                              "current_authority_domains",
-                              "scope",
-                              "unavailable_domains"}) ||
+        } else if (!p.contains("preview_token") || !recovery_hex(p.at("preview_token"), 32))
+            return false;
+        constexpr std::array common{"schema_version",
+                                    "context",
+                                    "project_key",
+                                    "binding_key",
+                                    "purpose",
+                                    "selected_domains",
+                                    "desired",
+                                    "before",
+                                    "candidates",
+                                    "current_authority_domains",
+                                    "scope",
+                                    "unavailable_domains"};
+        if (p.size() != common.size() + (inspection ? 2 : 1) ||
+            !std::ranges::all_of(common, [&p](const auto* name) { return p.contains(name); }) ||
             !note_integer(p.at("schema_version"), 1, 1) || !recovery_context(p.at("context")) ||
             !recovery_key(p.at("project_key")) || !recovery_key(p.at("binding_key")) ||
             (inspection ? p.at("purpose") != "inspect"
@@ -332,8 +308,8 @@ bool readonly_body_valid(const json& p, bool inspection) {
             const auto& intent = d.at("volume");
             if (!parse_native_mixer_display_candidate(
                     "volume", intent.at("target"), intent.at("tolerance"), v) ||
-                managed_digest(v.at("mixer_capture")) != managed_digest(capture) ||
-                managed_digest(v.at("track_context")) != managed_digest(before.at("track_context")))
+                !managed_equal(v.at("mixer_capture"), capture) ||
+                !managed_equal(v.at("track_context"), before.at("track_context")))
                 return false;
         }
         if (d.contains("volume") || d.contains("pan"))
@@ -457,7 +433,7 @@ bool untouched(const json& before, const json& after, const json& returned) {
                 }
             }
         }
-        return managed_digest(left) == managed_digest(right);
+        return managed_equal(left, right);
     } catch (const json::exception&) {
         return false;
     }
@@ -466,9 +442,9 @@ bool result_matches_request(std::string_view method, const json& request, const 
     try {
         if (!request_valid(method, request) || !result.is_object()) return false;
         const auto& p = request.at("approved_preview");
-        auto base = result;
-        base.erase("mixer_adoption");
-        base.erase("mixer_update");
+        auto base = json::object();
+        for (const auto& [name, member] : result.get_ref<const json::object_t&>())
+            if (name != "mixer_adoption" && name != "mixer_update") base.emplace(name, member);
         base.erase("observed_notes_match_request");
         base.erase("observed_clip_properties_match_request");
         if (!binding_valid(base, p)) return false;
@@ -482,13 +458,13 @@ bool result_matches_request(std::string_view method, const json& request, const 
                                     "granted_domains",
                                     "native_mutation_started",
                                     "historical_identity_proven"}) &&
-                   managed_digest(item.at("approved_preview")) == managed_digest(p) &&
+                   managed_equal(item.at("approved_preview"), p) &&
                    item.at("preview_fingerprint") == request.at("preview_fingerprint") &&
                    item.at("authority_origin") == "explicit_current_mixer_adoption" &&
                    item.at("granted_domains") == request.at("selected_domains") &&
                    item.at("native_mutation_started") == false &&
                    item.at("historical_identity_proven") == false &&
-                   managed_digest(base) == managed_digest(p.at("before").at("binding_observation"));
+                   managed_equal(base, p.at("before").at("binding_observation"));
         }
         if (!result.contains("mixer_update") || result.contains("mixer_adoption")) return false;
         const auto& item = result.at("mixer_update");
@@ -508,15 +484,15 @@ bool result_matches_request(std::string_view method, const json& request, const 
                               "host_qualified",
                               "set_wide_audible_effect",
                               "unavailable_domains"}) ||
-            managed_digest(item.at("approved_preview")) != managed_digest(p) ||
+            !managed_equal(item.at("approved_preview"), p) ||
             item.at("preview_fingerprint") != request.at("preview_fingerprint") ||
-            managed_digest(item.at("before")) != managed_digest(p.at("before")) ||
-            managed_digest(item.at("desired")) != managed_digest(p.at("desired")) ||
+            !managed_equal(item.at("before"), p.at("before")) ||
+            !managed_equal(item.at("desired"), p.at("desired")) ||
             !snapshot_valid(item.at("after"), p) || item.at("started_fields") != changed(p) ||
             item.at("returned_fields") != changed(p) ||
             !untouched(item.at("before"), item.at("after"), item.at("returned_fields")) ||
             !readback_valid(item.at("readback"), p, item.at("after")) ||
-            managed_digest(base) != managed_digest(item.at("after").at("binding_observation")))
+            !managed_equal(base, item.at("after").at("binding_observation")))
             return false;
         return item.at("observed_untouched_state_preserved") == true &&
                item.at("clip_and_note_ids_preserved") == true &&
@@ -565,9 +541,9 @@ bool partial_valid(const json& request, const json& journal) {
                                   "started_fields",
                                   "returned_fields"}) ||
                 !evidence.at("observed_after_available").is_boolean() ||
-                managed_digest(evidence.at("before")) !=
-                    managed_digest(request.at("approved_preview").at("before")) ||
-                managed_digest(evidence.at("desired")) != managed_digest(request.at("desired")) ||
+                !managed_equal(evidence.at("before"),
+                               request.at("approved_preview").at("before")) ||
+                !managed_equal(evidence.at("desired"), request.at("desired")) ||
                 evidence.at("started_fields") != started ||
                 evidence.at("returned_fields") != returned)
                 return false;

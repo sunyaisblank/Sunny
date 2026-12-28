@@ -522,6 +522,26 @@ published. Stop Sunny, keep a copy of the namespace folder, move the named `.led
 of it and reopen. `ledger.json` holds the last published state. Never edit, replace or delete
 `ledger.json` or `.lock`.
 
+`ledger.json` takes at most 128 MiB, 4,096 operations and 4,096 legacy workflows. Each fenced
+command of a legacy workflow counts as one operation. Sunny checks these limits before it sends an
+operation to Live. It also keeps enough space free for the largest reply that Live can return. If
+the operation does not fit, the tool answers `Native history is full, so this operation was not
+sent to Live` with the sizes. Nothing has changed in Live. The history stays readable, and its
+operations can still be reconciled.
+
+To continue after that answer:
+
+1. Reconcile any uncertain operation, then call `workspace_save`.
+2. Start Sunny with a new workspace and load the old one with `workspace_import`.
+3. Save the new workspace in another folder. It receives its own empty history.
+4. Adopt the Parts that are already in Live with `project_realization_preview_adoption`.
+
+Keep the old folder. It is the only record of the earlier operations.
+
+An unresolved legacy workflow also stops new native writes. The answer names the workflow. Inspect
+it with `legacy_ableton_history`, query an uncertain operation with `legacy_ableton_reconcile`, then
+close the workflow with `legacy_ableton_dispose`.
+
 On native Windows, save the workspace in a folder on a fixed local NTFS drive outside OneDrive and
 other synchronized folders. The workspace records the absolute location of its history. To back up,
 stop Sunny and copy the whole folder: the workspace, `.bak`, the hidden lock files and the
@@ -534,20 +554,21 @@ later changes in Live, so reconcile before writing again.
 |---|---|
 | Production configuration | Schema 1; explicit legacy-environment migration into a new file |
 | Authored workspace | Reads versions 1/2; saves version 2 |
-| Realization ledger | Reads schemas 1/2/3; publishes schema 2 without legacy workflows, schema 3 with them |
+| Realization ledger | Reads schemas 1/2/3/4; publishes schema 4 |
 | Bridge / target snapshot | Protocol 47 / schema 36; paired build required |
 | Managed installer and Confirm report | Independent schema 1 contracts |
 
 Opening an older supported ledger reads it without rewriting. A later publication migrates its
-stored representation while preserving managed/ordinary records and original tokens; schema 3 adds
-legacy workflow/stage history. Never edit a schema number backward or drop fields to placate an older
-binary. Before upgrading, stop the writer, retain the original workspace snapshot and complete
-native namespace together, and test migration on a copied volume. An older image may not read newer
-history. For software rollback, pair that old image and bridge with the compatible pre-upgrade
-configuration and full restored volume; retain the newer volume for original-token investigation.
-Bridge `Rollback` alone is not a data migration. Restoring authored work or `.bak` alone cannot
-rewind the ledger or undo effects already performed in Live. Recheck readiness and current-object
-adoption before resuming native writes.
+stored representation while preserving managed, ordinary and legacy workflow records and original
+tokens. Schema 1 holds managed records, schema 2 adds ordinary records and schema 3 adds legacy
+workflows. Schema 4 holds all three and stores each repeated value once. Never edit a schema number
+backward or drop fields to placate an older binary. Before upgrading, stop the writer, retain the
+original workspace snapshot and complete native namespace together, and test migration on a copied
+volume. An older image may not read newer history. For software rollback, pair that old image and
+bridge with the compatible pre-upgrade configuration and full restored volume; retain the newer
+volume for original-token investigation. Bridge `Rollback` alone is not a data migration. Restoring
+authored work or `.bak` alone cannot rewind the ledger or undo effects already performed in Live.
+Recheck readiness and current-object adoption before resuming native writes.
 
 Production startup recovery is explicit `client.workspace.recovery: "backup"`. A corrupt main file
 normally fails startup; backup mode validates the supported `.bak` and restores authored state into

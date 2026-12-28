@@ -650,6 +650,7 @@ enum class AbletonProjectDeploymentStatus : std::uint8_t {
 struct AbletonProjectDeploymentAttempt {
     AbletonProjectDeploymentStatus status = AbletonProjectDeploymentStatus::ApplyFailed;
     std::optional<sunny::core::ErrorCode> error;
+    std::optional<std::string> refusal; // why no durable workflow was opened
     std::optional<AbletonProjectCompilationResult> compilation;
     std::optional<AbletonTargetSnapshot> target_before;
     std::optional<AbletonTargetSnapshot> target_after;

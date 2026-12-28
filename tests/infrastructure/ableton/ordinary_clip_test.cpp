@@ -1,7 +1,10 @@
 /** Ordinary typed receipts, durable fencing and orchestrator reconciliation.
  * These modeled native journals do not qualify a real Live host. */
+#include "realization_ledger_fixture.hpp"
+
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <filesystem>
 #include <fstream>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
@@ -181,7 +184,7 @@ TEST_CASE("Ordinary durable permits are consumed once and restored fences never 
     CHECK_FALSE((*reopened)->fence_ordinary(*prepared));
 }
 
-TEST_CASE("Schema1 managed history remains unchanged until deliberate schema2 publication",
+TEST_CASE("Schema1 managed history remains unchanged until deliberate schema4 publication",
           "[bridge][ordinary][store]") {
     Directory directory;
     auto history = store(directory);
@@ -210,7 +213,7 @@ TEST_CASE("Schema1 managed history remains unchanged until deliberate schema2 pu
         std::ifstream file(path);
         json upgraded;
         file >> upgraded;
-        CHECK(upgraded.at("schema_version") == 2);
+        CHECK(upgraded.at("schema_version") == 4);
         CHECK(upgraded.at("attempts") == legacy.at("attempts"));
     }
 }
@@ -264,6 +267,29 @@ TEST_CASE("Ordinary musical create undo redo use only tokened native transaction
     CHECK(transport.mutations == 3);
     CHECK(transport.history->ordinary_attempts().size() == 3);
     CHECK(std::ranges::find(transport.names, "delete_clip") == transport.names.end());
+}
+
+TEST_CASE("A full history refuses an ordinary Clip before its preparation",
+          "[bridge][ordinary][orchestrator][capacity]") {
+    Directory directory;
+    NativeJournals transport;
+    transport.history = store(directory);
+    const bool by_count = GENERATE(false, true);
+    ledger_fixture::replace(transport.history, ns, ledger_fixture::full(ns, by_count));
+    const auto operations = transport.history->ordinary_attempts().size();
+    BridgeDispatcher dispatcher(&transport);
+    configure(dispatcher, transport.history);
+    Orchestrator orchestrator;
+    const auto refused = orchestrator.apply_euclidean_rhythm(dispatcher, 0, 0, 3, 8, 60);
+    CHECK_FALSE(refused.success());
+    REQUIRE(refused.errors.size() == 1);
+    CHECK(refused.errors.front().find(
+              "Native history is full, so this operation was not sent to Live") !=
+          std::string::npos);
+    CHECK(refused.operation_id.empty());
+    CHECK(transport.mutations == 0);
+    CHECK(transport.intents.empty());
+    CHECK(transport.history->ordinary_attempts().size() == operations);
 }
 
 TEST_CASE("Lost ordinary replies retain original tokens and subsequent calls query only",

@@ -7,8 +7,8 @@ native handles; these tests do not qualify real Live persistence or its ABI.
 from __future__ import annotations
 
 import copy
-import json
 
+from ledger_records import read_ledger
 from test_mcp_native_device_workflow import _source, _timbre
 from test_mcp_native_device_workflow import device_workflow as device_workflow
 from test_mcp_realization_workflow import _literal_notes, _ok, _realize, _revision
@@ -201,7 +201,7 @@ def _assert_current_objects(snapshot, track, slot, clip, notes, devices, paramet
 
 
 def _retained_phases(workflow, result, revision):
-    attempts = json.loads(workflow.history_ledger().read_text())["attempts"]
+    attempts = read_ledger(workflow.history_ledger())["attempts"]
     by_id = {entry["intent"]["attempt_id"]: entry for entry in attempts}
     assert len(set(result["phase_attempt_ids"])) == len(result["phase_attempt_ids"])
     phases = [by_id[token] for token in result["phase_attempt_ids"]]
@@ -373,7 +373,7 @@ def test_retained_chord_head_change_refuses_before_expansion_or_fence(request):
     with workflow.process() as client:
         track, clip, events, _ = _author_old_part(client, workflow)
         notes = dict(clip._notes)
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         _ok(client, "score_insert_measures", score_id=1, after_bar=2, count=1)
         _insert(
             client,
@@ -389,7 +389,7 @@ def test_retained_chord_head_change_refuses_before_expansion_or_fence(request):
         assert (
             not declined["success"] and "UnsupportedChordCardinalityRevision" in declined["error"]
         ), declined
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
         assert track.clip_slots[0].clip is clip and clip.end_marker == 8.0
         assert _literal_notes(clip) == _old_literal() and clip._notes == notes
         assert all(clip._notes[note_id] is note for note_id, note in notes.items())

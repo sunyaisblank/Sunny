@@ -24,6 +24,7 @@ def main():
     # select the exact native export, never the worktree's pending sources.
     sys.path.insert(0, str(args.release / "native"))
     import pytest
+    from ledger_records import ledger_records
     from live_model import LiveSet
     from Sunny.build_identity import BRIDGE_SOURCE_SHA256
     from Sunny.surface import SunnyControlSurface
@@ -200,7 +201,7 @@ def main():
                 timeout=10,
             )
             assert observed.returncode == 0, observed.stderr
-            return json.loads(observed.stdout)
+            return ledger_records(observed.stdout)
 
         def observe_dispatch(name, values):
             native_requests.append(name)

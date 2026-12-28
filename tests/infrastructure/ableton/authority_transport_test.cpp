@@ -1,4 +1,7 @@
+#include "realization_ledger_fixture.hpp"
+
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fstream>
 #include <sunny/infrastructure/ableton/authority_transport.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
@@ -87,8 +90,9 @@ class GatewayPeer final : public LomTransport {
         const auto operation = p.at("operation_id").get<std::string>();
         if (name == "sunny_legacy_prepare") {
             REQUIRE(store);
-            const auto& w = store->legacy_workflows().at(p.at("workflow_id").get<std::string>());
-            REQUIRE(w.children.back().prepared.intent.dump() == p.dump());
+            const auto w = store->find_legacy_workflow(p.at("workflow_id").get<std::string>());
+            REQUIRE(w);
+            REQUIRE(w->children.back().prepared.intent.dump() == p.dump());
             LegacyOperationReceipt original;
             original.intent = p;
             auto j = legacy_token(original);
@@ -448,11 +452,16 @@ TEST_CASE("Legacy store preserves old bytes until deliberate family publication"
     Directory d;
     auto store = open(d);
     const auto path = store->directory() / "ledger.json";
-    std::ifstream f(path);
-    std::string before((std::istreambuf_iterator<char>(f)), {});
-    f.close();
-    REQUIRE(json::parse(before).at("schema_version") == 2);
     store.reset();
+    // Earlier releases wrote schema 2 until a workflow was opened.
+    const auto before = json{{"format", "sunny-realization-ledger"},
+                             {"schema_version", 2},
+                             {"workspace_namespace", ns},
+                             {"attempts", json::array()},
+                             {"ordinary_attempts", json::array()}}
+                            .dump(2) +
+                        "\n";
+    std::ofstream(path, std::ios::binary) << before;
     auto existing = RealizationStore::open(d.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE(existing);
     std::ifstream unchanged(path);
@@ -467,9 +476,58 @@ TEST_CASE("Legacy store preserves old bytes until deliberate family publication"
     std::ifstream upgraded(path);
     json value;
     upgraded >> value;
-    REQUIRE(value.at("schema_version") == 3);
+    REQUIRE(value.at("schema_version") == 4);
     REQUIRE(value.contains("ordinary_attempts"));
     REQUIRE(value.at("legacy_workflows").size() == 1);
+}
+TEST_CASE("A full history refuses a legacy workflow before any native frame of it",
+          "[authority_transport][capacity]") {
+    Directory d;
+    GatewayPeer peer;
+    peer.store = open(d);
+    const bool by_count = GENERATE(false, true);
+    ledger_fixture::replace(peer.store, ns, ledger_fixture::full(ns, by_count));
+    const auto workflows = peer.store->legacy_workflows().size();
+    AuthorityLomTransport wrapper(peer, [&](bool) { return peer.store; }, [] { return ns; });
+    RequestControlScope request(control());
+    const auto response = wrapper.send(LomProtocol::set_property(LomPaths::song(), "tempo", 140.0));
+    REQUIRE_FALSE(response.success);
+    INFO(response.error.value_or(""));
+    CHECK(response.error->find("Native history is full, so this operation was not sent to Live") !=
+          std::string::npos);
+    CHECK(response.delivery == LomDeliveryState::NotSent);
+    CHECK(peer.effects == 0);
+    CHECK(peer.journals.empty());
+    CHECK(peer.store->legacy_workflows().size() == workflows);
+}
+TEST_CASE("A history that fills inside a workflow refuses its next command before preparation",
+          "[authority_transport][capacity]") {
+    Directory d;
+    GatewayPeer peer;
+    peer.store = open(d);
+    ledger_fixture::replace(
+        peer.store,
+        ns,
+        ledger_fixture::nearly_full(ns, realization_store_evidence_reserve() + 1024 * 1024));
+    AuthorityLomTransport wrapper(peer, [&](bool) { return peer.store; }, [] { return ns; });
+    RequestControlScope request(control());
+    const auto authority = wrapper.capture_legacy_authority();
+    REQUIRE(authority);
+    auto two = recipe(**authority);
+    const auto command = LomProtocol::set_property(LomPaths::song(), "tempo", 140.0);
+    two.commands.push_back(two.commands.at(0));
+    two.intent_fingerprint = *managed_detail::managed_digest(two.commands);
+    REQUIRE(wrapper.activate_legacy_workflow(two));
+    peer.effect_value = std::string(SUNNY_BRIDGE_MAX_WIRE_PAYLOAD - 4096, 'y');
+    REQUIRE(wrapper.send(command).success);
+    const auto refused = wrapper.send(command);
+    REQUIRE_FALSE(refused.success);
+    INFO(refused.error.value_or(""));
+    CHECK(refused.error->find("Native history is full, so this operation was not sent to Live") !=
+          std::string::npos);
+    CHECK(refused.delivery == LomDeliveryState::NotSent);
+    CHECK(peer.effects == 1);
+    CHECK(peer.journals.size() == 1);
 }
 TEST_CASE("Legacy operation dispatch permits are consumed across moves", "[authority_transport]") {
     Directory d;

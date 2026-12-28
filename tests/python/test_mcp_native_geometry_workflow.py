@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
+from ledger_records import read_ledger
 from live_model import Clip
 from Sunny import managed_geometry
 from test_mcp_native_recovery_workflow import _adopt, _preview, _replace_provider_document
@@ -229,7 +228,7 @@ def test_combined_note_and_geometry_edit_declines_before_fence(geometry_workflow
         )
         rejected = _realize(client, "project_realization_update_geometry")
         assert not rejected["success"] and "GeometryOnlyRevisionRequired" in rejected["error"]
-        assert len(json.loads(workflow.history_ledger().read_text())["attempts"]) == 1
+        assert len(read_ledger(workflow.history_ledger())["attempts"]) == 1
         assert "sunny_managed_update_clip_geometry" not in workflow.managed_calls
         assert clip.end_marker == 4.0
         assert _literal_notes(clip) == [(1, 60, 0.0, 1.0, 80.0), (2, 67, 2.0, 0.5, 72.0)]
@@ -275,13 +274,13 @@ def test_provider_document_replacement_requires_four_domain_adoption_before_exte
         )
 
     with workflow.process() as restarted:
-        attempts_before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        attempts_before = read_ledger(workflow.history_ledger())["attempts"]
         refused = _realize(restarted, "project_realization_update_geometry")
         assert refused["success"] is False and refused["mutation_dispatched"] is False, refused
         assert refused["state"] == "native_drift_or_observation_unavailable"
         assert setters == [] and current_clip.end_marker == 4.0
         assert "sunny_managed_update_clip_geometry" not in workflow.managed_calls
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == attempts_before
+        assert read_ledger(workflow.history_ledger())["attempts"] == attempts_before
 
         preview = _preview(restarted)
         assert preview["success"] and preview["eligible_for_explicit_adoption"], preview
@@ -348,7 +347,7 @@ def test_provider_document_replacement_requires_four_domain_adoption_before_exte
         unchanged = _realize(reopened_product, "project_realization_update_geometry")
         assert unchanged["success"] and unchanged["state"] == "unchanged_desired_geometry"
         assert unchanged["mutation_dispatched"] is False
-        attempts = json.loads(workflow.history_ledger().read_text())["attempts"]
+        attempts = read_ledger(workflow.history_ledger())["attempts"]
         assert {attempt["intent"]["attempt_id"] for attempt in attempts} == {
             created["attempt_id"],
             adopted["attempt_id"],

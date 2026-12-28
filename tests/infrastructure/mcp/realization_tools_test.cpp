@@ -1,5 +1,8 @@
 /** Product-boundary fencing and restart oracles; native positive cases use the Python bridge. */
+#include "../ableton/realization_ledger_fixture.hpp"
+
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <filesystem>
 #include <fstream>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
@@ -60,7 +63,7 @@ class LostReplyTransport final : public LomTransport {
             REQUIRE(session->realization->store);
             const auto payload = std::get<json>(request.args.at(0));
             const auto token = payload.at("operation_id").get<std::string>();
-            const auto* fenced = session->realization->store->find(token);
+            const auto fenced = session->realization->store->find(token);
             REQUIRE(fenced); // Externally observable before the first native send.
             REQUIRE(fs::is_regular_file(session->realization->store->directory() / "ledger.json"));
             CHECK(fenced->dispatch_ordinal == 1);
@@ -378,6 +381,56 @@ TEST_CASE("A native write is refused when the last save was not confirmed durabl
     CHECK(transport.requests.size() == requests);
     CHECK(transport.mutations == 0);
     CHECK(fixture.session.realization->store->attempts().empty());
+}
+
+TEST_CASE("A full history refuses native creation before Live receives it",
+          "[mcp][realization][fence][capacity]") {
+    Directory directory;
+    LostReplyTransport transport;
+    Fixture fixture(&transport);
+    transport.session = &fixture.session;
+    REQUIRE(fixture.call("workspace_save", {{"path", (directory.path / "workspace.json").string()}})
+                .at("success") == true);
+    auto& realization = *fixture.session.realization;
+    const auto& namespace_id = realization.metadata.workspace_namespace;
+    const bool by_count = GENERATE(false, true);
+    ledger_fixture::replace(
+        realization.store, namespace_id, ledger_fixture::full(namespace_id, by_count));
+    const auto refused = fixture.call("project_realization_create", fixture.revision_arguments());
+    INFO(refused.dump());
+    CHECK(refused.at("success") == false);
+    CHECK(refused.dump().find("Native history is full, so this operation was not sent to Live") !=
+          std::string::npos);
+    CHECK(refused.dump().find("workspace_import") != std::string::npos);
+    CHECK(transport.mutations == 0);
+    CHECK(realization.store->attempts().empty());
+    CHECK(realization.store->native_writes_available());
+}
+
+TEST_CASE("An unresolved legacy workflow is named with the tools that close it",
+          "[mcp][realization][fence]") {
+    Directory directory;
+    LostReplyTransport transport;
+    Fixture fixture(&transport);
+    transport.session = &fixture.session;
+    REQUIRE(fixture.call("workspace_save", {{"path", (directory.path / "workspace.json").string()}})
+                .at("success") == true);
+    auto& realization = *fixture.session.realization;
+    const std::string workflow(32, '4');
+    REQUIRE(realization.store->fence_legacy_workflow(
+        workflow, ledger_fixture::workflow_recipe(realization.metadata.workspace_namespace)));
+    const auto refused = fixture.call("project_realization_create", fixture.revision_arguments());
+    const auto error = refused.at("error").get<std::string>();
+    INFO(error);
+    CHECK(error.find(workflow) != std::string::npos);
+    const auto listed = fixture.server.process_request(
+        {{"jsonrpc", "2.0"}, {"id", 900}, {"method", "tools/list"}, {"params", json::object()}});
+    for (const auto* name :
+         {"legacy_ableton_history", "legacy_ableton_reconcile", "legacy_ableton_dispose"}) {
+        CHECK(error.find(name) != std::string::npos);
+        CHECK(listed.dump().find(std::string("\"") + name + "\"") != std::string::npos);
+    }
+    CHECK(transport.mutations == 0);
 }
 
 TEST_CASE("Native creation is durably fenced and never duplicated after a lost reply",

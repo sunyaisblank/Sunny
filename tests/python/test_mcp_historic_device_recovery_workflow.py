@@ -9,11 +9,11 @@ edition availability, historical native identity, or DSP equivalence.
 from __future__ import annotations
 
 import copy
-import json
 import math
 from decimal import Decimal
 
 import pytest
+from ledger_records import read_ledger
 from test_managed_devices import device
 from test_mcp_historical_part_recovery import _adopt as _adopt_clip
 from test_mcp_historical_part_recovery import _assert_terminal_ack
@@ -43,7 +43,7 @@ _FINAL_NOTES = [
 
 
 def _attempts(workflow):
-    return json.loads(workflow.history_ledger().read_text())["attempts"]
+    return read_ledger(workflow.history_ledger())["attempts"]
 
 
 def _documents(client):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from ledger_records import read_ledger
 from test_mcp_native_device_workflow import _source
 from test_mcp_native_device_workflow import device_workflow as device_workflow
 from test_mcp_realization_workflow import _author, _literal_notes, _ok, _revision
@@ -30,7 +31,7 @@ def test_large_retained_descriptor_does_not_consume_compact_final_device_budget(
         assert plan.get("success") is True, plan.get("error")
         assert plan["mutation_dispatched"] is False
         assert workflow.managed_calls[len(before_calls) :] == ["sunny_managed_context"]
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == []
+        assert read_ledger(workflow.history_ledger())["attempts"] == []
         assert len(workflow.live.song.tracks) == 1
         retained = plan["plan"]["parts"][0]["source_plan"]["retained_profile"]
         assert retained["semantic"]["tags"] == [tag]

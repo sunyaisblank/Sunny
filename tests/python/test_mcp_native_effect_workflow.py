@@ -13,6 +13,7 @@ import threading
 from decimal import Decimal
 
 import pytest
+from ledger_records import read_ledger
 from live_model import DeviceParameter, Track
 from test_managed_device_modes import EqDevice
 from test_managed_devices import device, enum
@@ -126,7 +127,7 @@ def _native_writes(track):
 
 def _phase_requests(workflow, result):
     """Inspect the actual durable requests for the completed product phases."""
-    attempts = json.loads(workflow.history_ledger().read_text())["attempts"]
+    attempts = read_ledger(workflow.history_ledger())["attempts"]
     by_id = {attempt["intent"]["attempt_id"]: attempt for attempt in attempts}
     retained = [by_id[token] for token in result["phase_attempt_ids"]]
     assert all(attempt["dispatch_state"] == "may_have_sent" for attempt in retained)
@@ -183,7 +184,7 @@ def test_owning_trim_width_eq_phases_then_revision_retain_notes_and_devices(effe
         notes = dict(clip._notes)
         clip._user_mpe_expression = {1: {"pressure": [0.1, 0.8]}}
         clip._user_follow_actions = {"next": True}
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         planned = _effects(client, selections, "project_realization_plan_effects")
         assert planned["success"] and planned["mutation_dispatched"] is False, planned
         assert [entry["device_browser_name"] for entry in planned["plan"]["entries"]] == [
@@ -193,7 +194,7 @@ def test_owning_trim_width_eq_phases_then_revision_retain_notes_and_devices(effe
         ]
         assert [entry["desired_chain_index"] for entry in planned["plan"]["entries"]] == [1, 2, 3]
         assert len(track._devices) == 1
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
         stale = client.call(
             "project_realization_author_effects",
             score_id=1,
@@ -202,7 +203,7 @@ def test_owning_trim_width_eq_phases_then_revision_retain_notes_and_devices(effe
             effect_selections=selections,
         )
         assert stale["success"] is False and "Project revision changed" in stale["error"]
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
 
         authored = _effects(client, selections)
         if not authored["success"]:
@@ -320,13 +321,13 @@ def test_lost_effect_enable_reply_stops_then_queries_original_without_duplicate(
         assert len(track._devices) == 2 and len(workflow.native_device_insertions) == 2
         assert _parameters(trim)["Device On"].writes == [1.0]
         assert all(not parameter.writes for parameter in trim.parameters[1:])
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         writes = _native_writes(track)
         blocked = _effects(client, selections)
         assert blocked["state"] == "reconciliation_required" and not blocked["mutation_dispatched"]
         assert blocked["attempt_id"] == uncertain["attempt_id"]
         assert _native_writes(track) == writes and len(track._devices) == 2
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
     with workflow.process() as restarted:
         reconciled = _ok(
             restarted, "project_realization_reconcile", attempt_id=uncertain["attempt_id"]
@@ -398,7 +399,7 @@ def test_external_document_adopts_whole_chain_without_setters_then_revises(effec
             list(parameter.calls) for parameter in natives[3].parameters
         ] == bypass_formatter_calls
         assert _native_writes(current_track) == writes
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         foreign = copy.deepcopy(approved)
         foreign["document_token"] = "foreign_document"
         rejected = _timbre(
@@ -410,7 +411,7 @@ def test_external_document_adopts_whole_chain_without_setters_then_revises(effec
             explicit_adoption=True,
         )
         assert rejected["success"] is False
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
         assert _native_writes(current_track) == writes
 
         device_adopted = _timbre(
@@ -485,7 +486,7 @@ def test_set_wide_barrier_never_attributes_older_song_token_to_effect_phase(effe
         assert uncertain["receipt"]["outcome"] == "indeterminate"
         track = song.tracks[1]
         writes = _native_writes(track)
-        attempts = json.loads(workflow.history_ledger().read_text())["attempts"]
+        attempts = read_ledger(workflow.history_ledger())["attempts"]
         managed_calls = list(workflow.managed_calls)
         blocked = _effects(client, selections)
         assert blocked["state"] == "set_wide_reconciliation_required", blocked
@@ -493,7 +494,7 @@ def test_set_wide_barrier_never_attributes_older_song_token_to_effect_phase(effe
         assert blocked["mutation_dispatched"] is False
         assert blocked["selected_effect_phases_completed"] is False
         assert blocked["phase_attempt_ids"] == []
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == attempts
+        assert read_ledger(workflow.history_ledger())["attempts"] == attempts
         assert _native_writes(track) == writes
         assert workflow.managed_calls == managed_calls + ["sunny_managed_context"]
         assert len(track._devices) == 1 and len(workflow.native_device_insertions) == 1

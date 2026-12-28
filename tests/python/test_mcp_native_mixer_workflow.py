@@ -8,10 +8,10 @@ These tests cannot qualify actual Live DSP, host execution or Set persistence.
 from __future__ import annotations
 
 import copy
-import json
 import threading
 
 import pytest
+from ledger_records import read_ledger
 from live_model import Song, Track
 from test_managed_devices import Parameter
 from test_mcp_native_device_workflow import _source, _timbre
@@ -79,7 +79,7 @@ def mixer_workflow(request, monkeypatch):
 
 
 def _attempts(workflow):
-    return json.loads(workflow.history_ledger().read_text())["attempts"]
+    return read_ledger(workflow.history_ledger())["attempts"]
 
 
 def _mixer(client, tool, domains=DOMAINS, **extra):

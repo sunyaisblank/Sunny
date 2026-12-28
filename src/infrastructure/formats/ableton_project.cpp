@@ -2133,7 +2133,8 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
     auto activation = transport.activate_legacy_workflow(recipe);
     if (!activation) {
         static_cast<void>(transport.finish_legacy_workflow(false));
-        attempt.error = activation.error();
+        attempt.error = ErrorCode::ProtocolError;
+        attempt.refusal = activation.error();
         return attempt;
     }
     struct FinishGuard {

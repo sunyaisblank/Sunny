@@ -1,7 +1,11 @@
+#include "realization_ledger_fixture.hpp"
+
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <fstream>
+#include <functional>
+#include <set>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
 #include <thread>
@@ -539,9 +543,9 @@ TEST_CASE("Pending native journals may settle once and conflicting terminal hist
     CHECK(store->find(token)->evidence.size() == 2);
     store.reset();
 
-    auto malformed = json::parse(before);
+    auto malformed = ledger_fixture::plain(before);
     malformed["attempts"][0]["evidence"].push_back(managed_receipt_to_json(conflicting));
-    write(path, malformed.dump());
+    write(path, ledger_fixture::packed(malformed));
     const auto rejected =
         RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE_FALSE(rejected);
@@ -902,14 +906,14 @@ TEST_CASE("Strict realization codec blocks corrupt foreign duplicate and incompl
     const auto original = intent();
     REQUIRE(store->fence(original));
     const auto path = store->directory() / "ledger.json";
-    const auto valid = json::parse(read(path));
+    const auto valid = ledger_fixture::plain(read(path));
     store.reset();
     std::vector<json> invalid;
     auto value = valid;
     value["workspace_namespace"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     invalid.push_back(value);
     value = valid;
-    value["schema_version"] = 4;
+    value["schema_version"] = 5;
     invalid.push_back(value);
     value = valid;
     value["unknown"] = 1;
@@ -948,11 +952,13 @@ TEST_CASE("Strict realization codec blocks corrupt foreign duplicate and incompl
     value["attempts"][0]["evidence"][0]["outcome"] = "acknowledged";
     invalid.push_back(value);
     for (const auto& malformed : invalid) {
-        write(path, malformed.dump());
+        const auto bytes = ledger_fixture::packed(malformed);
+        write(path, bytes);
         const auto rejected =
             RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
         REQUIRE_FALSE(rejected);
-        CHECK(read(path) == malformed.dump());
+        CHECK(rejected.error().message.find("ontent") == std::string::npos);
+        CHECK(read(path) == bytes);
     }
     write(path,
           "{\"format\":\"sunny-realization-ledger\",\"format\":\"sunny-realization-ledger\"}");
@@ -960,9 +966,11 @@ TEST_CASE("Strict realization codec blocks corrupt foreign duplicate and incompl
         RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE_FALSE(duplicate);
     CHECK(duplicate.error().message.find("duplicate") != std::string::npos);
-    write(path, valid.dump().substr(0, valid.dump().size() / 2));
+    const auto bytes = ledger_fixture::packed(valid);
+    write(path, bytes.substr(0, bytes.size() / 2));
     CHECK_FALSE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
-    write(path, valid.dump());
+    write(path, bytes);
+    REQUIRE(RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting));
     write(directory.path / ns / ".ledger-tmp-orphan", "half written history");
     const auto torn =
         RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
@@ -976,14 +984,14 @@ TEST_CASE("Realization codec bounds bytes depth attempts and evidence before gra
     auto store = initialize(directory);
     REQUIRE(store->fence(intent()));
     const auto path = store->directory() / "ledger.json";
-    const auto valid = json::parse(read(path));
+    const auto valid = ledger_fixture::plain(read(path));
     store.reset();
     auto deep = json(0);
     for (unsigned i = 0; i < 40; ++i)
         deep = json::array({deep});
     auto value = valid;
     value["deep"] = deep;
-    write(path, value.dump());
+    write(path, ledger_fixture::packed(value));
     auto result = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE_FALSE(result);
     CHECK(result.error().message.find("depth") != std::string::npos);
@@ -991,7 +999,7 @@ TEST_CASE("Realization codec bounds bytes depth attempts and evidence before gra
     value["attempts"][0]["evidence"] = json::array();
     for (unsigned i = 0; i <= REALIZATION_STORE_MAX_EVIDENCE; ++i)
         value["attempts"][0]["evidence"].push_back(managed_receipt_to_json(intent().prepared));
-    write(path, value.dump());
+    write(path, ledger_fixture::packed(value));
     result = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE_FALSE(result);
     CHECK(result.error().message.find("bound") != std::string::npos);
@@ -999,7 +1007,7 @@ TEST_CASE("Realization codec bounds bytes depth attempts and evidence before gra
     value["attempts"] = json::array();
     for (unsigned i = 0; i <= REALIZATION_STORE_MAX_ATTEMPTS; ++i)
         value["attempts"].push_back(nullptr);
-    write(path, value.dump());
+    write(path, ledger_fixture::packed(value));
     result = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE_FALSE(result);
     CHECK(result.error().message.find("bound") != std::string::npos);
@@ -1115,7 +1123,7 @@ TEST_CASE("Process loss after a durable fence and simulated mutation restores qu
     CHECK(read(marker) == "one simulated native mutation\n");
     auto restored = RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
     REQUIRE(restored);
-    const auto* record = (*restored)->find(token);
+    const auto record = (*restored)->find(token);
     REQUIRE(record);
     CHECK(record->evidence.empty());
     CHECK(record->intent.prepared.outcome == ManagedOperationOutcome::Prepared);
@@ -1159,9 +1167,10 @@ TEST_CASE("Schema1 migration preserves complete existing managed records and sep
     auto store = initialize(directory);
     REQUIRE(store->fence(intent()));
     const auto path = store->directory() / "ledger.json";
-    auto legacy = json::parse(read(path));
+    auto legacy = ledger_fixture::plain(read(path));
     legacy["schema_version"] = 1;
     legacy.erase("ordinary_attempts");
+    legacy.erase("legacy_workflows");
     const auto original_bytes = legacy.dump(2) + "\n";
     store.reset();
     write(path, original_bytes);
@@ -1177,9 +1186,525 @@ TEST_CASE("Schema1 migration preserves complete existing managed records and sep
         {{"track_index", 0}, {"slot_index", 0}, {"clip_end", 4.0}, {"notes", json::array()}});
     REQUIRE(prepared);
     REQUIRE((*reopened)->fence_ordinary(*prepared));
-    const auto migrated = json::parse(read(path));
-    CHECK(migrated.at("schema_version") == 2);
+    const auto migrated = ledger_fixture::plain(read(path));
+    CHECK(migrated.at("schema_version") == 4);
     CHECK(migrated.at("attempts").dump() == legacy.at("attempts").dump());
     CHECK((*reopened)->find(token)->dispatch_ordinal == 1);
     CHECK((*reopened)->find_ordinary(std::string(32, '2'))->dispatch_ordinal == 1);
+}
+
+namespace {
+OrdinaryClipReceipt ordinary(const std::string& id) {
+    const auto prepared = prepare_ordinary_clip(
+        {std::string(32, 'b'), std::string(32, 'c')},
+        id,
+        "create",
+        {{"track_index", 0}, {"slot_index", 0}, {"clip_end", 4.0}, {"notes", json::array()}});
+    REQUIRE(prepared);
+    return *prepared;
+}
+OrdinaryClipReceipt lost(OrdinaryClipReceipt receipt) {
+    receipt.delivery = LomDeliveryState::SentWithoutValidResponse;
+    receipt.outcome = OrdinaryClipOutcome::Indeterminate;
+    receipt.error = "Lost reply";
+    return receipt;
+}
+ManagedOperationReceipt acknowledged(const RealizationAttemptIntent& original) {
+    auto receipt = original.prepared;
+    receipt.delivery = LomDeliveryState::ResponseReceived;
+    receipt.outcome = ManagedOperationOutcome::Acknowledged;
+    receipt.journal = acknowledgement(original);
+    return receipt;
+}
+/// Native data in which ordinary JSON looks like the references of the ledger.
+json reference_lookalikes() {
+    const std::string digest(64, '7');
+    const json repeated{{"text", std::string(700, 'r')}, {"@", digest}};
+    return {{"reference", {{"@", digest}}},
+            {"text", {{"@", "x"}}},
+            {"null", {{"@", nullptr}}},
+            {"nested", {{"@", {{"@", {{"@@", digest}}}}}}},
+            {"escaped", {{"@@", digest}}},
+            {"twice", {{"@@@", json::array({1, 1.0, -0.0, 1e15, 0.1})}}},
+            {"large", {{"@", std::string(900, 's')}}},
+            {"two", {{"@", digest}, {"b", 1}}},
+            {"unicode", "\u00e9\u2028\"\\"},
+            {"first", repeated},
+            {"second", repeated}};
+}
+const std::string ordinary_id(32, '3');
+const std::string workflow_id(32, '4');
+const std::string child_id(32, '5');
+/// One complete record of every kind.
+void record_every_kind(RealizationStore& store) {
+    const auto original = intent();
+    REQUIRE(store.fence(original));
+    const auto receipt = acknowledged(original);
+    const auto binding = managed_binding_receipt(receipt);
+    REQUIRE(binding);
+    REQUIRE(store.append_evidence(token, receipt, *binding));
+    REQUIRE(store.fence_ordinary(ordinary(ordinary_id)));
+    REQUIRE(store.append_ordinary_evidence(ordinary_id, lost(ordinary(ordinary_id))));
+    const auto recipe = ledger_fixture::workflow_recipe(ns);
+    const auto child = ledger_fixture::workflow_child(recipe, workflow_id, child_id, 1);
+    REQUIRE(store.fence_legacy_workflow(workflow_id, recipe));
+    REQUIRE(store.fence_legacy_child(workflow_id, child));
+    REQUIRE(store.append_legacy_evidence(
+        workflow_id, ledger_fixture::workflow_acknowledgement(child, reference_lookalikes())));
+    REQUIRE(store.finalize_legacy_workflow(workflow_id, true));
+}
+RealizationStoreResult<std::unique_ptr<RealizationStore>> reopen(const Directory& directory) {
+    return RealizationStore::open(directory.path, ns, RealizationStoreMode::OpenExisting);
+}
+std::string rejection(const Directory& directory, const std::string& bytes) {
+    write(directory.path / ns / "ledger.json", bytes);
+    const auto opened = reopen(directory);
+    CHECK(read(directory.path / ns / "ledger.json") == bytes);
+    return opened ? "opened" : opened.error().message;
+}
+} // namespace
+
+TEST_CASE("Schema4 stores each repeated value once and returns every record kind exactly",
+          "[realization-store][content]") {
+    Directory directory;
+    auto store = initialize(directory);
+    record_every_kind(*store);
+    const auto path = store->directory() / "ledger.json";
+    const auto bytes = read(path);
+    store.reset();
+    const auto document = json::parse(bytes);
+    REQUIRE(document.at("schema_version") == 4);
+    std::set<std::string> digests;
+    for (const auto& entry : document.at("content")) {
+        CHECK(json(managed_detail::sha256_text(entry.at(1).dump())) == entry.at(0));
+        CHECK(digests.insert(entry.at(0)).second);
+    }
+    // The binding observation and the acknowledged result are one stored value.
+    std::map<std::string, json> content;
+    for (const auto& entry : document.at("content"))
+        content.emplace(entry.at(0), entry.at(1));
+    const auto& attempt = document.at("attempts").at(0);
+    const auto& stored_binding = attempt.at("bindings").at(0);
+    const auto& binding =
+        stored_binding.contains("@") ? content.at(stored_binding.at("@")) : stored_binding;
+    REQUIRE(binding.at("observation").contains("@"));
+    const auto plain = ledger_fixture::plain(bytes);
+    auto stored = json::array();
+    CHECK(binding.at("observation") ==
+          ledger_fixture::packed_value(
+              plain.at("attempts").at(0).at("evidence").at(0).at("journal").at("result"), stored));
+    CHECK(plain.at("legacy_workflows")
+              .at(0)
+              .at("children")
+              .at(0)
+              .at("evidence")
+              .at(0)
+              .at("journal")
+              .at("result")
+              .at("value")
+              .dump() == reference_lookalikes().dump());
+    // An independent encoder gives the same records and the same content.
+    auto expected = json::parse(ledger_fixture::packed(plain)), actual = document;
+    for (auto* value : {&expected, &actual})
+        std::sort((*value)["content"].begin(), (*value)["content"].end());
+    CHECK(actual.dump() == expected.dump());
+
+    auto reopened = reopen(directory);
+    REQUIRE(reopened);
+    CHECK(read(path) == bytes);
+    CHECK((*reopened)
+              ->find_legacy_workflow(workflow_id)
+              ->children.at(0)
+              .evidence.at(0)
+              .journal->at("result")
+              .at("value")
+              .dump() == reference_lookalikes().dump());
+    CHECK(managed_receipt_to_json((*reopened)->find(token)->evidence.at(0)).dump() ==
+          managed_receipt_to_json(acknowledged(intent())).dump());
+    CHECK(ordinary_receipt_to_json((*reopened)->find_ordinary(ordinary_id)->evidence.at(0)) ==
+          ordinary_receipt_to_json(lost(ordinary(ordinary_id))));
+    const auto& summary = (*reopened)->attempts().at(token);
+    CHECK(summary.score_id == ScoreId{7});
+    CHECK(summary.part_id == PartId{9});
+    CHECK(summary.method == "sunny_managed_create_clip");
+    CHECK(summary.outcome == ManagedOperationOutcome::Acknowledged);
+    CHECK(summary.bound);
+    CHECK((*reopened)->legacy_workflows().at(workflow_id).operation_ids == std::vector{child_id});
+    // A restored record of any kind gives no permit.
+    CHECK_FALSE((*reopened)->fence(intent()));
+    CHECK_FALSE((*reopened)->fence_ordinary(ordinary(ordinary_id)));
+    CHECK_FALSE((*reopened)->fence_legacy_child(
+        workflow_id,
+        ledger_fixture::workflow_child(
+            ledger_fixture::workflow_recipe(ns), workflow_id, std::string(32, '6'), 1)));
+    CHECK(read(path) == bytes);
+}
+
+TEST_CASE("Schemas 1 to 3 open unchanged and migrate with the next publication",
+          "[realization-store][content][migration]") {
+    Directory directory;
+    auto store = initialize(directory);
+    record_every_kind(*store);
+    const auto path = store->directory() / "ledger.json";
+    const auto complete = ledger_fixture::plain(read(path));
+    store.reset();
+    for (const int schema : {1, 2, 3}) {
+        INFO(schema);
+        auto old = complete;
+        old["schema_version"] = schema;
+        if (schema < 3) old.erase("legacy_workflows");
+        if (schema < 2) old.erase("ordinary_attempts");
+        const auto bytes = old.dump(2) + "\n";
+        write(path, bytes);
+        auto opened = reopen(directory);
+        REQUIRE(opened);
+        CHECK(read(path) == bytes);
+        const std::string added(32, '8');
+        REQUIRE((*opened)->fence_ordinary(ordinary(added)));
+        const auto migrated = ledger_fixture::plain(read(path));
+        CHECK(migrated.at("schema_version") == 4);
+        CHECK(migrated.at("attempts").dump() == old.at("attempts").dump());
+        CHECK(migrated.at("legacy_workflows").dump() ==
+              (schema < 3 ? json::array() : old.at("legacy_workflows")).dump());
+        CHECK(migrated.at("ordinary_attempts").size() == (schema < 2 ? 1U : 2U));
+        opened->reset();
+        auto restored = reopen(directory);
+        REQUIRE(restored);
+        CHECK((*restored)->find_ordinary(added));
+        CHECK((*restored)->find(token)->bindings.size() == 1);
+    }
+}
+
+TEST_CASE("Schema4 rejects every reference that is not exact",
+          "[realization-store][content][codec]") {
+    Directory directory;
+    auto store = initialize(directory);
+    record_every_kind(*store);
+    const auto valid = json::parse(read(store->directory() / "ledger.json"));
+    store.reset();
+    const auto& content = valid.at("content");
+    REQUIRE(content.size() > 4);
+    const auto wrap = [](const std::string& digest) { return json{{"@", digest}}; };
+    std::vector<std::pair<std::string, json>> variants;
+    const auto add = [&](const std::string& message) -> json& {
+        return variants.emplace_back(message, valid).second;
+    };
+    add("absent or stored later")["content"].erase(content.size() - 1);
+    add("absent or stored later")["content"].erase(0);
+    {
+        auto& entries = add("absent or stored later")["content"];
+        std::reverse(entries.begin(), entries.end());
+    }
+    ledger_fixture::entry(add("nothing refers to")["content"], std::string(600, 'u'));
+    {
+        auto& entries = add("differs from its digest")["content"];
+        for (auto& entry : entries)
+            if (entry.at(1).is_object()) {
+                entry[1]["added"] = 1;
+                break;
+            }
+    }
+    add("differs from its digest")["content"][0][0] = std::string(64, '0');
+    {
+        auto& entries = add("same content twice")["content"];
+        entries.push_back(entries[0]);
+    }
+    {
+        // Two entries that name each other.
+        const std::string first(64, '1'), second(64, '2'), filler(600, 'c');
+        auto& entries = add("absent or stored later")["content"];
+        entries.push_back({first, {{"next", wrap(second)}, {"text", filler}}});
+        entries.push_back({second, {{"next", wrap(first)}, {"text", filler}}});
+    }
+    {
+        const std::string own(64, '1');
+        add("absent or stored later")["content"].push_back(
+            {own, {{"next", wrap(own)}, {"text", std::string(600, 'c')}}});
+    }
+    add("reference is malformed")["attempts"][0]["intent"] = {{"@", 1}};
+    add("absent or stored later")["attempts"][0]["intent"] = wrap("not a digest");
+    add("entry is malformed")["content"][0].push_back(0);
+    add("entry is malformed")["content"][0] = json::array({7, "x"});
+    add("entry is malformed")["content"].push_back(
+        {std::string(64, '1'), wrap(content[0].at(0).get<std::string>())});
+    add("list of entries")["content"] = json::object();
+    add("list of entries")["content"].push_back("text");
+    ledger_fixture::entry(add("too small")["content"], "small");
+    {
+        // A second form of the same record would lose its references with the next evidence.
+        auto& value = add("large value outside");
+        value["legacy_workflows"][0]["disposition"] = std::string(600, 'i');
+    }
+    {
+        auto& value = add("must hold its lists");
+        value["attempts"][0]["evidence"] =
+            ledger_fixture::entry(value["content"], json(std::vector(8, std::string(100, 'e'))));
+    }
+    {
+        auto& value = add("must stand in its list");
+        auto record = value["attempts"][0];
+        for (char name = 'a'; name < 'i'; ++name)
+            record["added " + std::string(1, name)] = std::string(100, name);
+        value["attempts"][0] = ledger_fixture::entry(value["content"], record);
+    }
+    REQUIRE(rejection(directory, valid.dump()) == "opened");
+    for (const auto& [message, value] : variants) {
+        INFO(message);
+        const auto actual = rejection(directory, value.dump());
+        INFO(actual);
+        CHECK(actual.find(message) != std::string::npos);
+    }
+}
+
+TEST_CASE("Schema4 bounds the expanded size depth and number of values of a small file",
+          "[realization-store][content][codec]") {
+    Directory directory;
+    initialize(directory).reset();
+    const auto chain = [](json base, unsigned levels, unsigned copies) {
+        auto document = ledger_fixture::document(ns);
+        auto content = json::array();
+        auto last = ledger_fixture::entry(content, base);
+        for (unsigned level = 0; level < levels; ++level) {
+            auto next = json::array();
+            for (unsigned copy = 0; copy < copies; ++copy)
+                next.push_back(last);
+            while (next.dump().size() < 512)
+                next.push_back(std::string(100, 'd'));
+            last = ledger_fixture::entry(content, next);
+        }
+        document["content"] = content;
+        return std::pair{document, last};
+    };
+    // 700 bytes repeated 64^6 times.
+    const auto bytes = chain(std::string(700, 'b'), 6, 64).first.dump();
+    CHECK(bytes.size() < 64 * 1024);
+    CHECK(rejection(directory, bytes).find("expanded size limit") != std::string::npos);
+    // Fewer than 256 MiB of text, but more than 2^26 values.
+    CHECK(rejection(directory, chain(json(std::vector<int>(1024, 1)), 2, 313).first.dump())
+              .find("expanded size limit") != std::string::npos);
+    CHECK(rejection(directory, chain(std::string(700, 'b'), 40, 1).first.dump()) ==
+          "Realization ledger exceeds depth 32");
+    // Every record is within its limit, and all of them together are not.
+    auto [document, last] = chain(std::string(1024 * 1024, 'b'), 1, 128);
+    for (unsigned index = 0; index < 40; ++index)
+        document["attempts"].push_back({{"intent", last}, {"index", index}});
+    const auto total = document.dump();
+    CHECK(total.size() < 2 * 1024 * 1024);
+    CHECK(rejection(directory, total).find("expanded size limit") != std::string::npos);
+}
+
+TEST_CASE("Native history refuses a fence that leaves no room for its evidence",
+          "[realization-store][capacity]") {
+    Directory directory;
+    initialize(directory).reset();
+    const auto path = directory.path / ns / "ledger.json";
+    const auto reserve = realization_store_evidence_reserve();
+    CHECK(reserve > SUNNY_BRIDGE_MAX_WIRE_PAYLOAD);
+    CHECK(reserve < REALIZATION_STORE_MAX_BYTES / 4);
+    const auto recipe = ledger_fixture::workflow_recipe(ns);
+    SECTION("Below the size limit less the reserve") {
+        write(path, ledger_fixture::nearly_full(ns, reserve - 1024 * 1024));
+        auto store = reopen(directory);
+        REQUIRE(store);
+        const auto before = read(path);
+        const auto check = [&](const auto& refused) {
+            REQUIRE_FALSE(refused);
+            INFO(refused.error().message);
+            CHECK(refused.error().message.find("Native history is full") != std::string::npos);
+            CHECK(refused.error().message.find("of at most 128.0 MiB") != std::string::npos);
+            CHECK(refused.error().message.find("workspace_import") != std::string::npos);
+            CHECK_FALSE(refused.error().committed);
+        };
+        check((*store)->fence(intent()));
+        check((*store)->fence_ordinary(ordinary(ordinary_id)));
+        check((*store)->fence_legacy_workflow(workflow_id, recipe));
+        CHECK(read(path) == before);
+        // The refusal is not a fault of the history: it stays readable and can take evidence.
+        CHECK((*store)->native_writes_available());
+        CHECK_FALSE((*store)->find(token));
+    }
+    SECTION("The reserve takes the evidence of the last admitted fence") {
+        write(path, ledger_fixture::nearly_full(ns, reserve + 1024 * 1024));
+        auto store = reopen(directory);
+        REQUIRE(store);
+        const auto two = ledger_fixture::workflow_recipe(ns, 2);
+        const auto child = ledger_fixture::workflow_child(two, workflow_id, child_id, 1);
+        REQUIRE((*store)->fence_legacy_workflow(workflow_id, two));
+        REQUIRE((*store)->fence_legacy_child(workflow_id, child));
+        REQUIRE((*store)->append_legacy_evidence(
+            workflow_id,
+            ledger_fixture::workflow_acknowledgement(
+                child, std::string(SUNNY_BRIDGE_MAX_WIRE_PAYLOAD - 4096, 'y'))));
+        const auto before = read(path);
+        const auto refused = (*store)->fence_legacy_child(
+            workflow_id, ledger_fixture::workflow_child(two, workflow_id, std::string(32, '6'), 2));
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().message.find("Native history is full") != std::string::npos);
+        CHECK(read(path) == before);
+        REQUIRE((*store)->finalize_legacy_workflow(workflow_id, false));
+        CHECK((*store)->dispose_legacy_workflow(workflow_id, "The first change was kept"));
+    }
+    SECTION("At the workflow limit") {
+        auto document = ledger_fixture::document(ns);
+        for (unsigned index = 0; index < REALIZATION_STORE_MAX_ATTEMPTS; ++index)
+            document["legacy_workflows"].push_back(
+                {{"workflow_id", ledger_fixture::identity('e', index)},
+                 {"recipe", legacy_recipe_to_json(recipe)},
+                 {"state", "disposed"},
+                 {"disposition", "Nothing was sent"},
+                 {"children", json::array()}});
+        write(path, ledger_fixture::packed(document));
+        auto store = reopen(directory);
+        REQUIRE(store);
+        const auto refused = (*store)->fence_legacy_workflow(workflow_id, recipe);
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().message.find("Native history is full") != std::string::npos);
+        CHECK(refused.error().message.find("workspace_import") != std::string::npos);
+        CHECK((*store)->native_writes_available());
+    }
+    SECTION("At the operation limit") {
+        write(path, ledger_fixture::populated(ns, REALIZATION_STORE_MAX_ATTEMPTS - 1));
+        auto store = reopen(directory);
+        REQUIRE(store);
+        const auto check = [&](const auto& refused) {
+            REQUIRE_FALSE(refused);
+            INFO(refused.error().message);
+            CHECK(refused.error().message.find("Native history is full") != std::string::npos);
+            CHECK(refused.error().message.find("of at most 4096 operations") != std::string::npos);
+        };
+        auto before = read(path);
+        check((*store)->fence_legacy_workflow(workflow_id, ledger_fixture::workflow_recipe(ns, 2)));
+        CHECK(read(path) == before);
+        REQUIRE((*store)->fence(intent()));
+        before = read(path);
+        check((*store)->fence(intent("22222222222222222222222222222222")));
+        check((*store)->fence_ordinary(ordinary(ordinary_id)));
+        check((*store)->fence_legacy_workflow(workflow_id, recipe));
+        CHECK(read(path) == before);
+        CHECK((*store)->native_writes_available());
+        CHECK((*store)->append_evidence(token, acknowledged(intent())));
+    }
+}
+
+TEST_CASE("A fault in any phase leaves one complete schema4 history of every record kind",
+          "[realization-store][content][fault]") {
+    const auto recipe = ledger_fixture::workflow_recipe(ns);
+    const auto child = ledger_fixture::workflow_child(recipe, workflow_id, child_id, 1);
+    using Step = std::function<RealizationStoreResult<void>(RealizationStore&,
+                                                            const RealizationStoreIoFault&)>;
+    const auto fenced = [](const auto& result) {
+        return result ? RealizationStoreResult<void>{} : std::unexpected(result.error());
+    };
+    const std::vector<Step> steps{
+        [&](auto& store, const auto& fault) { return fenced(store.fence(intent(), fault)); },
+        [&](auto& store, const auto& fault) {
+            const auto receipt = acknowledged(intent());
+            return store.append_evidence(token, receipt, *managed_binding_receipt(receipt), fault);
+        },
+        [&](auto& store, const auto& fault) {
+            return fenced(store.fence_ordinary(ordinary(ordinary_id), fault));
+        },
+        [&](auto& store, const auto& fault) {
+            return store.append_ordinary_evidence(ordinary_id, lost(ordinary(ordinary_id)), fault);
+        },
+        [&](auto& store, const auto& fault) {
+            return store.fence_legacy_workflow(workflow_id, recipe, fault);
+        },
+        [&](auto& store, const auto& fault) {
+            return fenced(store.fence_legacy_child(workflow_id, child, fault));
+        },
+        [&](auto& store, const auto& fault) {
+            return store.append_legacy_evidence(
+                workflow_id,
+                ledger_fixture::workflow_acknowledgement(child, reference_lookalikes()),
+                fault);
+        },
+        [&](auto& store, const auto& fault) {
+            return store.finalize_legacy_workflow(workflow_id, true, fault);
+        }};
+    for (const auto phase : {RealizationStoreIoPhase::CreateTemporary,
+                             RealizationStoreIoPhase::AfterPartialWrite,
+                             RealizationStoreIoPhase::FileSync,
+                             RealizationStoreIoPhase::Replace,
+                             RealizationStoreIoPhase::DirectorySync})
+        for (std::size_t failing = 0; failing < steps.size(); ++failing) {
+            INFO(static_cast<int>(phase) << " in step " << failing);
+            const bool committed = phase == RealizationStoreIoPhase::DirectorySync;
+            Directory directory;
+            auto store = initialize(directory);
+            const auto path = store->directory() / "ledger.json";
+            for (std::size_t step = 0; step < failing; ++step)
+                REQUIRE(steps[step](*store, {}));
+            const auto before = read(path);
+            const auto failed =
+                steps[failing](*store, [phase](auto observed) { return observed == phase; });
+            REQUIRE_FALSE(failed);
+            CHECK(failed.error().committed == committed);
+            CHECK_FALSE(store->native_writes_available());
+            CHECK((read(path) == before) != committed);
+            no_temporaries(store->directory());
+            // The memory and the file hold the same history.
+            const auto evidence = store->find(token) ? store->find(token)->evidence.size() : 0;
+            const auto workflows = store->legacy_workflows().size();
+            const auto ordinary_count = store->ordinary_attempts().size();
+            store.reset();
+            const auto restored = reopen(directory);
+            REQUIRE(restored);
+            CHECK(((*restored)->find(token) ? (*restored)->find(token)->evidence.size() : 0) ==
+                  evidence);
+            CHECK((*restored)->legacy_workflows().size() == workflows);
+            CHECK((*restored)->ordinary_attempts().size() == ordinary_count);
+        }
+}
+
+TEST_CASE("A native result that cannot be stored blocks the history and keeps its fence",
+          "[realization-store][capacity][fault]") {
+    Directory directory;
+    auto store = initialize(directory);
+    const auto recipe = ledger_fixture::workflow_recipe(ns);
+    const auto child = ledger_fixture::workflow_child(recipe, workflow_id, child_id, 1);
+    REQUIRE(store->fence_legacy_workflow(workflow_id, recipe));
+    REQUIRE(store->fence_legacy_child(workflow_id, child));
+    const auto before = read(store->directory() / "ledger.json");
+    json deep = 1;
+    for (unsigned level = 0; level < 40; ++level)
+        deep = json::array({deep});
+    const auto unsaved = store->append_legacy_evidence(
+        workflow_id, ledger_fixture::workflow_acknowledgement(child, deep));
+    REQUIRE_FALSE(unsaved);
+    CHECK(unsaved.error().message.find("depth 32") != std::string::npos);
+    CHECK(store->blocked_reason());
+    CHECK_FALSE(store->append_legacy_evidence(workflow_id,
+                                              ledger_fixture::workflow_acknowledgement(child, 1)));
+    CHECK(read(store->directory() / "ledger.json") == before);
+    store.reset();
+    const auto restored = reopen(directory);
+    REQUIRE(restored);
+    CHECK((*restored)->find_legacy_workflow(workflow_id)->children.at(0).evidence.empty());
+    CHECK_FALSE((*restored)->native_writes_available());
+}
+
+TEST_CASE("An unresolved workflow is named with the tools that close it",
+          "[realization-store][capacity]") {
+    Directory directory;
+    auto store = initialize(directory);
+    CHECK_FALSE(store->native_write_refusal());
+    REQUIRE(store->fence_legacy_workflow(workflow_id, ledger_fixture::workflow_recipe(ns)));
+    const auto refusal = store->native_write_refusal();
+    REQUIRE(refusal);
+    for (const auto* text : {"legacy_ableton_history",
+                             "legacy_ableton_reconcile",
+                             "legacy_ableton_dispose",
+                             workflow_id.c_str()})
+        CHECK(refusal->find(text) != std::string::npos);
+    const auto refused = store->fence(intent());
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().message == *refusal);
+    REQUIRE(store->dispose_legacy_workflow(workflow_id, std::string(3000, 'd')));
+    CHECK_FALSE(store->native_write_refusal());
+    REQUIRE(store->fence(intent()));
+    store.reset();
+    const auto restored = reopen(directory);
+    REQUIRE(restored);
+    CHECK((*restored)->find_legacy_workflow(workflow_id)->disposition == std::string(3000, 'd'));
 }

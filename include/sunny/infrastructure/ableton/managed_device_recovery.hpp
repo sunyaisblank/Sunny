@@ -1,6 +1,9 @@
 /** Pure reconstruction of finite saved Device intent; grants no native authority. */
 #pragma once
 
+#include <functional>
+#include <map>
+#include <memory>
 #include <sunny/infrastructure/ableton/managed_devices.hpp>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
 
@@ -44,6 +47,10 @@ struct ManagedDeviceRecoveryPlan {
     std::vector<ManagedDeviceRecoveryResidual> residuals;
 };
 
+/// Reads one complete attempt of the summarized history, such as RealizationStore::find.
+using RealizationAttemptLoader =
+    std::function<std::shared_ptr<const RealizationStoredAttempt>(const std::string& attempt_id)>;
+
 /// Validate typed immutable same-namespace/Score/Part history, retain the latest
 /// full saved cohort through the selected musical source, and fold successful
 /// physical/mode intent with exact Device joins. No current IR, Live calls,
@@ -51,7 +58,8 @@ struct ManagedDeviceRecoveryPlan {
 /// Existing current-object preview/adoption must still verify actual native
 /// objects and formatted values before any fresh authority is granted.
 [[nodiscard]] std::expected<ManagedDeviceRecoveryPlan, ManagedDeviceRecoveryError>
-fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttempt>& history,
+fold_managed_device_recovery(const std::map<std::string, RealizationAttemptSummary>& history,
+                             const RealizationAttemptLoader& load,
                              const ManagedDeviceRecoveryScope& scope);
 
 } // namespace sunny::infrastructure

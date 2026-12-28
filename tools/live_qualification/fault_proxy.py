@@ -37,7 +37,7 @@ from common import (  # noqa: E402 - preserve the release before peer imports.
 )
 
 HEX32 = re.compile(r"[0-9a-f]{32}\Z")
-MAX_OBSERVER_BYTES = 64 * 1024 * 1024 + 65536
+MAX_OBSERVER_BYTES = 128 * 1024 * 1024 + 65536
 OBSERVER_SECONDS = 10.0
 
 # Docker: runs with the selected image's default UID, isolated from networking and
@@ -47,8 +47,8 @@ OBSERVER_SECONDS = 10.0
 # returns one matching record, not permission to dispatch; require_fence checks the
 # actual wire bytes.
 LEDGER_OBSERVER = r"""
-import json, os, pathlib, re, sys
-LIMIT = 64 * 1024 * 1024
+import hashlib, json, os, pathlib, re, sys
+LIMIT = 128 * 1024 * 1024
 workspace, operation, original, root = sys.argv[1:]
 root = pathlib.Path(root)
 def unique(pairs):
@@ -74,14 +74,130 @@ def opened(path):
     if not os.path.samestat(os.fstat(source.fileno()), os.stat(physical(path))):
         raise ValueError("file changed while opening")
     return source
-def load(path, limit):
+def constant(value):
+    raise ValueError(value)
+decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=constant)
+def text(path, limit):
     with opened(physical(pathlib.Path(path))) as source:
         data = source.read(limit + 1)
     if len(data) > limit:
         raise ValueError("file limit")
-    return json.loads(data, object_pairs_hook=unique,
-                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
-metadata = load(workspace, 1024 * 1024)['native_realization']
+    return data.decode('utf-8')
+def items(source, at, closing, step):
+    # Visit each member of a compact list or object; return the position after it.
+    if source[at] == closing:
+        return at + 1
+    while True:
+        at = step(at)
+        at += 1
+        if source[at - 1] == closing:
+            return at
+        if source[at - 1] != ',':
+            raise ValueError("ledger is not compact JSON")
+def expect(source, at, expected):
+    if not source.startswith(expected, at):
+        raise ValueError("ledger is not compact JSON")
+    return at + len(expected)
+def bounded(size, values, height):
+    # Expanded bytes, values and nesting of one record.
+    if size > 1 << 28 or values > 1 << 26 or height > 32:
+        raise ValueError("expanded content limit")
+    return size, values, height
+def contents(source, at):
+    # Every entry is ["<sha256 of the text of value>",value] and refers only to earlier entries.
+    table, extents, used = {}, {}, set()
+    def step(at):
+        digest, at = decoder.raw_decode(source, expect(source, at, '['))
+        start = expect(source, at, ',')
+        value, at = decoder.raw_decode(source, start)
+        raw = source[start:at].encode('utf-8')
+        if (type(digest) is not str or digest in table or len(raw) < 512
+            or hashlib.sha256(raw).hexdigest() != digest):
+            raise ValueError("content differs from its digest")
+        extents[digest] = measure(value, len(raw), extents, used)
+        table[digest] = value
+        return expect(source, at, ']')
+    return table, extents, used, items(source, expect(source, at, '['), ']', step)
+def reference(value):
+    if type(value) is not dict or len(value) != 1 or '@' not in value:
+        return None
+    if type(value['@']) is not str:
+        raise ValueError("reference is malformed")
+    return value['@']
+def measure(value, size, extents, used):
+    # A reference takes 72 bytes; its content takes their place.
+    total, values = size, 0
+    def visit(value):
+        nonlocal total, values
+        digest = reference(value)
+        if digest is not None:
+            if digest not in extents:
+                raise ValueError("reference to absent or later content")
+            used.add(digest)
+            total += extents[digest][0] - 72
+            values += extents[digest][1]
+            return extents[digest][2]
+        values += 1
+        members = value.values() if type(value) is dict else value if type(value) is list else ()
+        return 1 + max(map(visit, members)) if members else 0
+    height = visit(value)
+    return bounded(total, values, height)
+def expand(value, table):
+    digest = reference(value)
+    if digest is not None:
+        return expand(table[digest], table)
+    if type(value) is list:
+        return [expand(member, table) for member in value]
+    if type(value) is not dict:
+        return value
+    if len(value) == 1 and not next(iter(value)).strip('@') and next(iter(value)):
+        key, member = next(iter(value.items()))
+        return {key[1:]: expand(member, table)}
+    return {key: expand(member, table) for key, member in value.items()}
+def compact(source):
+    # Schema 4: read the members of the ledger with the exact text of each stored value.
+    ledger, parts = {}, {}
+    def member(at):
+        key, at = decoder.raw_decode(source, at)
+        at = expect(source, at, ':')
+        if type(key) is not str or key in ledger:
+            raise ValueError("duplicate field")
+        if key == 'content':
+            *parts['content'], end = contents(source, at)
+            ledger[key] = None
+        elif key in ('attempts', 'ordinary_attempts', 'legacy_workflows'):
+            records = ledger[key] = []
+            def step(at):
+                value, end = decoder.raw_decode(source, at)
+                records.append((value, len(source[at:end].encode('utf-8'))))
+                return end
+            end = items(source, expect(source, at, '['), ']', step)
+        else:
+            ledger[key], end = decoder.raw_decode(source, at)
+        return end
+    end = items(source, expect(source, 0, '{'), '}', member)
+    if source[end:].strip() or set(ledger) != {
+        'format', 'schema_version', 'workspace_namespace', 'content',
+        'attempts', 'ordinary_attempts', 'legacy_workflows'}:
+        raise ValueError("ledger fields")
+    table, extents, used = parts['content']
+    size = values = 0
+    for section in ('attempts', 'ordinary_attempts', 'legacy_workflows'):
+        for value, length in ledger[section]:
+            if type(value) is not dict or reference(value) is not None:
+                raise ValueError("record is not in its list")
+            extent = measure(value, length, extents, used)
+            if extent[2] > 30:
+                raise ValueError("expanded content limit")
+            size += extent[0]
+            values += extent[1]
+    if size > 1 << 32 or values > 1 << 28 or used != set(table):
+        raise ValueError("unused or excessive content")
+    ledger['attempts'] = [
+        expand(value, table) for value, _ in ledger['attempts']
+        if table.get(reference(value['intent']), value['intent'])['attempt_id'] == operation]
+    return ledger
+metadata = decoder.decode(text(workspace, 1024 * 1024))['native_realization']
 namespace = metadata['workspace_namespace']
 base = metadata['history_base_directory']
 if (type(namespace) is not str or not re.fullmatch('[0-9a-f]{32}', namespace)
@@ -90,10 +206,13 @@ if (type(namespace) is not str or not re.fullmatch('[0-9a-f]{32}', namespace)
     or root not in (pathlib.Path(base), *pathlib.Path(base).parents)):
     raise ValueError("original namespace/mount mismatch")
 path = pathlib.Path(base) / namespace / 'ledger.json'
-ledger = load(path, LIMIT)
+source = text(path, LIMIT)
+stored_once = source.startswith('{"format":"sunny-realization-ledger","schema_version":4,')
+ledger = compact(source) if stored_once else decoder.decode(source)
 if (ledger.get('format') != 'sunny-realization-ledger'
     or type(ledger.get('schema_version')) is not int
-    or ledger['schema_version'] not in (1, 2, 3)
+    or ledger['schema_version'] not in ((4,) if stored_once else (1, 2, 3))
+    or ('content' in ledger) != stored_once
     or ledger.get('workspace_namespace') != namespace
     or not isinstance(ledger.get('attempts'), list)):
     raise ValueError("ledger namespace/schema mismatch")

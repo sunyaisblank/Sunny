@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <charconv>
+#include <ranges>
 #include <set>
 #include <sunny/infrastructure/ableton/detail/managed_devices.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
@@ -118,13 +119,24 @@ bool preservation_verified(const ManagedOperationReceipt& receipt) {
 }
 
 struct Entry {
-    const RealizationStoredAttempt* stored;
+    std::shared_ptr<const RealizationStoredAttempt> stored;
     const ManagedOperationReceipt* acknowledged = nullptr;
     std::optional<ManagedBindingReceipt> binding;
 };
-Entry validate(const RealizationStoredAttempt& stored,
-               std::string_view map_key,
+/// What selects the entries that are read again, so that one complete attempt is held at a time.
+struct EntrySummary {
+    std::string id;
+    std::uint64_t ordinal = 0;
+    ManagedBridgeContext context;
+    std::string acknowledged_method; // empty without a binding
+    std::optional<bool> empty_cohort;
+};
+Entry validate(const RealizationAttemptLoader& load,
+               const std::string& map_key,
                const ManagedDeviceRecoveryScope& scope) {
+    const auto retained = load(map_key);
+    if (!retained) deny("InvalidHistory", "A summarized attempt is absent", map_key);
+    const auto& stored = *retained;
     const auto& intent = stored.intent;
     const auto id = intent.attempt_id;
     const auto project = "w" + scope.workspace_namespace + "_s" + hexadecimal(scope.score_id.value);
@@ -158,7 +170,7 @@ Entry validate(const RealizationStoredAttempt& stored,
                  "Create/replace projection differs from immutable request",
                  id);
     }
-    Entry entry{&stored, nullptr, std::nullopt};
+    Entry entry{retained, nullptr, std::nullopt};
     std::set<std::string> derived_bindings;
     std::optional<std::string> terminal;
     const auto original = managed_receipt_to_json(intent.prepared);
@@ -200,6 +212,20 @@ Entry validate(const RealizationStoredAttempt& stored,
             deny("IncompleteHistory", "Acknowledgement lacks its exact retained binding", id);
     }
     return entry;
+}
+
+EntrySummary summarize(const Entry& entry) {
+    EntrySummary summary{entry.stored->intent.attempt_id,
+                         entry.stored->dispatch_ordinal,
+                         entry.stored->intent.prepared.context,
+                         {},
+                         std::nullopt};
+    if (!entry.binding) return summary;
+    summary.acknowledged_method = entry.acknowledged->request.property_or_method;
+    const auto& observed = entry.binding->observation;
+    if (observed.contains("device_identity"))
+        summary.empty_cohort = observed.at("device_identity").at("cohort").empty();
+    return summary;
 }
 
 struct IntentState {
@@ -300,7 +326,8 @@ template <class T> std::vector<T> ordered_values(const std::map<std::string, T>&
 } // namespace
 
 PlanResult
-fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttempt>& history,
+fold_managed_device_recovery(const std::map<std::string, RealizationAttemptSummary>& history,
+                             const RealizationAttemptLoader& load,
                              const ManagedDeviceRecoveryScope& scope) {
     try {
         if (!hex(scope.workspace_namespace, 32) || !scope.score_id.value || !scope.part_id.value ||
@@ -310,34 +337,31 @@ fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttemp
              !hex(*scope.expected_device_history_attempt, 32)))
             deny("InvalidScope", "Bounded namespace/Score/Part/source identities are required");
         const auto through = history.find(scope.through_attempt_id);
-        if (through == history.end() || through->second.intent.score_id != scope.score_id ||
-            through->second.intent.part_id != scope.part_id)
+        if (through == history.end() || through->second.score_id != scope.score_id ||
+            through->second.part_id != scope.part_id)
             deny("WrongScope",
                  "The selected musical history ceiling is absent or belongs elsewhere");
         std::set<std::uint64_t> ordinals;
-        std::vector<Entry> entries;
+        std::vector<EntrySummary> entries;
         for (const auto& [key, attempt] : history) {
             if (!attempt.dispatch_ordinal || attempt.dispatch_ordinal > history.size() ||
                 !ordinals.insert(attempt.dispatch_ordinal).second)
                 deny("InvalidHistory",
                      "Dispatch ordinals must be distinct dense retained ordinals",
                      key);
-            if (attempt.intent.score_id == scope.score_id &&
-                attempt.intent.part_id == scope.part_id &&
+            if (attempt.score_id == scope.score_id && attempt.part_id == scope.part_id &&
                 attempt.dispatch_ordinal <= through->second.dispatch_ordinal)
-                entries.push_back(validate(attempt, key, scope));
+                entries.push_back(summarize(validate(load, key, scope)));
         }
-        std::ranges::sort(entries, {}, [](const Entry& e) { return e.stored->dispatch_ordinal; });
-        const Entry* snapshot = nullptr;
-        for (const auto& entry : entries)
-            if (entry.binding && entry.binding->observation.contains("device_identity") &&
-                !entry.binding->observation.at("device_identity").at("cohort").empty())
-                snapshot = &entry;
-        if (!snapshot)
+        std::ranges::sort(entries, {}, &EntrySummary::ordinal);
+        const auto last = std::ranges::find(
+            entries | std::views::reverse, std::optional{false}, &EntrySummary::empty_cohort);
+        if (last == entries.rend())
             deny("MissingDeviceSnapshot", "No typed successful nonempty full saved cohort exists");
-        const auto snapshot_id = snapshot->stored->intent.attempt_id;
-        if (!musical_match(snapshot->stored->intent, snapshot->binding->observation) ||
-            !preservation_verified(*snapshot->acknowledged))
+        const auto snapshot = validate(load, last->id, scope);
+        const auto snapshot_id = snapshot.stored->intent.attempt_id;
+        if (!musical_match(snapshot.stored->intent, snapshot.binding->observation) ||
+            !preservation_verified(*snapshot.acknowledged))
             deny("InvalidMusicalSource",
                  "Selected saved cohort does not prove its complete musical projection",
                  snapshot_id);
@@ -346,38 +370,36 @@ fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttemp
             deny("StaleDeviceSnapshot",
                  "The explicitly selected Device snapshot is no longer latest",
                  snapshot_id);
-        const auto context = snapshot->binding->context;
-        const Entry* seed = nullptr;
+        const auto context = snapshot.binding->context;
+        const EntrySummary* origin = nullptr;
         for (const auto& entry : entries)
-            if (entry.stored->dispatch_ordinal <= snapshot->stored->dispatch_ordinal &&
-                entry.binding && same_context(entry.binding->context, context) &&
-                entry.acknowledged->request.property_or_method == adopt)
-                seed = &entry;
-        if (!seed)
+            if (entry.ordinal <= last->ordinal && entry.acknowledged_method == adopt &&
+                same_context(entry.context, context))
+                origin = &entry;
+        if (!origin)
             for (const auto& entry : entries)
-                if (entry.stored->dispatch_ordinal <= snapshot->stored->dispatch_ordinal &&
-                    entry.binding && same_context(entry.binding->context, context) &&
-                    entry.acknowledged->request.property_or_method == "sunny_managed_create_clip" &&
-                    entry.binding->observation.contains("device_identity") &&
-                    entry.binding->observation.at("device_identity").at("cohort").empty()) {
-                    seed = &entry;
+                if (entry.ordinal <= last->ordinal &&
+                    entry.acknowledged_method == "sunny_managed_create_clip" &&
+                    same_context(entry.context, context) && entry.empty_cohort == true) {
+                    origin = &entry;
                     break;
                 }
-        if (!seed)
+        if (!origin)
             deny("MissingEmptyOriginOrAdoption",
                  "Chain lacks successful empty creation or whole-chain adoption",
                  snapshot_id);
-        if (!musical_match(seed->stored->intent, seed->binding->observation) ||
-            !preservation_verified(*seed->acknowledged))
+        const auto seed = validate(load, origin->id, scope);
+        if (!musical_match(seed.stored->intent, seed.binding->observation) ||
+            !preservation_verified(*seed.acknowledged))
             deny("InvalidMusicalSource",
                  "Device intent seed lacks complete musical proof",
-                 seed->stored->intent.attempt_id);
-        auto running = seed->binding->observation.at("device_identity");
-        auto running_fingerprint = seed->binding->observation.at("device_identity_fingerprint");
+                 seed.stored->intent.attempt_id);
+        auto running = seed.binding->observation.at("device_identity");
+        auto running_fingerprint = seed.binding->observation.at("device_identity_fingerprint");
         std::map<std::string, IntentState> states;
-        if (seed->acknowledged->request.property_or_method == adopt)
+        if (seed.acknowledged->request.property_or_method == adopt)
             for (const auto& selected :
-                 request_payload(*seed->acknowledged).at("approved_preview").at("devices")) {
+                 request_payload(*seed.acknowledged).at("approved_preview").at("devices")) {
                 IntentState state{native_device(selected.at("device")), {}, {}, {}};
                 physical_delta(state, selected.at("physical_intents"));
                 if (selected.contains("enum_intents")) mode_delta(state, selected);
@@ -386,15 +408,14 @@ fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttemp
         ManagedDeviceRecoveryPlan plan{
             snapshot_id,
             context,
-            snapshot->binding->observation.at("device_identity_fingerprint"),
+            snapshot.binding->observation.at("device_identity_fingerprint"),
             {},
             {},
             {}};
-        plan.contributing_attempt_ids.push_back(seed->stored->intent.attempt_id);
-        for (const auto& entry : entries) {
-            if (entry.stored->dispatch_ordinal <= seed->stored->dispatch_ordinal ||
-                !same_context(entry.stored->intent.prepared.context, context))
-                continue;
+        plan.contributing_attempt_ids.push_back(seed.stored->intent.attempt_id);
+        for (const auto& row : entries) {
+            if (row.ordinal <= origin->ordinal || !same_context(row.context, context)) continue;
+            const auto entry = validate(load, row.id, scope);
             const auto id = entry.stored->intent.attempt_id;
             const auto& receipt = entry.acknowledged ? *entry.acknowledged
                                                      : (entry.stored->evidence.empty()
@@ -464,10 +485,10 @@ fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttemp
                     "UncommandedDeviceDrift", "Non-device ACK changed the saved device cohort", id);
             plan.contributing_attempt_ids.push_back(id);
         }
-        const auto& cohort = snapshot->binding->observation.at("device_identity").at("cohort");
-        if (running != snapshot->binding->observation.at("device_identity") ||
+        const auto& cohort = snapshot.binding->observation.at("device_identity").at("cohort");
+        if (running != snapshot.binding->observation.at("device_identity") ||
             running_fingerprint !=
-                snapshot->binding->observation.at("device_identity_fingerprint") ||
+                snapshot.binding->observation.at("device_identity_fingerprint") ||
             states.size() != cohort.size())
             deny("BrokenDeviceJoin",
                  "Fold does not end at the selected complete saved cohort",
@@ -573,7 +594,7 @@ fold_managed_device_recovery(const std::map<std::string, RealizationStoredAttemp
             plan.selections.push_back(std::move(selection));
             plan.residuals.push_back(std::move(residual));
         }
-        if (!make_managed_device_preview_request(context, *snapshot->binding, plan.selections))
+        if (!make_managed_device_preview_request(context, *snapshot.binding, plan.selections))
             deny("UnsupportedSavedSelection",
                  "Complete saved selections fail the existing finite preview request codec",
                  snapshot_id);

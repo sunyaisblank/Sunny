@@ -1,8 +1,10 @@
 /** Internal, bounded schema1 managed-receipt fingerprint encoding. */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -11,7 +13,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace sunny::infrastructure::managed_detail {
 
@@ -19,9 +20,7 @@ inline constexpr std::size_t maximum_digest_bytes = 16 * 1024 * 1024;
 inline constexpr unsigned maximum_digest_depth = 32;
 
 // SHA-256, FIPS180-4. Used only for finite managed content/journal equality.
-inline std::string sha256(std::string_view input) {
-    if (input.size() > maximum_digest_bytes)
-        throw std::length_error("Managed SHA256 payload exceeds 16 MiB");
+inline std::string sha256_text(std::string_view input) {
     constexpr std::array<std::uint32_t, 64> constants{
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -41,18 +40,14 @@ inline std::string sha256(std::string_view input) {
                                        0x9b05688c,
                                        0x1f83d9ab,
                                        0x5be0cd19};
-    std::vector<std::uint8_t> bytes(input.begin(), input.end());
-    const auto bits = static_cast<std::uint64_t>(bytes.size()) * 8;
-    bytes.push_back(0x80);
-    while (bytes.size() % 64 != 56)
-        bytes.push_back(0);
-    for (int shift = 56; shift >= 0; shift -= 8)
-        bytes.push_back(static_cast<std::uint8_t>(bits >> shift));
-    for (std::size_t offset = 0; offset < bytes.size(); offset += 64) {
-        std::array<std::uint32_t, 64> words{};
+    const auto block = [&state, &constants](const char* bytes) {
+        std::array<std::uint32_t, 64> words;
         for (std::size_t index = 0; index < 16; ++index)
-            for (std::size_t byte = 0; byte < 4; ++byte)
-                words[index] = (words[index] << 8) | bytes[offset + index * 4 + byte];
+            words[index] =
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[index * 4])) << 24 |
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[index * 4 + 1])) << 16 |
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[index * 4 + 2])) << 8 |
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[index * 4 + 3]));
         for (std::size_t index = 16; index < 64; ++index) {
             const auto first = std::rotr(words[index - 15], 7) ^ std::rotr(words[index - 15], 18) ^
                                (words[index - 15] >> 3);
@@ -85,7 +80,19 @@ inline std::string sha256(std::string_view input) {
         state[5] += f;
         state[6] += g;
         state[7] += h;
-    }
+    };
+    const auto whole = input.size() / 64 * 64;
+    for (std::size_t offset = 0; offset < whole; offset += 64)
+        block(input.data() + offset);
+    std::string tail(input.substr(whole));
+    tail.push_back(static_cast<char>(0x80));
+    while (tail.size() % 64 != 56)
+        tail.push_back(0);
+    const auto bits = static_cast<std::uint64_t>(input.size()) * 8;
+    for (int shift = 56; shift >= 0; shift -= 8)
+        tail.push_back(static_cast<char>(bits >> shift));
+    for (std::size_t offset = 0; offset < tail.size(); offset += 64)
+        block(tail.data() + offset);
     constexpr std::string_view hexadecimal = "0123456789abcdef";
     std::string result;
     result.reserve(64);
@@ -93,6 +100,25 @@ inline std::string sha256(std::string_view input) {
         for (int shift = 28; shift >= 0; shift -= 4)
             result.push_back(hexadecimal[(word >> shift) & 15]);
     return result;
+}
+
+inline std::string sha256(std::string_view input) {
+    if (input.size() > maximum_digest_bytes)
+        throw std::length_error("Managed SHA256 payload exceeds 16 MiB");
+    return sha256_text(input);
+}
+
+/// Valid UTF-8, judged as nlohmann's strict encoder judges it.
+inline bool strict_text(const std::string& text) {
+    if (std::ranges::all_of(text, [](char c) { return static_cast<unsigned char>(c) < 0x80; }))
+        return true;
+    try {
+        static_cast<void>(
+            nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::strict));
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
 }
 
 inline std::optional<std::string> canonical_managed_bytes(const nlohmann::json& value) {
@@ -103,54 +129,117 @@ inline std::optional<std::string> canonical_managed_bytes(const nlohmann::json& 
         output.append(bytes);
         return true;
     };
+    const auto tagged = [&append](char tag, auto number, std::string_view end) {
+        std::array<char, 24> buffer{tag};
+        const auto text =
+            std::to_chars(buffer.data() + 1, buffer.data() + buffer.size(), number).ptr;
+        return append({buffer.data(), text}) && append(end);
+    };
+    // Validate Unicode rather than accepting different replacement encodings.
+    const auto string = [&](const std::string& bytes) {
+        return strict_text(bytes) && tagged('S', bytes.size(), ":") && append(bytes) && append(";");
+    };
     const auto encode = [&](const auto& self, const nlohmann::json& item, unsigned depth) -> bool {
         if (depth > maximum_digest_depth) return false;
         if (item.is_null()) return append("N;");
         if (item.is_boolean()) return append(item.get<bool>() ? "T;" : "F;");
-        if (item.is_number_unsigned())
-            return append("I" + std::to_string(item.get<std::uint64_t>()) + ";");
-        if (item.is_number_integer())
-            return append("I" + std::to_string(item.get<std::int64_t>()) + ";");
+        if (item.is_number_unsigned()) return tagged('I', item.get<std::uint64_t>(), ";");
+        if (item.is_number_integer()) return tagged('I', item.get<std::int64_t>(), ";");
         if (item.is_number_float()) {
             const auto number = item.get<double>();
             if (!std::isfinite(number)) return false;
             const auto bits = std::bit_cast<std::uint64_t>(number);
             constexpr std::string_view hexadecimal = "0123456789abcdef";
-            std::string encoded = "D";
-            for (int shift = 60; shift >= 0; shift -= 4)
-                encoded.push_back(hexadecimal[(bits >> shift) & 15]);
-            return append(encoded + ";");
+            std::array<char, 18> encoded{'D'};
+            for (std::size_t index = 0; index < 16; ++index)
+                encoded[index + 1] = hexadecimal[(bits >> (60 - 4 * index)) & 15];
+            encoded.back() = ';';
+            return append({encoded.data(), encoded.size()});
         }
-        if (item.is_string()) {
-            const auto& bytes = item.get_ref<const std::string&>();
-            if (bytes.size() > maximum_digest_bytes - output.size()) return false;
-            // Validate Unicode rather than accepting different replacement encodings.
-            static_cast<void>(item.dump(-1, ' ', false, nlohmann::json::error_handler_t::strict));
-            return append("S" + std::to_string(bytes.size()) + ":") && append(bytes) && append(";");
-        }
+        if (item.is_string()) return string(item.get_ref<const std::string&>());
         if (item.is_array()) {
-            if (!append("A" + std::to_string(item.size()) + ":[")) return false;
+            if (!tagged('A', item.size(), ":[")) return false;
             for (const auto& child : item)
                 if (!self(self, child, depth + 1)) return false;
             return append("]");
         }
         if (item.is_object()) {
-            if (!append("O" + std::to_string(item.size()) + ":{")) return false;
+            if (!tagged('O', item.size(), ":{")) return false;
             // nlohmann::json uses lexicographic UTF-8 key order; for valid Unicode
             // this is the same order as Python's code-point sorting.
-            for (const auto& [name, child] : item.items())
-                if (!self(self, nlohmann::json(name), depth + 1) || !self(self, child, depth + 1))
+            for (const auto& [name, child] : item.get_ref<const nlohmann::json::object_t&>())
+                if (depth == maximum_digest_depth || !string(name) || !self(self, child, depth + 1))
                     return false;
             return append("}");
         }
         return false;
     };
-    try {
-        if (!encode(encode, value, 0)) return std::nullopt;
-        return output;
-    } catch (const nlohmann::json::exception&) {
-        return std::nullopt;
-    }
+    if (!encode(encode, value, 0)) return std::nullopt;
+    return output;
+}
+
+/// Whether both values have canonical managed bytes within the limit and those bytes are equal.
+inline bool managed_equal(const nlohmann::json& first,
+                          const nlohmann::json& second,
+                          std::size_t limit = maximum_digest_bytes) {
+    std::size_t size = 4;
+    const auto fits = [&size, limit](std::size_t bytes) {
+        if (bytes > limit - size) return false;
+        size += bytes;
+        return true;
+    };
+    const auto tagged = [&fits](auto number, std::size_t punctuation) {
+        std::array<char, 24> buffer{};
+        const auto end = std::to_chars(buffer.data(), buffer.data() + buffer.size(), number).ptr;
+        return fits(static_cast<std::size_t>(end - buffer.data()) + punctuation);
+    };
+    const auto string = [&](const std::string& left, const std::string& right) {
+        return left == right && strict_text(left) && tagged(left.size(), 3) && fits(left.size());
+    };
+    const auto compare = [&](const auto& self,
+                             const nlohmann::json& left,
+                             const nlohmann::json& right,
+                             unsigned depth) -> bool {
+        if (depth > maximum_digest_depth) return false;
+        if (left.is_number_integer()) {
+            if (!right.is_number_integer()) return false;
+            const bool negative = !left.is_number_unsigned() && left.get<std::int64_t>() < 0;
+            if (negative != (!right.is_number_unsigned() && right.get<std::int64_t>() < 0) ||
+                left.get<std::uint64_t>() != right.get<std::uint64_t>())
+                return false;
+            return negative ? tagged(left.get<std::int64_t>(), 2)
+                            : tagged(left.get<std::uint64_t>(), 2);
+        }
+        if (left.type() != right.type()) return false;
+        if (left.is_null()) return fits(2);
+        if (left.is_boolean()) return left == right && fits(2);
+        if (left.is_number_float())
+            return std::isfinite(left.get<double>()) &&
+                   std::bit_cast<std::uint64_t>(left.get<double>()) ==
+                       std::bit_cast<std::uint64_t>(right.get<double>()) &&
+                   fits(18);
+        if (left.is_string())
+            return string(left.get_ref<const std::string&>(), right.get_ref<const std::string&>());
+        if (left.is_array()) {
+            if (left.size() != right.size() || !tagged(left.size(), 4)) return false;
+            for (std::size_t index = 0; index < left.size(); ++index)
+                if (!self(self, left[index], right[index], depth + 1)) return false;
+            return true;
+        }
+        if (left.is_object()) {
+            if (left.size() != right.size() || !tagged(left.size(), 4)) return false;
+            if (!left.empty() && depth == maximum_digest_depth) return false;
+            const auto& other = right.get_ref<const nlohmann::json::object_t&>();
+            return std::ranges::equal(left.get_ref<const nlohmann::json::object_t&>(),
+                                      other,
+                                      [&](const auto& a, const auto& b) {
+                                          return string(a.first, b.first) &&
+                                                 self(self, a.second, b.second, depth + 1);
+                                      });
+        }
+        return false;
+    };
+    return compare(compare, first, second, 0);
 }
 
 inline std::optional<std::string> managed_digest(const nlohmann::json& value) {

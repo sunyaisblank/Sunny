@@ -163,6 +163,18 @@ void add(History& history, RealizationStoredAttempt attempt) {
     const auto id = attempt.intent.attempt_id;
     REQUIRE(history.emplace(id, std::move(attempt)).second);
 }
+std::expected<ManagedDeviceRecoveryPlan, ManagedDeviceRecoveryError>
+recover(const History& history, const ManagedDeviceRecoveryScope& scope) {
+    std::map<std::string, RealizationAttemptSummary> summaries;
+    for (const auto& [id, attempt] : history)
+        summaries.emplace(id, summarize_realization_attempt(attempt));
+    return fold_managed_device_recovery(
+        summaries,
+        [&history](const std::string& id) {
+            return std::make_shared<const RealizationStoredAttempt>(history.at(id));
+        },
+        scope);
+}
 History chain() {
     const auto f = fixture();
     History history;
@@ -267,7 +279,7 @@ json eq_approved() {
 TEST_CASE("Saved native recovery folds empty-origin full chain without current IR targets",
           "[ableton][managed-device-recovery]") {
     const auto history = chain();
-    const auto recovered = fold_managed_device_recovery(history, scope());
+    const auto recovered = recover(history, scope());
     REQUIRE(recovered);
     REQUIRE(recovered->selections.size() == 2);
     CHECK(recovered->device_history_attempt == token(3));
@@ -315,13 +327,13 @@ TEST_CASE("Saved physical delta retains last exact target tolerance and untouche
     result["device_identity"]["cohort"][0]["parameters"][1]["descriptor"]["value"] = .75;
     hash(result);
     add(history, record("sunny_managed_update_device_parameters", payload, result, 4));
-    const auto recovered = fold_managed_device_recovery(history, scope(4));
+    const auto recovered = recover(history, scope(4));
     REQUIRE(recovered);
     CHECK(recovered->selections[0].physical_intents[0].target == 2450.0);
     CHECK(recovered->selections[0].physical_intents[0].tolerance == .01);
     CHECK(recovered->selections[1].physical_intents[0].target == 0.0);
     CHECK(recovered->device_history_attempt == token(4));
-    const auto old = fold_managed_device_recovery(history, scope(3));
+    const auto old = recover(history, scope(3));
     REQUIRE(old);
     CHECK(old->selections[0].physical_intents[0].target == 1200.0);
 }
@@ -334,12 +346,12 @@ TEST_CASE("Immutable terminal ACK survives a later changed-epoch query",
     unknown.journal = {{"outcome", "unknown_epoch"}, {"document_token", "document_new"}};
     REQUIRE(managed_receipt_from_json(managed_receipt_to_json(unknown)));
     history.at(token(3)).evidence.push_back(unknown);
-    const auto recovered = fold_managed_device_recovery(history, scope());
+    const auto recovered = recover(history, scope());
     REQUIRE(recovered);
     CHECK(recovered->selections[0].physical_intents[0].target == 1200.0);
     auto stale = scope();
     stale.expected_device_history_attempt = token(2);
-    const auto rejected = fold_managed_device_recovery(history, stale);
+    const auto rejected = recover(history, stale);
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "StaleDeviceSnapshot");
 }
@@ -350,7 +362,7 @@ TEST_CASE("Whole chain explicit adoption seeds exact saved intents without empty
     auto approved = f.at("preview_response").at("preview");
     History history;
     add(history, adoption(approved, f.at("adopt_result"), 1));
-    const auto recovered = fold_managed_device_recovery(history, scope(1));
+    const auto recovered = recover(history, scope(1));
     REQUIRE(recovered);
     CHECK(recovered->contributing_attempt_ids == std::vector{token(1)});
     CHECK(recovered->selections[0].device_key == "source_a");
@@ -364,19 +376,19 @@ TEST_CASE("Saved recovery rejects malformed scope projection keys and unexplaine
     SECTION("wrong namespace") {
         auto selected = scope();
         selected.workspace_namespace = std::string(32, 'a');
-        const auto rejected = fold_managed_device_recovery(original, selected);
+        const auto rejected = recover(original, selected);
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "WrongScope");
     }
     SECTION("wrong Part") {
         auto selected = scope();
         selected.part_id = PartId{10};
-        CHECK_FALSE(fold_managed_device_recovery(original, selected));
+        CHECK_FALSE(recover(original, selected));
     }
     SECTION("history ceiling of another Part") {
         auto history = original;
         history.at(token(3)).intent.part_id = PartId{10};
-        const auto rejected = fold_managed_device_recovery(history, scope());
+        const auto rejected = recover(history, scope());
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "WrongScope");
         CHECK_FALSE(rejected.error().attempt_id);
@@ -390,14 +402,14 @@ TEST_CASE("Saved recovery rejects malformed scope projection keys and unexplaine
             realization_note_identity(intent.desired_note_keys, intent.desired_projection);
         REQUIRE(identity);
         intent.desired_note_identity = *identity;
-        const auto rejected = fold_managed_device_recovery(history, scope());
+        const auto rejected = recover(history, scope());
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "InvalidMusicalSource");
     }
     SECTION("tampered musical hash") {
         auto history = original;
         history.at(token(3)).intent.desired_note_keys[0] = "e88_n0";
-        const auto rejected = fold_managed_device_recovery(history, scope());
+        const auto rejected = recover(history, scope());
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "InvalidMusicalSource");
     }
@@ -408,19 +420,19 @@ TEST_CASE("Saved recovery rejects malformed scope projection keys and unexplaine
             (void)id;
             --attempt.dispatch_ordinal;
         }
-        const auto rejected = fold_managed_device_recovery(history, scope());
+        const auto rejected = recover(history, scope());
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "MissingEmptyOriginOrAdoption");
     }
     SECTION("duplicate dispatch ordinal") {
         auto history = original;
         history.at(token(3)).dispatch_ordinal = 2;
-        CHECK_FALSE(fold_managed_device_recovery(history, scope()));
+        CHECK_FALSE(recover(history, scope()));
     }
     SECTION("missing binding") {
         auto history = original;
         history.at(token(3)).bindings.clear();
-        const auto rejected = fold_managed_device_recovery(history, scope());
+        const auto rejected = recover(history, scope());
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "IncompleteHistory");
     }
@@ -432,7 +444,7 @@ TEST_CASE("Unknown or partial append cannot become a successful saved effect",
     auto& failed = history.at(token(3));
     failed.evidence.clear();
     failed.bindings.clear();
-    const auto rejected = fold_managed_device_recovery(history, scope());
+    const auto rejected = recover(history, scope());
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "UnresolvedHistoryGap");
     CHECK(rejected.error().attempt_id == token(3));
@@ -443,7 +455,7 @@ TEST_CASE("Later musical ACK retains exact cumulative Device snapshot and no new
     auto history = chain();
     const auto observed = fixture().at("effect_result");
     add(history, musical_ack(observed, observed, 4));
-    const auto recovered = fold_managed_device_recovery(history, scope(4));
+    const auto recovered = recover(history, scope(4));
     REQUIRE(recovered);
     CHECK(recovered->device_history_attempt == token(4));
     CHECK(recovered->selections[0].physical_intents[0].target == 1200.0);
@@ -456,7 +468,7 @@ TEST_CASE("Later musical ACK retains exact cumulative Device snapshot and no new
     // The native note receipt itself is valid. The independent history join
     // must still reject the changed uncommanded Device control.
     add(history, musical_ack(observed, changed, 4));
-    const auto rejected = fold_managed_device_recovery(history, scope(4));
+    const auto rejected = recover(history, scope(4));
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "UncommandedDeviceDrift");
 }
@@ -472,7 +484,7 @@ TEST_CASE("Saved Device delta must join full old cohort even when its own codec 
     hash(result);
     add(history,
         record("sunny_managed_update_device_parameters", f.at("update_request"), result, 4));
-    const auto rejected = fold_managed_device_recovery(history, scope(4));
+    const auto rejected = recover(history, scope(4));
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "BrokenDeviceJoin");
 }
@@ -482,7 +494,7 @@ TEST_CASE("EQ saved actual label modes remain observed guards and legacy unknown
     auto approved = eq_approved();
     History history;
     add(history, adoption(approved, approved.at("binding_observation"), 1));
-    const auto recovered = fold_managed_device_recovery(history, scope(1));
+    const auto recovered = recover(history, scope(1));
     REQUIRE(recovered);
     CHECK(recovered->selections[1].physical_intents[0].capability_id == "eq8.scale");
     CHECK(recovered->selections[1].physical_intents[0].target == 100.0);
@@ -496,7 +508,7 @@ TEST_CASE("EQ saved actual label modes remain observed guards and legacy unknown
     legacy["binding_observation"]["device_identity"]["cohort"][1]["modes"].erase("oversample");
     history.clear();
     add(history, adoption(legacy, legacy.at("binding_observation"), 1));
-    const auto rejected = fold_managed_device_recovery(history, scope(1));
+    const auto rejected = recover(history, scope(1));
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "IncompleteSavedModes");
 }
@@ -510,7 +522,7 @@ TEST_CASE("Saved bypass omits physical requests but retains exact historical res
     add(history,
         record(
             "sunny_managed_update_device_modes", f.at("bypass_request"), f.at("bypass_result"), 2));
-    const auto recovered = fold_managed_device_recovery(history, scope(2));
+    const auto recovered = recover(history, scope(2));
     REQUIRE(recovered);
     const auto& selected = recovered->selections[1];
     CHECK(selected.authored_bypass);
@@ -533,7 +545,7 @@ TEST_CASE(
     approved["resolutions"].erase(approved["resolutions"].begin() + 1);
     History history;
     add(history, adoption(approved, approved.at("binding_observation"), 1));
-    const auto rejected = fold_managed_device_recovery(history, scope(1));
+    const auto rejected = recover(history, scope(1));
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "IncompletePhysicalIntent");
 }
@@ -575,7 +587,7 @@ TEST_CASE("Saved explicit mode delta uses native labels instead of invented Off 
     payload["enum_intents"] = json::array({mode});
     payload["property_intents"] = json::array();
     add(history, record("sunny_managed_update_device_modes", payload, observed, 4));
-    const auto recovered = fold_managed_device_recovery(history, scope(4));
+    const auto recovered = recover(history, scope(4));
     REQUIRE(recovered);
     CHECK(std::ranges::any_of(recovered->selections[1].enum_intents, [](const auto& saved) {
         return saved.capability_id == "utility.mono" && saved.label == "Off";
@@ -597,7 +609,7 @@ TEST_CASE("Provably NotSent later intent contributes no physical delta or invent
     later.evidence[0].outcome = ManagedOperationOutcome::NotSent;
     later.bindings.clear();
     add(history, later);
-    const auto recovered = fold_managed_device_recovery(history, scope(4));
+    const auto recovered = recover(history, scope(4));
     REQUIRE(recovered);
     CHECK(recovered->device_history_attempt == token(3));
     CHECK(recovered->contributing_attempt_ids == std::vector{token(1), token(2), token(3)});
@@ -619,7 +631,7 @@ TEST_CASE("Declined and partially started operations retain distinct recovery se
         (*receipt.journal)["native_mutation_started"] = false;
         REQUIRE(managed_receipt_from_json(managed_receipt_to_json(receipt)));
         add(history, later);
-        const auto recovered = fold_managed_device_recovery(history, scope(4));
+        const auto recovered = recover(history, scope(4));
         REQUIRE(recovered);
         CHECK(recovered->device_history_attempt == token(3));
         CHECK(recovered->contributing_attempt_ids.size() == 3);
@@ -630,7 +642,7 @@ TEST_CASE("Declined and partially started operations retain distinct recovery se
         (*receipt.journal)["native_mutation_started"] = true;
         REQUIRE(managed_receipt_from_json(managed_receipt_to_json(receipt)));
         add(history, later);
-        const auto rejected = fold_managed_device_recovery(history, scope(4));
+        const auto rejected = recover(history, scope(4));
         REQUIRE_FALSE(rejected);
         CHECK(rejected.error().reason == "UnresolvedHistoryGap");
     }
@@ -652,7 +664,7 @@ TEST_CASE("Typed native receipts cannot synthesize a canonical owning source ID"
     add(history, created(f.at("before")));
     add(history,
         record("sunny_managed_insert_device", f.at("source_request"), f.at("source_result"), 2));
-    const auto rejected = fold_managed_device_recovery(history, scope(2));
+    const auto rejected = recover(history, scope(2));
     REQUIRE_FALSE(rejected);
     CHECK(rejected.error().reason == "InvalidDeviceKey");
 }
@@ -666,7 +678,7 @@ TEST_CASE("Bypass-only adoption keeps missing historical physical intent explici
     approved["resolutions"] = json::array({source.at("resolutions")[0]});
     History history;
     add(history, adoption(approved, approved.at("binding_observation"), 1));
-    const auto recovered = fold_managed_device_recovery(history, scope(1));
+    const auto recovered = recover(history, scope(1));
     REQUIRE(recovered);
     CHECK(recovered->selections[1].authored_bypass);
     CHECK(recovered->selections[1].physical_intents.empty());

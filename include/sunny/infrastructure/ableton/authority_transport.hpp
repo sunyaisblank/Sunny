@@ -25,7 +25,7 @@ class AuthorityLomTransport final : public LomTransport {
     sunny::core::Result<std::optional<std::uint32_t>> return_track_count() override;
     sunny::core::Result<std::optional<std::uint32_t>> device_count(const LomPath&) override;
     sunny::core::Result<std::optional<LegacyPlanningAuthority>> capture_legacy_authority() override;
-    sunny::core::Result<void> activate_legacy_workflow(const LegacyWorkflowRecipe&) override;
+    std::expected<void, std::string> activate_legacy_workflow(const LegacyWorkflowRecipe&) override;
     sunny::core::Result<void> finish_legacy_workflow(bool completed) override;
 
   private:

@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from ledger_records import read_ledger
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "remote_script/Sunny/configuration.py"
@@ -307,7 +308,7 @@ def test_actual_json_offline_save_restart_and_explicit_backup(binary, tmp_path, 
             assert saved["native_history_available"] is True, saved
             ns = json.loads(workspace.read_bytes())["native_realization"]["workspace_namespace"]
             ledger = directory / ns / "ledger.json"
-            record = json.loads(ledger.read_bytes())
+            record = read_ledger(ledger)
             assert record["workspace_namespace"] == ns and not record["attempts"]
         saved = client.call("workspace_save", path=str(workspace))
         assert saved["success"], saved

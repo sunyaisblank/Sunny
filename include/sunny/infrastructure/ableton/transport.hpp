@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <map>
 #include <memory>
@@ -58,10 +59,11 @@ class LomTransport {
         if (records_without_execution()) return std::optional<LegacyPlanningAuthority>{};
         return std::unexpected(sunny::core::ErrorCode::ProtocolError);
     }
-    [[nodiscard]] virtual sunny::core::Result<void>
+    /// The error says why the workflow was not fenced.
+    [[nodiscard]] virtual std::expected<void, std::string>
     activate_legacy_workflow(const LegacyWorkflowRecipe&) {
         if (records_without_execution()) return {};
-        return std::unexpected(sunny::core::ErrorCode::ProtocolError);
+        return std::unexpected("This transport holds no durable workflow history");
     }
     [[nodiscard]] virtual sunny::core::Result<void> finish_legacy_workflow(bool) { return {}; }
 

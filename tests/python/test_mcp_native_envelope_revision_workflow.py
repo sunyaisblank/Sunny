@@ -6,11 +6,11 @@ cases do not qualify a Live host, complete breakpoint capture or Set persistence
 
 from __future__ import annotations
 
-import json
 import threading
 from types import SimpleNamespace
 
 import pytest
+from ledger_records import read_ledger
 from live_model import AutomationEnvelope, Clip, panning_parameter
 from test_mcp_mix_realization_workflow import _apply, _lane
 from test_mcp_realization_workflow import (
@@ -298,7 +298,7 @@ def test_lost_replacement_reply_reconciles_original_token_without_a_second_clear
         assert native.clip.automation_envelope(native.pan) is actual
         assert _literal_notes(native.clip) == [(1, 60, 0.0, 1.0, 80.0), (2, 67, 2.0, 0.5, 72.0)]
         _assert_replacement_calls(boundary, native)
-        attempts = json.loads(workflow.history_ledger().read_text())["attempts"]
+        attempts = read_ledger(workflow.history_ledger())["attempts"]
         assert len(attempts) == 3
         retained_attempt = next(
             attempt

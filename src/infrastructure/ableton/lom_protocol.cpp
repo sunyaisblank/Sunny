@@ -20,6 +20,7 @@
 #include <sunny/core/timbre/live_capabilities.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_devices.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_envelope_revision.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_geometry.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_mixer.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_notes.hpp>
@@ -102,6 +103,40 @@ namespace {
 
 json lom_value_to_json(const LomValue& value) {
     return std::visit([](const auto& member) -> json { return member; }, value);
+}
+
+/// The JSON form of each argument; a structured argument is referred to, not copied.
+class ArgumentView {
+  public:
+    explicit ArgumentView(const std::vector<LomValue>& values) {
+        converted_.reserve(values.size());
+        arguments_.reserve(values.size());
+        for (const auto& value : values) {
+            const auto* structured = std::get_if<json>(&value);
+            arguments_.push_back(structured ? structured
+                                            : &converted_.emplace_back(lom_value_to_json(value)));
+        }
+    }
+    [[nodiscard]] bool empty() const { return arguments_.empty(); }
+    [[nodiscard]] std::size_t size() const { return arguments_.size(); }
+    [[nodiscard]] const json& front() const { return *arguments_.front(); }
+    [[nodiscard]] const json& operator[](std::size_t index) const { return *arguments_[index]; }
+
+  private:
+    std::vector<json> converted_;
+    std::vector<const json*> arguments_;
+};
+
+/// Whether encoding this value as JSON text and reading it back preserves it.
+bool encodable(const json& value) {
+    if (value.is_string()) return managed_detail::strict_text(value.get_ref<const std::string&>());
+    if (value.is_number_float()) return std::isfinite(value.get<double>());
+    if (value.is_array()) return std::ranges::all_of(value, encodable);
+    if (value.is_object())
+        return std::ranges::all_of(value.get_ref<const json::object_t&>(), [](const auto& member) {
+            return managed_detail::strict_text(member.first) && encodable(member.second);
+        });
+    return !value.is_binary() && !value.is_discarded();
 }
 
 std::optional<int> json_to_int(const json& value) {
@@ -420,7 +455,7 @@ bool managed_fingerprint(const json& value) {
            });
 }
 
-bool valid_managed_request(std::string_view name, const std::vector<json>& args) {
+bool valid_managed_request(std::string_view name, const ArgumentView& args) {
     if (name == "sunny_managed_context") return args.empty();
     if (args.size() != 1 || !args[0].is_object()) return false;
     const auto& value = args[0];
@@ -528,10 +563,7 @@ sunny::core::Result<void> LomProtocol::validate_request(const LomRequest& reques
     if (!kind || request.property_or_method.empty())
         return std::unexpected(sunny::core::ErrorCode::ProtocolError);
 
-    std::vector<json> args;
-    args.reserve(request.args.size());
-    for (const auto& arg : request.args)
-        args.push_back(lom_value_to_json(arg));
+    const ArgumentView args(request.args);
     const auto& name = request.property_or_method;
 
     bool operation_allowed = false;
@@ -1017,7 +1049,8 @@ sunny::core::Result<LomRequest> LomProtocol::deserialize_request(const json& val
             }
         }
 
-        if (!validate_request(request) || json::parse(serialize_request(request)) != value)
+        // Every admitted argument form reads back equal to its JSON form when it is encodable.
+        if (!validate_request(request) || !encodable(value))
             return std::unexpected(sunny::core::ErrorCode::ProtocolError);
         return request;
     } catch (const json::exception&) {

@@ -324,11 +324,11 @@ bool request_valid(std::string_view method, const json& payload) {
         return false;
     }
 }
-bool result_matches_request(const json& payload, const json& result) {
+namespace {
+/// Judge a result against an admitted request.
+bool result_closes(const json& payload, const json& result) {
     try {
-        if (!request_valid(apply_method, payload) || !result.is_object() ||
-            !result.contains("song_settings"))
-            return false;
+        if (!result.is_object() || !result.contains("song_settings")) return false;
         const auto& supplement = result.at("song_settings");
         if (!recovery_fields(supplement,
                              {"approved_preview",
@@ -343,10 +343,10 @@ bool result_matches_request(const json& payload, const json& result) {
                               "desired_settings_match",
                               "observed_untouched_state_preserved",
                               "clip_and_note_ids_preserved"}) ||
-            supplement.at("approved_preview").dump() != payload.at("approved_preview").dump() ||
+            !managed_equal(supplement.at("approved_preview"), payload.at("approved_preview")) ||
             supplement.at("preview_fingerprint") != payload.at("preview_fingerprint") ||
-            supplement.at("before").dump() != payload.at("approved_preview").at("before").dump() ||
-            supplement.at("desired").dump() != payload.at("desired").dump() ||
+            !managed_equal(supplement.at("before"), payload.at("approved_preview").at("before")) ||
+            !managed_equal(supplement.at("desired"), payload.at("desired")) ||
             !snapshot_valid(supplement.at("after")) ||
             supplement.at("authority_scope") != "explicit_current_set_settings" ||
             supplement.at("historical_song_identity_proven") != false)
@@ -356,13 +356,11 @@ bool result_matches_request(const json& payload, const json& result) {
         actual.erase("song_settings");
         const auto& preview = payload.at("approved_preview");
         const auto& ctx = preview.at("context");
-        const ManagedBindingReceipt binding{{ctx.at("bridge_instance"), ctx.at("document_token")},
-                                            preview.at("project_key"),
-                                            preview.at("binding_key"),
-                                            actual};
-        if (!managed_binding_from_json(managed_binding_to_json(binding)) ||
+        const ManagedBridgeContext context{ctx.at("bridge_instance"), ctx.at("document_token")};
+        if (!binding_closed(
+                context, preview.at("project_key"), preview.at("binding_key"), actual) ||
             !group_touched_boundary(
-                actual, binding.context, binding.project_key, binding.binding_key))
+                actual, context, preview.at("project_key"), preview.at("binding_key")))
             return false;
         return supplement.at("started_fields") == fields &&
                supplement.at("returned_fields") == fields &&
@@ -374,6 +372,10 @@ bool result_matches_request(const json& payload, const json& result) {
     } catch (const json::exception&) {
         return false;
     }
+}
+} // namespace
+bool result_matches_request(const json& payload, const json& result) {
+    return request_valid(apply_method, payload) && result_closes(payload, result);
 }
 bool acknowledged_native_start_valid(const json& payload, const json& result, bool native_started) {
     return result_matches_request(payload, result) &&
@@ -409,11 +411,8 @@ bool partial_valid(const json& payload, const json& journal) {
         for (std::size_t i = 0; i < returned.size(); ++i)
             if (returned.at(i) != started.at(i)) return false;
         if (acknowledged) {
-            if (!journal.contains("result") ||
-                !acknowledged_native_start_valid(
-                    payload,
-                    journal.at("result"),
-                    journal.at("native_mutation_started").get<bool>()) ||
+            if (!journal.contains("result") || !result_closes(payload, journal.at("result")) ||
+                journal.at("native_mutation_started") == expected.empty() ||
                 journal.contains("song_settings_partial") ||
                 journal.contains("song_settings_partial_unavailable"))
                 return false;

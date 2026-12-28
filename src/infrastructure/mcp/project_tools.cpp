@@ -1268,6 +1268,7 @@ json deployment_attempt_j(const formats::AbletonProjectDeploymentAttempt& attemp
     return {
         {"status", deployment_status_name(attempt.status)},
         {"error_code", attempt.error ? json(static_cast<int>(*attempt.error)) : json(nullptr)},
+        {"refusal", attempt.refusal ? json(*attempt.refusal) : json(nullptr)},
         {"target_may_be_partially_modified", attempt.target_may_be_partially_modified()},
         {"target_before",
          attempt.target_before ? target_snapshot_to_json(*attempt.target_before) : json(nullptr)},
@@ -1412,10 +1413,11 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
             recipe.authority = **authority;
             recipe.intent_fingerprint = *managed_detail::managed_digest(params.at("command"));
             recipe.commands.push_back({{"command", params.at("command")}, {"phase", 0}});
-            if (!transport->activate_legacy_workflow(recipe)) {
+            if (const auto activated = transport->activate_legacy_workflow(recipe); !activated) {
                 static_cast<void>(transport->finish_legacy_workflow(false));
                 output["error"] = "Saved current durable workspace or original native workflow "
-                                  "activation unavailable";
+                                  "activation unavailable: " +
+                                  activated.error();
                 return output;
             }
             auto response = transport->send(*command);
@@ -1457,24 +1459,22 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
             if (!p.contains("workflow_id")) {
                 for (const auto& [id, w] : store->legacy_workflows())
                     records.push_back({{"workflow_id", id},
-                                       {"kind", w.recipe.kind},
-                                       {"intent_fingerprint", w.recipe.intent_fingerprint},
+                                       {"kind", w.kind},
+                                       {"intent_fingerprint", w.intent_fingerprint},
                                        {"state", w.state},
-                                       {"child_count", w.children.size()}});
+                                       {"child_count", w.operation_ids.size()}});
                 return json{{"success", true},
                             {"workspace_namespace", store->workspace_namespace()},
                             {"unresolved", store->has_unresolved_legacy_workflow()},
                             {"workflows", records}};
             }
-            const auto found =
-                store->legacy_workflows().find(p.at("workflow_id").get<std::string>());
-            if (found == store->legacy_workflows().end())
-                return error_response("Original workflow is absent");
+            const auto found = store->find_legacy_workflow(p.at("workflow_id").get<std::string>());
+            if (!found) return error_response("Original workflow is absent");
             const auto after =
                            detail::checked_integer_or<unsigned>(p, "after_ordinal", 0, "ordinal"),
                        limit = detail::checked_integer_or<unsigned>(p, "limit", 32, "limit");
             if (limit < 1 || limit > 32) return error_response("History limit must be 1..32");
-            const auto& w = found->second;
+            const auto& w = *found;
             for (std::size_t i = after; i < w.children.size() && records.size() < limit; ++i) {
                 const auto& c = w.children[i];
                 json latest =
@@ -1515,18 +1515,16 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
             auto store = legacy_history(false);
             if (p.at("workspace_namespace") != store->workspace_namespace())
                 return error_response("Original current namespace required");
-            auto found = store->legacy_workflows().find(p.at("workflow_id").get<std::string>());
-            if (found == store->legacy_workflows().end())
-                return error_response("Original workflow absent");
-            auto child = std::ranges::find_if(found->second.children, [&](const auto& c) {
+            const auto found = store->find_legacy_workflow(p.at("workflow_id").get<std::string>());
+            if (!found) return error_response("Original workflow absent");
+            const auto child = std::ranges::find_if(found->children, [&](const auto& c) {
                 return c.prepared.intent.at("operation_id") == p.at("operation_id");
             });
-            if (child == found->second.children.end() || !transport ||
-                !transport->ensure_connected())
+            if (child == found->children.end() || !transport || !transport->ensure_connected())
                 return error_response("Original child or read-only transport unavailable");
             auto receipt = reconcile_legacy_operation(child->prepared, *transport);
             if (!receipt) return error_response("Original-token query codec failed");
-            auto saved = store->append_legacy_evidence(found->first, *receipt);
+            auto saved = store->append_legacy_evidence(found->workflow_id, *receipt);
             return json{{"success", true},
                         {"workspace_namespace", store->workspace_namespace()},
                         {"query_only", true},

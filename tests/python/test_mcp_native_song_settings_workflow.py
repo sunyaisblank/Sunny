@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from ledger_records import read_ledger
 from live_model import DeviceParameter
 from test_managed_song_settings import watch_setters
 from test_mcp_native_recovery_workflow import _adopt, _preview, _replace_provider_document
@@ -167,12 +168,12 @@ def test_lost_set_reply_blocks_other_project_until_original_query_ack(song_workf
         assert not uncertain["success"] and uncertain["history_saved"], uncertain
         assert uncertain["receipt"]["outcome"] == "indeterminate"
         assert workflow.live.song.tempo == 92.5 and workflow.scalar_calls == [("tempo", 92.5)]
-        before = json.loads(workflow.history_ledger().read_text())["attempts"]
+        before = read_ledger(workflow.history_ledger())["attempts"]
         blocked = _second_create(client)
         assert blocked["state"] == "set_wide_reconciliation_required", blocked
         assert blocked["attempt_id"] == uncertain["attempt_id"]
         assert not blocked["mutation_dispatched"]
-        assert json.loads(workflow.history_ledger().read_text())["attempts"] == before
+        assert read_ledger(workflow.history_ledger())["attempts"] == before
     with workflow.process() as restarted:
         actual = _ok(restarted, "project_realization_reconcile", attempt_id=uncertain["attempt_id"])
         assert actual["query_succeeded"] and actual["receipt"]["outcome"] == "acknowledged"
@@ -266,9 +267,9 @@ def test_lost_set_reply_refuses_workspace_namespace_switch_until_original_query_
         assert actual["query_succeeded"] and actual["receipt"]["outcome"] == "acknowledged"
         assert not actual["mutation_retried"]
         assert workflow.scalar_calls == [("tempo", 92.5)]
-        original_tokens = json.loads(history.read_text())["attempts"]
+        original_tokens = read_ledger(history)["attempts"]
         _ok(client, "workspace_open", path=other_server_path)
-        assert json.loads(history.read_text())["attempts"] == original_tokens
+        assert read_ledger(history)["attempts"] == original_tokens
         assert workflow.live.song.tracks[1] is native_track
         assert native_track.clip_slots[0].clip is native_clip
         assert _literal_notes(native_clip) == [(1, 60, 0.0, 1.0, 80.0), (2, 67, 2.0, 0.5, 72.0)]

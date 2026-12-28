@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <sunny/core/detail/serialization_integer.hpp>
@@ -53,22 +54,18 @@ std::shared_ptr<RealizationStore> history(const McpSession& session, bool mutati
         runtime.store = std::move(*opened);
         runtime.history_error.reset();
     }
-    if (mutation && !runtime.store->native_writes_available())
-        throw std::runtime_error(runtime.store->blocked_reason().value_or(
-            "Native history cannot fence a write durably"));
+    if (mutation)
+        if (const auto refusal = runtime.store->native_write_refusal())
+            throw std::runtime_error(*refusal);
     return runtime.store;
 }
 
-const RealizationStoredAttempt*
+std::shared_ptr<const RealizationStoredAttempt>
 latest(const RealizationStore& store, std::uint64_t score, std::uint64_t part) {
-    const RealizationStoredAttempt* result = nullptr;
-    for (const auto& [id, candidate] : store.attempts()) {
-        static_cast<void>(id);
-        if (candidate.intent.score_id.value == score && candidate.intent.part_id.value == part &&
-            (!result || candidate.dispatch_ordinal > result->dispatch_ordinal))
-            result = &candidate;
-    }
-    return result;
+    const auto found = realization_detail::latest_attempts(store, [&](const auto& candidate) {
+        return candidate.score_id.value == score && candidate.part_id.value == part;
+    });
+    return found.empty() ? nullptr : store.find(found.front());
 }
 
 const ManagedOperationReceipt& last_receipt(const RealizationStoredAttempt& attempt) {
@@ -77,49 +74,26 @@ const ManagedOperationReceipt& last_receipt(const RealizationStoredAttempt& atte
 
 // Select retained attempts by dispatch chronology, then join routing deltas
 // against the original Part baseline. Saved receipts never restore authority.
-namespace {
-bool group_only(const RealizationStoredAttempt& attempt) {
-    const auto& request = attempt.intent.prepared.request;
-    return request.property_or_method == "sunny_managed_apply_routing" &&
-           std::get<json>(request.args.at(0)).at("intent").at("kind") == "adopt_group";
-}
-
-} // namespace
-
 BindingHistory
 binding_history(const RealizationStore& store, std::uint64_t score, std::uint64_t part) {
     BindingHistory result;
-    std::uint64_t adoption_ordinal = 0;
-    for (const auto& [id, attempt] : store.attempts()) {
-        static_cast<void>(id);
-        if (attempt.intent.score_id.value == score && attempt.intent.part_id.value == part &&
-            attempt.intent.prepared.request.property_or_method == "sunny_managed_adopt_clip" &&
-            last_receipt(attempt).outcome == ManagedOperationOutcome::Acknowledged &&
-            !attempt.bindings.empty())
-            adoption_ordinal = std::max(adoption_ordinal, attempt.dispatch_ordinal);
-    }
-    // Explicit current-object adoption establishes a new authority boundary.
-    // Earlier uncertainty remains saved and queryable; it never proves absence.
-    for (const auto& [id, attempt] : store.attempts()) {
-        static_cast<void>(id);
-        if (attempt.intent.score_id.value != score || attempt.intent.part_id.value != part)
-            continue;
-        if (group_only(attempt)) continue;
-        const auto& receipt = last_receipt(attempt);
-        const bool no_effect = receipt.outcome == ManagedOperationOutcome::Declined ||
-                               (receipt.outcome == ManagedOperationOutcome::NotSent &&
-                                receipt.delivery == LomDeliveryState::NotSent && !receipt.journal);
-        if (no_effect) continue;
-        if (receipt.outcome == ManagedOperationOutcome::Acknowledged && !attempt.bindings.empty()) {
-            if (!result.acknowledged ||
-                attempt.dispatch_ordinal > result.acknowledged->dispatch_ordinal)
-                result.acknowledged = &attempt;
-        } else if (attempt.intent.prepared.request.property_or_method !=
-                       "sunny_managed_apply_song_settings" &&
-                   attempt.dispatch_ordinal > adoption_ordinal &&
-                   (!result.unresolved ||
-                    attempt.dispatch_ordinal > result.unresolved->dispatch_ordinal))
-            result.unresolved = &attempt;
+    const auto acknowledged = [](const RealizationAttemptSummary& attempt) {
+        return attempt.outcome == ManagedOperationOutcome::Acknowledged && attempt.bound;
+    };
+    for (const auto& id : realization_detail::latest_attempts(store, [&](const auto& attempt) {
+             return attempt.score_id.value == score && attempt.part_id.value == part &&
+                    !attempt.group_only() && !attempt.no_effect();
+         })) {
+        const auto& attempt = store.attempts().at(id);
+        if (acknowledged(attempt)) {
+            if (!result.acknowledged) result.acknowledged = store.find(id);
+            // Explicit current-object adoption establishes a new authority boundary.
+            // Earlier uncertainty remains saved and queryable; it never proves absence.
+            if (result.unresolved || attempt.method == "sunny_managed_adopt_clip") break;
+        } else if (!result.unresolved && attempt.method != "sunny_managed_apply_song_settings") {
+            result.unresolved = store.find(id);
+            if (result.acknowledged) break;
+        }
     }
     return result;
 }
@@ -127,20 +101,16 @@ binding_history(const RealizationStore& store, std::uint64_t score, std::uint64_
 ManagedBindingReceipt current_binding(const RealizationStore& store,
                                       const RealizationStoredAttempt& prior) {
     auto binding = prior.bindings.back();
-    std::vector<const RealizationStoredAttempt*> routing;
-    for (const auto& [id, attempt] : store.attempts()) {
-        static_cast<void>(id);
-        const auto& receipt = last_receipt(attempt);
-        if (attempt.dispatch_ordinal > prior.dispatch_ordinal &&
-            receipt.request.property_or_method == "sunny_managed_apply_routing" &&
-            receipt.outcome == ManagedOperationOutcome::Acknowledged && receipt.journal &&
-            receipt.context.bridge_instance == binding.context.bridge_instance &&
-            receipt.context.document_token == binding.context.document_token &&
-            !group_only(attempt))
-            routing.push_back(&attempt);
-    }
-    std::ranges::sort(routing, {}, &RealizationStoredAttempt::dispatch_ordinal);
-    for (const auto* attempt : routing) {
+    const auto routing = realization_detail::latest_attempts(store, [&](const auto& attempt) {
+        return attempt.dispatch_ordinal > prior.dispatch_ordinal && !attempt.routing_kind.empty() &&
+               attempt.outcome == ManagedOperationOutcome::Acknowledged &&
+               attempt.journal_retained &&
+               attempt.context.bridge_instance == binding.context.bridge_instance &&
+               attempt.context.document_token == binding.context.document_token &&
+               !attempt.group_only();
+    });
+    for (const auto& id : routing | std::views::reverse) {
+        const auto attempt = store.find(id);
         const auto& receipt = last_receipt(*attempt);
         const auto& payload = std::get<json>(receipt.request.args.at(0));
         const auto affected = managed_routing_affected_bindings(
@@ -366,8 +336,8 @@ bool verified_outcome(const ManagedOperationReceipt& receipt, const DesiredPart&
     return false;
 }
 
-const RealizationStoredAttempt* global_settings_blocker(const RealizationStore& store,
-                                                        const ManagedBridgeContext& context) {
+std::shared_ptr<const RealizationStoredAttempt>
+global_settings_blocker(const RealizationStore& store, const ManagedBridgeContext& context) {
     return realization_detail::set_wide_settings_blocker(store, &context);
 }
 
@@ -580,9 +550,9 @@ json dispatch(const std::shared_ptr<RealizationStore>& store,
          (payload.at("intent").at("kind") == "adopt_return" ||
           payload.at("intent").at("kind") == "adopt_group"));
     if (!current_adoption) {
-        const auto* blocked = request.property_or_method == "sunny_managed_apply_song_settings"
-                                  ? realization_detail::return_creation_blocker(*store, &context)
-                                  : global_settings_blocker(*store, context);
+        const auto blocked = request.property_or_method == "sunny_managed_apply_song_settings"
+                                 ? realization_detail::return_creation_blocker(*store, &context)
+                                 : global_settings_blocker(*store, context);
         if (blocked) {
             auto output = attempt_summary(*blocked);
             output["success"] = false;

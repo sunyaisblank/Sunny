@@ -7,9 +7,9 @@ provide independent values; no Live DSP, edition or Set persistence is qualified
 from __future__ import annotations
 
 import copy
-import json
 from decimal import Decimal
 
+from ledger_records import read_ledger
 from test_mcp_native_device_workflow import _source, _timbre
 from test_mcp_native_effect_workflow import (
     _effect_selections,
@@ -23,7 +23,7 @@ from test_mcp_realization_workflow import _author, _literal_notes, _ok, _realize
 
 
 def _attempts(workflow):
-    return json.loads(workflow.history_ledger().read_text())["attempts"]
+    return read_ledger(workflow.history_ledger())["attempts"]
 
 
 def test_whole_selected_bypassed_effect_configures_new_targets_before_off_and_final_proof(request):

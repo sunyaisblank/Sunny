@@ -4,15 +4,19 @@
 #include <atomic>
 #include <cerrno>
 #include <charconv>
-#include <fstream>
+#include <exception>
+#include <iomanip>
 #include <limits>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <sunny/core/detail/serialization_integer.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
+#include <sunny/infrastructure/ableton/transport.hpp>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -29,13 +33,29 @@
 #include <unistd.h>
 #endif
 
+#include "ledger_content.hpp"
+
 namespace sunny::infrastructure {
+using ledger_content::Content;
+using ledger_content::Extent;
 using nlohmann::json;
 namespace fs = std::filesystem;
 
 namespace {
 constexpr const char* ledger_name = "ledger.json";
 constexpr const char* temporary_prefix = ".ledger-tmp-";
+constexpr const char* ledger_format = "sunny-realization-ledger";
+/// Text of one receipt or binding, its content entry and its reference, apart from the reply that
+/// it reports. Each member of these objects either is smaller than an entry or belongs to the
+/// reply.
+constexpr std::size_t receipt_frame_bytes = 4096;
+/// Nesting of the parts of a record in the document.
+constexpr unsigned record_depth = 2;
+constexpr unsigned member_depth = record_depth + 1;
+constexpr unsigned item_depth = member_depth + 1;
+constexpr unsigned child_depth = item_depth;
+constexpr unsigned child_member_depth = child_depth + 1;
+constexpr unsigned child_item_depth = child_member_depth + 1;
 
 [[noreturn]] void deny(const std::string& message) {
     throw std::runtime_error(message);
@@ -54,6 +74,10 @@ std::uint64_t positive(const json& value, const std::string& path) {
     const auto result = sunny::core::detail::checked_integer<std::uint64_t>(value, path);
     if (!result) deny(path + ": identity/revision must be positive");
     return result;
+}
+/// Typed equality of values of any size.
+bool same_content(const json& first, const json& second) {
+    return managed_detail::managed_equal(first, second, std::numeric_limits<std::size_t>::max());
 }
 std::string hexadecimal(std::uint64_t value) {
     std::array<char, 16> buffer{};
@@ -105,6 +129,12 @@ std::string desired_identity(const std::vector<std::string>& keys, const json& p
     return *digest;
 }
 
+/// Intent kind of a managed routing request, otherwise empty.
+std::string routing_kind(const LomRequest& request) {
+    return request.property_or_method == "sunny_managed_apply_routing"
+               ? std::get<json>(request.args.at(0)).at("intent").at("kind").get<std::string>()
+               : std::string{};
+}
 json intent_json(const RealizationAttemptIntent& intent) {
     return {{"attempt_id", intent.attempt_id},
             {"score_id", intent.score_id.value},
@@ -115,15 +145,16 @@ json intent_json(const RealizationAttemptIntent& intent) {
             {"desired_projection", intent.desired_projection},
             {"prepared", managed_receipt_to_json(intent.prepared)}};
 }
+/// The original receipt must come from managed_receipt_from_json.
 void validate_intent(const RealizationAttemptIntent& intent, const std::string& ns) {
     if (!hex(intent.attempt_id, 32) || !intent.score_id.value || !intent.part_id.value ||
         !intent.project_revision)
         deny("intent: invalid attempt/Score/Part/revision identity");
-    const auto prepared = managed_receipt_from_json(managed_receipt_to_json(intent.prepared));
-    if (!prepared || prepared->outcome != ManagedOperationOutcome::Prepared ||
-        prepared->delivery != LomDeliveryState::NotSent || prepared->journal || prepared->error)
+    const auto& prepared = intent.prepared;
+    if (prepared.outcome != ManagedOperationOutcome::Prepared ||
+        prepared.delivery != LomDeliveryState::NotSent || prepared.journal || prepared.error)
         deny("intent: original receipt must be a closed Prepared unsent operation");
-    const auto& payload = std::get<json>(prepared->request.args.at(0));
+    const auto& payload = std::get<json>(prepared.request.args.at(0));
     if (payload.at("operation_id") != intent.attempt_id ||
         payload.at("project_key") != "w" + ns + "_s" + hexadecimal(intent.score_id.value) ||
         payload.at("binding_key") != "part_" + hexadecimal(intent.part_id.value))
@@ -132,8 +163,8 @@ void validate_intent(const RealizationAttemptIntent& intent, const std::string& 
         desired_identity(intent.desired_note_keys, intent.desired_projection) !=
             intent.desired_note_identity)
         deny("intent: desired semantic identity does not match retained keys/projection");
-    if (prepared->request.property_or_method == "sunny_managed_create_clip" ||
-        prepared->request.property_or_method == "sunny_managed_replace_clip") {
+    if (prepared.request.property_or_method == "sunny_managed_create_clip" ||
+        prepared.request.property_or_method == "sunny_managed_replace_clip") {
         const json requested{{"clip_end", payload.at("clip_end")},
                              {"signature_numerator", payload.at("signature_numerator")},
                              {"signature_denominator", payload.at("signature_denominator")},
@@ -142,57 +173,50 @@ void validate_intent(const RealizationAttemptIntent& intent, const std::string& 
             deny("intent: create/replace request differs from complete desired projection");
     }
 }
-void validate_evidence(const RealizationAttemptIntent& intent,
-                       const ManagedOperationReceipt& evidence) {
-    const auto encoded = managed_receipt_to_json(evidence);
-    const auto checked = managed_receipt_from_json(encoded);
-    if (!checked || managed_receipt_to_json(*checked).dump() != encoded.dump())
-        deny("evidence: managed receipt closure failed");
-    const auto original = managed_receipt_to_json(intent.prepared);
-    if (encoded.at("context").dump() != original.at("context").dump() ||
-        encoded.at("request").dump() != original.at("request").dump())
-        deny("evidence: original context/request/operation intent cannot change");
-}
+/// The evidence must have been validated against the same intent.
 void validate_binding(const RealizationStoredAttempt& attempt,
                       const ManagedBindingReceipt& binding) {
-    const auto encoded = managed_binding_to_json(binding);
-    if (!managed_binding_from_json(encoded)) deny("binding: managed binding closure failed");
+    // An acknowledgement's complete result has closed as the current binding of its request, so
+    // the binding derives from it exactly when both name and hold the same content.
     for (const auto& evidence : attempt.evidence) {
-        const auto derived = managed_binding_receipt(evidence);
-        if (derived && managed_binding_to_json(*derived).dump() == encoded.dump()) return;
+        if (evidence.outcome != ManagedOperationOutcome::Acknowledged) continue;
+        const auto& request = std::get<json>(evidence.request.args.at(0));
+        const auto& result = evidence.journal->at("result");
+        if (routing_kind(evidence.request) != "adopt_group" &&
+            binding.context.bridge_instance == evidence.context.bridge_instance &&
+            binding.context.document_token == evidence.context.document_token &&
+            request.at("project_key") == binding.project_key &&
+            request.at("binding_key") == binding.binding_key &&
+            same_content(binding.observation, result))
+            return;
     }
     deny("binding: must derive exactly from this attempt's retained acknowledgement");
 }
 void validate_terminal_history(const RealizationStoredAttempt& attempt) {
-    std::optional<std::string> retained;
+    const json* retained = nullptr;
     for (const auto& receipt : attempt.evidence) {
         if (!receipt.journal || receipt.outcome == ManagedOperationOutcome::UnknownEpoch ||
             receipt.outcome == ManagedOperationOutcome::UnknownOperation)
             continue;
-        const auto journal = receipt.journal->dump();
-        if (retained && *retained != journal)
+        if (retained && !same_content(*retained, *receipt.journal))
             deny("evidence: conflicting retained terminal native journals");
         if (receipt.outcome == ManagedOperationOutcome::Acknowledged ||
             receipt.outcome == ManagedOperationOutcome::Declined ||
             receipt.journal->at("outcome") == "indeterminate")
-            retained = journal;
+            retained = &*receipt.journal;
     }
 }
-json workflow_json(const LegacyStoredWorkflow& w) {
-    json children = json::array();
-    for (const auto& child : w.children) {
-        json evidence = json::array();
-        for (const auto& r : child.evidence)
-            evidence.push_back(legacy_receipt_to_json(r));
-        children.push_back({{"prepared", legacy_receipt_to_json(child.prepared)},
-                            {"dispatch_state", "may_have_sent"},
-                            {"evidence", evidence}});
-    }
-    return {{"workflow_id", w.workflow_id},
-            {"recipe", legacy_recipe_to_json(w.recipe)},
-            {"state", w.state},
-            {"disposition", w.disposition ? json(*w.disposition) : json{}},
-            {"children", children}};
+json fenced_child_json(const LegacyOperationReceipt& prepared) {
+    return {{"prepared", legacy_receipt_to_json(prepared)},
+            {"dispatch_state", "may_have_sent"},
+            {"evidence", json::array()}};
+}
+json fenced_workflow_json(const std::string& id, const LegacyWorkflowRecipe& recipe) {
+    return {{"workflow_id", id},
+            {"recipe", legacy_recipe_to_json(recipe)},
+            {"state", "unresolved"},
+            {"disposition", nullptr},
+            {"children", json::array()}};
 }
 bool child_acknowledged(const LegacyStoredChild& c) {
     return std::ranges::any_of(c.evidence, [](const auto& r) {
@@ -297,47 +321,18 @@ LegacyStoredWorkflow decode_workflow(const json& v, const std::string& ns) {
     return w;
 }
 
-[[maybe_unused]] json ledger_json(const std::string& ns,
-                                  const std::map<std::string, RealizationStoredAttempt>& attempts,
-                                  const std::map<std::string, OrdinaryStoredAttempt>& ordinary,
-                                  const std::map<std::string, LegacyStoredWorkflow>& legacy) {
-    json records = json::array();
-    for (const auto& [id, attempt] : attempts) {
-        static_cast<void>(id);
-        json evidence = json::array(), bindings = json::array();
-        for (const auto& receipt : attempt.evidence)
-            evidence.push_back(managed_receipt_to_json(receipt));
-        for (const auto& binding : attempt.bindings)
-            bindings.push_back(managed_binding_to_json(binding));
-        records.push_back({{"intent", intent_json(attempt.intent)},
-                           {"dispatch_ordinal", attempt.dispatch_ordinal},
-                           {"dispatch_state", "may_have_sent"},
-                           {"evidence", evidence},
-                           {"bindings", bindings}});
-    }
-    json ordinary_records = json::array();
-    for (const auto& [id, attempt] : ordinary) {
-        static_cast<void>(id);
-        json evidence = json::array();
-        for (const auto& receipt : attempt.evidence)
-            evidence.push_back(ordinary_receipt_to_json(receipt));
-        ordinary_records.push_back({{"prepared", ordinary_receipt_to_json(attempt.prepared)},
-                                    {"dispatch_ordinal", attempt.dispatch_ordinal},
-                                    {"dispatch_state", "may_have_sent"},
-                                    {"evidence", evidence}});
-    }
-    json legacy_records = json::array();
-    for (const auto& [id, w] : legacy) {
-        static_cast<void>(id);
-        legacy_records.push_back(workflow_json(w));
-    }
-    json document{{"format", "sunny-realization-ledger"},
-                  {"schema_version", legacy.empty() ? 2 : REALIZATION_STORE_SCHEMA_VERSION},
-                  {"workspace_namespace", ns},
-                  {"attempts", records},
-                  {"ordinary_attempts", ordinary_records}};
-    if (!legacy.empty()) document["legacy_workflows"] = std::move(legacy_records);
-    return document;
+json fenced_attempt_json(const RealizationAttemptIntent& intent, std::uint64_t ordinal) {
+    return {{"intent", intent_json(intent)},
+            {"dispatch_ordinal", ordinal},
+            {"dispatch_state", "may_have_sent"},
+            {"evidence", json::array()},
+            {"bindings", json::array()}};
+}
+json fenced_ordinary_json(const OrdinaryClipReceipt& prepared, std::uint64_t ordinal) {
+    return {{"prepared", ordinary_receipt_to_json(prepared)},
+            {"dispatch_ordinal", ordinal},
+            {"dispatch_state", "may_have_sent"},
+            {"evidence", json::array()}};
 }
 
 void validate_ordinary_history(const OrdinaryStoredAttempt& attempt) {
@@ -361,27 +356,314 @@ void validate_ordinary_history(const OrdinaryStoredAttempt& attempt) {
         }
     }
 }
-json parse(const std::string& bytes) {
-    if (bytes.size() > REALIZATION_STORE_MAX_BYTES) deny("Realization ledger exceeds 64 MiB");
-    std::vector<std::set<std::string>> objects;
-    return json::parse(bytes, [&](int depth, json::parse_event_t event, json& value) {
-        if (depth > 32) deny("Realization ledger exceeds depth 32");
-        if (event == json::parse_event_t::object_start)
-            objects.emplace_back();
-        else if (event == json::parse_event_t::key) {
-            if (objects.empty() || !objects.back().insert(value.get<std::string>()).second)
-                deny("Realization ledger contains duplicate JSON fields");
-        } else if (event == json::parse_event_t::object_end)
-            objects.pop_back();
-        return true;
-    });
+constexpr const char* capacity_advice =
+    "This history stays readable and its operations can still be reconciled. To continue, start "
+    "Sunny with a new workspace, load this one with workspace_import, save it in another folder, "
+    "then adopt its Parts from Live with project_realization_preview_adoption.";
+
+RealizationStoredAttempt decode_attempt(json record, const std::string& ns) {
+    exact(record,
+          {"intent", "dispatch_ordinal", "dispatch_state", "evidence", "bindings"},
+          "attempt");
+    if (record.at("dispatch_state") != "may_have_sent") deny("attempt: dispatch fence is required");
+    auto& encoded = record.at("intent");
+    exact(encoded,
+          {"attempt_id",
+           "score_id",
+           "part_id",
+           "project_revision",
+           "desired_note_identity",
+           "desired_note_keys",
+           "desired_projection",
+           "prepared"},
+          "intent");
+    RealizationStoredAttempt attempt;
+    attempt.dispatch_ordinal = positive(record.at("dispatch_ordinal"), "dispatch_ordinal");
+    auto& intent = attempt.intent;
+    intent.attempt_id = encoded.at("attempt_id").get<std::string>();
+    intent.score_id = sunny::core::ScoreId{positive(encoded.at("score_id"), "score_id")};
+    intent.part_id = sunny::core::PartId{positive(encoded.at("part_id"), "part_id")};
+    intent.project_revision = positive(encoded.at("project_revision"), "project_revision");
+    intent.desired_note_identity = encoded.at("desired_note_identity").get<std::string>();
+    intent.desired_note_keys = encoded.at("desired_note_keys").get<std::vector<std::string>>();
+    intent.desired_projection = std::move(encoded.at("desired_projection"));
+    auto prepared = managed_receipt_from_json(encoded.at("prepared"));
+    if (!prepared) deny("intent: managed receipt codec rejected original request");
+    intent.prepared = std::move(*prepared);
+    validate_intent(intent, ns);
+    const auto& evidence = record.at("evidence");
+    const auto& bindings = record.at("bindings");
+    if (!evidence.is_array() || !bindings.is_array() ||
+        evidence.size() > REALIZATION_STORE_MAX_EVIDENCE ||
+        bindings.size() > REALIZATION_STORE_MAX_EVIDENCE)
+        deny("attempt: evidence/binding count exceeds admitted bound");
+    for (const auto& value : evidence) {
+        auto receipt = managed_evidence_from_json(intent.prepared, value);
+        if (!receipt)
+            deny("evidence: managed receipt codec rejected result or original context/request");
+        attempt.evidence.push_back(std::move(*receipt));
+    }
+    validate_terminal_history(attempt);
+    for (const auto& value : bindings) {
+        exact(value,
+              {"schema_version", "context", "project_key", "binding_key", "observation"},
+              "binding");
+        exact(value.at("context"), {"bridge_instance", "document_token"}, "binding context");
+        if (sunny::core::detail::checked_integer<int>(value.at("schema_version"),
+                                                      "binding schema_version") !=
+            SUNNY_MANAGED_RECEIPT_SCHEMA_VERSION)
+            deny("binding: unsupported schema");
+        ManagedBindingReceipt binding{{value.at("context").at("bridge_instance").get<std::string>(),
+                                       value.at("context").at("document_token").get<std::string>()},
+                                      value.at("project_key").get<std::string>(),
+                                      value.at("binding_key").get<std::string>(),
+                                      value.at("observation")};
+        validate_binding(attempt, binding);
+        if (std::ranges::any_of(attempt.bindings, [&](const auto& known) {
+                return same_content(managed_binding_to_json(known), value);
+            }))
+            deny("binding: invalid or duplicate binding receipt");
+        attempt.bindings.push_back(std::move(binding));
+    }
+    return attempt;
 }
-std::map<std::string, RealizationStoredAttempt>
-decode(const std::string& bytes,
-       const std::string& ns,
-       std::map<std::string, OrdinaryStoredAttempt>* ordinary = nullptr,
-       std::map<std::string, LegacyStoredWorkflow>* legacy = nullptr) {
-    const auto document = parse(bytes);
+OrdinaryStoredAttempt decode_ordinary(const json& record, const std::string&) {
+    exact(
+        record, {"prepared", "dispatch_ordinal", "dispatch_state", "evidence"}, "ordinary attempt");
+    const auto prepared = ordinary_receipt_from_json(record.at("prepared"));
+    if (!prepared || record.at("dispatch_state") != "may_have_sent")
+        deny("ordinary attempt: invalid receipt/fence");
+    OrdinaryStoredAttempt attempt{
+        *prepared, positive(record.at("dispatch_ordinal"), "ordinary ordinal"), {}};
+    if (!record.at("evidence").is_array() ||
+        record.at("evidence").size() > REALIZATION_STORE_MAX_EVIDENCE)
+        deny("ordinary evidence capacity exhausted");
+    for (const auto& value : record.at("evidence")) {
+        const auto evidence = ordinary_receipt_from_json(value);
+        if (!evidence) deny("ordinary evidence codec rejected result");
+        attempt.evidence.push_back(*evidence);
+    }
+    validate_ordinary_history(attempt);
+    return attempt;
+}
+
+// A record keeps its small fields in place and packs each receipt, binding and recipe. Later
+// evidence therefore changes no stored value, and content once stored stays in use.
+json pack_list(Content& content, const json& values, unsigned depth) {
+    json packed = json::array();
+    for (const auto& value : values)
+        packed.push_back(content.pack(value, depth));
+    return packed;
+}
+json pack_attempt(Content& content, const json& record) {
+    return {{"intent", content.pack(record.at("intent"), member_depth)},
+            {"dispatch_ordinal", record.at("dispatch_ordinal")},
+            {"dispatch_state", record.at("dispatch_state")},
+            {"evidence", pack_list(content, record.at("evidence"), item_depth)},
+            {"bindings", pack_list(content, record.at("bindings"), item_depth)}};
+}
+json pack_ordinary(Content& content, const json& record) {
+    return {{"prepared", content.pack(record.at("prepared"), member_depth)},
+            {"dispatch_ordinal", record.at("dispatch_ordinal")},
+            {"dispatch_state", record.at("dispatch_state")},
+            {"evidence", pack_list(content, record.at("evidence"), item_depth)}};
+}
+json pack_child(Content& content, const json& child) {
+    return {{"prepared", content.pack(child.at("prepared"), child_member_depth)},
+            {"dispatch_state", child.at("dispatch_state")},
+            {"evidence", pack_list(content, child.at("evidence"), child_item_depth)}};
+}
+json pack_workflow(Content& content, const json& record) {
+    json children = json::array();
+    for (const auto& child : record.at("children"))
+        children.push_back(pack_child(content, child));
+    return {{"workflow_id", record.at("workflow_id")},
+            {"recipe", content.pack(record.at("recipe"), member_depth)},
+            {"state", record.at("state")},
+            {"disposition", content.pack(record.at("disposition"), member_depth)},
+            {"children", children}};
+}
+/// The lists and objects that a record keeps in place, by their level in it.
+bool record_layout(unsigned level, const json& value) {
+    return level == 0 || (level == 1 && value.is_array());
+}
+bool workflow_layout(unsigned level, const json& value) {
+    return level < 4 && (level % 2 ? value.is_array() : value.is_object());
+}
+
+std::string record_id(const RealizationStoredAttempt& attempt) {
+    return attempt.intent.attempt_id;
+}
+std::string record_id(const OrdinaryStoredAttempt& attempt) {
+    return attempt.prepared.intent.at("operation_id").get<std::string>();
+}
+std::string record_id(const LegacyStoredWorkflow& workflow) {
+    return workflow.workflow_id;
+}
+RealizationAttemptSummary summarize(const RealizationStoredAttempt& attempt) {
+    return summarize_realization_attempt(attempt);
+}
+OrdinaryAttemptSummary summarize(const OrdinaryStoredAttempt& attempt) {
+    return {attempt.dispatch_ordinal,
+            attempt.prepared.intent.at("action").get<std::string>(),
+            attempt.evidence.empty() ? attempt.prepared.outcome : attempt.evidence.back().outcome};
+}
+LegacyWorkflowSummary summarize(const LegacyStoredWorkflow& workflow) {
+    LegacyWorkflowSummary result{
+        workflow.recipe.kind, workflow.recipe.intent_fingerprint, workflow.state, {}};
+    for (const auto& child : workflow.children)
+        result.operation_ids.push_back(child.prepared.intent.at("operation_id").get<std::string>());
+    return result;
+}
+
+/// One record as it stands in the document, with references for its large values.
+struct Record {
+    std::string text;
+    Extent extent;
+};
+/// Later evidence is added to the lists, so they must stand in the record itself.
+void require_record_layout(const json& packed) {
+    if (!packed.is_object() || ledger_content::reference(packed))
+        deny("Realization ledger record must stand in its list");
+    for (const auto* name : {"evidence", "bindings", "children"})
+        if (packed.contains(name) && !packed.at(name).is_array())
+            deny("Realization ledger record must hold its lists");
+    if (packed.contains("children"))
+        for (const auto& child : packed.at("children"))
+            require_record_layout(child);
+}
+template <class Use, class Layout>
+Record
+measured_record(const Content& content, const json& packed, const Layout& layout, const Use& use) {
+    require_record_layout(packed);
+    const auto measure = content.measure(packed, use, layout);
+    if (record_depth + measure.extent.height > ledger_content::MAXIMUM_DEPTH)
+        deny("Realization ledger exceeds depth 32");
+    return {packed.dump(), measure.extent};
+}
+template <class Layout>
+Record measured_record(const Content& content, const json& packed, const Layout& layout) {
+    return measured_record(content, packed, layout, [](const std::string&) {});
+}
+json expanded_record(const Content& content, const Record& record) {
+    return content.expand(json::parse(record.text));
+}
+
+/// Records of one kind and what the store keeps decoded of each.
+template <class Summary> struct Records {
+    std::map<std::string, Summary> summaries;
+    std::map<std::string, Record> encoded;
+
+    template <class Stored> void replace(const Stored& stored, Record record) {
+        const auto id = record_id(stored);
+        summaries.insert_or_assign(id, summarize(stored));
+        encoded.insert_or_assign(id, std::move(record));
+    }
+};
+struct History {
+    Records<RealizationAttemptSummary> attempts;
+    Records<OrdinaryAttemptSummary> ordinary;
+    Records<LegacyWorkflowSummary> legacy;
+
+    [[nodiscard]] Extent extent() const {
+        Extent total;
+        const auto include = [&total](const auto& records) {
+            for (const auto& [id, record] : records.encoded) {
+                static_cast<void>(id);
+                total.bytes += record.extent.bytes;
+                total.values += record.extent.values;
+            }
+        };
+        include(attempts);
+        include(ordinary);
+        include(legacy);
+        return total;
+    }
+};
+void require_expanded_size(const Extent& total) {
+    if (total.bytes > ledger_content::MAXIMUM_TOTAL_BYTES ||
+        total.values > ledger_content::MAXIMUM_TOTAL_VALUES)
+        deny("Realization ledger exceeds its expanded size limit");
+}
+
+std::string document_text(const std::string& ns,
+                          const ledger_content::Table& published,
+                          const ledger_content::Table& added,
+                          const History& history) {
+    std::string output;
+    output.reserve(published.encoded_bytes() + added.encoded_bytes() +
+                   history.attempts.encoded.size() * receipt_frame_bytes / 4 + 4096);
+    output.append("{\"format\":\"").append(ledger_format).append("\",\"schema_version\":");
+    output.append(std::to_string(REALIZATION_STORE_SCHEMA_VERSION));
+    output.append(",\"workspace_namespace\":\"").append(ns).append("\",\"content\":[");
+    published.append_to(output);
+    if (published.size() && added.size()) output += ',';
+    added.append_to(output);
+    const auto section = [&output](const char* name, const auto& records) {
+        output.append("],\"").append(name).append("\":[");
+        bool first = true;
+        for (const auto& [id, record] : records.encoded) {
+            static_cast<void>(id);
+            if (!std::exchange(first, false)) output += ',';
+            output.append(record.text);
+        }
+    };
+    section("attempts", history.attempts);
+    section("ordinary_attempts", history.ordinary);
+    section("legacy_workflows", history.legacy);
+    output.append("]}\n");
+    return output;
+}
+
+/// Decode every record, in parallel where the expanded values leave the memory use small.
+/// The first record in document order that fails decides the error.
+template <class Decode>
+auto decode_all(const std::vector<std::uint64_t>& values, const Decode& decode) {
+    using Decoded = decltype(decode(std::size_t{}));
+    constexpr std::uint64_t concurrent_values = 1U << 20;
+    std::vector<std::optional<Decoded>> results(values.size());
+    std::vector<std::exception_ptr> errors(values.size());
+    const auto attempt = [&](std::size_t index) noexcept {
+        try {
+            results[index] = decode(index);
+        } catch (...) {
+            errors[index] = std::current_exception();
+        }
+    };
+    {
+        std::atomic<std::size_t> next{0};
+        const auto work = [&] {
+            for (auto index = next++; index < values.size(); index = next++)
+                if (values[index] < concurrent_values) attempt(index);
+        };
+        const auto helpers = std::min<std::size_t>(
+            {values.size(), std::max(std::thread::hardware_concurrency(), 1U), 8U});
+        struct Threads {
+            std::vector<std::thread> started;
+            ~Threads() {
+                for (auto& thread : started)
+                    thread.join();
+            }
+        } threads;
+        for (std::size_t count = 1; count < helpers; ++count)
+            threads.started.emplace_back(work);
+        work();
+    }
+    for (std::size_t index = 0; index < values.size(); ++index)
+        if (values[index] >= concurrent_values) attempt(index);
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
+    return results;
+}
+
+struct LoadedLedger {
+    ledger_content::Table content;
+    History history;
+};
+LoadedLedger decode(const std::string& bytes, const std::string& ns) {
+    if (bytes.size() > REALIZATION_STORE_MAX_BYTES) deny("Realization ledger exceeds 128 MiB");
+    ledger_content::Reader reader;
+    const auto document = reader.parse(bytes);
     const auto schema =
         sunny::core::detail::checked_integer<int>(document.at("schema_version"), "schema_version");
     if (schema == 1)
@@ -399,145 +681,151 @@ decode(const std::string& bytes,
                "ordinary_attempts",
                "legacy_workflows"},
               "ledger");
+    else if (schema == REALIZATION_STORE_SCHEMA_VERSION)
+        exact(document,
+              {"format",
+               "schema_version",
+               "workspace_namespace",
+               "content",
+               "attempts",
+               "ordinary_attempts",
+               "legacy_workflows"},
+              "ledger");
     else
         deny("Unsupported realization ledger schema; retain the older snapshot for software "
              "rollback");
-    if (document.at("format") != "sunny-realization-ledger" ||
-        sunny::core::detail::checked_integer<int>(document.at("schema_version"),
-                                                  "schema_version") != schema ||
-        document.at("workspace_namespace") != ns)
+    if (document.at("format") != ledger_format || document.at("workspace_namespace") != ns)
         deny("Realization ledger format/version/workspace namespace mismatch");
+    const auto absent = json::array();
     const auto& records = document.at("attempts");
+    const auto& ordinary = schema >= 2 ? document.at("ordinary_attempts") : absent;
+    const auto& workflows = schema >= 3 ? document.at("legacy_workflows") : absent;
     if (!records.is_array() || records.size() > REALIZATION_STORE_MAX_ATTEMPTS)
         deny("Realization ledger attempt count exceeds admitted bound");
-    std::map<std::string, RealizationStoredAttempt> result;
-    std::string previous;
-    std::set<std::uint64_t> ordinals;
-    for (const auto& record : records) {
-        exact(record,
-              {"intent", "dispatch_ordinal", "dispatch_state", "evidence", "bindings"},
-              "attempt");
-        if (record.at("dispatch_state") != "may_have_sent")
-            deny("attempt: dispatch fence is required");
-        const auto& encoded = record.at("intent");
-        exact(encoded,
-              {"attempt_id",
-               "score_id",
-               "part_id",
-               "project_revision",
-               "desired_note_identity",
-               "desired_note_keys",
-               "desired_projection",
-               "prepared"},
-              "intent");
-        RealizationStoredAttempt attempt;
-        attempt.dispatch_ordinal = positive(record.at("dispatch_ordinal"), "dispatch_ordinal");
-        if (attempt.dispatch_ordinal > records.size() ||
-            !ordinals.insert(attempt.dispatch_ordinal).second)
-            deny("dispatch ordinals must be unique and dense 1..attempt count");
-        auto& intent = attempt.intent;
-        intent.attempt_id = encoded.at("attempt_id").get<std::string>();
-        intent.score_id = sunny::core::ScoreId{positive(encoded.at("score_id"), "score_id")};
-        intent.part_id = sunny::core::PartId{positive(encoded.at("part_id"), "part_id")};
-        intent.project_revision = positive(encoded.at("project_revision"), "project_revision");
-        intent.desired_note_identity = encoded.at("desired_note_identity").get<std::string>();
-        intent.desired_note_keys = encoded.at("desired_note_keys").get<std::vector<std::string>>();
-        intent.desired_projection = encoded.at("desired_projection");
-        const auto prepared = managed_receipt_from_json(encoded.at("prepared"));
-        if (!prepared) deny("intent: managed receipt codec rejected original request");
-        intent.prepared = *prepared;
-        validate_intent(intent, ns);
-        if (intent.attempt_id <= previous) deny("attempts must be sorted and unique by attempt_id");
-        previous = intent.attempt_id;
-        const auto& evidence = record.at("evidence");
-        const auto& bindings = record.at("bindings");
-        if (!evidence.is_array() || !bindings.is_array() ||
-            evidence.size() > REALIZATION_STORE_MAX_EVIDENCE ||
-            bindings.size() > REALIZATION_STORE_MAX_EVIDENCE)
-            deny("attempt: evidence/binding count exceeds admitted bound");
-        for (const auto& value : evidence) {
-            const auto receipt = managed_receipt_from_json(value);
-            if (!receipt) deny("evidence: managed receipt codec rejected result");
-            validate_evidence(intent, *receipt);
-            attempt.evidence.push_back(*receipt);
-        }
-        validate_terminal_history(attempt);
-        std::set<std::string> distinct_bindings;
-        for (const auto& value : bindings) {
-            const auto binding = managed_binding_from_json(value);
-            if (!binding || !distinct_bindings.insert(value.dump()).second)
-                deny("binding: invalid or duplicate binding receipt");
-            validate_binding(attempt, *binding);
-            attempt.bindings.push_back(*binding);
-        }
-        result.emplace(intent.attempt_id, std::move(attempt));
-    }
-    std::map<std::string, OrdinaryStoredAttempt> ordinary_result;
-    if (schema >= 2) {
-        const auto& ordinary_records = document.at("ordinary_attempts");
-        if (!ordinary_records.is_array() ||
-            ordinary_records.size() + records.size() > REALIZATION_STORE_MAX_ATTEMPTS)
-            deny("Realization ledger combined attempt capacity exhausted");
-        std::set<std::uint64_t> ordinary_ordinals;
-        std::string previous_ordinary;
-        for (const auto& record : ordinary_records) {
-            exact(record,
-                  {"prepared", "dispatch_ordinal", "dispatch_state", "evidence"},
-                  "ordinary attempt");
-            const auto prepared = ordinary_receipt_from_json(record.at("prepared"));
-            if (!prepared || record.at("dispatch_state") != "may_have_sent")
-                deny("ordinary attempt: invalid receipt/fence");
-            OrdinaryStoredAttempt attempt{
-                *prepared, positive(record.at("dispatch_ordinal"), "ordinary ordinal"), {}};
-            const auto id = prepared->intent.at("operation_id").get<std::string>();
-            if (id <= previous_ordinary || result.contains(id) ||
-                attempt.dispatch_ordinal > ordinary_records.size() ||
-                !ordinary_ordinals.insert(attempt.dispatch_ordinal).second)
-                deny("ordinary attempts: duplicate identity or non-dense ordinal");
-            previous_ordinary = id;
-            if (!record.at("evidence").is_array() ||
-                record.at("evidence").size() > REALIZATION_STORE_MAX_EVIDENCE)
-                deny("ordinary evidence capacity exhausted");
-            for (const auto& value : record.at("evidence")) {
-                const auto evidence = ordinary_receipt_from_json(value);
-                if (!evidence) deny("ordinary evidence codec rejected result");
-                attempt.evidence.push_back(*evidence);
+    if (!ordinary.is_array() || ordinary.size() + records.size() > REALIZATION_STORE_MAX_ATTEMPTS)
+        deny("Realization ledger combined attempt capacity exhausted");
+    if (!workflows.is_array() || workflows.size() > REALIZATION_STORE_MAX_ATTEMPTS)
+        deny("legacy workflow capacity exhausted");
+
+    LoadedLedger loaded;
+    const bool packed = schema == REALIZATION_STORE_SCHEMA_VERSION;
+    const Content stored(reader.table());
+    const auto measure = [&](const json& list, const auto& layout) {
+        std::vector<Record> result;
+        for (const auto& record : list)
+            result.push_back(
+                measured_record(stored, record, layout, [&reader](const std::string& digest) {
+                    reader.use(digest);
+                }));
+        return result;
+    };
+    std::array<std::vector<Record>, 3> sections;
+    if (packed) {
+        if (!document.at("content").is_array() || !document.at("content").empty())
+            deny("Realization ledger content must be a list of entries");
+        sections = {measure(records, record_layout),
+                    measure(ordinary, record_layout),
+                    measure(workflows, workflow_layout)};
+        reader.require_all_used();
+        Extent total;
+        for (const auto& section : sections)
+            for (const auto& record : section) {
+                total.bytes += record.extent.bytes;
+                total.values += record.extent.values;
             }
-            validate_ordinary_history(attempt);
-            ordinary_result.emplace(id, std::move(attempt));
-        }
+        require_expanded_size(total);
     }
-    std::map<std::string, LegacyStoredWorkflow> legacy_result;
-    if (schema == 3) {
-        const auto& workflows = document.at("legacy_workflows");
-        if (!workflows.is_array() || workflows.size() > 4096)
-            deny("legacy workflow capacity exhausted");
-        std::set<std::string> ids;
-        for (const auto& [id, record] : result) {
-            static_cast<void>(record);
-            ids.insert(id);
+    // An older document holds each record in full; it is packed after it has been validated.
+    Content migrated(loaded.content);
+    const auto load = [&](const json& list,
+                          std::vector<Record>& texts,
+                          auto& family,
+                          const auto& decode_record,
+                          const auto& pack_record,
+                          const auto& layout,
+                          const std::string& order_error) {
+        std::vector<std::uint64_t> values(list.size(), 0);
+        for (std::size_t index = 0; index < texts.size(); ++index)
+            values[index] = texts[index].extent.values;
+        const auto decoded = decode_all(values, [&](std::size_t index) {
+            auto value = decode_record(packed ? stored.expand(list[index]) : list[index], ns);
+            return std::pair{record_id(value), summarize(value)};
+        });
+        std::string previous;
+        for (std::size_t index = 0; index < decoded.size(); ++index) {
+            const auto& [id, summary] = *decoded[index];
+            if (id <= previous) deny(order_error);
+            previous = id;
+            family.summaries.emplace(id, summary);
+            family.encoded.emplace(
+                id,
+                packed ? std::move(texts[index])
+                       : measured_record(migrated, pack_record(migrated, list[index]), layout));
         }
-        for (const auto& [id, record] : ordinary_result) {
-            static_cast<void>(record);
-            ids.insert(id);
+    };
+    auto& history = loaded.history;
+    load(records,
+         sections[0],
+         history.attempts,
+         decode_attempt,
+         pack_attempt,
+         record_layout,
+         "attempts must be sorted and unique by attempt_id");
+    load(ordinary,
+         sections[1],
+         history.ordinary,
+         decode_ordinary,
+         pack_ordinary,
+         record_layout,
+         "ordinary attempts: duplicate identity or order");
+    load(workflows,
+         sections[2],
+         history.legacy,
+         decode_workflow,
+         pack_workflow,
+         workflow_layout,
+         "legacy workflow identity collision/order");
+
+    const auto require_dense = [](const auto& summaries, const char* error) {
+        std::set<std::uint64_t> ordinals;
+        for (const auto& [id, summary] : summaries) {
+            static_cast<void>(id);
+            if (summary.dispatch_ordinal > summaries.size() ||
+                !ordinals.insert(summary.dispatch_ordinal).second)
+                deny(error);
         }
-        std::string previous_id;
-        for (const auto& encoded : workflows) {
-            auto w = decode_workflow(encoded, ns);
-            if (w.workflow_id <= previous_id || !ids.insert(w.workflow_id).second)
-                deny("legacy workflow identity collision/order");
-            previous_id = w.workflow_id;
-            for (const auto& child : w.children)
-                if (!ids.insert(child.prepared.intent.at("operation_id").get<std::string>()).second)
-                    deny("legacy operation identity collision");
-            legacy_result.emplace(w.workflow_id, std::move(w));
-        }
-        if (ids.size() - legacy_result.size() > REALIZATION_STORE_MAX_ATTEMPTS)
-            deny("combined ledger identity capacity exhausted");
+    };
+    require_dense(history.attempts.summaries,
+                  "dispatch ordinals must be unique and dense 1..attempt count");
+    require_dense(history.ordinary.summaries,
+                  "ordinary attempts: dispatch ordinals must be unique and dense");
+    std::set<std::string> ids;
+    const auto distinct = [&ids](const std::string& id) {
+        if (!ids.insert(id).second) deny("Realization ledger identity collision");
+    };
+    for (const auto& [id, attempt] : history.attempts.summaries) {
+        static_cast<void>(attempt);
+        distinct(id);
     }
-    if (legacy) *legacy = std::move(legacy_result);
-    if (ordinary) *ordinary = std::move(ordinary_result);
-    return result;
+    for (const auto& [id, attempt] : history.ordinary.summaries) {
+        static_cast<void>(attempt);
+        distinct(id);
+    }
+    for (const auto& [id, workflow] : history.legacy.summaries) {
+        distinct(id);
+        for (const auto& operation : workflow.operation_ids)
+            distinct(operation);
+    }
+    if (ids.size() - history.legacy.summaries.size() > REALIZATION_STORE_MAX_ATTEMPTS)
+        deny("combined ledger identity capacity exhausted");
+    if (packed)
+        loaded.content = std::move(reader.table());
+    else {
+        require_expanded_size(history.extent());
+        loaded.content.reserve_for(migrated.added());
+        loaded.content.absorb(std::move(migrated.added()));
+    }
+    return loaded;
 }
 #ifndef _WIN32
 std::string io_error(const std::string& operation) {
@@ -562,29 +850,26 @@ bool synchronize(int fd) {
 struct RealizationStore::Impl {
     std::string ns;
     fs::path path;
-    std::map<std::string, RealizationStoredAttempt> attempts;
-    std::map<std::string, OrdinaryStoredAttempt> ordinary_attempts;
-    std::map<std::string, LegacyStoredWorkflow> legacy_workflows;
+    ledger_content::Table content;
+    History history;
     std::set<std::string> fresh_workflows;
     bool identity_exists(const std::string& id) const {
-        if (attempts.contains(id) || ordinary_attempts.contains(id) ||
-            legacy_workflows.contains(id))
-            return true;
-        for (const auto& [key, w] : legacy_workflows) {
-            static_cast<void>(key);
-            for (const auto& c : w.children)
-                if (c.prepared.intent.at("operation_id") == id) return true;
-        }
-        return false;
+        return history.attempts.summaries.contains(id) || history.ordinary.summaries.contains(id) ||
+               history.legacy.summaries.contains(id) ||
+               std::ranges::any_of(history.legacy.summaries, [&id](const auto& entry) {
+                   const auto& operations = entry.second.operation_ids;
+                   return std::ranges::find(operations, id) != operations.end();
+               });
     }
     std::size_t identity_count() const {
-        auto count = attempts.size() + ordinary_attempts.size();
-        for (const auto& [key, w] : legacy_workflows) {
+        auto count = history.attempts.summaries.size() + history.ordinary.summaries.size();
+        for (const auto& [key, workflow] : history.legacy.summaries) {
             static_cast<void>(key);
-            count += w.children.size();
+            count += workflow.operation_ids.size();
         }
         return count;
     }
+    /// Bytes read or published last.
     std::string disk_bytes;
     std::optional<std::string> blocked;
 #ifdef _WIN32
@@ -648,7 +933,7 @@ struct RealizationStore::Impl {
             if (!size) break;
             result.append(buffer.data(), static_cast<std::size_t>(size));
             if (result.size() > REALIZATION_STORE_MAX_BYTES)
-                deny("Realization ledger exceeds 64 MiB");
+                deny("Realization ledger exceeds 128 MiB");
         }
 #endif
         validate_location();
@@ -664,27 +949,108 @@ struct RealizationStore::Impl {
             throw;
         }
     }
+    /// Everything that one publication replaces, and the content that it adds.
+    struct Candidate {
+        Content content;
+        History history;
+    };
+    [[nodiscard]] Candidate candidate() const { return {Content(content), history}; }
+    /// Add or replace one packed record. It is validated in the form in which a later process
+    /// reads it.
+    void put_attempt(Candidate& next, const json& packed) const {
+        put(next, next.history.attempts, packed, record_layout, decode_attempt);
+    }
+    void put_ordinary(Candidate& next, const json& packed) const {
+        put(next, next.history.ordinary, packed, record_layout, decode_ordinary);
+    }
+    void put_workflow(Candidate& next, const json& packed) const {
+        put(next, next.history.legacy, packed, workflow_layout, decode_workflow);
+    }
+    template <class Family, class Layout, class Decode>
+    void put(Candidate& next,
+             Family& family,
+             const json& packed,
+             const Layout& layout,
+             const Decode& decode_record) const {
+        auto encoded = measured_record(next.content, packed, layout);
+        const auto decoded = decode_record(expanded_record(next.content, encoded), ns);
+        family.replace(decoded, std::move(encoded));
+    }
+    /// A checked change that cannot be stored blocks further native writing, as a failed
+    /// publication does.
+    template <class Store> void store_checked(const Store& store) {
+        try {
+            store();
+        } catch (const std::exception& error) {
+            blocked = error.what();
+            throw;
+        }
+    }
+    template <class Family>
+    [[nodiscard]] static json packed(const Family& family, const std::string& id) {
+        return json::parse(family.encoded.at(id).text);
+    }
+    template <class Family, class Decode>
+    [[nodiscard]] auto
+    stored(const Family& family, const std::string& id, const Decode& decode_record) const {
+        using Stored = decltype(decode_record(json{}, ns));
+        const auto found = family.encoded.find(id);
+        return found == family.encoded.end()
+                   ? std::shared_ptr<const Stored>{}
+                   : std::make_shared<const Stored>(
+                         decode_record(expanded_record(Content(content), found->second), ns));
+    }
+    /// Refuse a fence, without any effect, unless the evidence of its operation will fit.
+    void require_capacity(std::size_t operations) const {
+        const auto count = identity_count();
+        if (count + operations > REALIZATION_STORE_MAX_ATTEMPTS)
+            deny("Native history is full, so this operation was not sent to Live. It holds " +
+                 std::to_string(count) + " of at most " +
+                 std::to_string(REALIZATION_STORE_MAX_ATTEMPTS) + " operations and this needs " +
+                 std::to_string(operations) + " more. " + capacity_advice);
+    }
+    void require_capacity(const Candidate& candidate, std::size_t frames = 0) const {
+        const auto size =
+            document_text(ns, content, candidate.content.added(), candidate.history).size();
+        const auto reserve = realization_store_evidence_reserve() + frames * receipt_frame_bytes;
+        // Expanded, evidence repeats its request twice, and its binding the result. A JSON value
+        // takes at least two bytes with its separator.
+        constexpr std::uint64_t expanded = 4ULL * SUNNY_BRIDGE_MAX_WIRE_PAYLOAD;
+        const auto extent = candidate.history.extent();
+        const auto mebibytes = [](std::size_t bytes) {
+            std::ostringstream text;
+            text << std::fixed << std::setprecision(1)
+                 << static_cast<double>(bytes) / (1024.0 * 1024.0);
+            return text.str() + " MiB";
+        };
+        if (size + reserve > REALIZATION_STORE_MAX_BYTES)
+            deny("Native history is full, so this operation was not sent to Live. ledger.json "
+                 "would hold " +
+                 mebibytes(size) + " of at most " + mebibytes(REALIZATION_STORE_MAX_BYTES) +
+                 ", and " + mebibytes(reserve) +
+                 " must stay free for the result of this operation. " + capacity_advice);
+        if (extent.bytes + expanded > ledger_content::MAXIMUM_TOTAL_BYTES ||
+            extent.values + expanded / 2 > ledger_content::MAXIMUM_TOTAL_VALUES)
+            deny("Native history is full, so this operation was not sent to Live. Its records "
+                 "hold " +
+                 mebibytes(extent.bytes) + " and " + std::to_string(extent.values) +
+                 " values when expanded, close to the limit of " +
+                 mebibytes(ledger_content::MAXIMUM_TOTAL_BYTES) + " and " +
+                 std::to_string(ledger_content::MAXIMUM_TOTAL_VALUES) + " values. " +
+                 capacity_advice);
+    }
     RealizationStoreResult<void>
-    write(std::map<std::string, RealizationStoredAttempt> candidate,
-          const RealizationStoreIoFault& fault,
-          bool initialize = false,
-          std::optional<std::map<std::string, OrdinaryStoredAttempt>> ordinary_candidate =
-              std::nullopt,
-          std::optional<std::map<std::string, LegacyStoredWorkflow>> legacy_candidate =
-              std::nullopt) {
+    write(Candidate candidate, const RealizationStoreIoFault& fault, bool initialize = false) {
         bool committed = false;
         try {
             if (blocked) deny(*blocked);
             validate_location();
             if (!initialize) verify_unchanged();
-            auto candidate_ordinary =
-                ordinary_candidate ? std::move(*ordinary_candidate) : ordinary_attempts;
-            auto candidate_legacy =
-                legacy_candidate ? std::move(*legacy_candidate) : legacy_workflows;
-            auto encoded =
-                ledger_json(ns, candidate, candidate_ordinary, candidate_legacy).dump(2) + "\n";
-            // Validate the actual text/private candidate before touching disk.
-            static_cast<void>(decode(encoded, ns));
+            auto encoded = document_text(ns, content, candidate.content.added(), candidate.history);
+            if (encoded.size() > REALIZATION_STORE_MAX_BYTES)
+                deny("Realization ledger exceeds 128 MiB");
+            require_expanded_size(candidate.history.extent());
+            content.reserve_for(candidate.content.added());
             const auto inject = [&](RealizationStoreIoPhase phase) {
                 if (fault && fault(phase)) deny("Injected realization ledger I/O failure");
             };
@@ -739,9 +1105,8 @@ struct RealizationStore::Impl {
             cleanup.name.clear();
 #endif
             committed = true;
-            attempts.swap(candidate);
-            ordinary_attempts.swap(candidate_ordinary);
-            legacy_workflows.swap(candidate_legacy);
+            std::swap(history, candidate.history);
+            content.absorb(std::move(candidate.content.added()));
             disk_bytes.swap(encoded);
             inject(RealizationStoreIoPhase::DirectorySync);
 #ifdef _WIN32
@@ -762,6 +1127,32 @@ struct RealizationStore::Impl {
     }
 };
 
+std::size_t realization_store_evidence_reserve() noexcept {
+    // A stored value holds at least MINIMUM_ENTRY_BYTES, of which each value inside it that is
+    // stored separately accounts for one reference. A reply of R bytes therefore makes at most
+    // R / (MINIMUM_ENTRY_BYTES - REFERENCE_BYTES) entries. The compact form of a reply is no
+    // longer than the text that the bridge writes. One operation retains one terminal reply;
+    // repeats of it, and the binding taken from it, refer to the same content.
+    constexpr std::size_t reply = SUNNY_BRIDGE_MAX_WIRE_PAYLOAD;
+    constexpr std::size_t entries =
+        reply / (ledger_content::MINIMUM_ENTRY_BYTES - ledger_content::REFERENCE_BYTES) + 1;
+    return reply + entries * (ledger_content::REFERENCE_BYTES + ledger_content::ENTRY_FRAME_BYTES) +
+           2 * REALIZATION_STORE_MAX_EVIDENCE * receipt_frame_bytes;
+}
+RealizationAttemptSummary summarize_realization_attempt(const RealizationStoredAttempt& attempt) {
+    const auto& receipt =
+        attempt.evidence.empty() ? attempt.intent.prepared : attempt.evidence.back();
+    return {attempt.intent.score_id,
+            attempt.intent.part_id,
+            attempt.dispatch_ordinal,
+            receipt.request.property_or_method,
+            routing_kind(receipt.request),
+            receipt.context,
+            receipt.delivery,
+            receipt.outcome,
+            receipt.journal.has_value(),
+            !attempt.bindings.empty()};
+}
 RealizationStoreResult<std::string> realization_note_identity(const std::vector<std::string>& keys,
                                                               const json& projection) {
     try {
@@ -814,13 +1205,14 @@ RealizationStore::open(const fs::path& base,
             deny("Injected namespace creation failure");
         impl->windows_ledger.bind(impl->path, mode == RealizationStoreMode::InitializeNew);
         if (mode == RealizationStoreMode::InitializeNew) {
-            const auto initialized = impl->write({}, fault, true);
+            const auto initialized = impl->write(impl->candidate(), fault, true);
             if (!initialized) return std::unexpected(initialized.error());
             committed = true;
         } else {
             impl->disk_bytes = impl->read();
-            impl->attempts =
-                decode(impl->disk_bytes, ns, &impl->ordinary_attempts, &impl->legacy_workflows);
+            auto loaded = decode(impl->disk_bytes, ns);
+            impl->content = std::move(loaded.content);
+            impl->history = std::move(loaded.history);
         }
         if (fault && fault(RealizationStoreIoPhase::ParentDirectorySync))
             deny("Injected namespace parent synchronization failure");
@@ -851,13 +1243,14 @@ RealizationStore::open(const fs::path& base,
         if (mode == RealizationStoreMode::InitializeNew) {
             if (!synchronize(impl->lock_fd))
                 deny(io_error("Realization lock synchronization failed"));
-            const auto initialized = impl->write({}, fault, true);
+            const auto initialized = impl->write(impl->candidate(), fault, true);
             if (!initialized) return std::unexpected(initialized.error());
             committed = true;
         } else {
             impl->disk_bytes = impl->read();
-            impl->attempts =
-                decode(impl->disk_bytes, ns, &impl->ordinary_attempts, &impl->legacy_workflows);
+            auto loaded = decode(impl->disk_bytes, ns);
+            impl->content = std::move(loaded.content);
+            impl->history = std::move(loaded.history);
         }
         // A warm reopen must not bypass a prior namespace-parent sync failure.
         if (fault && fault(RealizationStoreIoPhase::ParentDirectorySync))
@@ -877,26 +1270,37 @@ const std::string& RealizationStore::workspace_namespace() const noexcept {
 const fs::path& RealizationStore::directory() const noexcept {
     return impl_->path;
 }
-const std::map<std::string, RealizationStoredAttempt>& RealizationStore::attempts() const noexcept {
-    return impl_->attempts;
+const std::map<std::string, RealizationAttemptSummary>&
+RealizationStore::attempts() const noexcept {
+    return impl_->history.attempts.summaries;
 }
-const RealizationStoredAttempt* RealizationStore::find(const std::string& id) const noexcept {
-    const auto found = impl_->attempts.find(id);
-    return found == impl_->attempts.end() ? nullptr : &found->second;
+std::shared_ptr<const RealizationStoredAttempt>
+RealizationStore::find(const std::string& id) const {
+    return impl_->stored(impl_->history.attempts, id, decode_attempt);
 }
-const std::map<std::string, OrdinaryStoredAttempt>&
+const std::map<std::string, OrdinaryAttemptSummary>&
 RealizationStore::ordinary_attempts() const noexcept {
-    return impl_->ordinary_attempts;
+    return impl_->history.ordinary.summaries;
 }
-const OrdinaryStoredAttempt* RealizationStore::find_ordinary(const std::string& id) const noexcept {
-    const auto found = impl_->ordinary_attempts.find(id);
-    return found == impl_->ordinary_attempts.end() ? nullptr : &found->second;
+std::shared_ptr<const OrdinaryStoredAttempt>
+RealizationStore::find_ordinary(const std::string& id) const {
+    return impl_->stored(impl_->history.ordinary, id, decode_ordinary);
 }
 bool RealizationStore::native_writes_available() const noexcept {
     return !impl_->blocked && !has_unresolved_legacy_workflow();
 }
 const std::optional<std::string>& RealizationStore::blocked_reason() const noexcept {
     return impl_->blocked;
+}
+std::optional<std::string> RealizationStore::native_write_refusal() const {
+    if (impl_->blocked) return impl_->blocked;
+    for (const auto& [id, workflow] : impl_->history.legacy.summaries)
+        if (workflow.state == "unresolved")
+            return "Unresolved native workflow " + id +
+                   " blocks fresh native writes. Inspect it with legacy_ableton_history, query an "
+                   "uncertain operation with legacy_ableton_reconcile, then close the workflow "
+                   "with legacy_ableton_dispose";
+    return std::nullopt;
 }
 RealizationStoreResult<std::string> RealizationStore::new_attempt_id() const {
     try {
@@ -922,17 +1326,16 @@ RealizationStoreResult<RealizationDispatchPermit>
 RealizationStore::fence(const RealizationAttemptIntent& intent,
                         const RealizationStoreIoFault& fault) {
     try {
-        if (impl_->blocked) deny(*impl_->blocked);
-        if (has_unresolved_legacy_workflow())
-            deny("Unresolved native workflow blocks fresh musical writes");
+        if (const auto refusal = native_write_refusal()) deny(*refusal);
         if (impl_->identity_exists(intent.attempt_id))
             deny("Realization attempt already exists; disk-restored fences are query-only");
-        if (impl_->identity_count() >= REALIZATION_STORE_MAX_ATTEMPTS)
-            deny("Realization attempt capacity exhausted");
-        validate_intent(intent, impl_->ns);
-        auto candidate = impl_->attempts;
-        candidate.emplace(intent.attempt_id,
-                          RealizationStoredAttempt{intent, impl_->attempts.size() + 1, {}, {}});
+        impl_->require_capacity(1);
+        auto candidate = impl_->candidate();
+        impl_->put_attempt(candidate,
+                           pack_attempt(candidate.content,
+                                        fenced_attempt_json(
+                                            intent, impl_->history.attempts.summaries.size() + 1)));
+        impl_->require_capacity(candidate);
         // Prepare the one-shot value before any file publication; allocation can fail here.
         RealizationDispatchPermit permit(intent.prepared);
         const auto written = impl_->write(std::move(candidate), fault);
@@ -949,43 +1352,54 @@ RealizationStore::append_evidence(const std::string& id,
                                   const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        const auto found = impl_->attempts.find(id);
-        if (found == impl_->attempts.end()) deny("Realization attempt does not exist");
-        validate_evidence(found->second.intent, evidence);
-        auto candidate = impl_->attempts;
-        auto& attempt = candidate.at(id);
-        const auto encoded = managed_receipt_to_json(evidence).dump();
-        bool changed = false;
+        const auto found = find(id);
+        if (!found) deny("Realization attempt does not exist");
+        const auto encoded = managed_receipt_to_json(evidence);
+        const auto checked = managed_evidence_from_json(found->intent.prepared, encoded);
+        if (!checked)
+            deny("evidence: managed receipt closure failed or original "
+                 "context/request/operation intent changed");
+        auto attempt = *found;
+        bool new_evidence = false;
         if (attempt.evidence.empty() ||
-            managed_receipt_to_json(attempt.evidence.back()).dump() != encoded) {
+            !same_content(managed_receipt_to_json(attempt.evidence.back()), encoded)) {
             if (attempt.evidence.size() >= REALIZATION_STORE_MAX_EVIDENCE)
                 deny("Realization evidence capacity exhausted");
-            attempt.evidence.push_back(evidence);
+            attempt.evidence.push_back(*checked);
             try {
                 validate_terminal_history(attempt);
             } catch (const std::exception& error) {
                 impl_->blocked = error.what();
                 throw;
             }
-            changed = true;
+            new_evidence = true;
         }
+        std::optional<json> new_binding;
         if (binding) {
             validate_binding(attempt, *binding);
-            const auto binding_bytes = managed_binding_to_json(*binding).dump();
+            const auto value = managed_binding_to_json(*binding);
             const bool known = std::ranges::any_of(attempt.bindings, [&](const auto& existing) {
-                return managed_binding_to_json(existing).dump() == binding_bytes;
+                return same_content(managed_binding_to_json(existing), value);
             });
             if (!known) {
                 if (attempt.bindings.size() >= REALIZATION_STORE_MAX_EVIDENCE)
                     deny("Realization binding capacity exhausted");
-                attempt.bindings.push_back(*binding);
-                changed = true;
+                new_binding = value;
             }
         }
-        if (!changed) {
+        if (!new_evidence && !new_binding) {
             impl_->verify_unchanged();
             return {};
         }
+        auto candidate = impl_->candidate();
+        impl_->store_checked([&] {
+            auto packed = impl_->packed(impl_->history.attempts, id);
+            if (new_evidence)
+                packed.at("evidence").push_back(candidate.content.pack(encoded, item_depth));
+            if (new_binding)
+                packed.at("bindings").push_back(candidate.content.pack(*new_binding, item_depth));
+            impl_->put_attempt(candidate, packed);
+        });
         return impl_->write(std::move(candidate), fault);
     } catch (const std::exception& error) {
         return std::unexpected(RealizationStoreError{error.what()});
@@ -1013,20 +1427,20 @@ RealizationStoreResult<OrdinaryDispatchPermit>
 RealizationStore::fence_ordinary(const OrdinaryClipReceipt& prepared,
                                  const RealizationStoreIoFault& fault) {
     try {
-        if (impl_->blocked) deny(*impl_->blocked);
+        if (const auto refusal = native_write_refusal()) deny(*refusal);
         const auto id = prepared.intent.at("operation_id").get<std::string>();
-        if (has_unresolved_legacy_workflow())
-            deny("Unresolved native workflow blocks fresh musical writes");
         if (impl_->identity_exists(id))
             deny("Ordinary attempt already fenced; restored records are query-only");
-        if (impl_->identity_count() >= REALIZATION_STORE_MAX_ATTEMPTS)
-            deny("Realization attempt capacity exhausted");
-        OrdinaryStoredAttempt attempt{prepared, impl_->ordinary_attempts.size() + 1, {}};
-        validate_ordinary_history(attempt);
-        auto candidate = impl_->ordinary_attempts;
-        candidate.emplace(id, std::move(attempt));
+        impl_->require_capacity(1);
+        auto candidate = impl_->candidate();
+        impl_->put_ordinary(
+            candidate,
+            pack_ordinary(
+                candidate.content,
+                fenced_ordinary_json(prepared, impl_->history.ordinary.summaries.size() + 1)));
+        impl_->require_capacity(candidate);
         OrdinaryDispatchPermit permit(prepared);
-        const auto written = impl_->write(impl_->attempts, fault, false, std::move(candidate));
+        const auto written = impl_->write(std::move(candidate), fault);
         if (!written) return std::unexpected(written.error());
         return permit;
     } catch (const std::exception& error) {
@@ -1039,9 +1453,9 @@ RealizationStore::append_ordinary_evidence(const std::string& id,
                                            const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        if (!impl_->ordinary_attempts.contains(id)) deny("Ordinary attempt does not exist");
-        auto candidate = impl_->ordinary_attempts;
-        auto& attempt = candidate.at(id);
+        const auto found = find_ordinary(id);
+        if (!found) deny("Ordinary attempt does not exist");
+        auto attempt = *found;
         if (!attempt.evidence.empty() && ordinary_receipt_to_json(attempt.evidence.back()) ==
                                              ordinary_receipt_to_json(evidence)) {
             impl_->verify_unchanged();
@@ -1056,17 +1470,28 @@ RealizationStore::append_ordinary_evidence(const std::string& id,
             impl_->blocked = error.what();
             throw;
         }
-        return impl_->write(impl_->attempts, fault, false, std::move(candidate));
+        auto candidate = impl_->candidate();
+        impl_->store_checked([&] {
+            auto packed = impl_->packed(impl_->history.ordinary, id);
+            packed.at("evidence")
+                .push_back(candidate.content.pack(ordinary_receipt_to_json(evidence), item_depth));
+            impl_->put_ordinary(candidate, packed);
+        });
+        return impl_->write(std::move(candidate), fault);
     } catch (const std::exception& error) {
         return std::unexpected(RealizationStoreError{error.what()});
     }
 }
-const std::map<std::string, LegacyStoredWorkflow>&
+const std::map<std::string, LegacyWorkflowSummary>&
 RealizationStore::legacy_workflows() const noexcept {
-    return impl_->legacy_workflows;
+    return impl_->history.legacy.summaries;
+}
+std::shared_ptr<const LegacyStoredWorkflow>
+RealizationStore::find_legacy_workflow(const std::string& id) const {
+    return impl_->stored(impl_->history.legacy, id, decode_workflow);
 }
 bool RealizationStore::has_unresolved_legacy_workflow() const noexcept {
-    return std::ranges::any_of(impl_->legacy_workflows, [](const auto& entry) {
+    return std::ranges::any_of(impl_->history.legacy.summaries, [](const auto& entry) {
         return entry.second.state == "unresolved";
     });
 }
@@ -1075,23 +1500,22 @@ RealizationStore::fence_legacy_workflow(const std::string& id,
                                         const LegacyWorkflowRecipe& recipe,
                                         const RealizationStoreIoFault& fault) {
     try {
-        if (impl_->blocked) deny(*impl_->blocked);
-        if (has_unresolved_legacy_workflow())
-            deny("An unresolved native workflow blocks fresh musical writes; inspect "
-                 "original-token history");
-        if (impl_->identity_exists(id) || !hex(id, 32) ||
-            impl_->legacy_workflows.size() >= REALIZATION_STORE_MAX_ATTEMPTS)
-            deny("Legacy workflow identity/capacity unavailable");
-        LegacyStoredWorkflow w;
-        w.workflow_id = id;
-        w.recipe = recipe;
-        validate_workflow(w, impl_->ns);
-        auto candidate = impl_->legacy_workflows;
-        candidate.emplace(id, std::move(w));
+        if (const auto refusal = native_write_refusal()) deny(*refusal);
+        if (impl_->identity_exists(id) || !hex(id, 32))
+            deny("Legacy workflow identity unavailable");
+        if (impl_->history.legacy.summaries.size() >= REALIZATION_STORE_MAX_ATTEMPTS)
+            deny("Native history is full, so this workflow was not sent to Live. It holds " +
+                 std::to_string(REALIZATION_STORE_MAX_ATTEMPTS) +
+                 " workflows, the most it admits. " + capacity_advice);
+        impl_->require_capacity(recipe.commands.size());
+        auto candidate = impl_->candidate();
+        impl_->put_workflow(candidate,
+                            pack_workflow(candidate.content, fenced_workflow_json(id, recipe)));
+        // Every child still to come adds a fence and its evidence.
+        impl_->require_capacity(candidate, 2 * recipe.commands.size());
         // Allocate the in-process capability before durable publication. Reopens never fill it.
         impl_->fresh_workflows.insert(id);
-        const auto written =
-            impl_->write(impl_->attempts, fault, false, std::nullopt, std::move(candidate));
+        const auto written = impl_->write(std::move(candidate), fault);
         if (!written) {
             impl_->fresh_workflows.erase(id);
             return std::unexpected(written.error());
@@ -1105,20 +1529,20 @@ RealizationStoreResult<LegacyDispatchPermit> RealizationStore::fence_legacy_chil
     const std::string& id, const LegacyOperationReceipt& r, const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        if (!impl_->fresh_workflows.contains(id) || !impl_->legacy_workflows.contains(id))
+        const auto found = find_legacy_workflow(id);
+        if (!impl_->fresh_workflows.contains(id) || !found)
             deny("Restored workflows are query-only and cannot issue dispatch permits");
-        const auto operation = r.intent.at("operation_id").get<std::string>();
-        if (impl_->identity_exists(operation) ||
-            impl_->identity_count() >= REALIZATION_STORE_MAX_ATTEMPTS)
-            deny("Legacy child identity/capacity unavailable");
-        auto candidate = impl_->legacy_workflows;
-        auto& w = candidate.at(id);
-        if (w.state != "unresolved") deny("Finalized workflow cannot dispatch");
-        w.children.push_back({r, {}});
-        validate_workflow(w, impl_->ns);
+        if (impl_->identity_exists(r.intent.at("operation_id").get<std::string>()))
+            deny("Legacy child identity unavailable");
+        impl_->require_capacity(1);
+        if (found->state != "unresolved") deny("Finalized workflow cannot dispatch");
+        auto candidate = impl_->candidate();
+        auto packed = impl_->packed(impl_->history.legacy, id);
+        packed.at("children").push_back(pack_child(candidate.content, fenced_child_json(r)));
+        impl_->put_workflow(candidate, packed);
+        impl_->require_capacity(candidate);
         LegacyDispatchPermit permit(r);
-        const auto written =
-            impl_->write(impl_->attempts, fault, false, std::nullopt, std::move(candidate));
+        const auto written = impl_->write(std::move(candidate), fault);
         if (!written) return std::unexpected(written.error());
         return permit;
     } catch (const std::exception& e) {
@@ -1129,19 +1553,29 @@ RealizationStoreResult<void> RealizationStore::append_legacy_evidence(
     const std::string& id, const LegacyOperationReceipt& r, const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        auto candidate = impl_->legacy_workflows;
-        auto& w = candidate.at(id);
+        const auto found = find_legacy_workflow(id);
+        if (!found) deny("Original legacy workflow is absent");
         const auto ordinal = r.intent.at("ordinal").get<unsigned>();
-        if (!ordinal || ordinal > w.children.size()) deny("Original legacy child is absent");
-        auto& evidence = w.children.at(ordinal - 1).evidence;
+        if (!ordinal || ordinal > found->children.size()) deny("Original legacy child is absent");
+        auto workflow = *found;
+        auto& evidence = workflow.children.at(ordinal - 1).evidence;
         if (!evidence.empty() &&
             legacy_receipt_to_json(evidence.back()) == legacy_receipt_to_json(r)) {
             impl_->verify_unchanged();
             return {};
         }
         evidence.push_back(r);
-        validate_workflow(w, impl_->ns);
-        return impl_->write(impl_->attempts, fault, false, std::nullopt, std::move(candidate));
+        validate_workflow(workflow, impl_->ns);
+        auto candidate = impl_->candidate();
+        impl_->store_checked([&] {
+            auto packed = impl_->packed(impl_->history.legacy, id);
+            packed.at("children")
+                .at(ordinal - 1)
+                .at("evidence")
+                .push_back(candidate.content.pack(legacy_receipt_to_json(r), child_item_depth));
+            impl_->put_workflow(candidate, packed);
+        });
+        return impl_->write(std::move(candidate), fault);
     } catch (const std::exception& e) {
         return std::unexpected(RealizationStoreError{e.what()});
     }
@@ -1150,17 +1584,18 @@ RealizationStoreResult<void> RealizationStore::finalize_legacy_workflow(
     const std::string& id, bool completed, const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        auto candidate = impl_->legacy_workflows;
-        auto& w = candidate.at(id);
-        if (w.state != "unresolved") deny("Workflow already finalized");
+        const auto found = find_legacy_workflow(id);
+        if (!found) deny("Original legacy workflow is absent");
+        if (found->state != "unresolved") deny("Workflow already finalized");
+        auto candidate = impl_->candidate();
+        auto packed = impl_->packed(impl_->history.legacy, id);
         if (completed)
-            w.state = "completed";
-        else if (std::ranges::all_of(w.children, child_no_effect))
-            w.state = "not_applied";
+            packed["state"] = "completed";
+        else if (std::ranges::all_of(found->children, child_no_effect))
+            packed["state"] = "not_applied";
         // Uncertain/known partial prefixes remain unresolved, even if all observed children acked.
-        validate_workflow(w, impl_->ns);
-        auto result =
-            impl_->write(impl_->attempts, fault, false, std::nullopt, std::move(candidate));
+        impl_->put_workflow(candidate, packed);
+        auto result = impl_->write(std::move(candidate), fault);
         impl_->fresh_workflows.erase(id);
         return result;
     } catch (const std::exception& e) {
@@ -1171,15 +1606,22 @@ RealizationStoreResult<void> RealizationStore::dispose_legacy_workflow(
     const std::string& id, const std::string& retained, const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        auto candidate = impl_->legacy_workflows;
-        auto& w = candidate.at(id);
-        if (w.state != "unresolved")
+        const auto found = find_legacy_workflow(id);
+        if (!found) deny("Original legacy workflow is absent");
+        if (found->state != "unresolved")
             deny("Only unresolved original workflows accept explicit disposition");
-        w.state = "disposed";
-        w.disposition = retained;
-        validate_workflow(w, impl_->ns);
-        auto result =
-            impl_->write(impl_->attempts, fault, false, std::nullopt, std::move(candidate));
+        auto workflow = *found;
+        workflow.state = "disposed";
+        workflow.disposition = retained;
+        validate_workflow(workflow, impl_->ns);
+        auto candidate = impl_->candidate();
+        impl_->store_checked([&] {
+            auto packed = impl_->packed(impl_->history.legacy, id);
+            packed["state"] = workflow.state;
+            packed["disposition"] = candidate.content.pack(retained, member_depth);
+            impl_->put_workflow(candidate, packed);
+        });
+        auto result = impl_->write(std::move(candidate), fault);
         impl_->fresh_workflows.erase(id);
         return result;
     } catch (const std::exception& e) {

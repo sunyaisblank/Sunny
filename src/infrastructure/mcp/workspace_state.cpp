@@ -974,7 +974,7 @@ void guard_native_namespace_transition(const McpSession& session, const Workspac
         retained = std::move(*opened);
     }
     if (retained) {
-        if (const auto* blocked = realization_detail::set_wide_settings_blocker(*retained))
+        if (const auto blocked = realization_detail::set_wide_settings_blocker(*retained))
             deny("Native namespace switch refused: Set-wide reconciliation required "
                  "for original "
                  "attempt_id=" +
