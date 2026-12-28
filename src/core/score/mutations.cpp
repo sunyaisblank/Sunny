@@ -1094,12 +1094,18 @@ std::vector<detail::EndMark> take_end_marks(const Score& score, Measure& last) {
 /// Keep the velocities of the notes that an edit does not change (SS-IR §11.1).
 void keep_other_dynamics(const Score& source,
                          Score& edited,
-                         const detail::KeepsNote& keeps_note = {}) {
+                         const detail::KeepsNote& keeps_note = {},
+                         const std::optional<std::pair<ScoreTime, ScoreTime>>& emptied = {}) {
     for (auto& part : edited.parts)
         for (const auto& original : source.parts)
             if (original.id == part.id)
-                detail::keep_dynamics(
-                    original, part, 1, source.metadata.total_bars, source.time_map, keeps_note);
+                detail::keep_dynamics(original,
+                                      part,
+                                      1,
+                                      source.metadata.total_bars,
+                                      source.time_map,
+                                      keeps_note,
+                                      emptied);
 }
 
 bool strip_voice_span_metadata(NoteGroup& group) {
@@ -2002,8 +2008,23 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
         }
     for (const auto id : removed_events)
         delete_event_content_and_repair_spans(candidate, id);
+    const ScoreTime source_splice{source_splice_bar, Beat::zero()};
+    // A hairpin that ends in the deleted bars stops at the level it has reached. One that also
+    // starts in them goes, and with it the level that it left.
+    for (std::size_t pi = 0; pi < candidate.parts.size(); ++pi) {
+        auto& hairpins = candidate.parts[pi].hairpins;
+        std::erase_if(hairpins, [&](const Hairpin& hairpin) {
+            return splice <= hairpin.start && hairpin.end <= source_splice;
+        });
+        for (auto& hairpin : hairpins)
+            if (splice < hairpin.end && hairpin.end <= source_splice) {
+                hairpin.target = detail::nearest_level(
+                    detail::hairpin_velocity(score.parts[pi], hairpin, splice, source_time_map));
+                hairpin.end = splice;
+            }
+    }
     // While the empty bars still stand, both Scores number their bars alike.
-    keep_other_dynamics(score, candidate);
+    keep_other_dynamics(score, candidate, {}, std::pair{splice, source_splice});
     // A tie into the bars goes, unless the note that follows them was itself tied from them:
     // the same pitch struck there is another note.
     if (bar > 1)
@@ -2039,7 +2060,6 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
         detail::place_end_marks(part.measures.back(), *duration, std::move(marks));
     }
 
-    const ScoreTime source_splice{source_splice_bar, Beat::zero()};
     candidate.time_map.clear();
     for (const auto& entry : source_time_map)
         if (entry.bar < bar) candidate.time_map.push_back(entry);
@@ -2130,12 +2150,6 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
     }
 
     for (auto& part : candidate.parts) {
-        // A hairpin that ends in the deleted bars stops at the level it has reached. One that
-        // also starts in them is about to go.
-        for (auto& hairpin : part.hairpins)
-            if (splice < hairpin.end && hairpin.end <= source_splice)
-                hairpin.target = detail::nearest_level(
-                    detail::hairpin_velocity(part, hairpin, splice, source_time_map));
         splice_spans_for_deleted_bars(part.hairpins, bar, count);
         splice_spans_for_deleted_bars(part.part_directives, bar, count);
     }
@@ -3104,7 +3118,8 @@ void detail::keep_dynamics(const Part& source,
                            std::uint32_t first,
                            std::uint32_t last,
                            const TimeSignatureMap& time_map,
-                           const KeepsNote& keeps_note) {
+                           const KeepsNote& keeps_note,
+                           const std::optional<std::pair<ScoreTime, ScoreTime>>& emptied) {
     const auto marking = [](const Note& note) {
         return note.dynamic ? note.dynamic : note.velocity.written;
     };
@@ -3126,16 +3141,19 @@ void detail::keep_dynamics(const Part& source,
         const auto velocity_at = [&](ScoreTime time) {
             return hairpin_velocity(source, whole, time, time_map);
         };
+        const double opens_at = velocity_at(std::max(whole.start, origin));
         const auto error_of = [&](DynamicLevel level) {
-            return std::abs(default_velocity(level) - velocity_at(hairpin.start));
+            return std::abs(default_velocity(level) - opens_at);
         };
         hairpin.start = std::max(whole.start, origin);
+        if (emptied && emptied->first <= hairpin.start && hairpin.start < emptied->second)
+            hairpin.start = emptied->second;
         hairpin.end = std::min(whole.end, limit);
         const auto shown = query_dynamics_at(part, hairpin.start).value_or(DynamicLevel::mf);
         const auto opening = std::ranges::lower_bound(
             onsets, hairpin.start, {}, &std::pair<ScoreTime, NoteGroup*>::first);
-        if (error_of(shown) > error_of(nearest_level(velocity_at(hairpin.start))) &&
-            opening != onsets.end() && opening->first < hairpin.end) {
+        if (error_of(shown) > error_of(nearest_level(opens_at)) && opening != onsets.end() &&
+            opening->first < hairpin.end) {
             // Only a note can state the starting level, so the hairpin starts at one.
             hairpin.start = opening->first;
             const bool stated = std::any_of(opening, onsets.end(), [&](const auto& onset) {
@@ -3155,32 +3173,33 @@ void detail::keep_dynamics(const Part& source,
     }
 
     // Visit each note that takes the current dynamic of its Voice.
-    const auto each_unmarked = [&](auto& measures, const KeepsNote& keeps, const auto& visit) {
-        std::map<std::uint8_t, DynamicLevel> levels;
-        for (auto& measure : measures)
+    const auto each_unmarked = [](auto& owner, const KeepsNote& keeps, const auto& visit) {
+        const VoiceDynamics opening(owner);
+        std::map<std::uint8_t, VoiceDynamics> dynamics;
+        for (auto& measure : owner.measures)
             for (auto& voice : measure.voices) {
-                auto& level = levels.try_emplace(voice.voice_index, DynamicLevel::mf).first->second;
+                auto& current = dynamics.try_emplace(voice.voice_index, opening).first->second;
                 for (auto& event : voice.events)
                     if (auto* group = std::get_if<NoteGroup>(&event.payload)) {
+                        current.reach(ScoreTime{measure.bar_number, event.offset});
                         std::size_t kept = 0;
                         for (std::size_t index = 0; index < group->notes.size(); ++index) {
                             auto& note = group->notes[index];
-                            const auto marked = marking(note);
-                            level = marked.value_or(level);
+                            const bool marked = note.dynamic || note.velocity.written;
+                            current.read(note);
                             if (keeps && !keeps(event, index)) continue;
                             if (!marked && !is_valid_velocity(note.velocity.value))
-                                visit(std::pair{event.id.value, kept}, note, level);
+                                visit(std::pair{event.id.value, kept}, note, current.level());
                             ++kept;
                         }
                     }
             }
     };
     std::map<std::pair<std::uint64_t, std::size_t>, std::uint8_t> heard;
-    each_unmarked(
-        source.measures, keeps_note, [&](const auto& key, const Note&, DynamicLevel level) {
-            heard.emplace(key, default_velocity(level));
-        });
-    each_unmarked(part.measures, {}, [&](const auto& key, Note& note, DynamicLevel level) {
+    each_unmarked(source, keeps_note, [&](const auto& key, const Note&, DynamicLevel level) {
+        heard.emplace(key, default_velocity(level));
+    });
+    each_unmarked(part, {}, [&](const auto& key, Note& note, DynamicLevel level) {
         const auto before = heard.find(key);
         if (before != heard.end() && before->second != default_velocity(level))
             note.velocity.value = before->second;

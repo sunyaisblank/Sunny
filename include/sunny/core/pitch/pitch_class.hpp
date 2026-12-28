@@ -111,4 +111,12 @@ constexpr std::array<std::string_view, 12> INTERVAL_NAMES = {
  */
 [[nodiscard]] Result<PitchClass> note_to_pitch_class(std::string_view name) noexcept;
 
+/**
+ * @brief Octaves between a note name's own octave and that of its pitch class
+ *
+ * Cb4 sounds as B3 and B#4 as C5 (Definition 2.5.3), so the result is -1 for
+ * Cb, 1 for B# and 0 for most names.
+ */
+[[nodiscard]] Result<int> note_octave_offset(std::string_view name) noexcept;
+
 } // namespace sunny::core

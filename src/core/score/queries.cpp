@@ -4,6 +4,8 @@
  *
  */
 
+#include "coherence.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -157,6 +159,12 @@ std::optional<DynamicLevel> query_dynamics_at(const Part& part, ScoreTime time) 
             }
         }
     }
+    // A hairpin that has ended since leaves its own level.
+    if (std::ranges::any_of(part.hairpins, [&](const Hairpin& hairpin) {
+            return hairpin.end <= time && (!latest || *latest < hairpin.end);
+        }))
+        for (const auto& reached : detail::hairpin_levels(part))
+            if (reached.end <= time && (!latest || *latest < reached.end)) result = reached.level;
     return result;
 }
 

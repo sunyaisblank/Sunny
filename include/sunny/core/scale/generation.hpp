@@ -26,7 +26,7 @@ namespace sunny::core {
  * @param root_pc Root pitch class [0, 11]
  * @param intervals Scale intervals from root
  * @param octave Base octave
- * @return List of MIDI note numbers
+ * @return List of MIDI note numbers, or ScaleGenerationFailed if one is outside 0-127
  */
 [[nodiscard]] Result<std::vector<MidiNote>>
 generate_scale_notes(PitchClass root_pc, std::span<const Interval> intervals, int octave);

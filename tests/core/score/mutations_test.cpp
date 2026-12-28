@@ -3276,7 +3276,7 @@ TEST_CASE("a hairpin that a view cuts stops and starts at the nearest level",
     note_at(score, 1).dynamic = DynamicLevel::p;
     score.parts[0].hairpins = {
         Hairpin{SCORE_START, {5, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff}};
-    REQUIRE(velocities(score) == std::vector<int>{56, 64, 71, 79, 86, 94, 101, 109, 56, 56});
+    REQUIRE(velocities(score) == std::vector<int>{56, 64, 71, 79, 86, 94, 101, 109, 116, 116});
 
     SECTION("at its end") {
         // It has reached 86 after two bars; mf is 88.
@@ -3291,7 +3291,7 @@ TEST_CASE("a hairpin that a view cuts stops and starts at the nearest level",
         CHECK(hairpin.start == SCORE_START);
         CHECK(hairpin.target == DynamicLevel::ff);
         CHECK(note_at(view, 1).dynamic == DynamicLevel::mp);
-        CHECK(velocities(view) == std::vector<int>{72, 79, 87, 94, 101, 109, 56, 56});
+        CHECK(velocities(view) == std::vector<int>{72, 79, 87, 94, 101, 109, 116, 116});
         CHECK_FALSE(note_at(view, 4).dynamic);
     }
     SECTION("unless a view already starts there") {
@@ -3595,7 +3595,7 @@ TEST_CASE("inserted bars follow what closes the music before them",
             hairpin.end = {5, Beat::zero()};
         }
         const auto whole = after == 4 ? std::vector<int>{56, 56, 56, 56, 56, 71, 86, 101}
-                                      : std::vector<int>{56, 71, 86, 101, 56, 56, 56, 56};
+                                      : std::vector<int>{56, 71, 86, 101, 116, 116, 116, 116};
         REQUIRE(velocities(score) == whole);
         const auto end = hairpin.end;
         REQUIRE(insert_measures(score, after, 2));
@@ -3814,7 +3814,7 @@ TEST_CASE("an edit that takes a dynamic away leaves later notes as they sound",
             Hairpin{SCORE_START, {3, Beat::zero()}, HairpinType::Crescendo, DynamicLevel::ff}};
         REQUIRE(delete_event(score, EventId{10}));
         CHECK(note_at(score, 1, 1).dynamic == DynamicLevel::mp);
-        CHECK(velocities(score) == std::vector<int>{72, 87, 101, 56, 56, 56, 56});
+        CHECK(velocities(score) == std::vector<int>{72, 87, 101, 116, 116, 116, 116});
     }
     SECTION("and a hairpin keeps the target it implied") {
         // rfz is 110, so its diminuendo falls from f to mf. The ff in force once it has gone
@@ -3825,7 +3825,7 @@ TEST_CASE("an edit that takes a dynamic away leaves later notes as they sound",
             Hairpin{{2, Beat::zero()}, {4, Beat::zero()}, HairpinType::Diminuendo, std::nullopt}};
         REQUIRE(delete_event(score, EventId{11}));
         CHECK(score.parts[0].hairpins[0].target == DynamicLevel::mf);
-        CHECK(velocities(score) == std::vector<int>{116, 116, 109, 102, 95, 110, 110});
+        CHECK(velocities(score) == std::vector<int>{116, 116, 109, 102, 95, 88, 88});
     }
 }
 
@@ -3853,7 +3853,7 @@ TEST_CASE("deleted bars take their dynamics away but not from the music after th
         score.parts[0].hairpins = {
             Hairpin{{4, Beat::zero()}, {5, Beat::zero()}, HairpinType::Diminuendo, std::nullopt}};
         REQUIRE(delete_measures(score, 2, 1));
-        CHECK(velocities(score) == std::vector<int>{56, 56, 116, 116, 116, 110, 116, 116});
+        CHECK(velocities(score) == std::vector<int>{56, 56, 116, 116, 116, 110, 104, 104});
         CHECK(note_at(score, 3).dynamic == DynamicLevel::ff);
     }
     SECTION("nor from a hairpin that starts in them") {
@@ -3861,7 +3861,7 @@ TEST_CASE("deleted bars take their dynamics away but not from the music after th
         score.parts[0].hairpins = {Hairpin{
             {2, Beat::zero()}, {5, Beat::zero()}, HairpinType::Diminuendo, DynamicLevel::p}};
         REQUIRE(delete_measures(score, 2, 1));
-        CHECK(velocities(score) == std::vector<int>{56, 56, 88, 80, 72, 64, 116, 116});
+        CHECK(velocities(score) == std::vector<int>{56, 56, 88, 80, 72, 64, 56, 56});
     }
 }
 
@@ -3897,7 +3897,7 @@ TEST_CASE("a numeric velocity replaces the note's own dynamic", "[score-ir][muta
         CHECK(edit(21, {}));
         CHECK(edit(11, {{}, 98}));
         CHECK(edit(30, {{}, 99}));
-        CHECK(velocities(score) == std::vector<int>{88, 98, 56, 86, 99, 56});
+        CHECK(velocities(score) == std::vector<int>{88, 98, 56, 86, 99, 116});
     }
     SECTION("nor on a note that a tie leads into") {
         note_at(score, 1, 1).tie_forward = true;
@@ -4063,7 +4063,7 @@ TEST_CASE("a merged view states the velocities of its source", "[score-ir][view]
     };
     SECTION("through a hairpin and carried dynamics") {
         const auto reduced = view();
-        CHECK(heard(reduced, 60) == std::vector<int>{56, 71, 86, 101, 56, 56});
+        CHECK(heard(reduced, 60) == std::vector<int>{56, 71, 86, 101, 116, 116});
         CHECK(heard(reduced, 67) == std::vector<int>(6, 104));
         CHECK(reduced.parts[0].hairpins.empty());
         // The marks that hold are kept, and none is added.

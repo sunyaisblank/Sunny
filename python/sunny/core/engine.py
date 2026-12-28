@@ -118,6 +118,8 @@ class TheoryEngine:
             ValueError: If the root or scale name is unknown.
         """
         root_pc = self._root_pc(root)
+        # Cb4 is the note below C4 and B#4 the C above it.
+        octave += {"Cb": -1, "B#": 1}.get(root, 0)
         intervals = self._scale_intervals(mode)
         return list(self._native.generate_scale_notes(root_pc, intervals, octave))
 

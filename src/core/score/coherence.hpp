@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <sunny/core/score/document.hpp>
+#include <utility>
 #include <vector>
 
 namespace sunny::core::detail {
@@ -39,6 +41,45 @@ void place_end_marks(Measure& measure, Beat offset, std::vector<EndMark> marks);
 /// The hairpin's stored target, or the one its type implies from its starting dynamic.
 DynamicLevel hairpin_target(const Part& part, const Hairpin& hairpin);
 
+/// The level that a hairpin leaves in force at its end.
+struct HairpinLevel {
+    ScoreTime end;
+    DynamicLevel level;
+};
+
+/**
+ * @brief The levels that a Part's hairpins leave in force, in time order (SS-IR §9.5)
+ *
+ * A hairpin leaves its ending level unless a dynamic is stated in it after its
+ * start; that dynamic then governs what follows.
+ */
+std::vector<HairpinLevel> hairpin_levels(const Part& part);
+
+/// The dynamic in force in one Voice, whose events are visited in time order.
+class VoiceDynamics {
+  public:
+    explicit VoiceDynamics(const Part& part) : hairpins_(hairpin_levels(part)) {}
+
+    /// Arrive at an event, past the ends of the hairpins before it.
+    void reach(ScoreTime time) {
+        for (; next_ < hairpins_.size() && hairpins_[next_].end <= time; ++next_)
+            level_ = hairpins_[next_].level;
+    }
+    /// Take the dynamic that a note states, if any.
+    void read(const Note& note) {
+        if (note.dynamic)
+            level_ = *note.dynamic;
+        else if (note.velocity.written)
+            level_ = *note.velocity.written;
+    }
+    [[nodiscard]] DynamicLevel level() const { return level_; }
+
+  private:
+    std::vector<HairpinLevel> hairpins_;
+    std::size_t next_ = 0;
+    DynamicLevel level_ = DynamicLevel::mf;
+};
+
 /// The velocity a hairpin gives a time from its start to its end (SS-IR §9.5).
 double hairpin_velocity(const Part& part,
                         const Hairpin& hairpin,
@@ -58,14 +99,17 @@ using KeepsNote = std::function<bool(const Event& event, std::size_t index)>;
  * index among those that the Part keeps from the source. No other is altered,
  * except to state a hairpin's level. A note that took its velocity from a
  * dynamic no longer in force carries it as a number. A hairpin that has lost
- * its starting level starts at the nearest one, at its first note.
+ * its starting level starts at the nearest one, at its first note. One that
+ * starts in the emptied bars, from the first time given to the second, starts
+ * after them, from its former level if that is in force there.
  */
 void keep_dynamics(const Part& source,
                    Part& part,
                    std::uint32_t first,
                    std::uint32_t last,
                    const TimeSignatureMap& time_map,
-                   const KeepsNote& keeps_note = {});
+                   const KeepsNote& keeps_note = {},
+                   const std::optional<std::pair<ScoreTime, ScoreTime>>& emptied = {});
 
 /**
  * @brief The velocity, before articulation, that a note needs without its Part's

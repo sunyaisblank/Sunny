@@ -784,7 +784,7 @@ TEST_CASE("a crescendo sounds the same before inserted bars and in each reductio
         return fixture.call("score_get_json", {{"score_id", score_id}}).at("parts");
     };
     // From p, 56, to ff, 116, over four quarters: 15 at each.
-    const std::vector<int> expected{56, 56, 56, 56, 56, 71, 86, 101, 56, 56, 56, 56};
+    const std::vector<int> expected{56, 56, 56, 56, 56, 71, 86, 101, 116, 116, 116, 116};
     REQUIRE(velocities(score_id) == expected);
     for (const auto* type : {"piano", "short", "skeleton"}) {
         INFO(type);

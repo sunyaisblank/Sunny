@@ -634,6 +634,22 @@ Result<std::pair<PitchClass, std::string>> recognize_chord(const PitchClassSet& 
 // §16.1.6 Chord to Roman Numeral
 // =============================================================================
 
+PitchClass
+chord_root_in_key(PitchClass root, std::string_view quality, PitchClass key_root, bool is_minor) {
+    const auto intervals = chord_quality_intervals(quality);
+    if (!intervals) return root;
+    const auto first_held = [&](std::initializer_list<int> degrees, int spacing) {
+        for (const int degree : degrees)
+            if ((key_root + degree - root + 24) % spacing == 0)
+                return PitchClass::wrapped(key_root + degree);
+        return root;
+    };
+    if (*intervals == QUALITY_INTERVALS.at("dim7")) return first_held({11, 6, 1}, 3);
+    if (*intervals == QUALITY_INTERVALS.at("augmented"))
+        return is_minor ? first_held({3, 0, 5, 2}, 4) : first_held({0, 7, 5, 2}, 4);
+    return root;
+}
+
 Result<std::string> chord_to_numeral(PitchClass chord_root,
                                      std::string_view quality,
                                      PitchClass key_root,

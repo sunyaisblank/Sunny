@@ -434,9 +434,13 @@ std::vector<Source> notes_of(const Score& score) {
 /// A note by its event and its index there.
 using NoteId = std::pair<std::uint64_t, std::size_t>;
 
-/// The note that states the dynamic a hairpin starts from: the latest marking in the
-/// Part at or before its start, if there is one (§9.5).
-std::optional<NoteId> starting_mark(const Part& part, ScoreTime start) {
+/// What gives the dynamic that a hairpin starts from (§9.5): the latest marking in the
+/// Part at or before its start, or the hairpin that has ended since and left its level.
+struct StartingLevel {
+    std::optional<NoteId> mark;
+    const Hairpin* hairpin = nullptr;
+};
+StartingLevel starting_level(const Part& part, ScoreTime start) {
     std::optional<NoteId> owner;
     ScoreTime latest = SCORE_START;
     for (const auto& measure : part.measures)
@@ -451,7 +455,15 @@ std::optional<NoteId> starting_mark(const Part& part, ScoreTime start) {
                         latest = at;
                     }
             }
-    return owner;
+    const Hairpin* last = nullptr;
+    for (const auto& hairpin : part.hairpins)
+        // It leaves a level only if no dynamic is stated in it, and then the latest
+        // marking stands no later than its start.
+        if (hairpin.end <= start && (!owner || latest <= hairpin.start) &&
+            (!last || last->end < hairpin.end))
+            last = &hairpin;
+    if (last) return {std::nullopt, last};
+    return {owner, nullptr};
 }
 
 /// What an operation claims to change about one note.
@@ -500,12 +512,15 @@ bool pedal_lost(const Score& score, const Source& note, const std::set<std::uint
 /// ahead of a hairpin come with their own allowance.
 int hairpin_allowance(const Source& source,
                       const std::function<bool(NoteId)>& gone,
-                      const std::function<int(ScoreTime)>& added = {}) {
+                      const std::function<int(ScoreTime)>& added = {},
+                      const std::function<bool(const Hairpin&)>& cut = {},
+                      bool start_cut = false) {
     if (!source.hairpin) return 0;
     const auto start = source.hairpin->start;
-    const auto owner = starting_mark(source.part, start);
+    const auto [owner, before] = starting_level(source.part, start);
+    const bool lost = start_cut || (owner && gone(*owner)) || (before && cut && cut(*before));
     const int extra = added ? added(start) : 0;
-    if (extra == ANY || (extra == 0 && !(owner && gone(*owner)))) return extra;
+    if (extra == ANY || (extra == 0 && !lost)) return extra;
     std::optional<ScoreTime> opening;
     bool stated = false;
     for (const auto& measure : source.part.measures)
@@ -662,8 +677,9 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
         case 3: {
             // §11.3: what stood in the bars goes, and the notes that stay keep their
             // velocities. A hairpin that ended in the bars is cut within 8, one that goes on
-            // after them is squeezed, and one that starts in them starts again at the splice
-            // unless its level went with them. A ramp that ended in them holds its starting tempo.
+            // after them is squeezed, and one that starts in them starts after them, from its
+            // former level or the nearest to the one it had reached. A ramp that ended in them
+            // holds its starting tempo.
             const ScoreTime splice = bar_start(bar);
             const ScoreTime resume = bar_start(bar + count);
             const auto deleted = [=](ScoreTime time) { return time >= splice && time < resume; };
@@ -680,36 +696,29 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
             edit.moved = [=](ScoreTime time) {
                 return time < splice ? time : ScoreTime{time.bar - count, time.beat};
             };
-            // Whether the level a hairpin starts from is further from the one in force before
-            // the bars than from the nearest level of all.
-            const auto level_lost = [=](const Part& part, ScoreTime start) {
-                const auto velocity = [&](std::optional<NoteId> mark) {
-                    if (!mark) return int{default_velocity(DynamicLevel::mf)};
-                    for (const auto& measure : part.measures)
-                        for (const auto& voice : measure.voices)
-                            for (const auto& event : voice.events)
-                                if (event.id.value == mark->first)
-                                    return int{default_velocity(
-                                        *marking(event.as_note_group()->notes[mark->second]))};
-                    return 0;
-                };
-                const int before = bar == 1
-                                       ? int{default_velocity(DynamicLevel::mf)}
-                                       : velocity(starting_mark(part, {bar - 1, Beat{23, 24}}));
-                const int level = velocity(starting_mark(part, start));
-                int nearest = ANY;
-                for (int rung = 0; rung < 10; ++rung)
-                    nearest = std::min(
-                        nearest,
-                        std::abs(int{default_velocity(static_cast<DynamicLevel>(rung))} - level));
-                return std::abs(before - level) > nearest;
+            // A hairpin that starts in the bars starts again, and may then end at another
+            // level than the dynamic stated in it, from which a later one starts.
+            const auto restarted = [=](const Source& note) {
+                return note.hairpin &&
+                       std::ranges::any_of(note.part.hairpins, [&](const Hairpin& hairpin) {
+                           return deleted(hairpin.start) && hairpin.start <= note.hairpin->start &&
+                                  (&hairpin == note.hairpin || hairpin.end > resume);
+                       });
             };
             edit.claims = [=](const Source& note) {
                 Claim claim = removes(gone)(note);
+                claim.velocity = hairpin_allowance(
+                    note,
+                    all_of(gone),
+                    {},
+                    [&](const Hairpin& hairpin) {
+                        return splice < hairpin.end && hairpin.end <= resume;
+                    },
+                    restarted(note));
                 if (note.hairpin) {
                     const auto [start, end] = std::pair{note.hairpin->start, note.hairpin->end};
                     if (start < splice && splice < end) claim.velocity = end <= resume ? 8 : ANY;
-                    if (deleted(start) && !level_lost(note.part, start)) claim.velocity = ANY;
+                    if (deleted(start)) claim.velocity = ANY;
                 }
                 // A ramp that ends where the bars go stays if the tempo it reaches does.
                 claim.tempo = bar > 1 && note.at < splice &&
@@ -920,7 +929,10 @@ TEST_CASE("an edit changes the sound of nothing that it does not name",
                     .has_value();
             };
             edit.claims = [=](const Source& note) {
-                return Claim{.velocity = in_region(note) ? ANY : 0};
+                // Its level stays in force after it (§9.5).
+                Claim claim = states(from, until, chosen)(note);
+                if (in_region(note)) claim.velocity = ANY;
+                return claim;
             };
             break;
         }

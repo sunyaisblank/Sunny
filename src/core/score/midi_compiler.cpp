@@ -125,6 +125,14 @@ auto nearest_rung(double velocity) {
     });
 }
 
+/// One step up or down the ladder from the nearest rung.
+DynamicLevel next_level(DynamicLevel start, HairpinType type) {
+    auto rung = nearest_rung(static_cast<double>(default_velocity(start)));
+    if (type == HairpinType::Crescendo && std::next(rung) != DYNAMIC_LADDER.end()) ++rung;
+    if (type == HairpinType::Diminuendo && rung != DYNAMIC_LADDER.begin()) --rung;
+    return *rung;
+}
+
 DynamicLevel hairpin_start_level(const Part& part, const Hairpin& hairpin) {
     return query_dynamics_at(part, hairpin.start).value_or(DynamicLevel::mf);
 }
@@ -527,20 +535,55 @@ DynamicLevel detail::nearest_level(double velocity) {
 }
 
 DynamicLevel detail::hairpin_target(const Part& part, const Hairpin& hairpin) {
-    if (hairpin.target) return *hairpin.target;
-    auto rung =
-        nearest_rung(static_cast<double>(default_velocity(hairpin_start_level(part, hairpin))));
-    if (hairpin.type == HairpinType::Crescendo && std::next(rung) != DYNAMIC_LADDER.end()) ++rung;
-    if (hairpin.type == HairpinType::Diminuendo && rung != DYNAMIC_LADDER.begin()) --rung;
-    return *rung;
+    return hairpin.target ? *hairpin.target
+                          : next_level(hairpin_start_level(part, hairpin), hairpin.type);
+}
+
+std::vector<detail::HairpinLevel> detail::hairpin_levels(const Part& part) {
+    std::vector<HairpinLevel> result;
+    std::vector<const Hairpin*> hairpins;
+    for (const auto& hairpin : part.hairpins)
+        if (hairpin.start < hairpin.end) hairpins.push_back(&hairpin);
+    if (hairpins.empty()) return result;
+    std::ranges::stable_sort(hairpins, {}, [](const Hairpin* hairpin) { return hairpin->start; });
+
+    std::vector<std::pair<ScoreTime, DynamicLevel>> stated;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            for (const auto& event : voice.events)
+                if (const auto* group = event.as_note_group())
+                    for (const auto& note : group->notes)
+                        if (const auto level = note.dynamic ? note.dynamic : note.velocity.written)
+                            stated.emplace_back(ScoreTime{measure.bar_number, event.offset},
+                                                *level);
+    std::ranges::stable_sort(stated, {}, &std::pair<ScoreTime, DynamicLevel>::first);
+
+    for (const auto* hairpin : hairpins) {
+        const auto after = std::ranges::upper_bound(
+            stated, hairpin->start, {}, &std::pair<ScoreTime, DynamicLevel>::first);
+        if (after != stated.end() && after->first < hairpin->end) continue;
+        if (hairpin->target) {
+            result.push_back({hairpin->end, *hairpin->target});
+            continue;
+        }
+        auto start = DynamicLevel::mf;
+        const bool marked = after != stated.begin();
+        if (marked) start = std::prev(after)->second;
+        if (!result.empty() && (!marked || std::prev(after)->first < result.back().end))
+            start = result.back().level;
+        result.push_back({hairpin->end, next_level(start, hairpin->type)});
+    }
+    return result;
 }
 
 double detail::hairpin_velocity(const Part& part,
                                 const Hairpin& hairpin,
                                 ScoreTime position,
                                 const TimeSignatureMap& time_map) {
-    const auto start = static_cast<double>(default_velocity(hairpin_start_level(part, hairpin)));
-    const auto target = static_cast<double>(default_velocity(hairpin_target(part, hairpin)));
+    const auto level = hairpin_start_level(part, hairpin);
+    const auto start = static_cast<double>(default_velocity(level));
+    const auto target = static_cast<double>(
+        default_velocity(hairpin.target.value_or(next_level(level, hairpin.type))));
     return start + hairpin_ratio(hairpin, position, time_map) * (target - start);
 }
 
@@ -921,21 +964,19 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
                 }
             }
 
-            DynamicLevel current_dynamic = DynamicLevel::mf;
+            detail::VoiceDynamics dynamics(part);
 
             for (std::size_t fi = 0; fi < flat.size(); ++fi) {
                 const auto& fn = flat[fi];
                 const NoteGroup& ng = *fn.ng;
+                dynamics.reach(fn.position);
 
                 for (std::size_t ni = 0; ni < ng.notes.size(); ++ni) {
                     const Note& note = ng.notes[ni];
 
                     // Update the running semantic dynamic tracker. A numeric
                     // explicit velocity does not change later score dynamics.
-                    if (note.dynamic)
-                        current_dynamic = *note.dynamic;
-                    else if (note.velocity.written)
-                        current_dynamic = *note.velocity.written;
+                    dynamics.read(note);
 
                     // A tied continuation has no new attack, but a semantic
                     // dynamic stored at its position still governs later
@@ -992,7 +1033,7 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
                     std::int64_t dur_ticks = absolute_beat_to_tick(*sounding_end, ppq) - start_tick;
 
                     double velocity_value = resolve_dynamic_velocity(
-                        note, current_dynamic, part, fn.position, score.time_map);
+                        note, dynamics.level(), part, fn.position, score.time_map);
                     long double duration_scale = 1.0L;
                     if (note.articulation) {
                         const auto mapping =
@@ -1124,16 +1165,14 @@ Result<NoteEventResult> compile_to_note_events(const Score& score) {
                 }
             }
 
-            DynamicLevel current_dynamic = DynamicLevel::mf;
+            detail::VoiceDynamics dynamics(part);
             for (std::size_t flat_index = 0; flat_index < flat.size(); ++flat_index) {
                 const auto& flat_note = flat[flat_index];
+                dynamics.reach(flat_note.position);
                 for (std::size_t note_index = 0; note_index < flat_note.ng->notes.size();
                      ++note_index) {
                     const Note& note = flat_note.ng->notes[note_index];
-                    if (note.dynamic)
-                        current_dynamic = *note.dynamic;
-                    else if (note.velocity.written)
-                        current_dynamic = *note.velocity.written;
+                    dynamics.read(note);
 
                     if (ties.continues({flat_note.event_id.value, note_index})) continue;
 
@@ -1176,7 +1215,7 @@ Result<NoteEventResult> compile_to_note_events(const Score& score) {
                     }
 
                     NoteEventArticulationProjection articulation{resolve_dynamic_velocity(
-                        note, current_dynamic, part, flat_note.position, score.time_map)};
+                        note, dynamics.level(), part, flat_note.position, score.time_map)};
                     if (note.articulation) {
                         const auto mapping =
                             part.definition.rendering.articulation_map.find(*note.articulation);

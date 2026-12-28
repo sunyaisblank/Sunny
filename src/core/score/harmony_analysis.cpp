@@ -137,7 +137,8 @@ derive_for_range(const Score& score, std::uint32_t start_bar, std::uint32_t end_
         auto recognised = recognize_chord(pcs);
 
         if (recognised) {
-            auto& [root, quality] = *recognised;
+            const auto& quality = recognised->second;
+            const auto root = chord_root_in_key(recognised->first, quality, key_root, minor);
             ann.chord = build_voicing(root, quality, midi_notes);
 
             auto numeral = chord_to_numeral(root, quality, key_root, scale_ints, minor);

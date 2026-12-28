@@ -270,7 +270,7 @@ struct CollectedNote {
 };
 
 /// The dynamic in force in each source Voice.
-using SourceDynamics = std::map<std::pair<PartId, std::uint8_t>, DynamicLevel>;
+using SourceDynamics = std::map<std::pair<PartId, std::uint8_t>, detail::VoiceDynamics>;
 
 std::optional<DynamicLevel> stated_dynamic(const Note& note) {
     return note.dynamic ? note.dynamic : note.velocity.written;
@@ -283,15 +283,20 @@ std::vector<CollectedNote> collect_notes(const Score& score,
                                          SourceDynamics& dynamics) {
     std::vector<CollectedNote> notes;
     for (const auto& voice : measure.voices) {
-        auto& level =
-            dynamics.try_emplace({part.id, voice.voice_index}, DynamicLevel::mf).first->second;
+        const std::pair key{part.id, voice.voice_index};
+        auto found = dynamics.find(key);
+        if (found == dynamics.end())
+            found = dynamics.emplace(key, detail::VoiceDynamics(part)).first;
+        auto& current = found->second;
         for (const auto& event : voice.events) {
             const auto* ng = event.as_note_group();
             if (!ng) continue;
+            const ScoreTime position{measure.bar_number, event.offset};
+            current.reach(position);
             for (auto note : ng->notes) {
-                level = stated_dynamic(note).value_or(level);
-                const auto velocity = detail::standalone_velocity(
-                    score, part, note, level, ScoreTime{measure.bar_number, event.offset});
+                current.read(note);
+                const auto velocity =
+                    detail::standalone_velocity(score, part, note, current.level(), position);
                 // Merged voices have no lyric lane and no glissando partner.
                 note.lyrics.clear();
                 if (note.articulation == ArticulationType::GlissandoStart ||

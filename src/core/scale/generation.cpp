@@ -34,10 +34,7 @@ generate_scale_notes(PitchClass root_pc, std::span<const Interval> intervals, in
 
     for (Interval interval : intervals) {
         auto note = MidiNote::from_int(base + interval);
-        if (!note) {
-            // Skip notes outside MIDI range
-            continue;
-        }
+        if (!note) return std::unexpected(ErrorCode::ScaleGenerationFailed);
         notes.push_back(*note);
     }
 

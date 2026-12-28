@@ -782,7 +782,7 @@ The velocity ranges above are defaults; they are configurable per score and per 
 | `type` | `HairpinType` | `Crescendo` or `Diminuendo` |
 | `target` | `Option<DynamicLevel>` | Target dynamic at the end (if specified) |
 
-Hairpins are stored on the Part (not on individual notes) because they span multiple events. During velocity resolution, any active hairpin linearly interpolates between the starting dynamic and the target (or, if no target is specified, increases/decreases by one dynamic step).
+Hairpins are stored on the Part (not on individual notes) because they span multiple events. During velocity resolution, any active hairpin linearly interpolates between the starting dynamic and the target (or, if no target is specified, increases/decreases by one dynamic step). The dynamic it ends at stays in force after it (§9.5).
 
 #### 4.5.6 GraceType
 
@@ -1371,8 +1371,8 @@ What ends exactly at a boundary does not cross it:
 
 A view keeps the attack velocities (§9.5) of the notes it retains:
 
-- Outside a hairpin they are exact. A note that takes its velocity from a dynamic stated in an omitted
-  bar carries that velocity as a numeric value. No dynamic mark is added for it.
+- Outside a hairpin they are exact. A note that takes its velocity from a dynamic stated, or left by a
+  hairpin, in an omitted bar carries that velocity as a numeric value. No dynamic mark is added for it.
 - A hairpin cut at its end takes as target the level from `pppp` to `ffff` nearest to the velocity it
   has reached there, the softer of two equally near. One cut at its start states its target, even
   where the source left it implied. An export shows that target.
@@ -1787,15 +1787,18 @@ signed 64-bit `Beat` domain and never uses an approximate rational conversion.
 
 1. **Base velocity**: Choose, in order, `Note.dynamic`, `Note.velocity.written`, an explicit
    numeric `Note.velocity.value` in 1–127, or the most recent semantic dynamic in the voice
-   (default `mf`). Numeric zero is the unresolved sentinel and does not replace the semantic
-   default.
+   (default `mf`). A hairpin that has ended leaves its ending dynamic in force in every Voice of
+   its Part from its end until the next marking, as the exported score shows it. If a dynamic is
+   stated in the hairpin after its start, that dynamic governs what follows instead. Numeric zero is
+   the unresolved sentinel and does not replace the semantic default.
 
 2. **Hairpin adjustment**: If a Hairpin is active at the note's time position, interpolate linearly
    in exact cumulative whole-note time between the starting dynamic's velocity and the ending
    dynamic's velocity. If no target is stored, Crescendo/Diminuendo moves one step up/down the
    continuous `pppp`…`ffff` ladder; attack-shaped dynamics choose the nearest ladder level first.
    The starting dynamic is the chronologically latest semantic marking at or before the hairpin's
-   start across the Part's voices (default `mf`). The Part-level dynamics query uses this same
+   start across the Part's voices, or the level that a hairpin ended since has left (default
+   `mf`). The Part-level dynamics query uses this same
    lookup, recognizing both `Note.dynamic` and `Note.velocity.written` with the former taking
    precedence. Earlier markings cannot override later ones through voice storage order. For
    simultaneous markings, the last marked note in canonical voice/event/note order wins. Numeric
@@ -2252,7 +2255,7 @@ takes its velocity from a dynamic or a hairpin.
 | `ModifyReleaseVelocity` | event_id, note_index, new_release_velocity | Changes Note Off velocity in `[0,127]` |
 | `SetArticulation` | event_id, note_index, articulation | Adds or changes an articulation |
 | `SetDynamic` | part_id, position, dynamic_level | Inserts a dynamic marking for the whole chord |
-| `InsertHairpin` | part_id, start, end, type, target | Inserts a crescendo/diminuendo |
+| `InsertHairpin` | part_id, start, end, type, target | Inserts a crescendo/diminuendo; its ending dynamic stays in force after it (§9.5) |
 | `SetTie` | event_id, note_index, tied | Sets or clears a tie forward |
 | `TransposeEvent` | event_id, interval | Transposes all notes by a diatonic interval |
 
@@ -2261,7 +2264,7 @@ takes its velocity from a dynamic or a hairpin.
 | Operation | Parameters | Effect |
 |-----------|-----------|--------|
 | `InsertMeasure` | after_bar, count | Inserts positive-count empty measures after an existing bar; shifts all nested points/spans, leaves what ends at the insertion point before the new bars (§4.7) and recomputes exact incoming ramp durations. Where a Linear transition ends there, an Immediate event of the same tempo opens the bar that moves. A tie across the point rejects |
-| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A transition that ends at the splice stays if the bar that follows has the tempo it reaches. A tie into the deleted bars stays only if the note that follows them was tied from them. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target, and one that starts in the deleted bars starts again at the splice. Notes and hairpins after the splice keep the dynamic they had, by the rule of §11.1 |
+| `DeleteMeasure` | bar, count | Removes a proper subset of measures; clips/collapses crossing spans, repairs endpoints and ties, moves marks at the Score end and at the start of the deleted bars (§4.7), clips harmonic durations to the next annotation and the score end, and materialises exact splice state for global maps. Removing the destination of a Linear tempo transition reports `MUT1`: the bars before the splice hold its starting tempo. A transition that ends at the splice stays if the bar that follows has the tempo it reaches. A tie into the deleted bars stays only if the note that follows them was tied from them. A hairpin that starts before the deleted bars and ends in them, or at their end, takes as target the level nearest to the velocity it has reached at the splice (§8.2.5), so the notes before the splice stay within 8 of their velocities. Any other hairpin keeps its target, and one that starts in the deleted bars and ends after them starts at the splice, from its former level if that is in force there and else from the level nearest to the velocity it has reached. One that lies in the deleted bars goes. Notes and hairpins after the splice keep the dynamic they had, by the rule of §11.1 |
 | `SetTimeSignature` | bar, time_signature | Retiles rest coverage until the next meter entry and recomputes incoming ramp durations; marks at the Score end move with it (§4.7), and clipping other musical/point content rejects atomically. A hairpin over a changed bar keeps its ends, so its velocities follow the new lengths |
 | `SetKeySignature` | position, key_signature | Updates an in-score/in-meter key point and rejects an invalid resulting key identity |
 | `AddVoice` | part, bar | Adds a new voice to a measure |

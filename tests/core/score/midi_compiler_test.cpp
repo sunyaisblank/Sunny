@@ -188,6 +188,55 @@ TEST_CASE("part dynamics and hairpins use the latest marking across voices",
     }
 }
 
+TEST_CASE("a hairpin leaves its ending dynamic in force", "[score][midi][note-events][hairpin]") {
+    // p is 56, mp 72, mf 88, f 104.
+    auto score = make_compilable_score(6);
+    for (std::uint32_t bar = 0; bar < 6; ++bar)
+        place_whole_note(score, 0, bar, C4);
+    const auto note = [&](std::uint32_t bar) -> Note& {
+        return std::get<NoteGroup>(score.parts[0].measures[bar - 1].voices[0].events[0].payload)
+            .notes[0];
+    };
+    const auto check = [&](std::vector<int> expected) {
+        const auto midi = compile_to_midi(score, 480);
+        const auto events = compile_to_note_events(score);
+        REQUIRE(midi);
+        REQUIRE(events);
+        std::vector<int> heard;
+        std::vector<int> rendered;
+        for (const auto& entry : midi->midi.notes)
+            heard.push_back(entry.velocity);
+        for (const auto& entry : events->events)
+            rendered.push_back(static_cast<int>(entry.velocity));
+        CHECK(heard == expected);
+        CHECK(rendered == expected);
+    };
+    const auto bar = [](std::uint32_t number) { return ScoreTime{number, Beat::zero()}; };
+    note(1).dynamic = DynamicLevel::p;
+    auto& hairpins = score.parts[0].hairpins;
+    hairpins.push_back(Hairpin{bar(1), bar(3), HairpinType::Crescendo, DynamicLevel::f});
+    SECTION("until the next marking") {
+        note(5).dynamic = DynamicLevel::p;
+        check({56, 80, 104, 104, 56, 56});
+        CHECK(query_dynamics_at(score.parts[0], bar(4)) == DynamicLevel::f);
+        CHECK(query_dynamics_at(score.parts[0], bar(2)) == DynamicLevel::p);
+    }
+    SECTION("unless a note there states one") {
+        note(3).velocity.written = DynamicLevel::mp;
+        check({56, 80, 72, 72, 72, 72});
+    }
+    SECTION("or one is stated in it") {
+        note(2).dynamic = DynamicLevel::mp;
+        check({56, 80, 72, 72, 72, 72});
+    }
+    SECTION("from which the next one starts") {
+        // Without targets: p to mp, then back to p.
+        hairpins[0].target.reset();
+        hairpins.push_back(Hairpin{bar(3), bar(5), HairpinType::Diminuendo, std::nullopt});
+        check({56, 64, 72, 64, 56, 56});
+    }
+}
+
 TEST_CASE("part dynamic query preserves simultaneous marking precedence",
           "[score][query][dynamic]") {
     auto score = make_compilable_score(1);

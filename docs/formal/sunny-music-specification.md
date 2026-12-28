@@ -757,6 +757,8 @@ A degree carries at most one accidental, written `b`/`#` or `♭`/`♯`, and all
 
 The canonical numeral of a chord takes its case from the 3rd, uppercase if there is none, and the suffix of its quality. The grammar has no suffix for suspended, added-tone, sixth and power chords; their label is the degree alone, and does not recover the quality.
 
+Any note of a diminished seventh or an augmented triad can be its root. In a key, a diminished seventh stands on the leading tone, the raised fourth or the raised tonic, whichever it holds. An augmented triad stands on the first that it holds of tonic, dominant, subdominant and second degree, and in minor on the mediant before these.
+
 **Parsing**: Given a Roman numeral string and a key context (*scale type*, *root*), the parser yields a chord instance (pitch class set with root).
 
 **Status**: Implemented. `harmony/roman_numeral`: full §6.2 BNF grammar including chromatic alterations, Neapolitan, extensions, and figured bass inversion suffixes.

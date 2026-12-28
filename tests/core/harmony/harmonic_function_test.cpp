@@ -212,16 +212,15 @@ TEST_CASE("Harmonic-function edge cases", "[harmony][core]") {
     SECTION("Single note") {
         PitchClassSet single = {0};
         auto analysis = analyze_chord_function(single, 0, false);
-        // Should handle gracefully
-        REQUIRE(analysis.root == 0);
+        CHECK(analysis.root == 0);
+        CHECK(analysis.quality == "unknown");
     }
 
     SECTION("Power chord (no third)") {
         PitchClassSet power = {0, 7}; // C, G
         auto analysis = analyze_chord_function(power, 0, false);
-        // Quality depends on implementation
-        REQUIRE((analysis.quality == "power" || analysis.quality == "sus" ||
-                 analysis.quality == "unknown"));
+        CHECK(analysis.quality == "power");
+        CHECK(analyze_chord_function(PitchClassSet{0, 5, 7}, 0, false).quality != "power");
     }
 }
 
@@ -286,4 +285,60 @@ TEST_CASE("the chord root is the tone with the best stack of thirds", "[harmony]
     // B D F A stacks on B; on D the B would be a sixth.
     CHECK(analyze_chord_function({2, 5, 9, 11}, 0, false).root == 11);
     CHECK(analyze_chord_function({2, 7, 11}, 0, false).root == 7);
+}
+
+// Music specification 6.2: case from the third, uppercase without one, then the
+// suffix of the quality. A diminished seventh or augmented triad takes the root
+// that the key gives it.
+TEST_CASE("analyze_chord_function writes the canonical numeral", "[harmony][core]") {
+    struct Case {
+        PitchClassSet chord;
+        PitchClass key;
+        bool minor;
+        std::string numeral;
+        int root;
+    };
+    const Case cases[] = {
+        {{0, 4, 7, 11}, 0, false, "Imaj7", 0},
+        {{7, 11, 2, 5}, 0, false, "V7", 7},
+        {{0, 3, 7, 11}, 0, false, "imaj7", 0},
+        {{2, 5, 8, 0},
+         0,
+         false,
+         "ii\xC3\xB8"
+         "7",
+         2},
+        {{11, 2, 5, 8},
+         0,
+         false,
+         "vii\xC2\xB0"
+         "7",
+         11},
+        {{6, 9, 0, 3},
+         0,
+         false,
+         "#iv\xC2\xB0"
+         "7",
+         6},
+        {{8, 11, 2, 5},
+         9,
+         true,
+         "vii\xC2\xB0"
+         "7",
+         8},
+        {{0, 4, 8}, 0, false, "I+", 0},
+        {{7, 11, 3}, 0, false, "V+", 7},
+        {{0, 4, 8}, 9, true, "III+", 0},
+        {{0, 4, 8, 10}, 0, false, "I+7", 0},
+        {{0, 4, 8, 11}, 0, false, "I+maj7", 0},
+        {{0, 5, 7}, 0, false, "I", 0},
+        {{0, 7}, 0, false, "I", 0},
+        {{0, 4, 6, 10}, 0, false, "I", 0},
+    };
+    for (const auto& c : cases) {
+        INFO("expected " << c.numeral);
+        const auto analysis = analyze_chord_function(c.chord, c.key, c.minor);
+        CHECK(analysis.numeral == c.numeral);
+        CHECK(static_cast<int>(analysis.root) == c.root);
+    }
 }

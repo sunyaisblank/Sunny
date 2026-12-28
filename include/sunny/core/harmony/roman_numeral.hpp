@@ -173,6 +173,20 @@ generate_chord(PitchClass root, std::string_view quality, int octave = 4);
 [[nodiscard]] Result<std::pair<PitchClass, std::string>> recognize_chord(const PitchClassSet& pcs);
 
 /**
+ * @brief The root that a recognised chord has in a key
+ *
+ * Any note of a diminished seventh or an augmented triad can be its root. A
+ * diminished seventh stands on the leading tone, the raised fourth or the
+ * raised tonic, whichever it holds; an augmented triad on the first of tonic,
+ * dominant, subdominant and second degree that it holds, or in minor on the
+ * mediant if it holds it. Every other chord keeps its root.
+ */
+[[nodiscard]] PitchClass chord_root_in_key(PitchClass root,
+                                           std::string_view quality,
+                                           PitchClass key_root,
+                                           bool is_minor = false);
+
+/**
  * @brief Generate roman numeral string from chord in a key (§16.1.6)
  *
  * Reverse of generate_chord_from_numeral: given a chord root, quality and key

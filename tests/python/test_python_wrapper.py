@@ -58,6 +58,8 @@ class TestTheoryEngine:
         from sunny import TheoryEngine
 
         assert TheoryEngine().get_scale_notes("C", "major") == [60, 62, 64, 65, 67, 69, 71]
+        assert TheoryEngine().get_scale_notes("Cb", "major")[0] == 59
+        assert TheoryEngine().get_scale_notes("B#", "major")[0] == 72
 
     def test_engine_creation(self, theory_engine):
         """Verify TheoryEngine can be created."""
