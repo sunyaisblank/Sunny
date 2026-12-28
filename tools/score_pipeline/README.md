@@ -78,6 +78,8 @@ again). A decision records who, when and the hash of the score. Changing the sco
    multi-page TIFF.
 2. **Classify** each page: printed, uncertain, handwritten, other notation, text, blank; vector or scan; resolution.
 3. **Prepare**: turn upright, split two facing pages, level (2.5° and over), cut scanner edges, stretch faint pages.
+   Faintness is judged from ink against paper, the stretch never darkens paper, and a page with too little ink to
+   judge is left as it is. Light-on-dark scans are not inverted.
    Each step is recorded so that a bar maps back to a place on the original page.
 4. **Group**: pages joined in order; a text page starts a new item, as does a movement start that the source record
    or a reviewer names. Parts are joined where bar counts agree and are flagged if rehearsal marks, keys, metres or
@@ -86,7 +88,9 @@ again). A decision records who, when and the hash of the score. Changing the sco
    A read lost to a passing fault (graphics memory) is tried again after a wait, a set number of times. Any other
    page that gave nothing is not; to read it afresh, turn it by 0° on the review page.
 6. **Check** and repair: bar lengths, keys, range, clefs, bar counts. Keys are flagged, never changed. The engine's
-   own output is kept beside the repaired one with a list of changes.
+   own output is kept beside the repaired one with a list of changes. A bar whose notes do not move is written back
+   element by element; in a changed bar, directions, harmonies, clef changes and other elements stay with the note
+   they stood before, or at their time, and anything that cannot is named in the list.
 7. **Decide**. 8. **Ingest** in `ingest_batch` requests under 4 MiB; a tag `sp:<hash>` stops repeats.
 
 Outcomes: `ACCEPTED`, `REVIEW`, `UNREADABLE`, `REFUSED`, `DUPLICATE`. Bar states `consistent`, `repaired` and

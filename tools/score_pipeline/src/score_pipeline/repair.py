@@ -73,38 +73,74 @@ class Event:
 
 
 class Bar:
-    """One measure of one part, parsed into voices."""
+    """One measure of one part, parsed into voices.
+
+    Nothing is left out. `head` holds what opens the bar (print, attributes, a left barline) and `tail`
+    its closing barline. Any other element that is not a note goes with the note written straight
+    after it (`Event.pre`, as (time, element)); with no such note it keeps its time (`marks`, as
+    (time, element), the time None for the end of the bar).
+    """
 
     def __init__(self, m, div):
         self.number = m.get("number")
-        self.head, self.tail, self.voices = [], [], {}
+        self.attrib = dict(m.attrib)
+        self.head, self.tail, self.voices, self.marks = [], [], {}, []
         self.div = div
-        pos, last, pending, seen = F(0), None, [], False
-        for ch in m:
+        self.source = list(m)
+        pos, end, last, pending, seen = F(0), F(0), None, [], False
+        for ch in self.source:
             if ch.tag == "attributes" and ch.findtext("divisions"):
                 div = self.div = int(float(ch.findtext("divisions")))
+            in_divisions(ch, div)
             if ch.tag == "note":
                 seen = True
                 key = (ch.findtext("staff") or "1", ch.findtext("voice") or "1")
-                dur = F(int(float(ch.findtext("duration") or 0)), div)
+                dur = F(int(float(ch.findtext("duration") or 0)), DIV)
                 if ch.find("chord") is not None and last is not None:
                     last.notes.append(ch)
+                    last.pre += pending
+                    pending = []
                     continue
                 last = Event(pos, dur, [ch], pending)
                 pending = []
                 self.voices.setdefault(key, []).append(last)
                 pos += dur
-            elif ch.tag == "backup":
-                pos -= F(int(float(ch.findtext("duration"))), div)
-            elif ch.tag == "forward":
-                pos += F(int(float(ch.findtext("duration"))), div)
-            elif ch.tag == "barline":
-                self.tail.append(ch)
+                end = max(end, pos)
+            elif ch.tag in ("backup", "forward"):
+                self.marks += pending
+                pending = []
+                step = F(int(float(ch.findtext("duration"))), DIV)
+                pos += step if ch.tag == "forward" else -step
+                end = max(end, pos)
+            elif ch.tag == "barline" and ch.get("location") != "middle":
+                (self.head if ch.get("location") == "left" else self.tail).append(ch)
             elif ch.tag in ("print", "attributes") and not seen:
                 self.head.append(ch)
-            elif ch.tag == "attributes":
-                pending.append(ch)
+            else:
+                pending.append((pos, ch))
+        self.marks = [(None if t == end else t, el) for t, el in self.marks + pending]
         self.changes, self.doubts = [], []
+        self.read = self.layout()
+
+    @classmethod
+    def made(cls, number, div, changes=(), doubts=()):
+        """A bar that the repair puts together itself."""
+        b = cls.__new__(cls)
+        b.number, b.div, b.attrib, b.source, b.read = number, div, {}, None, None
+        b.head, b.tail, b.voices, b.marks = [], [], {}, []
+        b.changes, b.doubts = list(changes), list(doubts)
+        return b
+
+    def layout(self):
+        """What decides whether the bar can be written back element by element."""
+        return (
+            tuple(map(id, self.head + self.tail)),
+            tuple(
+                (k, e.onset, e.dur, tuple(map(id, e.notes)))
+                for k, evs in sorted(self.voices.items())
+                for e in evs
+            ),
+        )
 
     def new_system(self):
         return any(h.tag == "print" and h.get("new-system") == "yes" for h in self.head)
@@ -112,6 +148,27 @@ class Bar:
     def length(self, key):
         evs = self.voices[key]
         return max((e.onset + e.dur for e in evs), default=F(0))
+
+
+def in_divisions(element, div):
+    """Restate every length inside an element of a bar in DIV parts of a quarter note."""
+    if not isinstance(element.tag, str):
+        return
+    for d in element.iter("divisions"):
+        d.text = str(DIV)
+    if div == DIV:
+        return
+    for d in element.iter("duration", "offset"):
+        d.text = str(round(float(d.text) * DIV / div))
+
+
+def named(element) -> str:
+    if not isinstance(element.tag, str):
+        return "a comment"
+    inside = element.find("direction-type/*")
+    if element.tag == "attributes":
+        inside = element[0] if len(element) else None
+    return element.tag + ("" if inside is None else " (%s)" % inside.tag)
 
 
 # ---------------------------------------------------------------- staff structure
@@ -133,13 +190,22 @@ def unfold_split_staff(bars, clefs, report):
             continue
         second = []
         for b in system:
-            c = Bar.__new__(Bar)
-            c.number, c.head, c.tail, c.div = b.number, [], [], b.div
-            c.voices = {("1", k[1]): b.voices.pop(k) for k in list(b.voices) if k[0] == "2"}
-            c.changes, c.doubts = (
-                ["second staff of a falsely split staff, written after the first"],
-                [],
+            c = Bar.made(
+                b.number, b.div, ["second staff of a falsely split staff, written after the first"]
             )
+            c.voices = {("1", k[1]): b.voices.pop(k) for k in list(b.voices) if k[0] == "2"}
+            lower = [x for x in b.marks if x[1].findtext("staff") == "2"]
+            b.marks = [x for x in b.marks if x not in lower]
+            c.marks = lower
+            for t, el in lower + [x for evs in c.voices.values() for e in evs for x in e.pre]:
+                if el.tag != "attributes" and el.find("staff") is not None:
+                    el.find("staff").text = "1"
+            for evs in c.voices.values():
+                for e in evs:
+                    for x in [x for x in e.pre if x[1].find("clef") is not None]:
+                        # its notes are moved to the first staff's clef below
+                        e.pre.remove(x)
+                        c.changes.append("could not keep a clef change of the second staff")
             shift = 0
             a, s = clefs.get("1"), clefs.get("2")
             if a in MIDDLE and s in MIDDLE:
@@ -370,12 +436,12 @@ def realign_by_position(parts, report):
 
 
 def recut(chunk, cuts):
-    out = []
-    for i in range(len(cuts) + 1):
-        b = Bar.__new__(Bar)
-        b.number, b.head, b.tail, b.div = chunk[0].number, [], [], chunk[0].div
-        b.voices, b.doubts, b.changes = {}, ["bar cut again from its horizontal position"], []
-        out.append(b)
+    out = [
+        Bar.made(
+            chunk[0].number, chunk[0].div, doubts=["bar cut again from its horizontal position"]
+        )
+        for _ in range(len(cuts) + 1)
+    ]
     out[0].head, out[-1].tail = chunk[0].head, chunk[-1].tail
     where = 0
     for old in chunk:
@@ -398,23 +464,47 @@ def recut(chunk, cuts):
         for k, evs in b.voices.items():
             pos = F(0)
             for e in evs:
+                e.pre = [(pos + t - e.onset, el) for t, el in e.pre]
                 e.onset = pos
                 if not e.grace:
                     pos += e.dur
+    keep_outside_notes(chunk, out)
     return out
 
 
+def keep_outside_notes(chunk, out):
+    """What the old bars held outside their notes goes into the bars cut from them."""
+    for i, old in enumerate(chunk):
+        events = [e for evs in old.voices.values() for e in evs]
+        holds = [b for b in out if any(e in events for evs in b.voices.values() for e in evs)]
+        first, final = (holds[0], holds[-1]) if holds else (out[0], out[-1])
+        inner = (old.head if i else []) + (old.tail if i < len(chunk) - 1 else [])
+        for el in inner:
+            if el.tag != "barline":
+                first.marks.append((F(0), el))
+            elif any(c.tag != "bar-style" for c in el):
+                first.changes.append(
+                    "could not keep %s of a bar line that was cut again" % named(el[-1])
+                )
+        for t, el in old.marks:
+            final.marks.append((None, el))
+            if t is not None:
+                final.changes.append("could not keep %s at its time: put at the end" % named(el))
+
+
 def split_bar(b, at):
-    second = Bar.__new__(Bar)
-    second.number, second.head, second.tail, second.div = b.number, [], b.tail, b.div
-    second.voices, second.doubts = {}, []
-    second.changes = ["second half of a bar of double length"]
-    b.tail = []
+    second = Bar.made(b.number, b.div, ["second half of a bar of double length"])
+    second.tail, b.tail = b.tail, []
+    second.marks = [
+        (None if t is None else t - at, el) for t, el in b.marks if t is None or t >= at
+    ]
+    b.marks = [(t, el) for t, el in b.marks if t is not None and t < at]
     for k in list(b.voices):
         late = [e for e in b.voices[k] if e.onset >= at]
         b.voices[k] = [e for e in b.voices[k] if e.onset < at]
         for e in late:
             e.onset -= at
+            e.pre = [(t - at, el) for t, el in e.pre]
         if late:
             second.voices[k] = late
     b.changes.append("first half of a bar of double length")
@@ -422,11 +512,18 @@ def split_bar(b, at):
 
 
 def join_bars(a, b):
+    whole = max(a.length(k) for k in a.voices)
     for k in a.voices:
         end = a.length(k)
         for e in b.voices[k]:
             e.onset += end
+            e.pre = [(t + end, el) for t, el in e.pre]
             a.voices[k].append(e)
+    a.marks = [(whole if t is None else t, el) for t, el in a.marks]
+    a.marks += [(None if t is None else t + whole, el) for t, el in b.marks]
+    for el in a.tail:
+        if any(c.tag != "bar-style" for c in el):
+            a.changes.append("could not keep %s of the false bar line" % named(el[-1]))
     a.tail = b.tail
     a.changes.append("joined with the next bar (false bar line)")
 
@@ -660,8 +757,10 @@ def solve_bar(wanted):
     return result
 
 
-def rebuild(evs, changes, insert):
-    seq, out = list(evs), []
+def rebuild(evs, changes, insert, marks):
+    """The voice after the changes. What stood before a rest that goes moves to the next note, or
+    into `marks` with its time."""
+    seq, out, carried = list(evs), [], []
     pos = seq[0].onset
     prev_end = pos
     template = seq[0].notes[0]
@@ -683,10 +782,13 @@ def rebuild(evs, changes, insert):
         prev_end = e.onset + e.dur
         d = changes.get(i, e.dur)
         if not e.grace and not d:
+            carried += e.pre
             continue
         e.onset, e.dur = pos, d
+        e.pre, carried = carried + e.pre, []
         out.append(e)
         pos += d
+    marks.extend(carried)
     return out
 
 
@@ -792,7 +894,7 @@ def repair_rhythm(parts, lengths):
                 b.doubts.append("%s (voice holds %s, bar %s)" % (why, end, target))
             else:
                 changes, insert, text = solution
-                b.voices[k] = rebuild(evs, changes, insert)
+                b.voices[k] = rebuild(evs, changes, insert, b.marks)
                 b.changes.extend(text)
 
 
@@ -828,50 +930,75 @@ def write_note(n, e):
 
 
 def write_bar(b, number, first):
-    m = etree.Element("measure", number=str(number))
-    for h in b.head:
-        if h.tag == "attributes":
-            d = h.find("divisions")
-            if d is not None:
-                h.remove(d)
-        m.append(h)
-    if first:
+    """The measure: element by element as read where no note moved, else written from its voices."""
+    m = etree.Element("measure", dict(b.attrib, number=str(number)))
+    if b.source is not None and b.layout() == b.read:
+        children = b.source
+    else:
+        children = written_from_voices(b)
+    for child in children:
+        if child.tag == "attributes" and not first:
+            divisions = child.find("divisions")
+            if divisions is not None:
+                child.remove(divisions)
+                if not len(child):
+                    continue
+        m.append(child)
+    if first and m.find("attributes/divisions") is None:
         att = m.find("attributes")
         if att is None:
-            att = etree.SubElement(m, "attributes")
+            att = etree.Element("attributes")
+            m.insert(sum(c.tag == "print" for c in m), att)
         d = etree.Element("divisions")
         d.text = str(DIV)
         att.insert(0, d)
-    written = F(0)
-    for vi, k in enumerate(sorted(b.voices)):
+    return m
+
+
+def written_from_voices(b) -> list:
+    out = list(b.head)
+    cursor = F(0)
+
+    def go(to):
+        nonlocal cursor
+        if to != cursor:
+            step = etree.Element("forward" if to > cursor else "backup")
+            etree.SubElement(step, "duration").text = str(int(abs(to - cursor) * DIV))
+            out.append(step)
+            cursor = to
+
+    end = F(0)
+    for k in sorted(b.voices):
         evs = b.voices[k]
         if not evs:
             continue
-        if written > 0:
-            etree.SubElement(etree.SubElement(m, "backup"), "duration").text = str(
-                int(written * DIV)
-            )
-        pos = F(0)
+        go(F(0))
         for e in evs:
-            for a in e.pre:
-                m.append(a)
-            if e.onset > pos:
-                etree.SubElement(etree.SubElement(m, "forward"), "duration").text = str(
-                    int((e.onset - pos) * DIV)
-                )
-                pos = e.onset
+            if e.onset > cursor:
+                go(e.onset)
+            for t, el in e.pre:
+                out.append(el)
+                if t != e.onset:
+                    b.changes.append(
+                        "%s kept before the same note, now %s quarters into the bar"
+                        % (named(el), e.onset)
+                    )
             for n in e.notes:
                 if not e.grace and n.find("duration") is None:
                     etree.SubElement(n, "duration")
                 if not e.grace:
                     write_note(n, e)
-                m.append(n)
+                out.append(n)
             if not e.grace:
-                pos += e.dur
-        written = pos
-    for t in b.tail:
-        m.append(t)
-    return m
+                cursor += e.dur
+        end = max(end, cursor)
+    end = max([end] + [t for t, _ in b.marks if t is not None and not b.voices])
+    for t, el in sorted(b.marks, key=lambda x: end if x[0] is None else min(x[0], end)):
+        if t is not None and t > end:
+            b.changes.append("could not keep %s at its time: put at the end" % named(el))
+        go(end if t is None else min(t, end))
+        out.append(el)
+    return out + b.tail
 
 
 SILENT = "a voice is silent for part of the bar with no rest written: a note may be missing"

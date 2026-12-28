@@ -426,6 +426,30 @@ def content_box(ink) -> tuple[int, int, int, int]:
     return left, top, right, bottom
 
 
+def stretch_faint(grey: np.ndarray) -> np.ndarray | None:
+    """The page with its contrast stretched if its print is faint against its paper, else None.
+
+    Paper is taken from the bulk of the page and ink only from pixels clearly darker than the paper
+    and its noise, so that a page with little on it is not judged by its paper alone. Paper is never
+    made darker.
+    """
+    black, lower, middle, white = (float(v) for v in np.percentile(grey, [1, 25, 50, 90]))
+    # the spread below the middle: paper at full white is cut off above it
+    noise = (middle - lower) / 0.674
+    margin = float(np.clip(4 * noise, 12, 48))
+    dark = grey[grey < middle - margin]
+    if dark.size < 0.0002 * grey.size:
+        return None  # too little ink to judge: leave the page alone
+    if black >= middle - margin:  # less than 1% ink: the darkest hundredth is still paper
+        black = float(np.percentile(dark, 25))
+    if white - black < margin or not (white - black < 110 or white < 170):
+        return None
+    out = np.clip((grey.astype(float) - black) * 255 / (white - black), 0, 255).astype(np.uint8)
+    paper = grey >= max(middle - margin, (black + white) / 2)
+    out[paper] = np.maximum(out[paper], grey[paper])
+    return out
+
+
 # ------------------------------------------------------------------ one page
 def analyse(ink) -> dict:
     """Class of an upright, single page."""
@@ -552,12 +576,9 @@ def examine(
             matrix = matrix @ inverse
             did.append(f"levelled by {result['skew']} degrees")
             changed = True
-        low, high = np.percentile(part_grey, [1, 90])
-        faint = high - low < 110 or high < 170
-        if faint and result["class"] != "blank":
-            part_grey = np.clip(
-                (part_grey.astype(float) - low) * 255 / max(1.0, high - low), 0, 255
-            ).astype(np.uint8)
+        stretched = None if result["class"] == "blank" else stretch_faint(part_grey)
+        if stretched is not None:
+            part_grey = stretched
             did.append("contrast stretched")
             changed = True
         result.update(
