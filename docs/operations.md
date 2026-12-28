@@ -547,6 +547,10 @@ To continue after that answer:
    workspace and refuses their adoption.
 6. Preview each Part again and adopt it with `project_realization_adopt`. Then approve its Return.
 
+If you delete a Sunny Track in Live, its Part can no longer be revised or routed; the other Parts
+are not affected. Undo the deletion in Live to go on with it. To adopt another Track for the Part,
+save the Set, restart Live and use `project_realization_preview_adoption`.
+
 An `attempt_id` from the old history is unknown to the new one. Inspect such an operation with the
 old workspace.
 

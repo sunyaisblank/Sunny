@@ -462,9 +462,21 @@ class ManagedRouting:
             )
         )
 
-    def _bindings(self) -> tuple[list[Any], list[Any]]:
+    def _bindings(self, owner: Any) -> tuple[list[Any], list[Any]]:
+        """Observe every complete managed Part in the Set, `owner` among them.
+
+        A Part whose Track was deleted, or whose creation did not finish, has nothing here to
+        preserve, so it does not stop another Part.
+        """
+        if not self.registry._is_complete(owner):
+            raise RuntimeError(
+                "RoutingUnavailable: this Part's Track is no longer in the Live Set, or its "
+                "creation did not finish"
+            )
         values, private = [], []
         for (project, key), record in self.registry._bindings.items():
+            if not self.registry._is_complete(record):
+                continue
             observation = self.registry._require_in_place_guard(
                 record, record["content_fingerprint"]
             )
@@ -708,7 +720,7 @@ class ManagedRouting:
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
         if record is None:
             raise RuntimeError("RoutingUnavailable: owning Part current handles unavailable")
-        bindings, private = self._bindings()
+        bindings, private = self._bindings(record)
         observation = next(item[2] for item in private if item[0] is record)
         if (
             guard(observation)["content_fingerprint"] != request["expected_content_fingerprint"]
@@ -741,7 +753,7 @@ class ManagedRouting:
         }
         if inspection:
             readback = self._send_readback(body, objects[1])
-            confirmed_bindings, confirmed_private = self._bindings()
+            confirmed_bindings, confirmed_private = self._bindings(record)
             confirmed, actual = self._frame(song)
             current_selected, current_objects = self._select(request, song, record)
             if (
@@ -1086,7 +1098,7 @@ class ManagedRouting:
         ):
             raise RuntimeError("RoutingUnavailable: immutable approval differs from actual preview")
         retained["used"] = True
-        current_bindings, private = self._bindings()
+        current_bindings, private = self._bindings(retained["record"])
         before, witness = self._frame(song)
         if (
             not self.registry._same(song, retained["song"])

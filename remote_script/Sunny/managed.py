@@ -562,6 +562,12 @@ def valid_managed_request(name: str, args: list[Any]) -> bool:
     )
 
 
+TRACK_DELETED = (
+    "this Part's Track was deleted from the Live Set. Undo the deletion in Live. To adopt "
+    "another Track for the Part instead, save the Set and restart Live first"
+)
+
+
 class ManagedRegistry:
     """Retain actual Live objects and operation records across TCP reconnects."""
 
@@ -605,6 +611,13 @@ class ManagedRegistry:
     @staticmethod
     def _same(first: Any, second: Any) -> bool:
         return first is second or first == second
+
+    def _has_track(self, record: dict[str, Any]) -> bool:
+        return any(self._same(track, record["track"]) for track in self._ensure_document().tracks)
+
+    def _is_complete(self, record: dict[str, Any]) -> bool:
+        """Whether the Part was created or adopted in full and its Track is still in the Set."""
+        return "content_fingerprint" in record and self._has_track(record)
 
     def _ensure_document(self) -> Any:
         if threading.get_ident() != self._main_thread:
@@ -1608,6 +1621,8 @@ class ManagedRegistry:
         operation: dict[str, Any],
     ) -> dict[str, Any]:
         if binding in self._bindings:
+            if not self._has_track(self._bindings[binding]):
+                raise RuntimeError(f"RecoveryUnavailable: {TRACK_DELETED}")
             raise RuntimeError(
                 "Managed binding already exists; observe/update rather than create again"
             )

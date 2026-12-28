@@ -11,7 +11,7 @@ import copy
 import uuid
 from typing import Any
 
-from .managed import _digest, _fingerprint, _key
+from .managed import TRACK_DELETED, _digest, _fingerprint, _key
 from .managed_capacity import (
     guard_managed_response_capacity,
     release_consumed,
@@ -198,6 +198,8 @@ class ManagedRecovery:
             not self._registry._same(previous.get(name), record[name])
             for name in ("track", "slot", "clip")
         ):
+            if not self._registry._has_track(previous):
+                raise RuntimeError(f"AdoptionUnavailable: {TRACK_DELETED}")
             raise RuntimeError(
                 "AdoptionUnavailable: existing binding retains different native objects"
             )

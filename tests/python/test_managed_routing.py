@@ -1009,3 +1009,27 @@ def test_route_destinations_are_found_without_comparing_every_track(
     reads = _count(monkeypatch, Song, "tracks")
     state.helper._frame(state.song)
     assert len(reads) < len(state.song.tracks)
+
+
+@pytest.mark.parametrize("lost", ["deleted", "unfinished"])
+def test_a_part_without_its_track_or_clip_does_not_stop_another(state: Any, lost: str) -> None:
+    """Only the Part concerned is refused, and it says what to do."""
+    song, bindings = state.song, state.registry._bindings
+    song.create_midi_track(-1)
+    other = dict(bindings[("project_a", "part_a")], track=song.tracks[-1])
+    if lost == "deleted":
+        bindings[("project_a", "part_b")] = other
+        song.delete_track(len(song.tracks) - 1)
+        with pytest.raises(RuntimeError, match="Undo the deletion in Live"):
+            state.registry._create(song, ("project_a", "part_b"), {}, {})
+    else:
+        del other["content_fingerprint"]
+        bindings[("project_a", "part_b")] = other
+    for track in song.tracks:
+        track.canonical_parent = song
+    intent = {"kind": "create_return", "aux_key": "aux_new"}
+    preview = state.helper.preview(preview_request(state, intent))
+    assert [row["binding_key"] for row in preview["preview"]["affected_bindings"]] == ["part_a"]
+    assert apply(state, preview)
+    with pytest.raises(RuntimeError, match="no longer in the Live Set, or its creation"):
+        state.helper._bindings(other)
