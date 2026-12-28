@@ -1317,9 +1317,15 @@ class LegacyAuthority:
                     raise RuntimeError(
                         "Audio routing transition is not from the owned native instrument"
                     )
-                attached = getattr(after["type"], "attached_object", None)
-                if attached is None or not _same(attached, old.song.master_track):
-                    raise RuntimeError("Owned instrument did not select the retained native master")
+                from .managed_routing import parent_group, route_target
+
+                # Live sends a new instrument to the Track's own Group, or else to Main.
+                expected = track.group_track if track.is_grouped else old.song.master_track
+                selected = route_target(after["type"], parent_group(track, after["types"]))
+                if selected is None or not _same(selected, expected):
+                    raise RuntimeError(
+                        "Owned instrument did not select the Track's Group or the retained master"
+                    )
                 continue
             # Track creation may expose only the actual new destination. All
             # previous choices, order, channel handles and selections remain.

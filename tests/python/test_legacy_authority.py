@@ -930,6 +930,50 @@ def test_a_set_with_a_group_is_captured_and_its_tracks_stay_writable(target):
     assert refused["outcome"] == "declined" and "unavailable" in refused["error"], refused
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_an_instrument_on_a_grouped_track_selects_its_group(target, nested):
+    """Live 12.4.5 sends it to the immediate parent Group, not to Main."""
+    song = target.live.song
+    track = song.tracks[0]
+    group = song.group_tracks(track)
+    if nested:
+        song.group_tracks(group)
+    _fresh_scope(target)
+    path = f"song/tracks/{song.tracks.index(track)}"
+    command = {"type": "call", "path": path, "name": "insert_device", "args": ["Drift"]}
+    result = execute(target, intent(target, command=command))
+    assert result["outcome"] == "acknowledged", result
+    assert (track.output_routing_type.display_name, track.group_track) == (group.name, group)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_an_instrument_that_selects_another_output_is_reported(target, monkeypatch, grouped):
+    """Main is wrong for a grouped Track, and any other Track is wrong for every Track."""
+    song = target.live.song
+    track = song.tracks[0]
+    if grouped:
+        song.group_tracks(track)
+    _fresh_scope(target)
+    original = Track.insert_device
+
+    def insert(self, *args):
+        device = original(self, *args)
+        kind = "Main" if grouped else "Return"
+        self.output_routing_type = next(
+            item
+            for item in self.available_output_routing_types
+            if (item.category == 3 if kind == "Main" else item.category == 4)
+        )
+        return device
+
+    monkeypatch.setattr(Track, "insert_device", insert)
+    path = f"song/tracks/{song.tracks.index(track)}"
+    command = {"type": "call", "path": path, "name": "insert_device", "args": ["Drift"]}
+    result = execute(target, intent(target, command=command))
+    assert result["outcome"] == "partial", result
+    assert "did not select the Track's Group or the retained master" in result["error"]
+
+
 def test_parameter_without_a_native_display_value_is_captured_and_written(target, monkeypatch):
     """Live 12.4.5 refuses the display value of, for example, Delay's "LFO Synced"."""
     track = target.live.song.tracks[0]

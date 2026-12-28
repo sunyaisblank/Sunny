@@ -266,18 +266,19 @@ class PanningMode(enum.IntEnum):
 class RoutingTypeCategory(enum.IntEnum):
     """``RoutingType.category``.
 
-    Live 12.4.5 gave 3 for Main, 4 for a Track, 5 for the Track's own Group and 6
-    for ``No Output`` and ``Sends Only``. The other three values were never measured,
-    and no public source fixes them (#22).
+    Names and values as Live 12.4.5 lists them. Seen on outputs: 3 for Main, 4 for a
+    Track, 5 for the Track's own Group, 6 for ``No Output`` and ``Sends Only``, and 7 on
+    a Track created inside a Group, until the current callback returns (#22).
     """
 
     external = 0
-    rebounce = 1
-    invalid = 2
+    rewire = 1
+    resampling = 2
     master = 3
     track = 4
     parent_group_track = 5
     none = 6
+    invalid = 7
 
 
 def _enum_setter(enum_type: type[enum.IntEnum]) -> Callable[[Any], enum.IntEnum]:
@@ -1048,7 +1049,10 @@ class Clip:
         if value == self._looping:
             return
         if value:
+            # The played range becomes the markers, so they are never inverted here.
+            start, self._end_marker = self._loop_start, self._loop_end
             self._loop_start, self._loop_end = self._stored_loop
+            self._start_marker = start if start < self._loop_end else self._loop_start
         else:
             self._stored_loop = (self._loop_start, self._loop_end)
             self._loop_start, self._loop_end = self._start_marker, self._end_marker
@@ -1618,9 +1622,11 @@ class Track:
     def _current_output(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
         # Live re-selects a valid route when the current one disappears, for
         # example when an instrument turns a MIDI track into an audio track.
+        # A Track in a Group then feeds that Group, not Main.
         type_keys = [option[0] for option in self._output_types()]
         if self._output_type not in type_keys:
-            self._output_type = type_keys[0]
+            group = ("group", id(self._group))
+            self._output_type = group if group in type_keys else type_keys[0]
             self._output_channel = None
         channel_keys = [option[0] for option in self._output_channels(self._output_type)]
         if self._output_channel not in channel_keys:

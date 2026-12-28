@@ -2146,6 +2146,35 @@ def test_target_snapshot_accepts_an_unlooped_clip_that_starts_past_its_end_marke
     assert "inverted start/end markers" in response["error"], response
 
 
+def test_a_clip_with_inverted_markers_can_be_looped_again(live, sunny_native_module):
+    """Live 12.4.5 then makes the played range the markers, inside or before the loop."""
+    _, clip = _midi_track_with_clip(live)
+    handler = LomHandler(live.surface)
+    # The loop, the played start and end, and the start and end markers that Live gave.
+    readings = (
+        ((0.0, 8.0), (3.5, 8.0), (3.5, 8.0)),
+        ((1.0, 2.0), (6.0, 8.0), (1.0, 8.0)),
+        ((1.0, 2.0), (2.0, 8.0), (1.0, 8.0)),
+        ((1.0, 2.0), (1.5, 8.0), (1.5, 8.0)),
+        ((4.0, 6.0), (0.0, 1.0), (0.0, 1.0)),
+    )
+    for loop, played, markers in readings:
+        clip._looping = True
+        clip._loop_start, clip._loop_end = loop
+        clip._start_marker, clip._end_marker = 0.0, 8.0
+        clip.looping = False
+        clip.end_marker = 0.5
+        clip.loop_end = 9.0
+        clip.loop_start, clip.loop_end = played
+        clip.looping = True
+        assert (clip.loop_start, clip.loop_end) == loop
+        assert (clip.start_marker, clip.end_marker) == markers
+        response = _call(handler, "song", "sunny_get_target_snapshot")
+        assert response["success"] is True, response
+        document = json.dumps(response["value"])
+        assert sunny_native_module.validate_ableton_target_snapshot_json(document)
+
+
 def test_target_snapshot_accepts_an_unwarped_audio_clip_in_other_units(live, sunny_native_module):
     """Live 12.4.5 gives its markers in seconds, but its length and end_time in beats."""
     song = live.song

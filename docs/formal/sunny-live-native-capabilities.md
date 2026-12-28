@@ -285,7 +285,8 @@ names no object on the output from a Track to its own Group and marks that outpu
 There the target is the Track's `group_track`, and only if the Track is grouped, exactly one
 advertised output has that category, and the Group is a Track of the Set. Otherwise the target stays
 null and the output cannot be selected. A route to a Group also needs its current Group grant.
-Nested Groups were not measured; only the immediate parent is accepted.
+Live offers a Track in nested Groups only its immediate parent. When a Track in a Group receives its
+first instrument, Live selects that Group instead of Main, and Sunny accepts exactly that selection.
 
 Every routing phase retains the actual Song/Track/Return/mixer/parameter/route cohort. An exact
 Return append preserves old identities, notes, geometry, devices, routes and existing sends;
