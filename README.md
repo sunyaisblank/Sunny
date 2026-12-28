@@ -22,6 +22,10 @@ The [project goal](https://github.com/sunyaisblank/Sunny/issues/1#issuecomment-6
 and [operating lifecycle](https://github.com/sunyaisblank/Sunny/issues/36) track
 the accepted scope, remaining work and completion evidence.
 
+The [score pipeline](https://github.com/sunyaisblank/Sunny/tree/lifecycle-distribution/tools/score_pipeline)
+is a separate tool that prepares PDF, page images, MusicXML and MIDI for the corpus;
+every reading of a scan waits for a person's review.
+
 These guides ship together in the offline release's `operator/` directory.
 The detailed [formal specifications](https://github.com/sunyaisblank/Sunny/tree/lifecycle-distribution/docs/formal)
 are references for implementers.

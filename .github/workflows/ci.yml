@@ -489,6 +489,19 @@ jobs:
             tests/python/test_windows_installed_server.py `
             tests/python/test_windows_native_qualification.py
 
+  # The score pipeline has its own environment and runs no reading engine here.
+  score-pipeline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: false
+      - name: Run the score pipeline tests
+        working-directory: tools/score_pipeline
+        run: uv run --locked --python 3.12 pytest -v --tb=short
+
   # Python linting
   lint:
     runs-on: ubuntu-latest
