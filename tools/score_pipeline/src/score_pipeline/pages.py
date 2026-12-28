@@ -240,6 +240,17 @@ def find_staves(ink: np.ndarray) -> list[dict]:
     return sorted(out, key=lambda s: s["top"])
 
 
+def grouping_staves(ink: np.ndarray, grey: np.ndarray) -> list[dict]:
+    """Staves for grouping into systems. Faint printed lines are lost by `binary`, so a second look
+    takes any thin dark line; it is used when it finds more staves. Page classes do not use it."""
+    staves = find_staves(ink)
+    hat = cv2.morphologyEx(
+        cv2.GaussianBlur(grey, (3, 1), 0), cv2.MORPH_BLACKHAT, np.ones((9, 1), np.uint8)
+    )
+    faint = find_staves((hat > 14).astype(np.uint8) * 255)
+    return faint if len(faint) > len(staves) else staves
+
+
 def five_line(staves) -> int:
     return sum(1 for s in staves if s["lines"] == 5 or (s["most"] == 5 and s["lines"] == 4))
 
@@ -562,7 +573,17 @@ def examine(
             for s in find_staves(part_ink)
         ]
         final = binary(part_grey) if abs(result["skew"]) >= cfg["deskew_min_degrees"] else part_ink
-        result["systems"] = movements.systems(final, find_staves(final))
+        level, upright = final, part_grey
+        if result["skew"] and abs(result["skew"]) < cfg["deskew_min_degrees"]:
+            # too little to re-render the page, enough to break long lines: level a copy
+            level = turn(final, result["skew"])[0]
+            upright = turn(part_grey, result["skew"], fill=int(paper))[0]
+        result["systems"] = movements.systems(level, grouping_staves(level, upright))
+        # shares of the levelled copy, which is a little taller, back to shares of the page
+        stretch = level.shape[0] / final.shape[0]
+        for system in result["systems"]:
+            for edge in ("top", "bottom"):
+                system[edge] = round(0.5 + (system[edge] - 0.5) * stretch, 4)
         parts.append((result, part_grey))
     source = dict(index=index, **facts)
     if not facts["vector"] and facts.get("dpi") and facts["dpi"] < 200:

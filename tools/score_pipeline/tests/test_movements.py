@@ -1,10 +1,13 @@
 """Likely movement starts are suggested; only a reviewer (or the source record) splits a score."""
 
+import json
+
+import numpy as np
 from PIL import ImageDraw
 
 import fixtures as fx
 from conftest import items, one
-from score_pipeline import movements
+from score_pipeline import movements, pages
 from score_pipeline.review import Review
 
 
@@ -69,3 +72,39 @@ def test_a_reviewer_adds_and_moves_a_boundary(env):
 def test_no_boundary_on_ordinary_pages(env):
     env.put("v.pdf", fx.pdf_bytes(fx.printed(seed=1), fx.printed(seed=2)))
     assert len(items(env.run(), "v.pdf")) == 1
+
+
+def test_one_odd_pair_does_not_break_an_even_page():
+    assert movements.sizes([0.9, 0.1, 0.9, 0.2, 0.45]) == [2, 2, 2]
+    assert movements.sizes([0.9, 0.9, 0.02, 0.98, 0.98, 0.97, 0.01, 0.9]) == [3, 4, 2]
+    assert movements.sizes([]) == [1]
+
+
+def test_faint_staff_lines_are_found_for_grouping():
+    page = np.full((900, 700), 240, np.uint8)
+    for top in (100, 190, 330, 420):
+        for line in range(5):
+            page[top + 12 * line, 60:640] = 222  # too pale for the adaptive threshold
+    ink = pages.binary(page)
+    assert not pages.find_staves(ink)
+    assert len(pages.grouping_staves(ink, page)) == 4
+
+
+def test_systems_of_a_tilted_page_are_placed_on_the_page_as_scanned(env):
+    straight = fx.printed(seed=1)
+    tilted = straight.rotate(2, fillcolor=straight.getpixel((0, 0)))
+    env.put("a.pdf", fx.pdf_bytes(straight))
+    env.put("b.pdf", fx.pdf_bytes(tilted))
+    env.run()
+    level, turned = (_systems(env, name) for name in ("a.pdf", "b.pdf"))
+    assert len(level) == len(turned) == 6
+    for one_, other in zip(level, turned):
+        for edge in ("top", "bottom"):
+            assert abs(one_[edge] - other[edge]) < 0.003
+
+
+def _systems(env, name):
+    pipeline = env.pipeline()
+    entry = next(e for e in pipeline.store.queue()["files"].values() if e["rel"] == name)
+    page = pipeline.object_dir(entry["sha"]) / "pages" / "0001.json"
+    return json.loads(page.read_text(encoding="utf-8"))["parts"][0]["systems"]

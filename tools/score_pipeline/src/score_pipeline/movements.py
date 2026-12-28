@@ -12,21 +12,33 @@ import numpy as np
 
 # Logistic weights of the start score, over `evidence`.
 WEIGHTS = dict(bias=-4.0, indent=3.2, final_before=2.6, heading=1.6, staves_change=1.8, room=0.6)
+# Logistic weights of "these two staves belong to one system", over `pair`; fitted on 69 printed
+# pages. See README for how often the grouping is right.
+JOIN = dict(
+    bias=-4.927,
+    left=4.034,
+    through=1.82,
+    aligned=3.378,
+    gap=-0.015,
+    smaller=1.354,
+    left_step=0.714,
+    right_step=-0.106,
+    brace=2.17,
+)
+UNEVEN = 1.0  # what an uneven grouping pays against an even one (natural log of the odds)
 # The score is too weak to split anything by itself (see README): it only suggests.
 ASK = 0.5  # at or above: shown to the reviewer as a possible boundary
 
 
 def systems(ink, staves) -> list[dict]:
-    """Staves joined by a stroke at their left ends form one system. Positions are shares of the page."""
+    """The page's systems, top to bottom. Positions are shares of the page."""
     if not staves:
         return []
     h, w = ink.shape
-    groups = [[staves[0]]]
-    for above, below in zip(staves, staves[1:]):
-        if _joined(ink, above, below):
-            groups[-1].append(below)
-        else:
-            groups.append([below])
+    groups, at = [], 0
+    for size in sizes([_same_system(ink, staves, k) for k in range(len(staves) - 1)]):
+        groups.append(staves[at : at + size])
+        at += size
     out, previous_bottom = [], None
     for group in groups:
         space = float(np.median([s["space"] for s in group]))
@@ -50,19 +62,91 @@ def systems(ink, staves) -> list[dict]:
     return out
 
 
-def _joined(ink, above, below) -> bool:
+def sizes(same: list[float]) -> list[int]:
+    """Staves per system, from the chance that each pair of neighbouring staves belongs together.
+
+    Music mostly keeps one system size down a page, so an uneven grouping has to be clearly better
+    than every even one.
+    """
+    n = len(same) + 1
+    p = np.clip(np.array(same, float), 1e-4, 1 - 1e-4)
+
+    def fit(grouping):
+        owner = [k for k, size in enumerate(grouping) for _ in range(size)]
+        return float(sum(np.log(q if a == b else 1 - q) for q, a, b in zip(p, owner, owner[1:])))
+
+    free = [1]
+    for q in p:
+        if q >= 0.5:
+            free[-1] += 1
+        else:
+            free.append(1)
+    best, value = free, fit(free) - (UNEVEN if len(set(free)) > 1 else 0.0)
+    for size in range(1, n + 1):
+        if n % size == 0 and fit([size] * (n // size)) > value:
+            best, value = [size] * (n // size), fit([size] * (n // size))
+    return best
+
+
+def _same_system(ink, staves, k) -> float:
+    z = JOIN["bias"] + sum(JOIN[name] * v for name, v in pair(ink, staves, k).items())
+    return float(1 / (1 + np.exp(-z)))
+
+
+def pair(ink, staves, k) -> dict:
+    """What joins staff `k` to the one below it."""
+    above, below = staves[k], staves[k + 1]
     space = (above["space"] + below["space"]) / 2
-    y0, y1 = int(above["bottom"] + 1), int(below["top"])
-    if y1 - y0 < 2:
-        return True
+    y0, y1 = int(above["bottom"] + 2), int(below["top"] - 1)
+    w = ink.shape[1]
     left = min(above["left"], below["left"])
-    x0, x1 = max(0, int(left - 2 * space)), int(left + 2 * space)
-    band = ink[y0:y1, x0:x1]
-    if not band.size:
-        return False
-    # a slightly tilted stroke crosses columns, so widen it before looking down the columns
-    band = cv2.dilate(band, np.ones((1, 3), np.uint8))
-    return bool(((band > 0).mean(axis=0) > 0.93).any())
+    right = max(above["right"], below["right"])
+    # the share of each column of the gap that is inked; widened so that a tilted stroke counts
+    if y1 - y0 < 2:
+        cover = np.ones(w)
+    else:
+        cover = (cv2.dilate(ink[y0:y1], np.ones((1, 3), np.uint8)) > 0).mean(axis=0)
+    edge = cover[max(0, int(left - 2 * space)) : int(left + 2 * space)]
+    before = cover[max(0, int(left - 4 * space)) : max(0, int(left - 0.4 * space))]
+    inner = np.flatnonzero(cover[int(left + 3 * space) : min(w, int(right + space))] > 0.92)
+    through = 1 + int((np.diff(inner) > space).sum()) if len(inner) else 0
+    x, y = _barlines(ink, above), _barlines(ink, below)
+    aligned = 0.0
+    if len(x) and len(y):
+        near = np.abs(x[:, None] - y[None, :]) < 0.7 * space
+        aligned = 2 * min(near.any(1).sum(), near.any(0).sum()) / (len(x) + len(y))
+    gap = (below["top"] - above["bottom"]) / space
+    others = [
+        (staves[j + 1]["top"] - staves[j]["bottom"]) / space
+        for j in (k - 1, k + 1)
+        if 0 <= j < len(staves) - 1
+    ]
+    smaller = float(np.clip((max(others) - gap) / max(1.0, gap), -1, 2)) if others else 0.0
+    return dict(
+        left=float(edge.max()) if edge.size else 0.0,
+        through=min(through, 4) / 4,
+        aligned=float(aligned),
+        gap=min(float(gap), 15) / 10,
+        smaller=smaller,
+        left_step=min(abs(above["left"] - below["left"]) / space, 8) / 8,
+        right_step=min(abs(above["right"] - below["right"]) / space, 8) / 8,
+        brace=float(before.max()) if before.size else 0.0,
+    )
+
+
+def _barlines(ink, staff) -> np.ndarray:
+    """Columns where a thin upright stroke covers the height of the staff."""
+    band = ink[int(staff["top"]) : int(staff["bottom"]) + 1, staff["left"] : staff["right"]] > 0
+    if band.shape[0] < 6:
+        return np.array([])
+    columns = np.flatnonzero(band.mean(axis=0) > 0.9)
+    if not len(columns):
+        return np.array([])
+    space = staff["space"]
+    runs = np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1)
+    return np.array(
+        [r.mean() + staff["left"] for r in runs if len(r) < 0.8 * space and r.mean() > 3 * space]
+    )
 
 
 def _heavy_end(ink, staff) -> bool:

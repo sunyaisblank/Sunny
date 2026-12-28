@@ -142,9 +142,12 @@ turn of 90° 124, 180° 109, 270° 125 of 132. Of 528 trials, 13 were wrong with
 **Movements are not split automatically.** A score is split only where the source record names movements or a
 reviewer records a start. A rule with hand-set weights lists places that may be one, with a score. It is weak: on 12
 works (12 pages each, 33 movement starts) at a score of 0.8 or more it was right 13 of 23 times (95% 29–78%) and
-found 13 of 33 starts (14–76%); at 0.5, the level now shown, 18 of 86 and 18 of 33. Most errors come from old piano
-engravings where one system is taken for two staves. Automatic splitting returns only if a sealed test shows at least
-90% precision at the lower 95% limit.
+found 13 of 33 starts (14–76%); at 0.5, the level now shown, 18 of 86 and 18 of 33.
+Automatic splitting returns only if a sealed test shows at least 90% precision at the lower 95% limit.
+
+**Systems.** Staves are grouped into systems by the lines and braces between them. On 82 printed pages not used to
+build the rule, 321 of 357 systems had the right number of staves (90%, 95% 83–96%) and 69 pages were right
+throughout. Most errors are pages where a line down the margin joins every system, and large orchestral scores.
 
 **Parts.** Agreement of marks is evidence that bars line up, not proof.
 
