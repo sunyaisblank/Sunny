@@ -49,7 +49,14 @@ class PageModel:
         try:
             self.card = json.loads(Path(card).read_text(encoding="utf-8"))
             data = (Path(card).parent / self.card["file"]).read_bytes()
-        except (OSError, ValueError, KeyError) as e:
+            limits = self.card["thresholds"]
+            numbers = [self.card["size"], self.card["temperature"]]
+            numbers += [limits[k] for k in ("printed", "aside", "other", "turn")]
+            if not all(isinstance(v, (int, float)) and v > 0 for v in numbers):
+                raise ValueError("its size, temperature and thresholds must be positive numbers")
+        except KeyError as e:
+            raise ModelProblem(f"the page model card does not state {e}") from e
+        except (OSError, ValueError, TypeError) as e:
             raise ModelProblem(f"the page model card could not be read: {e}") from e
         if hashlib.sha256(data).hexdigest() != self.card["sha256"]:
             raise ModelProblem("the page model file does not match the hash on its card")

@@ -1,4 +1,7 @@
+import json
+
 import numpy as np
+import pytest
 
 from score_pipeline import page_model, pages
 from score_pipeline.config import Config
@@ -44,3 +47,17 @@ def test_another_model_reads_again(tmp_path):
     first = cfg.key()
     card.write_text('{"sha256": "b"}', encoding="utf-8")
     assert len({none, first, cfg.key()}) == 3
+
+
+@pytest.mark.parametrize("missing", ["file", "size", "temperature", "thresholds", "other"])
+def test_a_card_that_lacks_a_value_stops_the_run(tmp_path, missing):
+    pytest.importorskip("onnxruntime")
+    (tmp_path / "m.onnx").write_bytes(b"model")
+    card = {"file": "m.onnx", "sha256": "", "size": 448, "temperature": 1.0, "thresholds": SURE}
+    card = {k: v for k, v in card.items() if k != missing}
+    if missing == "other":
+        card["thresholds"] = {k: v for k, v in SURE.items() if k != missing}
+    path = tmp_path / "card.json"
+    path.write_text(json.dumps(card), encoding="utf-8")
+    with pytest.raises(page_model.ModelProblem, match=f"does not state '{missing}'"):
+        page_model.PageModel(path)
