@@ -874,6 +874,21 @@ def write_bar(b, number, first):
     return m
 
 
+SILENT = "a voice is silent for part of the bar with no rest written: a note may be missing"
+
+
+def silent_gap(b) -> bool:
+    """A voice skips time, which write_bar fills with <forward>: a length made up, not read."""
+    for evs in b.voices.values():
+        pos = F(0)
+        for e in evs:
+            if e.onset > pos:
+                return True
+            if not e.grace:
+                pos = e.onset + e.dur
+    return False
+
+
 def layout_check(parts, part_staves, log, report):
     """Homr's own count of staves found on the page against the staves it wrote out."""
     found = re.search(r"Found (\d+) staffs", log)
@@ -943,6 +958,8 @@ def repair(root, log=""):
         for pi, bars in enumerate(parts):
             if i < len(bars):
                 doubts += ["part %d: %s" % (pi + 1, d) for d in bars[i].doubts]
+                if silent_gap(bars[i]):
+                    doubts.append("part %d: %s" % (pi + 1, SILENT))
                 changes += ["part %d: %s" % (pi + 1, c) for c in bars[i].changes]
         state = "doubtful" if doubts else "repaired" if changes else "consistent"
         states.append(dict(bar=i + 1, state=state, changes=changes, doubts=doubts))

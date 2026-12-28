@@ -63,6 +63,7 @@ def main(argv=None) -> int:
                 http.serve_forever()
             except KeyboardInterrupt:
                 pass
+            pipeline.evaluate()  # the report files are written when the reviewing is over
         else:
             report = pipeline.evaluate()
             act = ingest.dry_run if a.dry_run else ingest.ingest

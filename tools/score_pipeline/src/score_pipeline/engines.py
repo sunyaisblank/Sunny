@@ -17,6 +17,13 @@ from pathlib import Path
 from . import mxml
 from .common import file_lock
 
+# What an engine prints when the machine, not the page, was the trouble.
+PASSING = re.compile(
+    r"out of memory|CUDA_ERROR|CUDA failure|cudaMalloc|failed to allocate|BFCArena|std::bad_alloc"
+    r"|MemoryError|ResourceExhausted|DXGI_ERROR|paging file is too small|OutOfMemoryError",
+    re.IGNORECASE,
+)
+
 
 class Unavailable(RuntimeError):
     """The engine could not be started: nothing is concluded about the page."""
@@ -27,7 +34,7 @@ def available(cfg, name: str) -> bool:
     return bool(spec) and bool(shutil.which(spec["command"][0]))
 
 
-def run(cfg, name: str, source: Path, folder: Path) -> dict:
+def run(cfg, name: str, source: Path, folder: Path, say=None) -> dict:
     """Read one page. Returns {ok, output, log, reason}; output is a checked MusicXML root or None."""
     spec = cfg["engines"][name]
     if not available(cfg, name):
@@ -46,7 +53,8 @@ def run(cfg, name: str, source: Path, folder: Path) -> dict:
     env.pop("PYTHONPATH", None)
     env.update(spec.get("env", {}))
     log = folder / "log.txt"
-    with file_lock(cfg.gpu_lock(), wait=6 * 3600), open(log, "wb") as sink:
+    held = say and (lambda: say(f"  waiting: another job holds the GPU lock ({cfg.gpu_lock()})"))
+    with file_lock(cfg.gpu_lock(), wait=6 * 3600, waiting=held), open(log, "wb") as sink:
         hung = _execute(command, env, out, sink, spec.get("timeout", 900))
     found = sorted(
         (
@@ -70,10 +78,12 @@ def run(cfg, name: str, source: Path, folder: Path) -> dict:
             if hung
             else problem or "no score written"
         )
-        return dict(ok=False, output=None, log=text, reason=reason)
-    return dict(
-        ok=True, output=mxml.join(roots) if len(roots) > 1 else roots[0], log=text, reason=""
-    )
+        transient = bool(PASSING.search(text))
+        if transient:
+            reason = "out of memory or graphics device error"
+        return dict(ok=False, output=None, log=text, reason=reason, transient=transient)
+    output = mxml.join(roots) if len(roots) > 1 else roots[0]
+    return dict(ok=True, output=output, log=text, reason="", transient=False)
 
 
 def _execute(command, env, cwd, sink, timeout) -> bool:

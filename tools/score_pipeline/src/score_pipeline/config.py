@@ -17,6 +17,9 @@ DEFAULTS = {
         "audiveris": None,
     },
     "attempts": 3,
+    # A read lost to a passing fault (such as graphics memory) is tried again, after retry_wait s.
+    "transient_retries": 3,
+    "retry_wait": 60,
     "render_width": 2000,
     "deskew_min_degrees": 2.5,
     "max_file_bytes": 500 * 1024 * 1024,
@@ -34,11 +37,20 @@ DEFAULTS = {
     ],
     "composer_cutoff_year": 1955,
     "gpu_lock": None,
+    # A trained page model (its JSON card); null to judge pages by rule.
+    "page_model": None,
     "sunny": {"command": None, "workspace": None, "env": {}},
 }
 
 # Settings that do not change what a page reads as.
-NOT_IN_KEY = ("sunny", "gpu_lock", "rights_allowed", "composer_cutoff_year")
+NOT_IN_KEY = (
+    "sunny",
+    "gpu_lock",
+    "rights_allowed",
+    "composer_cutoff_year",
+    "transient_retries",
+    "retry_wait",
+)
 
 
 class Config(dict):
@@ -60,7 +72,11 @@ class Config(dict):
         return cfg
 
     def key(self) -> str:
-        return key_of(VERSION, {k: v for k, v in self.items() if k not in NOT_IN_KEY})
+        settings = {k: v for k, v in self.items() if k not in NOT_IN_KEY}
+        card = settings.pop("page_model")
+        if card:  # the card names the model's hash, so a changed model reads again
+            settings["page_model"] = Path(card).read_text(encoding="utf-8")
+        return key_of(VERSION, settings)
 
     def gpu_lock(self) -> Path:
         return Path(self["gpu_lock"] or Path(tempfile.gettempdir()) / "sunny-score-gpu.lock")

@@ -29,6 +29,15 @@ Name them in a settings file (`--config`). `{input}` is a private copy of one pa
 }
 ```
 
+**Page model (optional).** No model ships with this tool; without one, pages are judged by rule. To use one:
+
+1. `uv sync --extra model` (adds ONNX Runtime; it runs on the CPU).
+2. Put the model's ONNX file and its JSON card in one folder, outside the work folder. The card names the file, its
+   SHA-256, the input size, the temperature and the thresholds.
+3. Set `"page_model": "<path to the card>"` in the settings file.
+
+A card or file that does not match stops the run. A changed card reads pages again.
+
 ## Source and rights records
 
 Put `sources.json` beside the files (or pass `--sources`). `files` is keyed by path relative to the folder;
@@ -70,9 +79,12 @@ again). A decision records who, when and the hash of the score. Changing the sco
 2. **Classify** each page: printed, uncertain, handwritten, other notation, text, blank; vector or scan; resolution.
 3. **Prepare**: turn upright, split two facing pages, level (2.5° and over), cut scanner edges, stretch faint pages.
    Each step is recorded so that a bar maps back to a place on the original page.
-4. **Group**: pages joined in order; a text page starts a new item; parts joined where bar counts agree.
+4. **Group**: pages joined in order; a text page starts a new item, as does a movement start that the source record
+   or a reviewer names. Parts are joined where bar counts agree and are flagged if rehearsal marks, keys, metres or
+   multi-bar rests do not line up, or if there is nothing to check them by.
 5. **Read**: at most 3 attempts per page, one engine at a time, success judged by the file written.
-   A page that gave nothing is not tried again by itself; to read it afresh, turn it by 0° on the review page.
+   A read lost to a passing fault (graphics memory) is tried again after a wait, a set number of times. Any other
+   page that gave nothing is not; to read it afresh, turn it by 0° on the review page.
 6. **Check** and repair: bar lengths, keys, range, clefs, bar counts. Keys are flagged, never changed. The engine's
    own output is kept beside the repaired one with a list of changes.
 7. **Decide**. 8. **Ingest** in `ingest_batch` requests under 4 MiB; a tag `sp:<hash>` stops repeats.
@@ -109,18 +121,48 @@ earlier held-out run.
   be classed as text: check the "set aside" pages.
 - Labels were made by one reader from thumbnails.
 
+**With a trained page model** (optional; see Set up; none ships with this tool). One scoring of a sealed set of
+documents not used in training or choosing, by the rules above and by one model:
+
+| | rules | model |
+|---|---|---|
+| balanced error over printed, handwritten or old, text, blank | .332 | .053 |
+| handwritten or old notation read without a warning | 22 of 122 | 0 of 122 |
+| printed pages left unread | 19 of 269 | 1 of 269 |
+| wrong turns not flagged | 100 of 391 | 1 of 391 |
+
+The difference in balanced error was .278 (95% .235 to .321), and .274 (.230 to .318) without documents whose title
+also occurs in training. The model **warns on about 40% of printed pages** as unsure (46 of 119 and 43 of 111 on two
+other sets), far more than the rules. Zero in 122 does not show a rate under 2%. The rules' figures in this table come
+from that set, not from the one in the table above.
+
 **Orientation** (upright printed pages turned by us): 130 of 132 held-out pages kept upright; found again after a
 turn of 90° 124, 180° 109, 270° 125 of 132. Of 528 trials, 13 were wrong without an "uncertain" flag. The held-out figures were seen once while this rule was being set, so they are not strictly blind.
 
-**Grouping.** Movements are not detected inside a run of music pages: name them in the source record. An item is
-only split at a text page. Separate parts are joined by equal bar counts, which does not prove the bars line up.
+**Movements are not split automatically.** A score is split only where the source record names movements or a
+reviewer records a start. A rule with hand-set weights lists places that may be one, with a score. It is weak: on 12
+works (12 pages each, 33 movement starts) at a score of 0.8 or more it was right 13 of 23 times (95% 29–78%) and
+found 13 of 33 starts (14–76%); at 0.5, the level now shown, 18 of 86 and 18 of 33. Most errors come from old piano
+engravings where one system is taken for two staves. Automatic splitting returns only if a sealed test shows at least
+90% precision at the lower 95% limit.
 
-**Not done.** No removal of stains or bleed-through, no staff-size scaling, no hairline deskew (under 2.5°), no
-profile refresh after ingestion. A turned or split page is re-rendered, not rotated losslessly.
+**Parts.** Agreement of marks is evidence that bars line up, not proof.
+
+**Queue size.** 10,000 ready-made files with 1,000 decisions, on a desktop PC: first run 385 s, `status` with nothing
+changed 16 s, review page start 12 s, one decision 0.5 s.
+
+**Not done.** Stain and bleed-through removal, staff-size scaling and hairline deskew (under 2.5°) are not used.
+On 20 stained scans, with no references, only bars that add up could be counted: flattening the paper took them from
+71% to 76%, mostly on one page (without it, 1.6 points); scaling and deskew showed no clear change. That does not
+show better notes. No profile refresh after ingestion. A turned or split page is re-rendered, not rotated
+losslessly.
 
 **Ingestion.** Tried against a real `sunny-mcp` with eleven engraved MusicXML scores and one MIDI file: ten stored, two
 refused by Sunny with a reason (parts that differ in key or time signature), and a second run stored nothing new.
-No reviewed scan has been sent yet. A work over 4 MiB as one request line cannot be sent.
+One two-page song scan has gone the whole way (read, corrected, accepted and ingested into a scratch workspace),
+with an automated test as the recorded reviewer: no person checked it. Against an independent transcription it had
+575 of 576 notes right before correction. The missing note was hidden by such a gap; a bar with a voice silent for part of it and no rest written is `doubtful`; this marks 122 of about 1,300 development
+bars. A work over 4 MiB as one request line cannot be sent.
 
 ## Tests
 

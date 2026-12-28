@@ -92,8 +92,8 @@ class Busy(RuntimeError):
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, wait: float = 0.0):
-    """An operating-system lock: released if the process dies."""
+def file_lock(path: Path, wait: float = 0.0, waiting=None):
+    """An operating-system lock: released if the process dies. `waiting` is called once if it is held."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, "a+b")
@@ -114,6 +114,9 @@ def file_lock(path: Path, wait: float = 0.0):
             except OSError:
                 if time.monotonic() >= deadline:
                     raise Busy(f"another process holds {path.name}") from None
+                if waiting:
+                    waiting()
+                    waiting = None
                 time.sleep(1)
         yield
     finally:

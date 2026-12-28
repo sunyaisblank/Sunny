@@ -18,6 +18,8 @@ import pikepdf
 import pypdfium2 as pdfium
 from PIL import Image
 
+from . import movements, page_model
+
 MUSIC = ("printed_music", "uncertain_music")
 CLASSES = MUSIC + ("handwritten", "other_notation", "text", "blank")
 
@@ -465,6 +467,20 @@ def analyse(ink) -> dict:
     return out
 
 
+def _judge(model, grey, result: dict):
+    """Let the trained model decide the class; the rules' measurements stay for the record."""
+    by_rule = result["class"]
+    result["class"], result["model"] = model.judge(grey)
+    result["rule_class"] = by_rule
+    result["reasons"] = []
+    if result["class"] == "other_notation":
+        if by_rule == "handwritten":
+            result["class"] = "handwritten"
+        result["reasons"].append("the page model finds handwriting or older notation")
+    elif result["class"] == "uncertain_music":
+        result["reasons"].append("the page model is not sure what kind of page this is")
+
+
 def examine(
     folder: Path, info: dict, index: int, cfg, forced: int | None = None
 ) -> tuple[dict, list[dict]]:
@@ -476,7 +492,13 @@ def examine(
     steps, flags = [], []
     paper = float(np.percentile(grey, 90))
 
-    degrees, unsure = orientation(ink) if forced is None else (forced % 360, False)
+    model = page_model.load(cfg["page_model"]) if cfg["page_model"] else None
+    if forced is not None:
+        degrees, unsure = forced % 360, False
+    elif model:
+        degrees, unsure = model.orientation(grey)
+    else:
+        degrees, unsure = orientation(ink)
     if degrees:
         k = degrees // 90
         grey, ink = np.rot90(grey, -k).copy(), np.rot90(ink, -k).copy()
@@ -512,6 +534,8 @@ def examine(
             did.append("dark scanner edges cut off")
             changed = True
         result = analyse(part_ink)
+        if model:
+            _judge(model, part_grey, result)
         if abs(result["skew"]) >= cfg["deskew_min_degrees"]:
             part_grey, inverse = turn(part_grey, result["skew"], fill=int(paper))
             matrix = matrix @ inverse
@@ -537,6 +561,8 @@ def examine(
             [round(s["top"] / part_ink.shape[0], 4), round(s["bottom"] / part_ink.shape[0], 4)]
             for s in find_staves(part_ink)
         ]
+        final = binary(part_grey) if abs(result["skew"]) >= cfg["deskew_min_degrees"] else part_ink
+        result["systems"] = movements.systems(final, find_staves(final))
         parts.append((result, part_grey))
     source = dict(index=index, **facts)
     if not facts["vector"] and facts.get("dpi") and facts["dpi"] < 200:

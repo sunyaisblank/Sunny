@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .common import append_line, read_json, read_lines, sha256_bytes, write_bytes, write_json
 
-ACTIONS = ("accept", "reject", "replace", "page_class", "turn", "rights")
+ACTIONS = ("accept", "reject", "replace", "page_class", "turn", "rights", "boundary")
 
 
 class Store:
@@ -27,8 +27,33 @@ class Store:
         write_json(self.path("queue.json"), q)
 
     # ---- records made by people
+    def _index(self):
+        """The log read once, and again only when it has changed: (all, by file, by item)."""
+        try:
+            s = self.path("decisions.jsonl").stat()
+            seen = (s.st_size, s.st_mtime_ns)
+        except FileNotFoundError:
+            seen = None
+        held = getattr(self, "_held", None)
+        if held is None or held[0] != seen:
+            entries = read_lines(self.path("decisions.jsonl"))
+            by_file, by_unit = {}, {}
+            for d in entries:
+                if d.get("sha") and d.get("action") in ("rights", "page_class", "turn", "boundary"):
+                    by_file.setdefault(d["sha"], []).append(d)
+                if d.get("unit"):
+                    by_unit.setdefault(d["unit"], []).append(d)
+            held = self._held = (seen, entries, by_file, by_unit)
+        return held
+
     def decisions(self) -> list[dict]:
-        return read_lines(self.path("decisions.jsonl"))
+        return self._index()[1]
+
+    def about_file(self, sha: str) -> list[dict]:
+        return self._index()[2].get(sha, [])
+
+    def about_unit(self, uid: str) -> list[dict]:
+        return self._index()[3].get(uid, [])
 
     def record(self, action: str, reviewer: str, **fields) -> dict:
         if action not in ACTIONS:

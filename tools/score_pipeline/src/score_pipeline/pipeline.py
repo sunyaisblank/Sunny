@@ -7,11 +7,23 @@ and is written whole or not at all, so a rerun repeats nothing and an interrupte
 from __future__ import annotations
 
 import copy
+import json
+import os
 import shutil
+import time
 from pathlib import Path
 
-from . import VERSION, admit, check, engines, mxml, pages, repair, rights
-from .common import file_lock, key_of, read_json, sha256_bytes, sha256_file, write_bytes, write_json
+from . import VERSION, admit, check, engines, movements, mxml, page_model, pages, repair, rights
+from .common import (
+    dumps,
+    file_lock,
+    key_of,
+    read_json,
+    sha256_bytes,
+    sha256_file,
+    write_bytes,
+    write_json,
+)
 from .config import Config
 from .store import Store
 
@@ -28,6 +40,8 @@ class Pipeline:
         self.store = Store(workdir)
         self.cfg = cfg
         self.say = lambda text: None
+        if cfg["page_model"]:
+            page_model.load(cfg["page_model"])  # a bad model stops the run, not each page
 
     # ================================================================ the queue
     def add(self, target: Path, sources: Path | None = None):
@@ -59,8 +73,18 @@ class Pipeline:
                     entry["error"] = ["REFUSED", "larger than the file size limit"]
                     entry["size"] = path.stat().st_size
                 else:
-                    entry["sha"], entry["size"] = sha256_file(path), path.stat().st_size
-                    write_bytes(self.store.path("inputs", entry["sha"]), path.read_bytes())
+                    stat = path.stat()
+                    old = q["files"].get(key) or {}
+                    entry["size"], entry["mtime"] = stat.st_size, stat.st_mtime_ns
+                    if (
+                        old.get("sha")
+                        and (old.get("size"), old.get("mtime")) == (stat.st_size, stat.st_mtime_ns)
+                        and self.store.path("inputs", old["sha"]).exists()
+                    ):
+                        entry["sha"] = old["sha"]
+                    else:
+                        entry["sha"] = sha256_file(path)
+                        write_bytes(self.store.path("inputs", entry["sha"]), path.read_bytes())
             except OSError as e:
                 entry["error"] = ["UNREADABLE", f"cannot be read from disk: {e.strerror}"]
             if password:
@@ -88,6 +112,7 @@ class Pipeline:
                 self.add(target, sources)
             q = self.store.queue()
             done = set()
+            self._again = []
             for path, entry in sorted(q["files"].items()):
                 if entry["error"] or entry["sha"] in done:
                     continue
@@ -102,7 +127,18 @@ class Pipeline:
                     )
                 else:
                     (self.object_dir(entry["sha"]) / "failed.json").unlink(missing_ok=True)
+            self._retry()
             return self.evaluate()
+
+    def _retry(self):
+        """Pages that failed for a passing reason are read again, after a wait, a bounded number of times."""
+        for round_ in range(self.cfg["transient_retries"]):
+            if not self._again:
+                return
+            time.sleep(self.cfg["retry_wait"] * (round_ + 1))
+            waiting, self._again = self._again, []
+            for waiting_read in waiting:
+                self._read(*waiting_read)
 
     # ================================================================ one file
     def _admit(self, entry, name) -> dict:
@@ -128,15 +164,46 @@ class Pipeline:
         overrides = self._overrides(entry["sha"])
         turns = {
             d["page"]: d["degrees"]
-            for d in self.store.decisions()
-            if d["action"] == "turn" and d.get("sha") == entry["sha"]
+            for d in self.store.about_file(entry["sha"])
+            if d["action"] == "turn"
         }
+        record = self._record(entry["sha"], [entry])
+        music = []
         for index in range(info["pages"]):
             page = self._examine(folder, info, index, turns.get(index))
             for part in page.get("parts", []):
-                declared = _declared(self._record(entry["sha"], [entry]), part["class"])
+                declared = _declared(record, part["class"])
                 if overrides.get((index, part["half"]), declared) in pages.MUSIC:
-                    self._read(folder, info, index, part)
+                    music.append((index, part))
+        cuts, _ = self._boundaries(entry["sha"], record, music)
+        for index, part in music:
+            for segment in _segments(part, cuts.get((index, part["half"]), ())):
+                self._read(folder, info, index, part, segment)
+
+    def _boundaries(self, sha, record, music) -> tuple[dict, dict]:
+        """Where movements begin: {(page, half): {system numbers}}, and the suggestions to show.
+
+        A boundary is made only by a reviewer (movements named in the source record are handled
+        by page). The rule's candidates are suggestions with their scores, never cuts.
+        """
+        said = {
+            (d["page"], d["half"], d["system"]): d["on"]
+            for d in self.store.about_file(sha)
+            if d["action"] == "boundary"
+        }
+        cuts: dict = {}
+        for (index, half, system), on in said.items():
+            if on:
+                cuts.setdefault((index, half), set()).add(system)
+        suggested = {}
+        if not record.get("movements"):
+            found = movements.starts([((i, p["half"]), p.get("systems", [])) for i, p in music])
+            suggested = {
+                (i, half, n): v
+                for ((i, half), n), v in found.items()
+                if v >= movements.ASK and (i, half, n) not in said
+            }
+        return cuts, suggested
 
     def _examine(self, folder, info, index, turn=None) -> dict:
         target = folder / "pages" / f"{index + 1:04d}.json"
@@ -144,8 +211,8 @@ class Pipeline:
         if page and page.get("turned_by_reviewer") == turn:
             return page
         # a page turned afresh is read afresh
-        for half in ("", "a", "b"):
-            shutil.rmtree(folder / "read" / f"{index + 1:04d}{half}", ignore_errors=True)
+        for old in (folder / "read").glob(f"{index + 1:04d}*"):
+            shutil.rmtree(old, ignore_errors=True)
         try:
             source, parts = pages.examine(folder, info, index, self.cfg, turn)
         except Exception as e:  # one bad page must not lose the others
@@ -163,11 +230,13 @@ class Pipeline:
         return page
 
     # ---- stage 5
-    def _attempts(self, folder, info, index, part, work: Path):
+    def _attempts(self, folder, info, index, part, work: Path, segment=None):
         """Inputs to try, in order: the page as it is, a larger rendering, a harder contrast."""
         name = f"{index + 1:04d}{part['half']}"
         prepared = folder / "pages" / f"{name}.png"
-        if info["kind"] == "pdf" and not part["changed"]:
+        if segment:
+            prepared = _cut(prepared, part, segment, work / "segment.png")
+        if info["kind"] == "pdf" and not part["changed"] and not segment:
             single = work / "single.pdf"
             pages.single_page_pdf(folder, index, single)
             yield "the page as it is", single
@@ -179,6 +248,8 @@ class Pipeline:
         for again, grey in parts:
             if again["half"] == part["half"]:
                 path = work / "larger.png"
+                if segment:
+                    grey = movements.crop(grey, part["systems"], *segment)[0]
                 _save_png(path, grey)
                 yield "a larger rendering", path
         import cv2
@@ -188,30 +259,38 @@ class Pipeline:
         _save_png(path, cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(grey))
         yield "raised contrast", path
 
-    def _read(self, folder, info, index, part):
-        name = f"{index + 1:04d}{part['half']}"
+    def _read(self, folder, info, index, part, segment=None):
+        name = _read_name(index, part["half"], segment)
         out = folder / "read" / name
         if (out / "result.json").exists():
             return
+        earlier = read_json(out / "transient.json", {}).get("count", 0)
         work = out / "work"
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         tried, got = [], None
         try:
             for number, (label, source) in enumerate(
-                self._attempts(folder, info, index, part, work)
+                self._attempts(folder, info, index, part, work, segment)
             ):
                 if number >= self.cfg["attempts"]:
                     break
                 self.say(f"  page {name}: homr reads {label}")
-                got = engines.run(self.cfg, "homr", source, work / f"homr{number}")
+                got = engines.run(self.cfg, "homr", source, work / f"homr{number}", self.say)
                 tried.append(dict(input=label, ok=got["ok"], reason=got["reason"]))
-                if got["ok"]:
+                if got["ok"] or got["transient"]:
                     break
         except engines.Unavailable as e:
             write_json(out / "unavailable.json", {"reason": str(e)})
             shutil.rmtree(work, ignore_errors=True)
             return
+        if got and got["transient"] and earlier < self.cfg["transient_retries"]:
+            # nothing is concluded about the page: it is read again later
+            write_json(out / "transient.json", {"count": earlier + 1, "reason": got["reason"]})
+            shutil.rmtree(work, ignore_errors=True)
+            self._again.append((folder, info, index, part, segment))
+            return
+        (out / "transient.json").unlink(missing_ok=True)
         result = dict(
             ok=bool(got and got["ok"]), attempts=tried, second_reader=None, repair_failed=None
         )
@@ -236,12 +315,12 @@ class Pipeline:
                 )
             write_bytes(out / "repaired.musicxml", mxml.dump(repaired))
             write_json(out / "repair.json", report)
-            result["second_reader"] = self._second(folder, info, index, part, work, repaired)
+            result["second_reader"] = self._second(folder, part, name, work, repaired)
         shutil.rmtree(work, ignore_errors=True)
         (out / "unavailable.json").unlink(missing_ok=True)
         write_json(out / "result.json", result)
 
-    def _second(self, folder, info, index, part, work, reading):
+    def _second(self, folder, part, name, work, reading):
         """Audiveris, on piano pages only: which bars it read the same."""
         if not self.cfg["engines"].get("audiveris"):
             return None
@@ -250,40 +329,40 @@ class Pipeline:
             return None
         source = work / "single.pdf"
         if not source.exists():
-            source = folder / "pages" / f"{index + 1:04d}{part['half']}.png"
+            source = work / "segment.png"
+        if not source.exists():
+            source = folder / "pages" / f"{name[:4]}{part['half']}.png"
         try:
-            got = engines.run(self.cfg, "audiveris", source, work / "audiveris")
+            got = engines.run(self.cfg, "audiveris", source, work / "audiveris", self.say)
         except engines.Unavailable as e:
             return dict(ok=False, reason=str(e))
         if not got["ok"]:
             return dict(ok=False, reason=got["reason"])
-        write_bytes(
-            folder / "read" / f"{index + 1:04d}{part['half']}" / "second.musicxml",
-            mxml.dump(got["output"]),
-        )
+        write_bytes(folder / "read" / name / "second.musicxml", mxml.dump(got["output"]))
         return dict(ok=True, agrees=check.reader_agreement(reading, got["output"]))
 
     # ================================================================ records
     def _record(self, sha, entries) -> dict:
         """Source record of a file: the source records given with it, then anything a reviewer added."""
         base = rights.merge(*[e["record"] for e in entries])
-        added = [
-            d["record"]
-            for d in self.store.decisions()
-            if d["action"] == "rights" and d.get("sha") == sha
-        ]
+        added = [d["record"] for d in self.store.about_file(sha) if d["action"] == "rights"]
         return rights.merge(base, *added)
 
     def _overrides(self, sha) -> dict:
         return {
             (d["page"], d["half"]): d["class"]
-            for d in self.store.decisions()
-            if d["action"] == "page_class" and d.get("sha") == sha
+            for d in self.store.about_file(sha)
+            if d["action"] == "page_class"
         }
 
     # ================================================================ units, outcomes
-    def evaluate(self) -> dict:
-        """Group what has been read into works or movements, and give every file its one outcome."""
+    def evaluate(self, dirty: set | None = None, write: bool = True) -> dict:
+        """Group what has been read into works or movements, and give every file its one outcome.
+
+        A file (or a set of parts) is worked out again only when something about it has changed.
+        `dirty` names the files known to have changed, so that the others are not even looked at.
+        The invariants are checked over the whole queue every time.
+        """
         q = self.store.queue()
         files, units, first = {}, {}, {}
         for path, entry in sorted(q["files"].items()):
@@ -309,10 +388,15 @@ class Pipeline:
                 )
                 continue
             first[sha] = path
-            self._file_units(sha, entry, f, units)
-        self._assemble(q, files, units, first)
-        for uid, unit in units.items():
-            self._finish(q, uid, unit)
+        groups: dict[str, list] = {}
+        for sha, path in first.items():
+            part_of = self._record(sha, [q["files"][path]]).get("part_of")
+            groups.setdefault(f"set:{part_of}" if part_of else sha, []).append((sha, path))
+        for name, members in groups.items():
+            got = self._group(name, members, q, dirty)
+            units.update(got["units"])
+            for sha, path in members:
+                files[path].update(copy.deepcopy(got["files"][sha]))
         for path, f in files.items():
             if f["outcome"] is None:
                 f["outcome"], f["reason"] = _file_outcome(f, units)
@@ -320,9 +404,60 @@ class Pipeline:
         report = dict(
             version=VERSION, files=files, not_queued=q["not_queued"], totals=_totals(files, units)
         )
-        write_json(self.store.path("units.json"), units)
-        write_json(self.store.path("report.json"), report)
+        if write:
+            write_json(self.store.path("units.json"), units)
+            write_json(self.store.path("report.json"), report)
         return dict(report, units=units)
+
+    def _group(self, name, members, q, dirty) -> dict:
+        memo = self.__dict__.setdefault("_memo", {})
+        shas = [sha for sha, _ in members]
+        held = memo.get(name)
+        if held and dirty is not None and held["shas"] == shas and not dirty & set(shas):
+            return held
+        saved = self.store.path("evaluated", key_of(name) + ".json")
+        held = held or read_json(saved)
+        if held and held["shas"] == shas and held["stamp"] == self._stamp(members, q, held["uids"]):
+            memo[name] = held
+            return held
+        files, units = {}, {}
+        for sha, path in members:
+            f = dict(rel=q["files"][path]["rel"], pages=[], page_count=0, units=[], flags=[])
+            f.update(outcome=None, reason="")
+            self._file_units(sha, q["files"][path], f, units)
+            files[sha] = f
+        self._assemble(q, {p: files[s] for s, p in members}, units, dict(members))
+        for uid, unit in units.items():
+            self._finish(q, uid, unit)
+        for f in files.values():
+            del f["rel"]
+        uids = sorted(units)
+        held = dict(shas=shas, uids=uids, files=files, units=units)
+        held["stamp"] = self._stamp(members, q, uids)
+        held = json.loads(dumps(held))  # the same whether fresh or read back
+        memo[name] = held
+        write_json(saved, held)
+        return held
+
+    def _stamp(self, members, q, uids) -> str:
+        """Changes when anything an outcome depends on changes."""
+        seen = [
+            VERSION,
+            {k: v for k, v in self.cfg.items() if k != "sunny"},
+            [self.store.about_unit(uid) for uid in uids],
+        ]
+        for sha, path in members:
+            entry = q["files"][path]
+            seen.append(
+                [
+                    sha,
+                    entry["rel"],
+                    entry["record"],
+                    self.store.about_file(sha),
+                    _listing(self.object_dir(sha)),
+                ]
+            )
+        return key_of(seen)
 
     def _file_units(self, sha, entry, f, units):
         folder = self.object_dir(sha)
@@ -357,14 +492,23 @@ class Pipeline:
             ]
             return
         overrides = self._overrides(sha)
-        movements = record.get("movements") or []
+        named_movements = record.get("movements") or []
         groups: list[dict] = []
         if not all((folder / "pages" / f"{i + 1:04d}.json").exists() for i in range(info["pages"])):
             f["outcome"], f["reason"] = "REVIEW", "not processed yet; run again"
             f["page_count"] = 0
             return
-        for index in range(info["pages"]):
-            page = read_json(folder / "pages" / f"{index + 1:04d}.json")
+        examined = [
+            read_json(folder / "pages" / f"{index + 1:04d}.json") for index in range(info["pages"])
+        ]
+        music = [
+            (index, part)
+            for index, page in enumerate(examined)
+            for part in page.get("parts", [])
+            if overrides.get((index, part["half"]), _declared(record, part["class"])) in pages.MUSIC
+        ]
+        cuts, suggested = self._boundaries(sha, record, music)
+        for index, page in enumerate(examined):
             if page.get("error"):
                 row = dict(
                     page=index + 1, half="", cls="unreadable", disposition=None, note=page["error"]
@@ -402,31 +546,47 @@ class Pipeline:
                 movement = next(
                     (
                         n
-                        for n, m in enumerate(movements)
+                        for n, m in enumerate(named_movements)
                         if m["pages"][0] <= index + 1 <= m["pages"][1]
                     ),
                     None,
                 )
-                last = groups[-1] if groups else None
-                if (
-                    last
-                    and not last.get("closed")
-                    and last["kind"] == kind
-                    and last["movement"] == movement
-                    and (kind == "scan" or last["cls"] == cls)
-                ):
-                    last["rows"].append(row)
-                else:
-                    groups.append(dict(kind=kind, cls=cls, movement=movement, rows=[row]))
+                here = cuts.get((index, part["half"]), set()) if kind == "scan" else set()
+                pieces = _segments(part, here) if kind == "scan" else [None]
+                for number, segment in enumerate(pieces):
+                    if number:
+                        row = dict(row, note="")
+                        f["pages"].append(row)
+                    first = segment[0] if segment else 0
+                    row["seg"] = f"{segment[0]}-{segment[1]}" if segment else ""
+                    last = groups[-1] if groups else None
+                    if (
+                        last
+                        and first not in here
+                        and not last.get("closed")
+                        and last["kind"] == kind
+                        and last["movement"] == movement
+                        and (kind == "scan" or last["cls"] == cls)
+                    ):
+                        last["rows"].append(row)
+                    else:
+                        groups.append(dict(kind=kind, cls=cls, movement=movement, rows=[row]))
+                    past = segment[1] if segment else len(part.get("systems", []))
+                    for (i, half, system), v in sorted(suggested.items()):
+                        if (i, half) == (index, part["half"]) and first <= system < max(past, 1):
+                            row.setdefault("ask", []).append(
+                                f"page {index + 1}{half} system {system + 1} may begin a movement"
+                                f" (score {v:.2f}): check"
+                            )
         if not groups:
             blank = all(r["cls"] == "blank" for r in f["pages"])
             groups = [
                 dict(kind="nomusic", cls="blank" if blank else "text", movement=None, rows=[])
             ]
         for n, g in enumerate(groups):
-            spans = [[sha, r["page"] - 1, r["half"]] for r in g["rows"]]
+            spans = [[sha, r["page"] - 1, r["half"], r.get("seg", "")] for r in g["rows"]]
             uid = key_of(sha, self.cfg.key(), g["kind"], spans)
-            named = movements[g["movement"]]["title"] if g["movement"] is not None else ""
+            named = named_movements[g["movement"]]["title"] if g["movement"] is not None else ""
             unit = dict(
                 kind=g["kind"],
                 format="musicxml",
@@ -444,10 +604,12 @@ class Pipeline:
                         f"page {r['page']}{r['half']}: {r['note']}. No reading is claimed for "
                         "handwriting: treat this one as unverified"
                     )
-            if g["kind"] == "scan" and len(g["rows"]) > 1 and g["movement"] is None:
+            if g["kind"] == "scan" and g["movement"] is None and len(examined) > 1:
                 unit["flags"].append(
-                    "movement boundaries were not determined: check where movements begin"
+                    "movements are not split automatically: suggestions miss some and are often wrong, "
+                    "so check where each begins and record it on the review page"
                 )
+            unit["flags"] += [t for r in g["rows"] for t in r.pop("ask", [])]
             units[uid] = unit
             f["units"].append(uid)
             for r in g["rows"]:
@@ -456,14 +618,20 @@ class Pipeline:
     def _reading(self, uid, unit) -> tuple[object | None, list[dict], list[str], str]:
         """The unit's score as read: (root, bars, flags, state). State: ok, unreadable, pending, partial."""
         roots, bars, flags, failed, pending = [], [], [], [], []
-        for sha, index, half in unit["spans"]:
+        for sha, index, half, seg in unit["spans"]:
             folder = self.object_dir(sha)
-            name = f"{index + 1:04d}{half}"
-            read = folder / "read" / name
+            segment = tuple(int(v) for v in seg.split("-")) if seg else None
+            read = folder / "read" / _read_name(index, half, segment)
             result = read_json(read / "result.json")
             label = f"page {index + 1}{half}"
             if result is None:
                 why = read_json(read / "unavailable.json", {}).get("reason", "not read yet")
+                again = read_json(read / "transient.json")
+                if again:
+                    why = (
+                        f"the engine failed for a passing reason ({again['reason']}), try "
+                        f"{again['count']} of {self.cfg['transient_retries']}: run again"
+                    )
                 pending.append(f"{label}: {why}")
                 continue
             if not result["ok"]:
@@ -481,7 +649,7 @@ class Pipeline:
             )
             second = result.get("second_reader") or {}
             agrees = second.get("agrees") or []
-            regions = _regions(root, part)
+            regions = _regions(root, part, segment)
             flags += [f"{label}: {t}" for t in report["structure"] + report["page_flags"]]
             if second and not second["ok"]:
                 flags.append(f"{label}: the second reader gave nothing ({second['reason']})")
@@ -545,6 +713,15 @@ class Pipeline:
                         units[uid]["needs_review"] = True
                 continue
             old = [u[0] for u in uids]
+            found, agreed = check.alignment(
+                [p for r in roots for p in r.findall("part")[:1]], [m[1] for m in members]
+            )
+            doubts = [f"parts may not line up: {t}" for t in found[:20]]
+            if not found and not agreed:
+                doubts.append(
+                    "only the bar counts agree: no rehearsal mark, change of key or metre, or "
+                    "repeat to check the parts against each other"
+                )
             uid = key_of("parts", old)
             unit = dict(
                 kind="assembly",
@@ -554,7 +731,10 @@ class Pipeline:
                 files=[m[2] for m in members],
                 names=[m[1] for m in members],
                 spans=[s for u in old for s in units[u]["spans"]],
-                flags=[f"{m[1]}: {t}" for m, u in zip(members, old) for t in units[u]["flags"]],
+                flags=doubts
+                + [f"{m[1]}: {t}" for m, u in zip(members, old) for t in units[u]["flags"]],
+                landmarks_agreed=agreed,
+                needs_review=bool(doubts),
                 parts={u: units[u] for u in old},
                 scanned=any(units[u]["kind"] == "scan" for u in old),
             )
@@ -588,9 +768,7 @@ class Pipeline:
     def current(self, uid, unit):
         """(root, bars, flags, state, sha of the score that would be ingested, replaced by a person)."""
         root, bars, flags, state = self._as_read(uid, unit)
-        replaced = [
-            d for d in self.store.decisions() if d["action"] == "replace" and d.get("unit") == uid
-        ]
+        replaced = [d for d in self.store.about_unit(uid) if d["action"] == "replace"]
         if replaced:
             data = self.store.replacement(uid, replaced[-1]["sha"])
             root, state = mxml.parse(data), "ok"
@@ -647,7 +825,7 @@ class Pipeline:
             write_bytes(
                 self.store.path("readings", uid + (".mid" if root is None else ".musicxml")), data
             )
-        unit["outcome"], unit["reason"] = decide(unit, self.store.decisions(), uid)
+        unit["outcome"], unit["reason"] = decide(unit, self.store.about_unit(uid), uid)
 
 
 def _declared(record, measured) -> str:
@@ -746,12 +924,13 @@ def _invariant(q, files, units):
     for f in files.values():
         if f["outcome"] not in OUTCOMES:
             raise InvariantError(f"{f['rel']}: no single outcome")
-        seen = [(r["page"], r["half"]) for r in f["pages"]]
-        if len(seen) != len(set(seen)) or {p for p, _ in seen} != set(
+        seen = [(r["page"], r["half"], r.get("seg", "")) for r in f["pages"]]
+        if len(seen) != len(set(seen)) or {p for p, _, _ in seen} != set(
             range(1, f["page_count"] + 1)
         ):
             raise InvariantError(
-                f"{f['rel']}: {f['page_count']} pages in, {len({p for p, _ in seen})} accounted for"
+                f"{f['rel']}: {f['page_count']} pages in, "
+                f"{len({p for p, _, _ in seen})} accounted for"
             )
         for r in f["pages"]:
             d = r["disposition"]
@@ -772,7 +951,26 @@ def _totals(files, units) -> dict:
     )
 
 
-def _regions(root, part) -> list:
+def _segments(part, cuts) -> list:
+    """The runs of systems of a page that are read by themselves; [None] for the page as a whole."""
+    count = len(part.get("systems", []))
+    runs = movements.segments(count, cuts)
+    return runs if len(runs) > 1 else [None]
+
+
+def _read_name(index, half, segment) -> str:
+    return f"{index + 1:04d}{half}" + (f"-s{segment[0]}-{segment[1]}" if segment else "")
+
+
+def _cut(prepared: Path, part, segment, target: Path) -> Path:
+    import cv2
+
+    grey = cv2.imread(str(prepared), cv2.IMREAD_GRAYSCALE)
+    _save_png(target, movements.crop(grey, part["systems"], *segment)[0])
+    return target
+
+
+def _regions(root, part, segment=None) -> list:
     """For each bar of a page, the box [x0, y0, x1, y1] of its system on the original page (0..1)."""
     first = root.find("part")
     system, of_bar = 0, []
@@ -782,6 +980,10 @@ def _regions(root, part) -> list:
             system += 1
         of_bar.append(system)
     staves, (w, h) = part["systems_hint"], part["size"]
+    if segment:
+        top = part["systems"][segment[0]]["top"]
+        bottom = part["systems"][segment[1] - 1]["bottom"]
+        staves = [s for s in staves if top - 0.005 <= (s[0] + s[1]) / 2 <= bottom + 0.005]
     count = system + 1
     out = []
     for s in of_bar:
@@ -799,6 +1001,23 @@ def _regions(root, part) -> list:
                 round(max(ay, by), 4),
             ]
         )
+    return out
+
+
+def _listing(folder: Path, prefix: str = "") -> list:
+    """Name, size and time of every stored result under a folder."""
+    out = []
+    try:
+        with os.scandir(folder) as found:
+            for e in sorted(found, key=lambda e: e.name):
+                if e.is_dir():
+                    if e.name != "work":
+                        out += _listing(Path(e.path), f"{prefix}{e.name}/")
+                elif not e.name.endswith(".png") and not e.name.startswith(".tmp-"):
+                    s = e.stat()
+                    out.append([prefix + e.name, s.st_size, s.st_mtime_ns])
+    except FileNotFoundError:
+        pass
     return out
 
 

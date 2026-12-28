@@ -1,6 +1,6 @@
 [project]
 name = "sunny-score-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 description = "One queue that brings PDF, page images, MusicXML and MIDI to Sunny corpus ingestion, review or a recorded refusal."
 readme = "README.md"
 license = "MIT"
@@ -15,6 +15,10 @@ dependencies = [
     "pypdfium2>=4.30",
     "verovio>=5",
 ]
+
+[project.optional-dependencies]
+# For a trained page model named by the "page_model" setting.
+model = ["onnxruntime>=1.20"]
 
 [project.scripts]
 sunny-scores = "score_pipeline.cli:main"

@@ -57,13 +57,13 @@ def works(pipeline, report) -> tuple[list[dict], list[dict]]:
             confidence = (
                 "ready-made score, checks passed"
                 if not unit["replaced"]
-                else "score supplied by reviewer"
+                else f"score supplied in review, {unit['reason']}"
             )
         else:
             c = unit["counts"]
             confidence = (
-                f"machine reading accepted by a reviewer; bars {c['doubtful']} doubtful, "
-                f"{c['repaired']} repaired, {c['consistent']} unflagged"
+                f"machine reading{' replaced in review' if unit['replaced'] else ''}, {unit['reason']}; "
+                f"bars {c['doubtful']} doubtful, {c['repaired']} repaired, {c['consistent']} unflagged"
             )
         entry = {"title": unit["title"][:200], "format": "midi" if is_midi else "musicxml"}
         if is_midi:

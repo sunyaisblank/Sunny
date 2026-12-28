@@ -144,6 +144,13 @@ with open(os.environ["FAKE_LOG"], "a") as f:
 print("Found 6 staffs")
 if mode == "hang":
     time.sleep(60)
+if mode in ("no_memory", "no_memory_twice"):
+    seen = pathlib.Path(__file__).with_name("failures")
+    count = len(seen.read_text()) if seen.exists() else 0
+    if mode == "no_memory" or count < 2:
+        seen.write_text("x" * (count + 1))
+        print("RuntimeError: CUDA_ERROR_OUT_OF_MEMORY: failed to allocate")
+        sys.exit(1)
 if mode == "nothing":
     sys.exit(0)
 if mode == "junk":

@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import mxml, pages
 
 MAX_UPLOAD = 32 * 1024 * 1024
+PER_PAGE = 100
 CSP = (
     "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; base-uri 'none'; "
     "frame-ancestors 'none'"
@@ -48,27 +49,45 @@ class Review:
         self.report = pipeline.evaluate()
 
     # ---------------------------------------------------------------- pages
-    def index(self) -> str:
+    def index(self, number: int = 0, only: str = "") -> str:
         units, files = self.report["units"], self.report["files"]
         order = dict(REVIEW=0, UNREADABLE=1, REFUSED=2, ACCEPTED=3)
+        chosen = sorted(
+            ((uid, u) for uid, u in units.items() if not only or u["outcome"] == only),
+            key=lambda kv: (order.get(kv[1]["outcome"], 9), kv[1]["title"]),
+        )
+        total = len(chosen)
+        span = slice(number * PER_PAGE, (number + 1) * PER_PAGE)
         rows = "".join(
             f"<tr><td>{esc(u['outcome'])}</td><td><a href='/unit/{uid}'>{esc(u['title'])}</a></td>"
             f"<td>{esc(u['reason'])}</td><td>{u['counts']['doubtful']}</td><td>{u['counts']['repaired']}</td></tr>"
-            for uid, u in sorted(
-                units.items(), key=lambda kv: (order.get(kv[1]["outcome"], 9), kv[1]["title"])
-            )
+            for uid, u in chosen[span]
         )
         listed = "".join(
             f"<tr><td>{esc(f['rel'])}</td><td>{esc(f['outcome'])}</td><td>{esc(f['reason'])}</td>"
             f"<td>{f['page_count']}</td><td>{self._page_list(f)}</td></tr>"
-            for _, f in sorted(files.items())
+            for _, f in sorted(files.items())[span]
         )
         skipped = "".join(
             f"<li>{esc(k.rsplit('/', 1)[-1])}: {esc(v)}</li>"
             for k, v in sorted(self.report["not_queued"].items())
         )
+        pages_in_all = max(1, -(-max(total, len(files)) // PER_PAGE))
+        turn = " ".join(
+            f"<a href='/queue/{n}{'/' + only if only else ''}'>{label}</a>"
+            for n, label in ((number - 1, "previous"), (number + 1, "next"))
+            if 0 <= n < pages_in_all
+        )
+        counts = self.report["totals"]["item_outcomes"]
+        shown = " | ".join(
+            f"<a href='/queue/0/{o}'>{o} {counts[o]}</a>" for o in order if counts.get(o)
+        )
+        head = (
+            f"<p><a href='/'>all {len(units)}</a> | {shown}<br>page {number + 1} of "
+            f"{pages_in_all} {turn}</p>"
+        )
         return (
-            "<h1>Review queue</h1><table><tr><th>Outcome</th><th>Item</th><th>Why</th><th>Doubtful bars</th>"
+            f"<h1>Review queue</h1>{head}<table><tr><th>Outcome</th><th>Item</th><th>Why</th><th>Doubtful bars</th>"
             f"<th>Repaired bars</th></tr>{rows}</table><h2>Every file</h2><table><tr><th>File</th><th>Outcome</th>"
             f"<th>Why</th><th>Pages</th><th>Each page</th></tr>{listed}</table><ul>{skipped}</ul>"
         )
@@ -76,6 +95,7 @@ class Review:
     def _page_list(self, f) -> str:
         return "<br>".join(
             f"<a href='/page/{f['sha']}/{r['page']}'>{r['page']}{esc(r['half'])}</a> {esc(r['cls'])}"
+            + (f" (systems {esc(r['seg'])})" if r.get("seg") else "")
             for r in f["pages"]
         )
 
@@ -102,7 +122,7 @@ class Review:
             f"<p>Rights: {esc(u['rights'][0])} {esc(u['rights'][1])}<br>Source record: {esc(record)}</p>"
         )
         pictures = []
-        for sha, index, half in u["spans"]:
+        for sha, index, half, _ in u["spans"]:
             marks = "".join(
                 f"<rect class='{esc(b['state'])}' x='{b['region'][0] * 1000:.1f}' y='{b['region'][1] * 1000:.1f}' "
                 f"width='{(b['region'][2] - b['region'][0]) * 1000:.1f}' "
@@ -116,6 +136,7 @@ class Review:
                 f"<h3 id='p{sha[:8]}-{index + 1}{half}'>Page {index + 1}{esc(half)}</h3><div class='scan'>"
                 f"<img alt='original page' src='/img/{sha}/{index + 1}.png'>"
                 f"<svg viewBox='0 0 1000 1000' preserveAspectRatio='none'>{marks}</svg></div>"
+                + self._boundary_forms(uid, sha, index, half)
             )
         count = self.rendered_pages(uid)
         renders = "".join(
@@ -151,6 +172,32 @@ class Review:
             out.append(f"<p><a href='/reading/{uid}.{ext}'>Download the score</a></p>")
         out.append(self._forms(uid, u))
         return "".join(out)
+
+    def _boundary_forms(self, uid, sha, index, half) -> str:
+        """Say for each system of a page whether a movement begins there, to add, move or remove one."""
+        from .common import read_json
+
+        page = read_json(self.pipeline.object_dir(sha) / "pages" / f"{index + 1:04d}.json") or {}
+        count = next(
+            (len(p.get("systems", [])) for p in page.get("parts", []) if p["half"] == half), 0
+        )
+        if not count:
+            return ""
+        options = "".join(f"<option>{n + 1}</option>" for n in range(count))
+        return (
+            "<form method='post' action='/decide' enctype='multipart/form-data'>"
+            f"<input type='hidden' name='token' value='{self.token}'>"
+            f"<input type='hidden' name='unit' value='{uid}'>"
+            "<input type='hidden' name='action' value='boundary'>"
+            f"<input type='hidden' name='file_sha' value='{sha}'>"
+            f"<input type='hidden' name='page' value='{index + 1}'>"
+            f"<input type='hidden' name='half' value='{esc(half)}'>"
+            "Your name <input name='reviewer' required maxlength='100'> "
+            f"System <select name='system'>{options}</select> from the top "
+            "<select name='on'><option value='yes'>begins a movement</option>"
+            "<option value='no'>continues the one before</option></select> "
+            "<button>Record</button> (then run the queue again)</form>"
+        )
 
     def _forms(self, uid, u) -> str:
         head = (
@@ -279,7 +326,7 @@ class Review:
             if not who.strip():
                 raise ValueError("a decision needs the name of the person making it")
             store.record("replace", who, unit=uid, sha=store.keep_replacement(uid, data))
-        elif action in ("rights", "page_class", "turn"):
+        elif action in ("rights", "page_class", "turn", "boundary"):
             sha = fields.get("file_sha", "")
             if sha not in unit["files"]:
                 raise ValueError("no such file")
@@ -292,6 +339,24 @@ class Review:
                     sha=sha,
                     page=int(fields["page"]) - 1,
                     degrees=int(fields["degrees"]),
+                )
+            elif action == "boundary":
+                if fields.get("half") not in ("", "a", "b") or fields.get("on") not in (
+                    "yes",
+                    "no",
+                ):
+                    raise ValueError("unknown boundary")
+                page, system = int(fields["page"]) - 1, int(fields["system"]) - 1
+                if page < 0 or system < 0:
+                    raise ValueError("pages and systems are counted from 1")
+                store.record(
+                    "boundary",
+                    who,
+                    sha=sha,
+                    page=page,
+                    half=fields["half"],
+                    system=system,
+                    on=fields["on"] == "yes",
                 )
             elif action == "rights":
                 store.record("rights", who, sha=sha, record=rights_from(fields))
@@ -312,7 +377,8 @@ class Review:
                 )
         else:
             raise ValueError("unknown action")
-        self.report = self.pipeline.evaluate()
+        changed = set(unit["files"])
+        self.report = self.pipeline.evaluate(dirty=changed, write=False)
         return "/unit/" + uid if uid in self.report["units"] else "/"
 
 
@@ -408,6 +474,8 @@ def server(pipeline, port: int = 8765) -> ThreadingHTTPServer:
         def _get(self, path):
             if path == [""]:
                 return self._page(review.index())
+            if len(path) in (2, 3) and path[0] == "queue":
+                return self._page(review.index(max(0, int(path[1])), *path[2:]))
             if path == ["style.css"]:
                 return self._send(200, STYLE, "text/css")
             if len(path) == 2 and path[0] == "unit":

@@ -55,7 +55,7 @@ def test_an_accepted_scan_says_it_was_read_by_machine(env):
     env.pipeline().store.record("accept", "A Reviewer", unit=uid, sha=unit["sha"])
     assert act(env)["added"] == 1
     meta = json.loads((env.tmp / "workspace.json").read_text())["works"][0]["metadata"]
-    assert "machine reading accepted by a reviewer" in meta["source_description"]
+    assert "machine reading, accepted by " in meta["source_description"]
 
 
 def test_batches_fit_the_request_line(env, monkeypatch):
