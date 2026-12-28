@@ -228,6 +228,14 @@ TcpConfig loopback_config(std::uint16_t port, std::string host = "127.0.0.1") {
     return config;
 }
 
+/// On POSIX a name is looked up by a Python process, whose first start can take longer than
+/// the short limit above. The product's own limit applies.
+TcpConfig named_host_config(std::uint16_t port, std::string host) {
+    auto config = loopback_config(port, std::move(host));
+    config.connect_timeout = TcpConfig{}.connect_timeout;
+    return config;
+}
+
 LomRequest tempo_request() {
     return LomProtocol::get_property(LomPaths::song(), "tempo");
 }
@@ -622,9 +630,10 @@ TEST_CASE("the response deadline bounds the whole response rather than each rece
 TEST_CASE("TcpTransport resolves a host name to the loopback peer",
           "[bridge][transport][loopback][resolution]") {
     ScriptedPeer peer({answer_each_request_with("1")});
-    TcpTransport transport(loopback_config(peer.port(), "localhost"));
-    REQUIRE(transport.connect());
-    CHECK_FALSE(transport.last_connect_failure().has_value());
+    TcpTransport transport(named_host_config(peer.port(), "localhost"));
+    const bool connected = transport.connect();
+    CHECK(transport.last_connect_failure() == std::nullopt);
+    REQUIRE(connected);
     CHECK(transport.send(tempo_request()).success);
 }
 
@@ -643,7 +652,7 @@ TEST_CASE("TcpTransport classifies why a connection could not be made",
           "[bridge][transport][resolution]") {
     SECTION("a name that does not resolve") {
         // RFC 6761 reserves .invalid so that it never resolves.
-        TcpTransport transport(loopback_config(9001, "sunny-bridge-test.invalid"));
+        TcpTransport transport(named_host_config(9001, "sunny-bridge-test.invalid"));
         CHECK_FALSE(transport.connect());
         CHECK(transport.last_connect_failure() == ConnectFailure::HostUnresolved);
     }
