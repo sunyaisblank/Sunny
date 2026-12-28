@@ -224,6 +224,16 @@ the Score's time and key maps. A part with another key keeps it as the bar's `lo
 another time signature of the same bar length keeps it as `local_time`; parts whose bar lengths
 differ are refused, because the file states no ratio between their note values.
 
+**Transposing parts.** A part's `<transpose>` is applied on reading, so that its notes, key
+signatures and chord symbols enter the Score at sounding pitch, and `PartDefinition.transposition`
+keeps the written-to-sounding interval in semitones, `<octave-change>` included. A key signature
+moves with the interval and keeps its spelling, even past seven sharps or flats; a part that opens
+without a signature reads the written signature of none. The Score derives letter steps from the
+semitones (Score IR §3.2.4), so the source's `<diatonic>`, where stated, must be that usual value.
+One transposition holds for a whole part: it is stated before the part's first note or chord symbol,
+and may be restated but not changed. `<double>`, a `<transpose>` for one staff and `<for-part>` are
+refused.
+
 **Ties.** `<tie type="start">` joins the note to the same spelled pitch that begins where it ends and
 states `<tie type="stop">`: in its own voice first, else in another voice or on another staff of the
 part. The Score then holds one attack of the summed length (Score IR S7). A start with no such note,
@@ -231,7 +241,8 @@ a stop that no start reaches, let-ring ties and ties on grace or cue notes stay 
 counted.
 
 **Text and marks.** Lyrics keep their verse, syllabic place and extender; a word that the source does
-not close within one voice is closed, and counted. A dynamic mark stands on the first note it
+not close within one voice is closed, and counted. An extender on a syllable that its word continues
+past is dropped, and counted. A dynamic mark stands on the first note it
 governs. A note's velocity is the source's sounding `dynamics` value (a percentage of velocity 90),
 else the level of the mark in force, else 80, and the record counts each of the three. Tempo comes
 from `<sound tempo>`, or from a metronome mark where there is none; 120 is a recorded default.
@@ -251,7 +262,7 @@ state (`type`, `dot`, `accidental`, `stem`, `beam`, `print`) are not counted.
 MCP tools return them as `reason`, `part`, `measure` and `element`, and repeat them in `message`.
 Refused: decimal timing and microtonal alterations, additive or composite metre, string voice
 labels, key or time changes within a measure, parts whose bars differ in length by metre,
-transposing parts, unpitched notes, chords of unequal duration, non-traditional `key-step`/`key-alter`
+the transpositions named above, unpitched notes, chords of unequal duration, non-traditional `key-step`/`key-alter`
 signatures, the interval-free `none` mode, malformed or missing numeric fields, and positions that
 have no common unit in exact 64-bit arithmetic. Harmony `function`, stacked chords, frames,
 fractional alterations, a staff other than the first and unretained attributes are also refused. A

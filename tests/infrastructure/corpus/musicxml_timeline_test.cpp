@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <regex>
 #include <string>
 #include <sunny/core/corpus/analysis.hpp>
 #include <sunny/core/score/midi_compiler.hpp>
@@ -850,4 +851,214 @@ TEST_CASE("MusicXML voices may use one slur number at the same time",
         CHECK(events.at(1).as_note_group()->slur_end);
     }
     CHECK(correction(work, "musicxml.slurs") == nullptr);
+}
+
+namespace {
+
+std::string transpose(int diatonic, int chromatic, const std::string& extra = "") {
+    return "<transpose><diatonic>" + std::to_string(diatonic) + "</diatonic><chromatic>" +
+           std::to_string(chromatic) + "</chromatic>" + extra + "</transpose>";
+}
+
+std::string key_of(int fifths) {
+    return "<fifths>" + std::to_string(fifths) + "</fifths><mode>major</mode>";
+}
+
+SpelledPitch first_pitch(const Score& score, std::size_t part_index) {
+    for (const auto& voice : score.parts.at(part_index).measures.at(0).voices)
+        for (const auto& event : voice.events)
+            if (const auto* group = event.as_note_group()) return group->notes.at(0).pitch;
+    FAIL("part has no note in its first bar");
+    return {};
+}
+
+/// The fifths of the key a part reads in its first bar.
+int fifths_of(const Score& score, std::size_t part_index) {
+    const auto& local = score.parts.at(part_index).measures.at(0).local_key;
+    return local ? local->accidentals : score.key_map.at(0).key.accidentals;
+}
+
+/// Every match of `pattern`'s first group, in document order.
+std::vector<std::string> captures(const std::string& text, const std::string& pattern) {
+    const std::regex expression{pattern};
+    std::vector<std::string> found;
+    for (std::sregex_iterator it{text.begin(), text.end(), expression}, end; it != end; ++it)
+        found.push_back((*it)[1].str() + (it->size() > 2 ? (*it)[2].str() : std::string{}));
+    return found;
+}
+
+// Letters are numbered from C = 0.
+constexpr SpelledPitch C4{0, 0, 4};
+constexpr SpelledPitch D4{1, 0, 4};
+
+/// Flute, B-flat clarinet and E-flat alto saxophone all sounding one concert D4 or C4.
+std::string three_winds() {
+    return score_xml(
+        part(measure("1", opening(1) + note("D", 4))) +
+            part(measure("1", opening(1, transpose(-1, -2), key_of(2)) + note("E", 4)), 2) +
+            part(measure("1", opening(1, transpose(-5, -9), key_of(3)) + note("B", 4)), 3),
+        3);
+}
+
+} // namespace
+
+TEST_CASE("MusicXML transposing parts are read at sounding pitch",
+          "[corpus-ir][ingestion][musicxml][transposition]") {
+    // A B-flat instrument sounds a major second below what it reads, an E-flat
+    // alto a major sixth below: written E4 and B4 both sound D4, and the written
+    // signatures of two and three sharps both sound as none.
+    const auto work = ingest(three_winds());
+    const Score& score = *work.score;
+    CHECK(score.parts[0].definition.transposition == 0);
+    CHECK(score.parts[1].definition.transposition == -2);
+    CHECK(score.parts[2].definition.transposition == -9);
+    for (std::size_t index = 0; index < 3; ++index) {
+        CHECK(first_pitch(score, index) == D4);
+        CHECK(fifths_of(score, index) == 0);
+        CHECK_FALSE(score.parts[index].measures[0].local_key.has_value());
+    }
+}
+
+TEST_CASE("MusicXML octave transpositions move pitches and keep keys",
+          "[corpus-ir][ingestion][musicxml][transposition]") {
+    // A double bass sounds an octave below its notes, a piccolo an octave above.
+    // Either may state the octave as semitones or as <octave-change>.
+    const std::string up = "<transpose><chromatic>0</chromatic>"
+                           "<octave-change>1</octave-change></transpose>";
+    const auto work = ingest(score_xml(
+        part(measure("1", opening(1, transpose(-7, -12), key_of(1)) + note("C", 4, "", 1, 3))) +
+            part(measure("1", opening(1, up, key_of(1)) + note("C", 4, "", 1, 4)), 2),
+        2));
+    const Score& score = *work.score;
+    CHECK(score.parts[0].definition.transposition == -12);
+    CHECK(score.parts[1].definition.transposition == 12);
+    CHECK(first_pitch(score, 0) == SpelledPitch{0, 0, 2});
+    CHECK(first_pitch(score, 1) == SpelledPitch{0, 0, 5});
+    CHECK(fifths_of(score, 0) == 1);
+    CHECK(fifths_of(score, 1) == 1);
+}
+
+TEST_CASE("MusicXML transposed keys keep their spelling past seven accidentals",
+          "[corpus-ir][ingestion][musicxml][transposition]") {
+    const auto read = [](const std::string& transposition, int written, const std::string& step) {
+        return ingest(score_xml(
+            part(measure("1", opening(1, transposition, key_of(written)) + note(step, 4)))));
+    };
+    // B-flat clarinet reading G-flat major: F-flat major, eight flats, not E.
+    const auto flat = read(transpose(-1, -2), -6, "G");
+    CHECK(fifths_of(*flat.score, 0) == -8);
+    CHECK(flat.score->key_map[0].key.root == SpelledPitch{3, -1, 4});
+    CHECK(first_pitch(*flat.score, 0) == SpelledPitch{3, 0, 4});
+    // A clarinet in A reading B major: G-sharp major, eight sharps, not A-flat.
+    const auto a = read(transpose(-2, -3), 5, "B");
+    CHECK(fifths_of(*a.score, 0) == 8);
+    CHECK(first_pitch(*a.score, 0) == SpelledPitch{4, 1, 4});
+    // E-flat clarinet reading B major: D major.
+    const auto e_flat = read(transpose(2, 3), 5, "B");
+    CHECK(fifths_of(*e_flat.score, 0) == 2);
+    CHECK(first_pitch(*e_flat.score, 0) == SpelledPitch{1, 0, 5});
+    // A part without a written signature reads none of its own.
+    const auto bare =
+        ingest(score_xml(part(measure("1",
+                                      "<attributes><divisions>1</divisions>" + transpose(-1, -2) +
+                                          "</attributes>" + note("D", 4)))));
+    CHECK(fifths_of(*bare.score, 0) == -2);
+    CHECK(first_pitch(*bare.score, 0) == C4);
+}
+
+TEST_CASE("MusicXML chord symbols of a transposing part are read at sounding pitch",
+          "[corpus-ir][ingestion][musicxml][transposition][harmony]") {
+    // A B-flat clarinet's C7/G is concert B-flat 7/F.
+    const std::string harmony =
+        "<harmony><root><root-step>C</root-step></root><kind>dominant</kind>"
+        "<bass><bass-step>G</bass-step></bass></harmony>";
+    const auto work = ingest(
+        score_xml(part(measure("1", opening(1, transpose(-1, -2)) + harmony + note("C", 4)))));
+    const ChordSymbolEvent* symbol = nullptr;
+    for (const auto& event : voice_of(*work.score, 1, 0).events)
+        if (const auto* found = std::get_if<ChordSymbolEvent>(&event.payload)) symbol = found;
+    REQUIRE(symbol != nullptr);
+    CHECK(symbol->root.letter == 6);
+    CHECK(symbol->root.accidental == -1);
+    REQUIRE(symbol->bass.has_value());
+    CHECK(symbol->bass->letter == 3);
+    CHECK(symbol->bass->accidental == 0);
+}
+
+TEST_CASE("MusicXML transpositions the Score cannot hold are refused",
+          "[corpus-ir][ingestion][musicxml][transposition]") {
+    const auto reason = [](const std::string& measures) {
+        return refusal(score_xml(part(measures))).reason;
+    };
+    const auto attributes = [](const std::string& content) {
+        return "<attributes>" + content + "</attributes>";
+    };
+    const std::string first = opening(1, transpose(-1, -2)) + note("C", 4);
+    const std::string change = "transposition change within a part";
+    CHECK(reason(measure("1", first) +
+                 measure("2", attributes(transpose(-2, -3)) + note("C", 4))) == change);
+    CHECK(reason(measure("1", opening() + note("C", 4)) +
+                 measure("2", attributes(transpose(-1, -2)) + note("C", 4))) == change);
+    CHECK(reason(measure(
+              "1", opening() + note("C", 2) + attributes(transpose(-1, -2)) + note("C", 2))) ==
+          change);
+    // Restating the transposition in force is not a change.
+    ingest(score_xml(
+        part(measure("1", first) + measure("2", attributes(transpose(-1, -2)) + note("C", 4)))));
+
+    const std::string unsupported = "unsupported transposition";
+    CHECK(reason(measure("1", opening(1, transpose(-1, -2, "<double/>")) + note("C", 4))) ==
+          unsupported);
+    CHECK(
+        reason(measure("1",
+                       opening(1, "<transpose number=\"1\"><chromatic>-2</chromatic></transpose>") +
+                           note("C", 4))) == unsupported);
+    // An augmented unison and a diminished fifth are not the usual spellings.
+    CHECK(reason(measure("1", opening(1, transpose(0, -1)) + note("C", 4))) == unsupported);
+    CHECK(reason(measure("1", opening(1, transpose(-4, -6)) + note("C", 4))) == unsupported);
+    CHECK(reason(measure("1", opening(1, "<for-part/>") + note("C", 4))) ==
+          "concert score with per-part transposition");
+}
+
+TEST_CASE("MusicXML export writes a transposing part as it was read",
+          "[corpus-ir][ingestion][musicxml][transposition][roundtrip]") {
+    const auto work = ingest(three_winds());
+    const auto compiled = compile_score_to_musicxml(*work.score);
+    REQUIRE(compiled.has_value());
+    const auto& xml = compiled->xml;
+    CHECK(captures(xml, "<step>([A-G])</step>") == std::vector<std::string>{"D", "E", "B"});
+    CHECK(captures(xml, "<fifths>(-?[0-9]+)</fifths>") == std::vector<std::string>{"0", "2", "3"});
+    CHECK(captures(xml, "<chromatic>(-?[0-9]+)</chromatic>") ==
+          std::vector<std::string>{"-2", "-9"});
+    CHECK(captures(xml, "<diatonic>(-?[0-9]+)</diatonic>") == std::vector<std::string>{"-1", "-5"});
+    CHECK(xml.find("<alter>") == std::string::npos);
+
+    const auto again = ingest(xml);
+    for (std::size_t index = 0; index < 3; ++index) {
+        CHECK(first_pitch(*again.score, index) == D4);
+        CHECK(again.score->parts[index].definition.transposition ==
+              work.score->parts[index].definition.transposition);
+    }
+}
+
+TEST_CASE("A MusicXML extender on a syllable inside a word is dropped",
+          "[corpus-ir][ingestion][musicxml][marks][lyrics]") {
+    const auto syllable = [](const std::string& syllabic) {
+        return "<lyric number=\"1\"><syllabic>" + syllabic +
+               "</syllabic><text>a</text><extend type=\"start\"/></lyric>";
+    };
+    const auto work = ingest(score_xml(part(
+        measure("1",
+                opening() + note("C", 1, syllable("begin")) + note("D", 1, syllable("middle")) +
+                    note("E", 1, syllable("end")) + note("F", 1)))));
+    const auto& events = voice_of(*work.score, 1, 0).events;
+    const auto lyric = [&](std::size_t index) {
+        return events.at(index).as_note_group()->notes.at(0).lyrics.at(0);
+    };
+    CHECK(lyric(0).syllabic == LyricSyllabic::Begin);
+    CHECK_FALSE(lyric(0).extend);
+    CHECK(lyric(1).syllabic == LyricSyllabic::Middle);
+    CHECK_FALSE(lyric(1).extend);
+    CHECK(lyric(2).extend);
+    CHECK(lost(work, "musicxml.lyric_word_extenders") == 2);
 }

@@ -302,13 +302,12 @@ def test_whole_authoring_workspace_restarts_and_remains_revisable(workspace_proc
         _call(client, "set_channel_level", graph_id=1, channel_id=1, level_db=-9)
         _call(client, "create_composer_profile", name="Reference author")
         xml = _call(client, "score_compile_to_musicxml", score_id=1)["xml"]
-        # The bounded corpus XML reader explicitly rejects transposition state.
-        # Its rejection must preserve the corpus; SMF supplies the sounding reference.
-        before_ingestion = _call(client, "get_corpus_json")
-        assert "error" in client.call(
-            "ingest_musicxml", musicxml=xml, title="Reference phrase", composer_id=1
-        )
-        assert _call(client, "get_corpus_json") == before_ingestion
+        # The corpus reads the transposing part back at sounding pitch.
+        _call(client, "ingest_musicxml", musicxml=xml, title="Written part", composer_id=1)
+        works = _call(client, "get_corpus_json")["works"]
+        (read,) = works.values() if isinstance(works, dict) else works
+        definition = read["score"]["parts"][0]["definition"]
+        assert definition["transposition"] == -2
         midi = _call(client, "score_export_midi", score_id=1, ppq=480)
         _call(
             client,

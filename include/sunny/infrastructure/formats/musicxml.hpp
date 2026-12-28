@@ -36,10 +36,15 @@
  * - harmony function/stacking/frame constructs, harmony on a staff other than
  *   the first, fractional harmony alterations, and unretained harmony
  *   attributes are rejected
+ * - pitches, key signatures and harmony are held at sounding pitch: a part's
+ *   <transpose> is applied on reading and kept as MusicXmlPart::transposition
+ * - a <transpose> that changes within a part or follows its first note or
+ *   harmony, that names one staff, that carries <double>, or whose letter steps
+ *   are not the usual ones for its semitones is rejected, as is <for-part>
  * - integer divisions/durations and integer pitch alterations only; MusicXML
  *   decimal timing, microtones, additive/composite metre, string voice labels,
- *   mid-bar key or time changes, unpitched notes, chords of unequal duration
- *   and transposition are rejected rather than defaulted
+ *   mid-bar key or time changes, unpitched notes and chords of unequal duration
+ *   are rejected rather than defaulted
  */
 
 #pragma once
@@ -168,6 +173,8 @@ struct MusicXmlPart {
     std::string abbreviation{};     ///< <part-abbreviation>
     std::string instrument_name{};  ///< First <instrument-name>
     std::string instrument_sound{}; ///< First <instrument-sound>
+    /// Semitones from written to sounding pitch; the measures hold sounding pitch.
+    sunny::core::Interval transposition = 0;
 };
 
 /// A MusicXML score
@@ -190,7 +197,7 @@ struct MusicXmlDiagnostic {
 [[nodiscard]] sunny::core::Result<MusicXmlScore>
 parse_musicxml(std::string_view xml, MusicXmlDiagnostic* diagnostic = nullptr);
 
-/// Serialise to MusicXML string
+/// Serialise to MusicXML string. A transposing part is rejected.
 [[nodiscard]] sunny::core::Result<std::string> write_musicxml(const MusicXmlScore& score);
 
 /// Flatten one sequential compact MusicXML part to exact NoteEvents

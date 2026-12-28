@@ -1500,6 +1500,14 @@ void apply_lyrics(Part& part,
                                 : source.syllabic == "end"    ? LyricSyllabic::End
                                                               : LyricSyllabic::Single;
             syllable.extend = source.extend;
+            // The Score's extender closes a word, so one on a syllable that the word continues
+            // past has no form there.
+            if (syllable.extend && (syllable.syllabic == LyricSyllabic::Begin ||
+                                    syllable.syllabic == LyricSyllabic::Middle)) {
+                syllable.extend = false;
+                losses.add("lyric_word_extenders",
+                           "extender line(s) on a syllable inside a word dropped");
+            }
             auto [entry, inserted] = by_event[note.event.value].emplace(syllable.verse, syllable);
             if (!inserted) {
                 entry->second.text += " " + syllable.text;
@@ -2353,6 +2361,7 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
         if (definition.abbreviation.empty())
             definition.abbreviation = utf8_prefix(definition.name, 3);
         definition.instrument_type = read_instrument(xml_part, losses);
+        definition.transposition = xml_part.transposition;
         clefs.push_back(read_staves(xml_part, definition, losses));
         spec.parts.push_back(std::move(definition));
     }

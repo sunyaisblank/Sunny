@@ -288,6 +288,79 @@ parse_harmony(pugi::xml_node node, sunny::core::Beat cursor, int divisions, std:
     return result;
 }
 
+/// Semitones from written to sounding pitch stated by <transpose>. Empty where the element is
+/// malformed, doubles the part, addresses one staff, or states letter steps other than the usual
+/// ones for its semitones: the Score holds semitones only, so such a spelling would be lost.
+std::optional<int> parse_transpose(pugi::xml_node node) {
+    if (node.attribute("number") || node.child("double")) return std::nullopt;
+    for (auto child : node.children()) {
+        const std::string_view name{child.name()};
+        if (name != "diatonic" && name != "chromatic" && name != "octave-change")
+            return std::nullopt;
+    }
+    const auto chromatic = parse_xml_int(node.child("chromatic"));
+    const auto octaves = node.child("octave-change") ? parse_xml_int(node.child("octave-change"))
+                                                     : std::optional<int>{0};
+    if (!chromatic || !octaves || *chromatic < -48 || *chromatic > 48 || *octaves < -4 ||
+        *octaves > 4)
+        return std::nullopt;
+    const int semitones = *chromatic + 12 * *octaves;
+    if (const auto diatonic = node.child("diatonic")) {
+        const auto steps = parse_xml_int(diatonic);
+        if (!steps || *steps < -28 || *steps > 28 ||
+            *steps + 7 * *octaves !=
+                sunny::core::conventional_diatonic_interval(semitones).diatonic)
+            return std::nullopt;
+    }
+    return semitones;
+}
+
+/// Move a part read at written pitch to sounding pitch: notes, key signatures and harmony.
+/// False where a transposed numeral key would need more than seven sharps or flats.
+bool apply_transposition(MusicXmlPart& part) {
+    const auto interval = sunny::core::conventional_diatonic_interval(part.transposition);
+    // Fifths by which a sounding key signature differs from the written one.
+    const int fifths_shift = 7 * interval.chromatic - 12 * interval.diatonic;
+    // A part that opens without a signature has the written signature of no sharps or flats.
+    if (fifths_shift != 0 && !part.measures.front().key_fifths)
+        part.measures.front().key_fifths = 0;
+    const auto sounding = [&](sunny::core::SpelledPitch pitch) {
+        return sunny::core::apply_interval(pitch, interval);
+    };
+    for (auto& measure : part.measures) {
+        if (measure.key_fifths) {
+            *measure.key_fifths += fifths_shift;
+            if (measure.key_mode)
+                if (const auto adjustment = mode_fifths_adjustment(*measure.key_mode))
+                    measure.key_tonic =
+                        sunny::core::from_line_of_fifths(*measure.key_fifths - *adjustment, 4);
+        }
+        for (auto& note : measure.notes)
+            if (!note.is_rest) note.pitch = sounding(note.pitch);
+        for (auto& harmony : measure.harmonies) {
+            auto& symbol = harmony.symbol;
+            // A chord root and bass name pitch classes; the model fixes their octaves.
+            const auto in_octave = [&](sunny::core::SpelledPitch pitch) {
+                auto moved = sounding(pitch);
+                moved.octave = pitch.octave;
+                return moved;
+            };
+            if (symbol.numeral) {
+                const int fifths = symbol.numeral->key.fifths + fifths_shift;
+                if (fifths < -7 || fifths > 7) return false;
+                symbol.numeral->key.fifths = static_cast<std::int8_t>(fifths);
+                const auto root = sunny::core::derive_chord_numeral_root(*symbol.numeral);
+                if (!root) return false;
+                symbol.root = *root;
+            } else {
+                symbol.root = in_octave(symbol.root);
+            }
+            if (symbol.bass) symbol.bass = in_octave(*symbol.bass);
+        }
+    }
+    return true;
+}
+
 bool valid_compact_harmony(const MusicXmlHarmony& harmony) {
     const auto& symbol = harmony.symbol;
     if (harmony.offset < sunny::core::Beat::zero() || symbol.root.letter > 6 ||
@@ -439,6 +512,7 @@ class Reader {
     std::string part_;
     std::string measure_;
     std::optional<int> divisions_;
+    std::optional<int> transposition_; ///< Stated by <transpose> in the current part
 };
 
 sunny::core::Result<MusicXmlScore> Reader::read(std::string_view xml) {
@@ -530,6 +604,7 @@ sunny::core::Result<sunny::core::Beat> Reader::read_duration(pugi::xml_node node
 sunny::core::VoidResult Reader::read_part(pugi::xml_node part_node, MusicXmlPart& part) {
     using sunny::core::Beat;
     divisions_.reset();
+    transposition_.reset();
     for (auto measure_node : part_node.children("measure")) {
         MusicXmlMeasure measure;
         measure.label = trim_xml_token(measure_node.attribute("number").value());
@@ -582,6 +657,9 @@ sunny::core::VoidResult Reader::read_part(pugi::xml_node part_node, MusicXmlPart
     }
     measure_.clear();
     if (part.measures.empty()) return refuse("part without measures", "part");
+    part.transposition = transposition_.value_or(0);
+    if (part.transposition != 0 && !apply_transposition(part))
+        return refuse("transposed chord numeral key beyond seven sharps or flats", "harmony");
     return {};
 }
 
@@ -660,8 +738,18 @@ sunny::core::VoidResult Reader::read_attributes(pugi::xml_node attrs,
             if (cursor != sunny::core::Beat::zero())
                 return refuse("time change within a measure", "time");
             measure.time_signature = signature;
-        } else if (name == "transpose" || name == "for-part") {
-            return refuse("transposing part", std::string{name});
+        } else if (name == "transpose") {
+            const auto semitones = parse_transpose(child);
+            if (!semitones) return refuse("unsupported transposition", "transpose");
+            // One transposition holds for a whole part, so it must precede the part's music.
+            const bool before_music =
+                part.measures.empty() && measure.notes.empty() && measure.harmonies.empty();
+            const bool changes =
+                transposition_ ? *transposition_ != *semitones : *semitones != 0 && !before_music;
+            if (changes) return refuse("transposition change within a part", "transpose");
+            transposition_ = *semitones;
+        } else if (name == "for-part") {
+            return refuse("concert score with per-part transposition", "for-part");
         } else {
             skip(std::string{name});
         }
@@ -933,7 +1021,7 @@ sunny::core::Result<std::string> write_musicxml(const MusicXmlScore& score) {
     std::set<std::string> part_ids;
     for (const auto& part : score.parts) {
         if (part.id.empty() || part.measures.empty() || !part_ids.insert(part.id).second ||
-            part.staves != 1 || !is_sequential(part))
+            part.staves != 1 || part.transposition != 0 || !is_sequential(part))
             return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
     }
 
