@@ -119,7 +119,9 @@ enum class InstrumentType : std::uint8_t {
     DrumMachine,
     Effect,
     // Generic
-    Custom
+    Custom,
+    /// A singer whose range the source does not state. Last, so that saved values keep meaning.
+    Voice
 };
 
 /**
@@ -194,6 +196,7 @@ enum class InstrumentType : std::uint8_t {
     case InstrumentType::TenorVoice:
     case InstrumentType::BaritoneVoice:
     case InstrumentType::BassVoice:
+    case InstrumentType::Voice:
         return InstrumentFamily::Voice;
 
     case InstrumentType::Synthesiser:
@@ -329,6 +332,7 @@ enum class InstrumentSubfamily : std::uint8_t {
         return InstrumentSubfamily::Electronic;
 
     case InstrumentType::Custom:
+    case InstrumentType::Voice:
         return InstrumentSubfamily::Custom;
     }
     return InstrumentSubfamily::Custom;
@@ -475,6 +479,7 @@ struct Note {
     std::optional<DynamicLevel> dynamic{};          ///< Dynamic at this note
     std::optional<Ornament> ornament{};             ///< Ornamental figure
     bool tie_forward = false;                       ///< Tied to next same pitch
+    std::optional<std::uint8_t> tie_voice{};        ///< Voice the tie continues in, if another
     std::optional<GraceType> grace{};               ///< Grace note type
     std::vector<TechnicalDirection> technical{};    ///< Instrument-specific
     std::vector<LyricSyllable> lyrics{};            ///< Verse-specific lyric syllables
@@ -627,6 +632,8 @@ struct Event {
     EventId id{};
     Beat offset{}; ///< Start time relative to measure start
     EventPayload payload{NoteGroup{}};
+    /// Staff of a note, rest or direction that stands on another Staff than its Voice.
+    std::optional<std::uint8_t> staff_index{};
 
     [[nodiscard]] bool is_note_group() const noexcept {
         return std::holds_alternative<NoteGroup>(payload);
@@ -690,6 +697,11 @@ struct Voice {
     std::vector<BeamGroup> beam_groups; ///< Beam groupings for this voice
     std::uint8_t staff_index = 0;       ///< 0-indexed owning staff within the Part
 };
+
+/// The Staff an Event stands on.
+[[nodiscard]] inline std::uint8_t event_staff(const Voice& voice, const Event& event) noexcept {
+    return event.staff_index.value_or(voice.staff_index);
+}
 
 /**
  * @brief Single bar within a part

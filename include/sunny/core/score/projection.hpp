@@ -5,11 +5,29 @@
 
 #pragma once
 
+#include <functional>
+#include <map>
 #include <span>
 #include <sunny/core/score/document.hpp>
+#include <utility>
 #include <vector>
 
 namespace sunny::core {
+
+/** One Note, by its Event and its position in the NoteGroup. */
+using NoteRef = std::pair<std::uint64_t, std::size_t>;
+
+/**
+ * The ties of one Part: each tied Note that has a continuation, mapped to it.
+ *
+ * A tie joins a Note to a Note of the same spelled pitch that starts exactly
+ * where it ends, in the same Voice or in the one `tie_voice` names, on any
+ * Staff. Each Note continues at most one tie, and grace notes take no part. A
+ * tied Note missing from the result has no such continuation. `accepts`, when
+ * given, restricts which Notes may continue a tie.
+ */
+[[nodiscard]] std::map<NoteRef, NoteRef> resolve_ties(
+    const Score& score, const Part& part, const std::function<bool(const NoteRef&)>& accepts = {});
 
 /**
  * One source Note's structural allocation, in absolute whole-note units.

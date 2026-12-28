@@ -115,6 +115,14 @@ analyze_work(CorpusDatabase& corpus, IngestedWorkId work_id, const Score* score 
                                                  ComposerProfileId composer_id);
 
 /**
+ * @brief Recompute every derived style statistic from the stored work analyses
+ *
+ * Signature patterns are kept: they belong to their own detection workflow. A
+ * load of a document written before the current aggregation needs this.
+ */
+void refresh_style_statistics(CorpusDatabase& corpus);
+
+/**
  * @brief Test a supplied profile against the deterministic aggregate of a membership.
  *
  * Signature patterns are excluded because they belong to the explicit detection

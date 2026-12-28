@@ -394,8 +394,17 @@ Result<HarmonicAnalysisRecord> analyze_harmonic(const Score& score) {
 
 namespace {
 
-Result<MelodicAnalysisRecord> melodic_from_notes(const AnalysisNotes& notes) {
+Result<MelodicAnalysisRecord> melodic_from_notes(const Score& score, const AnalysisNotes& notes) {
     MelodicAnalysisRecord result;
+    // A voice part carries the melody over an accompaniment that has more
+    // attacks, so its lanes are preferred where any of them has a note.
+    std::set<PartId> sung;
+    for (const auto& part : score.parts)
+        if (instrument_family(part.definition.instrument_type) == InstrumentFamily::Voice)
+            sung.insert(part.id);
+    const bool prefer_sung = std::ranges::any_of(notes.lanes, [&](const auto& lane) {
+        return !lane.second.empty() && sung.contains(lane.first.first);
+    });
     std::size_t max_notes = 0;
     for (const auto& [lane, attacks] : notes.lanes) {
         if (attacks.size() > std::numeric_limits<std::uint32_t>::max())
@@ -437,7 +446,7 @@ Result<MelodicAnalysisRecord> melodic_from_notes(const AnalysisNotes& notes) {
             voice.chromaticism_rate = static_cast<float>(chromatic) / attacks.size();
             if (attacks.size() > 1)
                 voice.conjunct_proportion = static_cast<float>(conjunct) / (attacks.size() - 1);
-            if (attacks.size() > max_notes) {
+            if (attacks.size() > max_notes && (!prefer_sung || sung.contains(lane.first))) {
                 max_notes = attacks.size();
                 result.primary_melody_voice = lane.first;
                 result.primary_melody_voice_index = lane.second;
@@ -581,7 +590,9 @@ Result<RhythmicAnalysisRecord> rhythmic_from_notes(const Score& score, const Ana
             if (measure.local_time) ++time_changes;
             for (const auto& voice : measure.voices)
                 for (const auto& event : voice.events) {
-                    if (const auto* rest = event.as_rest()) {
+                    // An unprinted rest only fills a voice that the music
+                    // does not use there.
+                    if (const auto* rest = event.as_rest(); rest && rest->visible) {
                         rest_duration += rest->duration.to_float();
                         allocated_duration += rest->duration.to_float();
                     } else if (const auto* group = event.as_note_group()) {
@@ -838,13 +849,13 @@ TexturalAnalysisRecord analyze_textural(const Score& score) {
         for (const auto& part : score.parts) {
             if (bar >= part.measures.size()) continue;
             const auto& measure = part.measures[bar];
-            bool part_active = false;
 
             for (const auto& voice : measure.voices) {
+                bool voice_active = false;
                 for (const auto& event : voice.events) {
                     const auto* ng = event.as_note_group();
                     if (!ng) continue;
-                    part_active = true;
+                    voice_active = true;
                     for (const auto& note : ng->notes) {
                         auto m = midi(note.pitch);
                         if (m) {
@@ -853,8 +864,8 @@ TexturalAnalysisRecord analyze_textural(const Score& score) {
                         }
                     }
                 }
+                if (voice_active && density < std::numeric_limits<std::uint8_t>::max()) density++;
             }
-            if (part_active) density++;
         }
 
         ScoreTime st{bar + 1, Beat::zero()};
@@ -919,41 +930,44 @@ DynamicAnalysisRecord analyze_dynamic(const Score& score) {
     float highest_intensity = 0.0f;
     bool found_dynamic = false;
     std::uint32_t dynamic_changes = 0;
-    std::optional<DynamicLevel> previous_dynamic;
+    // What each Part states, by bar and offset: the voices and staves of a Part
+    // share one line of dynamics, so they are read in the order they sound.
+    std::vector<std::map<std::pair<std::uint32_t, Beat>, std::set<DynamicLevel>>> stated;
 
     for (const auto& part : score.parts) {
         // Count hairpins
         result.hairpin_count += static_cast<std::uint32_t>(part.hairpins.size());
+        auto& line = stated.emplace_back();
+        for (const auto& measure : part.measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    if (const auto* ng = event.as_note_group())
+                        for (const auto& note : ng->notes)
+                            if (note.dynamic)
+                                line[{measure.bar_number, event.offset}].insert(*note.dynamic);
 
-        for (const auto& measure : part.measures) {
-            for (const auto& voice : measure.voices) {
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng) continue;
-                    for (const auto& note : ng->notes) {
-                        if (note.dynamic) {
-                            DynamicLevel d = *note.dynamic;
-                            result.dynamic_distribution[dynamic_name(d)]++;
+        std::optional<DynamicLevel> previous_dynamic;
+        for (const auto& [position, levels] : line) {
+            // One mark for the Part at one time, however many notes carry it.
+            for (const DynamicLevel d : levels) {
+                result.dynamic_distribution[dynamic_name(d)]++;
 
-                            const auto intensity = dynamic_intensity(d);
-                            if (!found_dynamic || intensity < lowest_intensity) {
-                                lowest = d;
-                                lowest_intensity = intensity;
-                            }
-                            if (!found_dynamic || intensity > highest_intensity) {
-                                highest = d;
-                                highest_intensity = intensity;
-                            }
-                            found_dynamic = true;
-
-                            if (previous_dynamic && d != *previous_dynamic) dynamic_changes++;
-                            if (d == DynamicLevel::fp || d == DynamicLevel::sfz ||
-                                d == DynamicLevel::sfp || d == DynamicLevel::rfz)
-                                result.subito_dynamics_count++;
-                            previous_dynamic = d;
-                        }
-                    }
+                const auto intensity = dynamic_intensity(d);
+                if (!found_dynamic || intensity < lowest_intensity) {
+                    lowest = d;
+                    lowest_intensity = intensity;
                 }
+                if (!found_dynamic || intensity > highest_intensity) {
+                    highest = d;
+                    highest_intensity = intensity;
+                }
+                found_dynamic = true;
+
+                if (previous_dynamic && d != *previous_dynamic) dynamic_changes++;
+                if (d == DynamicLevel::fp || d == DynamicLevel::sfz || d == DynamicLevel::sfp ||
+                    d == DynamicLevel::rfz)
+                    result.subito_dynamics_count++;
+                previous_dynamic = d;
             }
         }
     }
@@ -973,17 +987,16 @@ DynamicAnalysisRecord analyze_dynamic(const Score& score) {
     float max_intensity = 0.0f;
     float max_position = 0.0f;
     for (std::uint32_t bar = 0; bar < score.metadata.total_bars; ++bar) {
-        for (const auto& part : score.parts) {
-            if (bar >= part.measures.size()) continue;
-            for (const auto& voice : part.measures[bar].voices) {
-                for (const auto& event : voice.events) {
-                    const auto* ng = event.as_note_group();
-                    if (!ng) continue;
-                    for (const auto& note : ng->notes) {
-                        if (note.dynamic) current_intensity = dynamic_intensity(*note.dynamic);
-                    }
-                }
-            }
+        // The last mark of the bar in time, the later Part winning a tie.
+        std::optional<Beat> latest;
+        for (const auto& line : stated) {
+            auto after = line.lower_bound({bar + 2, Beat::zero()});
+            if (after == line.begin()) continue;
+            --after;
+            if (after->first.first != bar + 1 || (latest && after->first.second < *latest))
+                continue;
+            latest = after->first.second;
+            current_intensity = dynamic_intensity(*after->second.rbegin());
         }
         if (!current_intensity) continue;
         result.dynamic_shape.push_back({ScoreTime{bar + 1, Beat::zero()}, *current_intensity});
@@ -1236,7 +1249,7 @@ Result<MotivicComputation> motivic_from_notes(const Score& score, const Analysis
 Result<MelodicAnalysisRecord> analyze_melodic(const Score& score) {
     auto notes = analysis_notes(score);
     if (!notes) return std::unexpected(notes.error());
-    auto result = melodic_from_notes(*notes);
+    auto result = melodic_from_notes(score, *notes);
     if (!result) return std::unexpected(result.error());
     auto motifs = motivic_from_notes(score, *notes);
     if (!motifs) return std::unexpected(motifs.error());
@@ -1261,7 +1274,7 @@ Result<WorkAnalysis> analyze_score(const Score& score) {
     if (!harmonic) return std::unexpected(harmonic.error());
     auto notes = analysis_notes(score);
     if (!notes) return std::unexpected(notes.error());
-    auto melodic = melodic_from_notes(*notes);
+    auto melodic = melodic_from_notes(score, *notes);
     if (!melodic) return std::unexpected(melodic.error());
     auto rhythmic = rhythmic_from_notes(score, *notes);
     if (!rhythmic) return std::unexpected(rhythmic.error());

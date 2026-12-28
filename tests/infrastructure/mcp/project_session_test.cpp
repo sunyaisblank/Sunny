@@ -112,7 +112,7 @@ TEST_CASE("Undefined instruments cannot poison a durable owning project",
     ProjectFixture fixture;
     const auto before = workspace_to_json(fixture.session);
     REQUIRE(before.has_value());
-    for (const int value : {-1, static_cast<int>(InstrumentType::Custom) + 1, 80, 255, 256}) {
+    for (const int value : {-1, static_cast<int>(InstrumentType::Voice) + 1, 80, 255, 256}) {
         CAPTURE(value);
         CHECK(fixture
                   .call("score_create",

@@ -264,9 +264,9 @@ struct FieldMean {
     float total = 0.0f;
     std::size_t count = 0;
 
-    void add(float value) {
-        total += value;
-        ++count;
+    void add(float value, std::size_t weight = 1) {
+        total += value * static_cast<float>(weight);
+        count += weight;
     }
     [[nodiscard]] float mean() const { return count ? total / static_cast<float>(count) : 0.0f; }
 };
@@ -557,8 +557,15 @@ void aggregate_melodic(StyleProfile& out, const std::vector<const WorkAnalysis*>
     std::uint32_t sequential_occurrences = 0;
 
     for (const auto* a : analyses) {
+        // Within a work a lane weighs by its notes, so a lane of a few notes
+        // does not count as much as the melody. Works count equally.
+        FieldMean conjunct;
+        FieldMean chromaticism;
+        FieldMean range;
         for (const auto& voice : a->melodic_analysis.per_voice_analysis) {
             if (!has_melodic_evidence(voice)) continue;
+            // Supplied values may state no note count.
+            const std::size_t weight = std::max<std::uint32_t>(voice.note_count, 1);
             if (melodic_voice_available(*a, voice, "per_voice_analysis.interval_distribution"))
                 for (const auto& [interval, count] : voice.interval_distribution)
                     total_intervals[interval] += count;
@@ -573,13 +580,17 @@ void aggregate_melodic(StyleProfile& out, const std::vector<const WorkAnalysis*>
                     total_scale_degrees += count;
                 }
             if (melodic_voice_available(*a, voice, "per_voice_analysis.conjunct_proportion"))
-                total_conjunct.add(voice.conjunct_proportion);
+                conjunct.add(voice.conjunct_proportion, weight);
             if (melodic_voice_available(*a, voice, "per_voice_analysis.chromaticism_rate"))
-                total_chromaticism.add(voice.chromaticism_rate);
+                chromaticism.add(voice.chromaticism_rate, weight);
             if (melodic_voice_available(*a, voice, "per_voice_analysis.range"))
-                total_range.add(static_cast<float>(static_cast<int>(voice.range_high) -
-                                                   static_cast<int>(voice.range_low)));
+                range.add(static_cast<float>(static_cast<int>(voice.range_high) -
+                                             static_cast<int>(voice.range_low)),
+                          weight);
         }
+        if (conjunct.count) total_conjunct.add(conjunct.mean());
+        if (chromaticism.count) total_chromaticism.add(chromaticism.mean());
+        if (range.count) total_range.add(range.mean());
         if (field_available(*a, "melodic", "sequence_frequency"))
             for (const auto& unit : a->melodic_analysis.thematic_material) {
                 for (const auto& occurrence : unit.occurrences) {
@@ -1561,6 +1572,19 @@ Result<void> rebuild_style_profile(CorpusDatabase& corpus, ComposerProfileId com
 
     refresh_composer_aggregates(corpus, *composer);
     return {};
+}
+
+void refresh_style_statistics(CorpusDatabase& corpus) {
+    const auto refresh = [&](StyleProfile& profile, const std::vector<IngestedWorkId>& works) {
+        auto patterns = std::move(profile.signature_patterns);
+        profile = build_style_profile(collect_analyses(corpus, works));
+        profile.signature_patterns = std::move(patterns);
+    };
+    for (auto& [_, composer] : corpus.composers) {
+        refresh(composer.style_profile, composer.works);
+        for (auto& period : composer.period_profiles)
+            refresh(period.profile, period.works);
+    }
 }
 
 bool style_profile_is_fresh(const CorpusDatabase& corpus,

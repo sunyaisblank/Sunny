@@ -31,6 +31,8 @@
  * - musical content the reader does not keep is counted by element
  * - non-traditional key-step/key-alter signatures are rejected because this
  *   compact model does not store their explicit diatonic alteration sequence
+ * - a harmony's print-frame and the display text of its root step are accepted
+ *   and counted
  * - harmony function/stacking/frame constructs, harmony on a staff other than
  *   the first, fractional harmony alterations, and unretained harmony
  *   attributes are rejected
@@ -56,6 +58,21 @@
 
 namespace sunny::infrastructure::formats {
 
+/** One <lyric> with text. */
+struct MusicXmlLyric {
+    std::string number; ///< Verse label as written; empty where not stated
+    std::string text;   ///< The texts of an elision joined by a space
+    std::string syllabic;
+    bool extend = false; ///< <extend> that opens here
+    bool elision = false;
+};
+
+/** A slur end stated on a note. */
+struct MusicXmlSlur {
+    int number = 1;
+    bool start = false; ///< Otherwise it stops
+};
+
 /// A single note in MusicXML representation
 struct MusicXmlNote {
     sunny::core::SpelledPitch pitch;
@@ -73,6 +90,36 @@ struct MusicXmlNote {
     bool visible = true;    ///< False for print-object="no"
     /// time-modification: actual notes in the time of normal notes
     std::optional<std::pair<int, int>> time_modification{};
+    bool let_ring = false; ///< <tied type="let-ring">
+    std::vector<MusicXmlLyric> lyrics{};
+    std::vector<std::string> dynamics{};         ///< Marks in <notations>
+    std::optional<std::string> sound_dynamics{}; ///< Percentage of forte, as written
+    std::vector<MusicXmlSlur> slurs{};
+};
+
+/** One thing a <direction>, <sound> or <barline> states at a point of a measure. */
+struct MusicXmlDirection {
+    enum class Kind : std::uint8_t {
+        Dynamic,       ///< value: the element name, or "other:" and its text
+        SoundDynamics, ///< value: percentage of forte
+        Tempo,         ///< value: <sound tempo>, quarter notes per minute
+        Metronome,     ///< value: per-minute; unit and dots give the beat
+        Words,         ///< value: the text
+        Rehearsal,     ///< value: the text
+        Crescendo,     ///< wedge start
+        Diminuendo,    ///< wedge start
+        WedgeStop,
+        RepeatForward,  ///< at the start of the measure
+        RepeatBackward, ///< at the end of the measure
+    };
+    Kind kind{};
+    sunny::core::Beat offset{};
+    std::string value{};
+    int staff = 0; ///< Zero where not stated
+    int voice = 0; ///< Zero where not stated
+    int number = 1;
+    int dots = 0;
+    std::string unit{};
 };
 
 /** A clef stated at a point within a measure. */
@@ -109,6 +156,7 @@ struct MusicXmlMeasure {
     std::string label{};        ///< Source number; the writer prefers it to `number`
     sunny::core::Beat extent{}; ///< Furthest point reached by notes and cursor moves
     std::vector<MusicXmlClef> clefs{};
+    std::vector<MusicXmlDirection> directions{};
 };
 
 /// A single part
@@ -117,6 +165,9 @@ struct MusicXmlPart {
     std::string name;
     std::vector<MusicXmlMeasure> measures;
     int staves = 1;
+    std::string abbreviation{};     ///< <part-abbreviation>
+    std::string instrument_name{};  ///< First <instrument-name>
+    std::string instrument_sound{}; ///< First <instrument-sound>
 };
 
 /// A MusicXML score

@@ -431,7 +431,8 @@ InstrumentClass
  │    └── Synthesiser { subclass: String }
  ├── Voice
  │    ├── Soprano, MezzoSoprano, Alto
- │    └── Tenor, Baritone, Bass
+ │    ├── Tenor, Baritone, Bass
+ │    └── Voice (a singer whose range is not stated)
  └── Electronic
       ├── Sampler { library: String }
       ├── DrumMachine { kit: String }
@@ -578,17 +579,17 @@ unstated gap or overlap.
 ### 4.2 Voice
 
 **Definition 4.2.1**. A *Voice* is a monophonic (or chordal) stream of events within a measure.
-Multiple Voices may share a staff, while `staff_index` assigns each complete Voice to one of the
-Part's staves for that measure. Cross-staff movement is representable at a measure boundary by a
-later Voice with the same `voice_index` and a different staff; a mid-measure cross-staff beam is not
-representable because staff ownership is not event-local.
+Multiple Voices may share a staff. `staff_index` names the staff the Voice stands on, and an Event
+may name another staff of the same Part in its own `staff_index` (§4.3), so one melodic line can
+cross staves within a bar and stay one Voice. Chord symbols belong to the Part and name no staff. A
+chord stands whole on one staff: chord members split across two staves are not representable.
 
 **Fields**:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `voice_index` | `u8` | 0-indexed voice number within the measure |
-| `staff_index` | `u8` | 0-indexed owning staff within the Part |
+| `staff_index` | `u8` | 0-indexed staff the Voice stands on within the Part |
 | `events` | `Vec<Event>` | Ordered sequence of events |
 
 **Invariant**: Voices are stored by unique, strictly increasing `voice_index` (indices may be
@@ -658,7 +659,8 @@ ScoreTime already violate S2. A slur cannot start and stop on the same NoteGroup
 | `articulation` | `Option<Articulation>` | Articulation marking |
 | `dynamic` | `Option<Dynamic>` | Dynamic marking at this note |
 | `ornament` | `Option<Ornament>` | Ornamental figure |
-| `tie_forward` | `bool` | Whether this note is tied to the next occurrence of the same pitch |
+| `tie_forward` | `bool` | Whether this note is tied to the same pitch that begins where it ends |
+| `tie_voice` | `Option<u8>` | The voice the tie continues in, where that is not the note's own (rule S7) |
 | `grace` | `Option<GraceType>` | Grace note classification, if this is a grace note |
 | `technical` | `Vec<TechnicalDirection>` | Instrument-specific performance instructions |
 | `lyrics` | `Vec<LyricSyllable>` | Ordered verse-specific lyric syllables at this onset |
@@ -1949,8 +1951,8 @@ diagnostics. The compiler does not invent start/stop semantics.
 MusicXML's note child sequence is normative at this boundary. For ordinary notes, Sunny emits
 duration, zero or more sound-tie endpoints, voice, any exactly derivable graphical type/dots, time modification,
 notehead, notations, and lyric in schema order. Because Score IR stores only `tie_forward`, the
-compiler derives the destination `stop` endpoint from the validated next measured event in the
-same Voice; a middle note in a tie chain carries both stop and start. An ordinary tie may not
+compiler derives the destination `stop` endpoint from the note that rule S7 resolves the tie to; a
+middle note in a tie chain carries both stop and start. An ordinary tie may not
 terminate on a grace note. Tuplet display markers occur only on the first and last member rather
 than being repeated as starts on every member.
 
@@ -2118,7 +2120,7 @@ Validation produces a list of diagnostics, each classified by severity:
 | S4 | Error | TempoMap begins exactly at `ScoreTime(1, 0)`; every entry is an in-score, in-meter point; entries are strictly ordered |
 | S5 | Error | TimeSignatureMap begins at bar 1 and its entries are in-score and ordered; group positivity/numerator representability/power-of-two denominator are `TimeSignature` construction and parser invariants, so validation emits no diagnostic for an impossible malformed value |
 | S6 | Error | KeySignatureMap begins exactly at `ScoreTime(1, 0)`; every entry is an in-score, in-meter point; entries are strictly ordered |
-| S7 | Error | A tied note's next measured event in the same voice is a NoteGroup containing the same ordinary (non-grace) pitch; intervening point events do not break adjacency |
+| S7 | Error | A tie joins a note to an ordinary (non-grace) note of the same spelled pitch in the same Part that begins exactly where it ends, within the bar or across the barline, in the voice `tie_voice` names or the note's own, on any staff. No two ties reach one note |
 | S8 | Error | Tuplet definitions agree; ratios are positive; nesting is acyclic; descendant measured members are contiguous and their exact durations sum to the ancestor-scaled structural span; `actual` counts rhythmic units rather than events |
 | S9 | Error | Section spans do not overlap at the same nesting level |
 | S10 | Error | Section hierarchy is properly nested |
@@ -2133,7 +2135,7 @@ Validation produces a list of diagnostics, each classified by severity:
 | S19 | Error/Warning | Direction variants contain their required payload (`text`, `new_clef`, or a supported ottava shift); irrelevant populated payload fields are advisory |
 | S20 | Error/Warning | Hairpin and PartDirective spans are non-empty and within their Part; hairpins do not overlap; enum payloads are in range; Divisi requires a count of at least two and irrelevant counts are advisory |
 | S21 | Error | Every scale payload has a canonical ordered pitch-class profile; any registry-resolving name exactly matches its registered definition; standard major/minor/church-mode keys—including HarmonicAnnotation key contexts—have coherent tonic/mode/fifths identity, while other scales retain their independent stored count |
-| S22 | Error | `staff_count` is positive; per-staff clefs are empty or complete and in-domain; every Voice staff assignment is within its owning Part |
+| S22 | Error | `staff_count` is positive; per-staff clefs are empty or complete and in-domain; every Voice and Event staff assignment is within its owning Part; a chord symbol names no staff |
 | S23 | Error | Slur/glissando endpoints form one non-overlapping paired span per Voice, whose start is strictly before its stop; ottava points form coherent Staff state; pedal points form coherent Part state and agree with any duplicate SustainingPedal directive; ottavas close and a terminal open pedal explicitly continues through the final bar line |
 | S24 | Error | `PositiveRational` rate validity is a type/parser invariant; tempo enum payloads are valid; the first transition is Immediate; Linear duration equals its complete preceding interval; MetricModulation beat units and exact derived effective-quarter rate agree |
 | S25 | Error | Part instrument types, NoteGroup, Note, ChordSymbol, Ornament, TechnicalDirection, and their nested enum/pitch/velocity payloads are in their closed structural domains; a structured chord numeral's explicit key/degree/alteration must derive the exact same root letter and accidental as the stored ChordSymbol root |
@@ -2513,7 +2515,7 @@ The implemented Score IR format is a single versioned JSON document for human re
 ### 13.2 Versioning
 
 The serialisation format includes a schema version number. The current library writes schema
-version 10 and accepts versions 1 through 10, applying its version-specific defaults while loading
+version 11 and accepts versions 1 through 11, applying its version-specific defaults while loading
 older documents. Schema versions 1–3 used one optional unstructured `lyric` string; loading
 migrates it to verse 1, `Single`, without an extender. Version 4 writes the structured `lyrics`
 array and persists the owned key-mode `name` and non-semantic `description`; an older key payload
@@ -2545,6 +2547,11 @@ Versions 1–9 have only ordinary bars, so their absence migrates to an empty li
 legacy-labelled document already carrying one preserves and validates it.
 Missing, zero, or future versions are rejected explicitly; clients must not assume that an
 older runtime can read a newer document.
+
+Version 10 adds the sparse `bar_map` of exceptional bars (§2.5). Version 11 adds the optional Event
+`staff_index`, the optional Note `tie_voice` and the instrument type `Voice`, a singer whose range
+is not stated. An older document has none of them: its events stand on their Voice's staff and its
+ties continue in their own voice, which is what it meant before.
 
 ### 13.3 Invariant Re-Validation on Load
 

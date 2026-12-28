@@ -170,7 +170,8 @@ TEST_CASE("MusicXML refusal names the reason, part, measure and element",
                                        note("C", 3)),
                            2),
                   2));
-    CHECK(metres.reason == "parts differ in time signature");
+    CHECK(metres.reason == "parts differ in time signature and in the length of the bar, and the "
+                           "source states no ratio between their note values");
     CHECK(metres.part == "P2");
     CHECK(metres.measure == "1");
     CHECK(metres.element == "time");
@@ -285,17 +286,36 @@ TEST_CASE("MusicXML staves and clefs come from the file",
     CHECK(definition.staff_clefs == std::vector<Clef>{Clef::Treble, Clef::Bass});
     CHECK(voice_of(*work.score, 1, 0).staff_index == 0);
     CHECK(voice_of(*work.score, 1, 4).staff_index == 1);
-    CHECK(correction(work, "musicxml.cross_staff") == nullptr);
 
-    // One voice, three events: two on the lower staff. It stands there whole.
+    // One voice, three events: two on the lower staff, which is its home.
     const auto crossing = ingest(score_xml(part(measure(
         "1",
         opening(1, clefs) + note("C", 1, "<staff>1</staff>") + note("D", 1, "<staff>2</staff>") +
             note("E", 2, "<staff>2</staff>") +
             "<attributes><clef number=\"2\"><sign>G</sign><line>2</line></clef></attributes>"))));
-    CHECK(voice_of(*crossing.score, 1, 0).staff_index == 1);
-    CHECK(lost(crossing, "musicxml.cross_staff") == 1);
+    const auto& voice = voice_of(*crossing.score, 1, 0);
+    CHECK(voice.staff_index == 1);
+    // The clef change at the end of the only bar has nowhere to apply.
+    REQUIRE(voice.events.size() == 3);
     CHECK(lost(crossing, "musicxml.clef_changes") == 1);
+    CHECK(event_staff(voice, voice.events[0]) == 0);
+    CHECK(event_staff(voice, voice.events[1]) == 1);
+    CHECK_FALSE(voice.events[1].staff_index.has_value());
+
+    const auto restored = score_from_json(score_to_json(*crossing.score));
+    REQUIRE(restored);
+    CHECK(voice_of(*restored, 1, 0).events[0].staff_index == std::uint8_t{0});
+
+    // MusicXML carries each note's staff out and back.
+    const auto written = compile_score_to_musicxml(*crossing.score);
+    REQUIRE(written);
+    const auto again = ingest(written->xml);
+    const auto& read = voice_of(*again.score, 1, 0);
+    CHECK(event_staff(read, read.events.at(0)) == 0);
+    CHECK(event_staff(read, read.events.at(1)) == 1);
+    const auto engraving = compile_score_to_lilypond(*crossing.score);
+    REQUIRE(engraving);
+    CHECK(engraving->ly.find("\\change Staff") != std::string::npos);
 }
 
 TEST_CASE("A MusicXML pickup keeps its label and length",
@@ -439,18 +459,69 @@ TEST_CASE("A cue note in a chord leaves the other members sounding",
     CHECK(lost(work, "musicxml.cue_notes") == 2);
 }
 
-TEST_CASE("MusicXML ties are recorded and left untied", "[corpus-ir][ingestion][musicxml][ties]") {
-    const auto work =
-        ingest(score_xml(part(measure("1", opening() + note("C", 4, "<tie type=\"start\"/>")) +
-                              measure("2",
-                                      note("C",
-                                           4,
-                                           "<tie type=\"stop\"/><notations><tied type=\"stop\"/>"
-                                           "</notations>")))));
-    CHECK(sounding(*work.score).size() == 2);
-    CHECK(lost(work, "musicxml.ties") == 1);
-    CHECK(lost(work, "musicxml.tie_starts") == 1);
-    CHECK(correction(work, "musicxml.notation tied") == nullptr);
+TEST_CASE("MusicXML tied notes are one attack of their summed length",
+          "[corpus-ir][ingestion][musicxml][ties]") {
+    const std::string start = "<tie type=\"start\"/>";
+    const std::string stop = "<tie type=\"stop\"/>";
+    // A chain over two bar lines, in one voice.
+    const auto chain = ingest(score_xml(part(measure("1", opening() + note("C", 4, start)) +
+                                             measure("2", note("C", 4, stop + start)) +
+                                             measure("3", note("C", 4, stop)))));
+    CHECK(sounding(*chain.score).size() == 3);
+    const auto midi = compile_to_midi(*chain.score);
+    REQUIRE(midi);
+    REQUIRE(midi->midi.notes.size() == 1);
+    CHECK(midi->midi.notes[0].duration_ticks == 480 * 12);
+    CHECK(chain.analysis.rhythmic_analysis.onset_density == std::vector<float>{1.0F, 0.0F, 0.0F});
+
+    // The stop stands in another voice: the tie says which.
+    const auto crossing =
+        ingest(score_xml(part(measure("1",
+                                      opening() + note("C", 2, start) + note("D", 2) + backup(4) +
+                                          forward(2) + note("C", 2, stop, 2)))));
+    // Voice 1 holds C then D, so C's tie reaches the C of voice 2.
+    const auto& first = voice_of(*crossing.score, 1, 0).events.at(0).as_note_group()->notes.at(0);
+    CHECK(first.tie_forward);
+    CHECK(first.tie_voice == std::uint8_t{1});
+    const auto joined = compile_to_midi(*crossing.score);
+    REQUIRE(joined);
+    CHECK(joined->midi.notes.size() == 2);
+    const auto written = compile_score_to_musicxml(*crossing.score);
+    REQUIRE(written);
+    const auto again = ingest(written->xml);
+    CHECK(voice_of(*again.score, 1, 0).events.at(0).as_note_group()->notes.at(0).tie_voice ==
+          std::uint8_t{1});
+    REQUIRE(compile_score_to_lilypond(*crossing.score));
+
+    // A voice keeps to itself where it has its own stop.
+    const auto unison = ingest(
+        score_xml(part(measure("1",
+                               opening() + note("C", 2, start) + note("C", 2, stop) + backup(4) +
+                                   note("C", 2, start, 2) + note("C", 2, stop, 2)))));
+    for (const int voice : {0, 1}) {
+        const auto& head =
+            voice_of(*unison.score, 1, voice).events.at(0).as_note_group()->notes.at(0);
+        CHECK(head.tie_forward);
+        CHECK_FALSE(head.tie_voice.has_value());
+    }
+}
+
+TEST_CASE("MusicXML ties that join no second note are counted and left untied",
+          "[corpus-ir][ingestion][musicxml][ties]") {
+    const std::string start = "<tie type=\"start\"/>";
+    const std::string stop = "<tie type=\"stop\"/>";
+    // A start with no stop, a start followed by another pitch, a stop that no
+    // start reaches, and a let-ring tie.
+    const auto work = ingest(score_xml(
+        part(measure("1",
+                     opening() + note("C", 1, start) + note("C", 1) + note("E", 1, stop) +
+                         note("G", 1, "<notations><tied type=\"let-ring\"/></notations>")))));
+    CHECK(lost(work, "musicxml.ties_dangling") == 1);
+    CHECK(lost(work, "musicxml.ties_unmatched_stop") == 1);
+    CHECK(lost(work, "musicxml.ties_let_ring") == 1);
+    const auto midi = compile_to_midi(*work.score);
+    REQUIRE(midi);
+    CHECK(midi->midi.notes.size() == 4);
 }
 
 TEST_CASE("MusicXML tuplet runs become brackets and incomplete runs are recorded",
@@ -497,25 +568,143 @@ TEST_CASE("MusicXML tuplet runs become brackets and incomplete runs are recorded
     }
 }
 
-TEST_CASE("MusicXML marks that are not carried are counted by element",
-          "[corpus-ir][ingestion][musicxml][losses]") {
-    const std::string marks =
-        "<lyric><syllabic>single</syllabic><text>la</text></lyric>"
-        "<notations><slur type=\"start\"/><articulations><staccato/></articulations></notations>";
-    const auto work = ingest(score_xml(part(
-        measure("1",
-                opening() +
-                    "<direction><direction-type><dynamics><f/></dynamics></direction-type>"
-                    "<sound tempo=\"72\"/></direction>" +
-                    note("C", 4, marks) +
-                    "<barline location=\"right\"><repeat direction=\"backward\"/></barline>"))));
-    CHECK(lost(work, "musicxml.lyric") == 1);
-    CHECK(lost(work, "musicxml.direction dynamics") == 1);
-    CHECK(lost(work, "musicxml.sound tempo") == 1);
-    CHECK(lost(work, "musicxml.notation slur") == 1);
-    CHECK(lost(work, "musicxml.notation staccato") == 1);
-    CHECK(lost(work, "musicxml.barline repeat") == 1);
-    CHECK(lost(work, "musicxml.instrument") == 1);
+TEST_CASE("MusicXML dynamics, tempo and marks come from the file",
+          "[corpus-ir][ingestion][musicxml][marks]") {
+    const auto direction = [](const std::string& type, const std::string& sound = "") {
+        return "<direction><direction-type>" + type + "</direction-type>" + sound + "</direction>";
+    };
+    const auto work = ingest(score_xml(
+        part(measure("1",
+                     opening() + direction("<dynamics><p/></dynamics>", "<sound tempo=\"72\"/>") +
+                         direction("<wedge type=\"crescendo\"/>") + note("C", 2) +
+                         direction("<wedge type=\"stop\"/>") + direction("<words>dolce</words>") +
+                         note("D", 2)) +
+             measure("2",
+                     direction("<rehearsal>A</rehearsal>") +
+                         direction("<dynamics><f/></dynamics>") + note("E", 4) +
+                         "<barline location=\"right\"><repeat direction=\"backward\"/>"
+                         "</barline>"))));
+    const auto& score = *work.score;
+    const auto head = [&](std::uint32_t bar, std::size_t event) {
+        std::vector<const Note*> heads;
+        for (const auto& found : voice_of(score, bar, 0).events)
+            if (const auto* group = found.as_note_group()) heads.push_back(&group->notes.at(0));
+        return heads.at(event);
+    };
+    CHECK(head(1, 0)->dynamic == DynamicLevel::p);
+    CHECK_FALSE(head(1, 1)->dynamic.has_value());
+    CHECK(head(2, 0)->dynamic == DynamicLevel::f);
+    CHECK(head(1, 0)->velocity.value == default_velocity(DynamicLevel::p));
+    CHECK(head(1, 1)->velocity.value == default_velocity(DynamicLevel::p));
+    CHECK(head(2, 0)->velocity.value == default_velocity(DynamicLevel::f));
+    CHECK(lost(work, "musicxml.velocity_mark") == 3);
+    CHECK(correction(work, "musicxml.velocity_default") == nullptr);
+    REQUIRE(score.tempo_map.size() == 1);
+    CHECK(score.tempo_map[0].bpm == PositiveRational{72, 1});
+    CHECK(correction(work, "musicxml.tempo_default") == nullptr);
+    REQUIRE(score.parts[0].hairpins.size() == 1);
+    CHECK(score.parts[0].hairpins[0].start == SCORE_START);
+    CHECK(score.parts[0].hairpins[0].end == ScoreTime{1, Beat{1, 2}});
+    REQUIRE(score.rehearsal_marks.size() == 1);
+    CHECK(score.rehearsal_marks[0].label == "A");
+    CHECK(score.rehearsal_marks[0].position == ScoreTime{2, Beat::zero()});
+    std::vector<DirectionType> directions;
+    for (const auto& bar : score.parts[0].measures)
+        for (const auto& event : bar.voices.at(0).events)
+            if (const auto* found = std::get_if<ScoreDirection>(&event.payload))
+                directions.push_back(found->type);
+    CHECK(directions == std::vector{DirectionType::Text, DirectionType::RepeatEnd});
+    REQUIRE(compile_score_to_musicxml(score));
+    REQUIRE(compile_score_to_lilypond(score));
+
+    // Where the file states nothing, the value is recorded as a default.
+    const auto bare = ingest(score_xml(part(measure("1", opening() + note("C", 4)))));
+    CHECK(lost(bare, "musicxml.velocity_default") == 1);
+    CHECK(correction(bare, "musicxml.tempo_default") != nullptr);
+    CHECK(correction(bare, "musicxml.instrument_default") != nullptr);
+
+    // Sound dynamics are a percentage of forte, velocity 90.
+    const auto sounded = ingest(
+        score_xml(part(measure("1", opening() + "<sound dynamics=\"50\"/>" + note("C", 4)))));
+    CHECK(voice_of(*sounded.score, 1, 0).events.at(0).as_note_group()->notes.at(0).velocity.value ==
+          45);
+
+    // A note's own value comes before the mark in force, and is recorded as such.
+    auto loud = note("D", 2);
+    loud.insert(loud.find("<note") + 5, " dynamics=\"120\"");
+    const auto own =
+        ingest(score_xml(part(measure("1",
+                                      opening() +
+                                          "<direction><direction-type><dynamics><p/></dynamics>"
+                                          "</direction-type></direction>" +
+                                          note("C", 2) + loud))));
+    const auto& heads = voice_of(*own.score, 1, 0).events;
+    CHECK(heads.at(0).as_note_group()->notes.at(0).velocity.value ==
+          default_velocity(DynamicLevel::p));
+    CHECK(heads.at(1).as_note_group()->notes.at(0).velocity.value == 108);
+    CHECK(lost(own, "musicxml.velocity_mark") == 1);
+    CHECK(lost(own, "musicxml.velocity_sound") == 1);
+}
+
+TEST_CASE("MusicXML lyrics, slurs and instruments are carried",
+          "[corpus-ir][ingestion][musicxml][marks]") {
+    const auto syllable = [](const std::string& syllabic, const std::string& text) {
+        return "<lyric number=\"1\"><syllabic>" + syllabic + "</syllabic><text>" + text +
+               "</text></lyric>";
+    };
+    const auto slur = [](const std::string& type) {
+        return "<notations><slur type=\"" + type + "\"/></notations>";
+    };
+    const auto work = ingest(
+        score_xml(part(measure("1",
+                               opening() + note("C", 1, slur("start") + syllable("begin", "Ky")) +
+                                   note("D", 1, slur("stop") + syllable("end", "rie")) +
+                                   note("E", 2, syllable("begin", "e"))))));
+    const auto& events = voice_of(*work.score, 1, 0).events;
+    const auto lyric = [&](std::size_t index) {
+        return events.at(index).as_note_group()->notes.at(0).lyrics.at(0);
+    };
+    CHECK(lyric(0).text == "Ky");
+    CHECK(lyric(0).syllabic == LyricSyllabic::Begin);
+    CHECK(lyric(1).syllabic == LyricSyllabic::End);
+    CHECK(lyric(2).syllabic == LyricSyllabic::Single); // nothing completes the word
+    CHECK(lost(work, "musicxml.lyric_words") == 1);
+    CHECK(events.at(0).as_note_group()->slur_start);
+    CHECK(events.at(1).as_note_group()->slur_end);
+    CHECK(work.score->parts[0].definition.instrument_type == InstrumentType::Voice);
+
+    const auto named = [&](const std::string& sound) {
+        const auto xml = "<score-partwise version=\"4.0\"><part-list><score-part id=\"P1\">"
+                         "<part-name>Upper\nvoice</part-name><score-instrument id=\"I1\">"
+                         "<instrument-name>x</instrument-name><instrument-sound>" +
+                         sound + "</instrument-sound></score-instrument></score-part></part-list>" +
+                         part(measure("1", opening() + note("C", 4))) + "</score-partwise>";
+        return ingest(xml).score->parts.at(0).definition;
+    };
+    CHECK(named("voice.tenor").instrument_type == InstrumentType::TenorVoice);
+    CHECK(named("strings.viola").instrument_type == InstrumentType::Viola);
+    CHECK(named("voice.vocals").instrument_type == InstrumentType::Voice);
+    CHECK(named("voice.vocals").name == "Upper voice");
+}
+
+TEST_CASE("A MusicXML part may state its own key and a metre of the same bar length",
+          "[corpus-ir][ingestion][musicxml][metre]") {
+    const std::string six_eight =
+        "<attributes><divisions>2</divisions><key><fifths>-1</fifths><mode>major</mode></key>"
+        "<time><beats>6</beats><beat-type>8</beat-type></time></attributes>";
+    const std::string three_four =
+        "<attributes><divisions>2</divisions><key><fifths>0</fifths><mode>major</mode></key>"
+        "<time><beats>3</beats><beat-type>4</beat-type></time></attributes>";
+    const auto work = ingest(score_xml(part(measure("1", three_four + note("C", 6))) +
+                                           part(measure("1", six_eight + note("F", 6)), 2),
+                                       2));
+    const auto& local = work.score->parts.at(1).measures.at(0);
+    REQUIRE(local.local_time.has_value());
+    CHECK(local.local_time->denominator() == 8);
+    REQUIRE(local.local_key.has_value());
+    CHECK(local.local_key->accidentals == -1);
+    CHECK(lost(work, "musicxml.local_time") == 1);
+    CHECK(lost(work, "musicxml.local_key") == 1);
 }
 
 TEST_CASE("MusicXML chord symbols keep their point after a backup",
@@ -623,4 +812,42 @@ TEST_CASE("LilyPond places a grace after an overfull bar at its own time",
     REQUIRE(fifth != std::string::npos);
     REQUIRE(whole != std::string::npos);
     CHECK(engraving->ly.find("\\grace { s", fifth) < whole);
+}
+
+TEST_CASE("Analysis reads a part's voices and staves as one part",
+          "[corpus-ir][ingestion][musicxml][analysis]") {
+    const std::string f = "<direction><direction-type><dynamics><f/></dynamics></direction-type>"
+                          "<staff>1</staff></direction>";
+    const std::string lyric = "<lyric><syllabic>single</syllabic><text>la</text></lyric>";
+    // The accompaniment has four attacks in two voices, the singer one.
+    const auto piano = opening() + f + note("C", 2) + note("D", 2) + backup(4) + forward(2) +
+                       "<direction><direction-type><dynamics><f/></dynamics></direction-type>"
+                       "</direction>" +
+                       note("E", 1, "", 2, 3) + note("F", 1, "", 2, 3);
+    const auto work = ingest(score_xml(
+        part(measure("1", opening() + note("G", 4, lyric))) + part(measure("1", piano), 2), 2));
+    const auto& score = *work.score;
+    CHECK(work.analysis.melodic_analysis.primary_melody_voice == score.parts.at(0).id);
+    // Three voices sound in the bar.
+    CHECK(work.analysis.textural_analysis.average_density == 3.0F);
+    // The second voice enters after an unprinted rest, which is no silence.
+    CHECK(work.analysis.rhythmic_analysis.rest_proportion == 0.0F);
+    CHECK(work.analysis.dynamic_analysis.dynamic_change_rate == 0.0F);
+}
+
+TEST_CASE("MusicXML voices may use one slur number at the same time",
+          "[corpus-ir][ingestion][musicxml][marks]") {
+    const auto slur = [](const std::string& type) {
+        return "<notations><slur number=\"1\" type=\"" + type + "\"/></notations>";
+    };
+    const auto work = ingest(score_xml(part(
+        measure("1",
+                opening() + note("C", 2, slur("start")) + note("D", 2, slur("stop")) + backup(4) +
+                    note("E", 2, slur("start"), 2) + note("F", 2, slur("stop"), 2)))));
+    for (const int voice : {0, 1}) {
+        const auto& events = voice_of(*work.score, 1, voice).events;
+        CHECK(events.at(0).as_note_group()->slur_start);
+        CHECK(events.at(1).as_note_group()->slur_end);
+    }
+    CHECK(correction(work, "musicxml.slurs") == nullptr);
 }

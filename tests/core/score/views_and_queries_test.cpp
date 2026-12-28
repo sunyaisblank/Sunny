@@ -1898,6 +1898,39 @@ TEST_CASE("reduction voice assignments preserve cross-bar independent unison tie
     CHECK((*folded)[1].end == Beat{2, 1});
 }
 
+TEST_CASE("reductions keep a tie that passes to another Voice", "[score-ir][projection][tie]") {
+    auto score = make_valid_score(2);
+    auto& part = score.parts[0];
+    const auto tone = [](std::int8_t octave, std::optional<std::uint8_t> tie_voice = {}) {
+        Note note;
+        note.pitch = SpelledPitch{0, 0, octave};
+        note.tie_forward = tie_voice.has_value();
+        note.tie_voice = tie_voice;
+        return note;
+    };
+    // The octave below overlaps itself between the Voices, so that each needs its own lane.
+    part.measures[0].voices[0].events = {
+        {EventId{20}, Beat::zero(), NoteGroup{{tone(5, 1), tone(4)}, Beat::one()}}};
+    part.measures[0].voices.push_back(
+        {1, {{EventId{21}, Beat::zero(), NoteGroup{{tone(4)}, Beat::one()}}}, {}});
+    part.measures[1].voices[0].events = {{EventId{22}, Beat::zero(), RestEvent{Beat::one(), true}}};
+    part.measures[1].voices.push_back(
+        {1, {{EventId{23}, Beat::zero(), NoteGroup{{tone(5)}, Beat::one()}}}, {}});
+    REQUIRE(is_compilable(score));
+
+    for (const auto& reduced :
+         {piano_reduction(score, ScoreId{2}), short_score(score, ScoreId{3})}) {
+        REQUIRE(reduced.has_value());
+        CHECK(is_compilable(*reduced));
+        auto spans = project_symbolic_notes(*reduced);
+        REQUIRE(spans.has_value());
+        auto folded = fold_symbolic_ties(*spans);
+        REQUIRE(folded.has_value());
+        REQUIRE(folded->size() == 3);
+        CHECK(std::ranges::count(*folded, Beat{2, 1}, &SymbolicNoteSpan::end) == 1);
+    }
+}
+
 TEST_CASE("harmony interval queries cross meter changes and expire exactly",
           "[score-ir][projection][query]") {
     auto score = make_valid_score(4);

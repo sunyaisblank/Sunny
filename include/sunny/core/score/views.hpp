@@ -27,6 +27,14 @@
 namespace sunny::core {
 
 /**
+ * @brief Close lyric words and drop extender lines that the notes do not complete
+ *
+ * Every syllable is kept. A view that cuts a lane, and an import of a source
+ * that leaves a word open, both need this for S26 to hold.
+ */
+void close_lyric_lanes(Score& score);
+
+/**
  * @brief Collapse all parts into a two-staff piano reduction
  *
  * The treble staff receives notes at or above middle C (MIDI 60);

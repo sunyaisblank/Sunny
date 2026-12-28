@@ -91,61 +91,6 @@ template <typename KeepsNote> void clear_cut_note_spans(Score& score, const Keep
     }
 }
 
-/// Close lyric words and drop melismas that a view cuts, keeping every syllable
-/// that is still present.
-void close_lyric_lanes(Score& score) {
-    struct Lane {
-        LyricSyllable* open_word = nullptr;
-        LyricSyllable* extended = nullptr;
-        bool spans_note = false;
-    };
-    const auto end_word = [](Lane& lane) {
-        if (auto* last = std::exchange(lane.open_word, nullptr))
-            last->syllabic =
-                last->syllabic == LyricSyllabic::Begin ? LyricSyllabic::Single : LyricSyllabic::End;
-    };
-    const auto end_melisma = [](Lane& lane) {
-        auto* last = std::exchange(lane.extended, nullptr);
-        if (last && !lane.spans_note) last->extend = false;
-        lane.spans_note = false;
-    };
-    for (auto& part : score.parts) {
-        std::map<std::tuple<std::uint8_t, std::uint8_t, std::uint16_t>, Lane> lanes;
-        for (auto& measure : part.measures)
-            for (auto& voice : measure.voices)
-                for (auto& event : voice.events) {
-                    auto* group = std::get_if<NoteGroup>(&event.payload);
-                    if (!group || group->notes.empty() || group->notes.front().grace) continue;
-                    auto& lyrics = group->notes.front().lyrics;
-                    for (auto& [key, lane] : lanes)
-                        if (std::get<0>(key) == voice.staff_index &&
-                            std::get<1>(key) == voice.voice_index && lane.extended &&
-                            std::ranges::find(lyrics, std::get<2>(key), &LyricSyllable::verse) ==
-                                lyrics.end())
-                            lane.spans_note = true;
-                    for (auto& lyric : lyrics) {
-                        auto& lane = lanes[{voice.staff_index, voice.voice_index, lyric.verse}];
-                        end_melisma(lane);
-                        const bool continues = lyric.syllabic == LyricSyllabic::Middle ||
-                                               lyric.syllabic == LyricSyllabic::End;
-                        if (!continues) end_word(lane);
-                        if (continues && !lane.open_word)
-                            lyric.syllabic = lyric.syllabic == LyricSyllabic::Middle
-                                                 ? LyricSyllabic::Begin
-                                                 : LyricSyllabic::Single;
-                        const bool opens = lyric.syllabic == LyricSyllabic::Begin ||
-                                           lyric.syllabic == LyricSyllabic::Middle;
-                        lane.open_word = opens ? &lyric : nullptr;
-                        if (lyric.extend) lane.extended = &lyric;
-                    }
-                }
-        for (auto& [key, lane] : lanes) {
-            end_word(lane);
-            end_melisma(lane);
-        }
-    }
-}
-
 /// Drop references to notes and Parts that a view does not contain.
 void drop_absent_references(Score& score) {
     std::set<PartId> parts;
@@ -191,7 +136,7 @@ std::vector<DirectionEndpoint> direction_endpoints(const Part& part) {
                         direction->type == DirectionType::OttavaStart ||
                         direction->type == DirectionType::OttavaEnd)
                         result.push_back({ScoreTime{measure.bar_number, event.offset},
-                                          voice.staff_index,
+                                          event_staff(voice, event),
                                           direction->type,
                                           event.id});
     std::ranges::stable_sort(result, {}, &DirectionEndpoint::position);
@@ -248,11 +193,12 @@ VoidResult blank_bars_outside(Part& part,
                     !is_closing_direction(direction->type))
                     continue;
                 if (direction->type == DirectionType::OttavaEnd &&
-                    (std::ranges::find(final_bar.voices, voice.staff_index, &Voice::staff_index) ==
-                         final_bar.voices.end() ||
-                     open_ottavas.erase(voice.staff_index) == 0))
+                    (std::ranges::find(final_bar.voices,
+                                       event_staff(voice, event),
+                                       &Voice::staff_index) == final_bar.voices.end() ||
+                     open_ottavas.erase(event_staff(voice, event)) == 0))
                     continue;
-                end_marks.push_back({voice.voice_index, voice.staff_index, event});
+                end_marks.push_back({voice.voice_index, event_staff(voice, event), event});
             }
     for (const auto& [staff, id] : open_ottavas)
         dropped.insert(id.value);
@@ -432,7 +378,10 @@ Result<Voice> build_voice_from_collected(std::vector<CollectedNote>& notes,
                 // Splitting an ordinary allocation creates a continuation, not
                 // a new attack. Tuplet scaling is already in the exact duration;
                 // the derived notation respells segments without the old bracket.
-                if (!note.grace && slice.end < spans[index].end) note.tie_forward = true;
+                if (!note.grace && slice.end < spans[index].end) {
+                    note.tie_forward = true;
+                    note.tie_voice.reset(); // The next piece stands in this voice.
+                }
                 if (spans[index].start < slice.start) {
                     // Markings belong to the attack, not to a tied continuation.
                     note.articulation.reset();
@@ -515,7 +464,13 @@ Result<std::vector<Voice>> build_staff_voices(std::vector<CollectedNote>& notes,
     for (const auto& note : notes) {
         const auto lane = assignments.find({note.source_part, note.source_voice, staff_index});
         if (lane == assignments.end()) return std::unexpected(ErrorCode::InvariantViolation);
-        lanes[lane->second].push_back(note);
+        auto& placed = lanes[lane->second].emplace_back(note);
+        // A tie into another source voice follows that voice to its lane.
+        if (const auto voice = std::exchange(placed.note.tie_voice, std::nullopt)) {
+            const auto target = assignments.find({note.source_part, *voice, staff_index});
+            if (target == assignments.end()) return std::unexpected(ErrorCode::InvariantViolation);
+            if (target->second != lane->second) placed.note.tie_voice = target->second;
+        }
     }
     std::vector<Voice> result;
     for (auto& [index, lane] : lanes) {
@@ -623,6 +578,61 @@ void mark_inner_cue(std::vector<CollectedNote>& notes) {
 }
 
 } // anonymous namespace
+
+/// Close lyric words and drop melismas that a view cuts, keeping every syllable
+/// that is still present.
+void close_lyric_lanes(Score& score) {
+    struct Lane {
+        LyricSyllable* open_word = nullptr;
+        LyricSyllable* extended = nullptr;
+        bool spans_note = false;
+    };
+    const auto end_word = [](Lane& lane) {
+        if (auto* last = std::exchange(lane.open_word, nullptr))
+            last->syllabic =
+                last->syllabic == LyricSyllabic::Begin ? LyricSyllabic::Single : LyricSyllabic::End;
+    };
+    const auto end_melisma = [](Lane& lane) {
+        auto* last = std::exchange(lane.extended, nullptr);
+        if (last && !lane.spans_note) last->extend = false;
+        lane.spans_note = false;
+    };
+    for (auto& part : score.parts) {
+        std::map<std::tuple<std::uint8_t, std::uint8_t, std::uint16_t>, Lane> lanes;
+        for (auto& measure : part.measures)
+            for (auto& voice : measure.voices)
+                for (auto& event : voice.events) {
+                    auto* group = std::get_if<NoteGroup>(&event.payload);
+                    if (!group || group->notes.empty() || group->notes.front().grace) continue;
+                    auto& lyrics = group->notes.front().lyrics;
+                    for (auto& [key, lane] : lanes)
+                        if (std::get<0>(key) == voice.staff_index &&
+                            std::get<1>(key) == voice.voice_index && lane.extended &&
+                            std::ranges::find(lyrics, std::get<2>(key), &LyricSyllable::verse) ==
+                                lyrics.end())
+                            lane.spans_note = true;
+                    for (auto& lyric : lyrics) {
+                        auto& lane = lanes[{voice.staff_index, voice.voice_index, lyric.verse}];
+                        end_melisma(lane);
+                        const bool continues = lyric.syllabic == LyricSyllabic::Middle ||
+                                               lyric.syllabic == LyricSyllabic::End;
+                        if (!continues) end_word(lane);
+                        if (continues && !lane.open_word)
+                            lyric.syllabic = lyric.syllabic == LyricSyllabic::Middle
+                                                 ? LyricSyllabic::Begin
+                                                 : LyricSyllabic::Single;
+                        const bool opens = lyric.syllabic == LyricSyllabic::Begin ||
+                                           lyric.syllabic == LyricSyllabic::Middle;
+                        lane.open_word = opens ? &lyric : nullptr;
+                        if (lyric.extend) lane.extended = &lyric;
+                    }
+                }
+        for (auto& [key, lane] : lanes) {
+            end_word(lane);
+            end_melisma(lane);
+        }
+    }
+}
 
 // =============================================================================
 // piano_reduction

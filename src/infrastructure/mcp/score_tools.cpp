@@ -90,7 +90,7 @@ std::optional<ScoreTime> score_time_from_json(const json& j) {
 enum class HistoryDirection : std::uint8_t { Undo, Redo };
 
 /// Match the closed InstrumentType domain used by the Score codec.
-constexpr int MAX_INSTRUMENT_TYPE = static_cast<int>(InstrumentType::Custom);
+constexpr int MAX_INSTRUMENT_TYPE = static_cast<int>(InstrumentType::Voice);
 
 /// MCP regions name whole bars with an inclusive end_bar, matching
 /// score_set_formal_plan: {start_bar 1, end_bar 1} is bar 1 alone. The core
@@ -1390,7 +1390,7 @@ void register_score_tools(McpServer& server, std::shared_ptr<ScoreSession> sessi
             auto* score = lookup_score(session, params, err);
             if (!score) return err;
             const auto instrument = checked_enum<InstrumentType>(
-                params.at("instrument_type"), static_cast<int>(InstrumentType::Custom));
+                params.at("instrument_type"), static_cast<int>(InstrumentType::Voice));
             if (!instrument) return error_response("Invalid instrument type");
             const auto id =
                 detail::checked_integer<std::uint64_t>(params.at("score_id"), "score id");

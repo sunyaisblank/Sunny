@@ -9,6 +9,7 @@
 #include <optional>
 #include <sunny/core/corpus/serialization.hpp>
 #include <sunny/core/corpus/validation.hpp>
+#include <sunny/core/corpus/workflows.hpp>
 #include <sunny/core/detail/serialization_integer.hpp>
 #include <sunny/core/score/serialization.hpp>
 #include <sunny/core/score/serialization_primitives.hpp>
@@ -2075,6 +2076,9 @@ Result<CorpusDatabase> corpus_from_json(const json& j) {
 
         // Validate-on-load (v2-v4): structural errors block loading; analysis
         // quality findings stay diagnostics so saved corpora always reload.
+        // Version 6 weighs each melodic lane by its notes. An older document
+        // holds the same work analyses, so its statistics are derived again.
+        if (version >= 3 && version < 6) refresh_style_statistics(corpus);
         for (const auto& diag : validate_corpus(corpus)) {
             // Schema v2 persisted caller-supplied partial aggregates and had no
             // freshness invariant. Preserve that historical migration contract;

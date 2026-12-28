@@ -1857,3 +1857,17 @@ TEST_CASE("v4 corpus validate-on-load blocks stale derived aggregates",
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error() == ErrorCode::ValidationOnLoadFailed);
 }
+
+TEST_CASE("an older corpus derives its style statistics again instead of being refused",
+          "[corpus-ir][serialisation][v5][aggregate]") {
+    const auto corpus = make_corpus();
+    auto encoded = corpus_to_json(corpus);
+    encoded["schema_version"] = 5;
+    // A statistic that the current aggregation does not give from these works.
+    encoded["composers"]["1"]["style_profile"]["harmonic_profile"]["harmonic_rhythm_mean"] = 99.0f;
+    const auto migrated = corpus_from_json(encoded);
+    REQUIRE(migrated.has_value());
+    CHECK(migrated->composers.at(1).style_profile == corpus.composers.at(1).style_profile);
+    // What it saves loads again.
+    CHECK(corpus_from_json(corpus_to_json(*migrated)).has_value());
+}

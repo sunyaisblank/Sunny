@@ -15,6 +15,7 @@
 #include <numeric>
 #include <set>
 #include <sunny/core/score/midi_compiler.hpp>
+#include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/queries.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/validation.hpp>
@@ -324,53 +325,51 @@ struct FlatNote {
     EventId event_id;
 };
 
-using ConsumedNoteSet = std::set<std::pair<std::uint64_t, std::size_t>>;
-
 struct TieProjection {
     Beat duration;
     std::uint8_t release_velocity;
 };
 
-/// Collapse one structurally validated tie chain into its sounding duration
-/// and terminal Note Off intensity.  Point events are absent from FlatNote;
-/// S7 has already proved that every continuation is the next measured event.
-Result<TieProjection> resolve_tie_projection(const std::vector<FlatNote>& flat,
-                                             std::size_t flat_index,
-                                             std::size_t note_index,
-                                             ConsumedNoteSet& consumed) {
-    const Note& head = flat[flat_index].ng->notes[note_index];
-    TieProjection projection{flat[flat_index].ng->duration, head.release_velocity};
-    if (head.grace || !head.tie_forward) return projection;
+/// The tie chains of one Part.
+class TieChains {
+  public:
+    TieChains(const Score& score, const Part& part) : links_(resolve_ties(score, part)) {
+        for (const auto& [source, target] : links_)
+            targets_.insert(target);
+        for (const auto& measure : part.measures)
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    if (const auto* group = event.as_note_group())
+                        groups_.emplace(event.id.value, group);
+    }
 
-    const SpelledPitch tied_pitch = head.pitch;
-    std::size_t search = flat_index + 1;
-    bool still_tied = true;
-    while (still_tied) {
-        if (search >= flat.size()) return std::unexpected(ErrorCode::TieMismatch);
+    /// Whether a tie leads into this note, which then has no attack of its own.
+    [[nodiscard]] bool continues(const NoteRef& note) const { return targets_.contains(note); }
 
-        const auto& continuation = flat[search];
-        bool found = false;
-        for (std::size_t candidate_index = 0; candidate_index < continuation.ng->notes.size();
-             ++candidate_index) {
-            const auto key = std::pair{continuation.event_id.value, candidate_index};
-            if (consumed.contains(key)) continue;
-            const Note& candidate = continuation.ng->notes[candidate_index];
-            if (candidate.grace || candidate.pitch != tied_pitch) continue;
-
-            const auto duration = checked_add(projection.duration, continuation.ng->duration);
+    /// Collapse one chain into its sounding duration and terminal Note Off intensity.
+    [[nodiscard]] Result<TieProjection> project(NoteRef ref) const {
+        const NoteGroup* group = groups_.at(ref.first);
+        const Note* note = &group->notes[ref.second];
+        TieProjection projection{group->duration, note->release_velocity};
+        while (note->tie_forward) {
+            const auto next = links_.find(ref);
+            if (next == links_.end()) return std::unexpected(ErrorCode::TieMismatch);
+            ref = next->second;
+            group = groups_.at(ref.first);
+            note = &group->notes[ref.second];
+            const auto duration = checked_add(projection.duration, group->duration);
             if (!duration) return std::unexpected(duration.error());
             projection.duration = *duration;
-            projection.release_velocity = candidate.release_velocity;
-            consumed.insert(key);
-            still_tied = candidate.tie_forward;
-            found = true;
-            break;
+            projection.release_velocity = note->release_velocity;
         }
-        if (!found) return std::unexpected(ErrorCode::TieMismatch);
-        if (still_tied) ++search;
+        return projection;
     }
-    return projection;
-}
+
+  private:
+    std::map<NoteRef, NoteRef> links_;
+    std::set<NoteRef> targets_;
+    std::map<std::uint64_t, const NoteGroup*> groups_;
+};
 
 Result<std::vector<CompilationDiagnostic>> local_meter_performance_residuals(const Score& score) {
     std::vector<CompilationDiagnostic> residuals;
@@ -900,6 +899,7 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
         }
 
         // Collect all voice indices used across this part's measures
+        const TieChains ties(score, part);
         std::set<std::uint8_t> voice_indices;
         for (const auto& m : part.measures) {
             for (const auto& v : m.voices) {
@@ -921,8 +921,6 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
                 }
             }
 
-            // Track consumed notes for tie handling
-            std::set<std::pair<std::uint64_t, std::size_t>> consumed;
             DynamicLevel current_dynamic = DynamicLevel::mf;
 
             for (std::size_t fi = 0; fi < flat.size(); ++fi) {
@@ -942,12 +940,12 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
                     // A tied continuation has no new attack, but a semantic
                     // dynamic stored at its position still governs later
                     // attacks in the Voice.
-                    if (consumed.contains({fn.event_id.value, ni})) continue;
+                    if (ties.continues({fn.event_id.value, ni})) continue;
 
                     // Resolve the physical attack/release boundary before a
                     // target-domain drop so one invalid chain is not
                     // miscounted or retriggered as several independent notes.
-                    const auto tie = resolve_tie_projection(flat, fi, ni, consumed);
+                    const auto tie = ties.project({fn.event_id.value, ni});
                     if (!tie) return std::unexpected(tie.error());
                     Beat total_duration = tie->duration;
 
@@ -1106,6 +1104,7 @@ Result<NoteEventResult> compile_to_note_events(const Score& score) {
         report.diagnostics.end(), local_meter_residuals->begin(), local_meter_residuals->end());
 
     for (const auto& part : score.parts) {
+        const TieChains ties(score, part);
         std::set<std::uint8_t> voice_indices;
         for (const auto& measure : part.measures)
             for (const auto& voice : measure.voices)
@@ -1125,7 +1124,6 @@ Result<NoteEventResult> compile_to_note_events(const Score& score) {
                 }
             }
 
-            ConsumedNoteSet consumed;
             DynamicLevel current_dynamic = DynamicLevel::mf;
             for (std::size_t flat_index = 0; flat_index < flat.size(); ++flat_index) {
                 const auto& flat_note = flat[flat_index];
@@ -1137,9 +1135,9 @@ Result<NoteEventResult> compile_to_note_events(const Score& score) {
                     else if (note.velocity.written)
                         current_dynamic = *note.velocity.written;
 
-                    if (consumed.contains({flat_note.event_id.value, note_index})) continue;
+                    if (ties.continues({flat_note.event_id.value, note_index})) continue;
 
-                    const auto tie = resolve_tie_projection(flat, flat_index, note_index, consumed);
+                    const auto tie = ties.project({flat_note.event_id.value, note_index});
                     if (!tie) return std::unexpected(tie.error());
 
                     const auto absolute_start =

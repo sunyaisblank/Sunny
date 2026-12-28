@@ -183,6 +183,7 @@ json note_to_json(const Note& note) {
     if (note.dynamic) j["dynamic"] = static_cast<int>(*note.dynamic);
     if (note.ornament) j["ornament"] = ornament_to_json(*note.ornament);
     if (note.tie_forward) j["tie_forward"] = true;
+    if (note.tie_forward && note.tie_voice) j["tie_voice"] = *note.tie_voice;
     if (note.grace) j["grace"] = static_cast<int>(*note.grace);
     if (!note.technical.empty()) {
         json techs = json::array();
@@ -222,6 +223,8 @@ Note note_from_json(const json& j, int schema_version) {
     }
     if (j.contains("ornament")) note.ornament = ornament_from_json(j.at("ornament"));
     note.tie_forward = j.value("tie_forward", false);
+    if (j.contains("tie_voice"))
+        note.tie_voice = detail::checked_integer<std::uint8_t>(j.at("tie_voice"), "tie voice");
     if (j.contains("grace")) {
         note.grace = check_enum_range(j.at("grace"), GraceType::Appoggiatura, "GraceType", j);
     }
@@ -279,6 +282,7 @@ json event_to_json(const Event& event) {
     json j;
     j["id"] = event.id.value;
     j["offset"] = beat_to_json(event.offset);
+    if (event.staff_index) j["staff_index"] = *event.staff_index;
 
     if (auto* ng = std::get_if<NoteGroup>(&event.payload)) {
         j["type"] = "note_group";
@@ -335,6 +339,9 @@ Event event_from_json(const json& j, int schema_version) {
     Event event;
     event.id = EventId{detail::checked_integer<std::uint64_t>(j.at("id"), "event id")};
     event.offset = beat_from_json(j.at("offset"));
+    if (j.contains("staff_index"))
+        event.staff_index =
+            detail::checked_integer<std::uint8_t>(j.at("staff_index"), "event staff index");
 
     std::string type = j.at("type").get<std::string>();
 
@@ -700,7 +707,7 @@ PartDefinition part_definition_from_json(const json& j) {
     def.name = j.at("name").get<std::string>();
     def.abbreviation = j.at("abbreviation").get<std::string>();
     def.instrument_type =
-        check_enum_range(j.at("instrument_type"), InstrumentType::Custom, "InstrumentType", j);
+        check_enum_range(j.at("instrument_type"), InstrumentType::Voice, "InstrumentType", j);
     def.transposition =
         detail::checked_integer_or<Interval>(j, "transposition", 0, "part transposition");
     def.clef =

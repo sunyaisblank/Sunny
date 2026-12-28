@@ -14,6 +14,7 @@
 #include <string_view>
 #include <sunny/core/score/document.hpp>
 #include <sunny/core/score/midi_compiler.hpp>
+#include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/tuplets.hpp>
 #include <sunny/core/score/types.hpp>
@@ -1037,9 +1038,10 @@ std::map<sunny::core::EventId, PointSpanStart> pair_point_spans(const sunny::cor
             for (const auto& event : voice.events)
                 if (const auto* direction =
                         std::get_if<sunny::core::ScoreDirection>(&event.payload))
-                    endpoints.push_back({{measure.bar_number, event.offset},
-                                         direction,
-                                         {event.id, voice.staff_index, direction->ottava_shift}});
+                    endpoints.push_back(
+                        {{measure.bar_number, event.offset},
+                         direction,
+                         {event.id, event_staff(voice, event), direction->ottava_shift}});
     std::ranges::stable_sort(endpoints, {}, &Endpoint::position);
 
     std::map<sunny::core::EventId, PointSpanStart> result;
@@ -2007,7 +2009,9 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
     for (std::size_t pi = 0; pi < score.parts.size(); ++pi) {
         const auto& part = score.parts[pi];
         std::string part_id_str = "P" + std::to_string(pi + 1);
-        std::map<std::uint8_t, std::vector<sunny::core::SpelledPitch>> incoming_ties;
+        std::set<sunny::core::NoteRef> tied_into;
+        for (const auto& [source, target] : sunny::core::resolve_ties(score, part))
+            tied_into.insert(target);
         const auto lyric_projection = project_part_lyrics(part);
         // Score notes are concert pitch; MusicXML writes transposing parts at
         // written pitch with <transpose> giving written-to-sounding.
@@ -2247,8 +2251,6 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                 const auto& voice = measure.voices[vi];
                 const auto tuplet_contexts = sunny::core::collect_tuplet_contexts(voice);
                 int voice_number = static_cast<int>(voice.voice_index) + 1;
-                const int staff_number =
-                    part.definition.staff_count > 1 ? static_cast<int>(voice.staff_index) + 1 : 0;
 
                 // If not the first voice, emit <backup> to rewind
                 if (vi > 0) {
@@ -2261,10 +2263,13 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                 }
                 cursor_units = 0;
 
-                auto& voice_incoming_ties = incoming_ties[voice.voice_index];
                 for (std::size_t event_index = 0; event_index < voice.events.size();
                      ++event_index) {
                     const auto& event = voice.events[event_index];
+                    const int staff_number =
+                        part.definition.staff_count > 1
+                            ? static_cast<int>(sunny::core::event_staff(voice, event)) + 1
+                            : 0;
                     sunny::core::ScoreTime event_location{bar, event.offset};
 
                     // Handle each payload variant
@@ -2328,14 +2333,8 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                             for (std::size_t ni = 0; ni < ng->notes.size(); ++ni) {
                                 const auto& source_note = ng->notes[ni];
                                 bool is_first_in_chord = (ni == 0);
-                                // Not std::find: clang-cl with MSVC STL 14.51-14.52
-                                // rejects it for the 3-byte SpelledPitch
-                                // (microsoft/STL#6294).
                                 const bool tie_stop =
-                                    !first_piece ||
-                                    std::ranges::any_of(voice_incoming_ties, [&](const auto& tied) {
-                                        return tied == source_note.pitch;
-                                    });
+                                    !first_piece || tied_into.contains({event.id.value, ni});
                                 // Marks belong to the attack, except those that
                                 // follow the note: they stand on its last head.
                                 sunny::core::Note note = source_note;
@@ -2467,11 +2466,6 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                             emit_forward(m, allocation_units, voice_number, staff_number);
                         cursor_units += allocation_units;
 
-                        voice_incoming_ties.clear();
-                        for (const auto& note : ng->notes) {
-                            if (note.tie_forward) voice_incoming_ties.push_back(note.pitch);
-                        }
-
                     } else if (auto* rest = std::get_if<sunny::core::RestEvent>(&event.payload)) {
                         const auto tuplets =
                             project_event_tuplets(voice, event_index, tuplet_contexts);
@@ -2524,7 +2518,6 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                             }
                         }
                         cursor_units += beat_to_mxml_duration(rest->duration, divisions);
-                        voice_incoming_ties.clear();
 
                     } else if (auto* cs =
                                    std::get_if<sunny::core::ChordSymbolEvent>(&event.payload)) {

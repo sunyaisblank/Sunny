@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string_view>
 #include <sunny/core/score/document.hpp>
+#include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/tuplets.hpp>
 #include <sunny/core/score/validation.hpp>
@@ -623,8 +624,12 @@ void emit_note_post_events(std::ostringstream& out,
                            bool is_chord,
                            CompilationReport& report,
                            ScoreTime position,
-                           std::optional<PartId> part_id) {
-    if (note.tie_forward) out << "~";
+                           std::optional<PartId> part_id,
+                           bool tie_leaves_voice,
+                           bool tied_from_voice) {
+    // A LilyPond tie cannot leave its Voice context: each end draws half a tie.
+    if (note.tie_forward) out << (tie_leaves_voice ? "\\laissezVibrer" : "~");
+    if (tied_from_voice) out << "\\repeatTie";
 
     if (note.articulation &&
         !(note.ornament && ornament_supersedes_articulation(*note.ornament, *note.articulation))) {
@@ -768,6 +773,31 @@ struct GlissandoPlan {
     std::set<EventId> passed;               ///< Events the line passes over
 };
 
+/// The notes of one NoteGroup, by position, whose tie joins another Voice.
+struct CrossVoiceTies {
+    std::set<std::size_t> leaving;
+    std::set<std::size_t> arriving;
+};
+
+/// The ties of a Part that join two Voices, by Event.
+std::map<std::uint64_t, CrossVoiceTies> plan_cross_voice_ties(const Score& score,
+                                                              const Part& part) {
+    std::map<NoteRef, std::uint8_t> voices;
+    for (const auto& measure : part.measures)
+        for (const auto& voice : measure.voices)
+            for (const auto& event : voice.events)
+                if (const auto* group = event.as_note_group())
+                    for (std::size_t index = 0; index < group->notes.size(); ++index)
+                        voices.emplace(NoteRef{event.id.value, index}, voice.voice_index);
+    std::map<std::uint64_t, CrossVoiceTies> result;
+    for (const auto& [source, target] : resolve_ties(score, part)) {
+        if (voices.at(source) == voices.at(target)) continue;
+        result[source.first].leaving.insert(source.second);
+        result[target.first].arriving.insert(target.second);
+    }
+    return result;
+}
+
 GlissandoPlan plan_glissandi(const Part& part) {
     struct ActiveLine {
         EventId start;
@@ -845,7 +875,8 @@ std::string note_group_piece_text(const NoteGroup& ng,
                                   std::optional<PartId> part_id,
                                   BeamBoundary beam_boundary,
                                   const GlissandoLine* glissando,
-                                  bool glissando_passes) {
+                                  bool glissando_passes,
+                                  const CrossVoiceTies& ties) {
     bool is_chord = ng.notes.size() > 1;
     std::ostringstream event_out;
     std::ostringstream column_out;
@@ -893,8 +924,15 @@ std::string note_group_piece_text(const NoteGroup& ng,
             if (i > 0) event_out << " ";
             emit_notehead_prefix(event_out, ng.notes[i], report, position, part_id);
             event_out << compilable_ly_pitch(ng.notes[i].pitch);
-            emit_note_post_events(
-                event_out, column_out, ng.notes[i], true, report, position, part_id);
+            emit_note_post_events(event_out,
+                                  column_out,
+                                  ng.notes[i],
+                                  true,
+                                  report,
+                                  position,
+                                  part_id,
+                                  role.release && ties.leaving.contains(i),
+                                  role.attack && ties.arriving.contains(i));
         }
         // An accent on the last note would otherwise read as `>>`.
         if (event_out.view().back() == '>') event_out << " ";
@@ -903,7 +941,15 @@ std::string note_group_piece_text(const NoteGroup& ng,
         const Note& note = ng.notes[0];
         emit_notehead_prefix(event_out, note, report, position, part_id);
         event_out << compilable_ly_pitch(note.pitch) << dur_str;
-        emit_note_post_events(event_out, column_out, note, false, report, position, part_id);
+        emit_note_post_events(event_out,
+                              column_out,
+                              note,
+                              false,
+                              report,
+                              position,
+                              part_id,
+                              role.release && ties.leaving.contains(0),
+                              role.attack && ties.arriving.contains(0));
     }
     event_out << column_out.str();
     if (starts_glissando) event_out << "\\glissando";
@@ -973,7 +1019,8 @@ void emit_written_note_group(std::ostringstream& out,
                              std::optional<PartId> part_id,
                              BeamBoundary beam_boundary,
                              const GlissandoLine* glissando,
-                             bool glissando_passes) {
+                             bool glissando_passes,
+                             const CrossVoiceTies& ties) {
     const auto written =
         project_written_duration(ng.duration, context_ratio, LILYPOND_MIN_EXPONENT);
     if (!written) {
@@ -983,8 +1030,16 @@ void emit_written_note_group(std::ostringstream& out,
                             position,
                             part_id);
         const std::string dur_str = exact_duration(checked_mul(ng.duration, context_ratio).value());
-        out << note_group_piece_text(
-            ng, dur_str, {}, report, position, part_id, beam_boundary, glissando, glissando_passes);
+        out << note_group_piece_text(ng,
+                                     dur_str,
+                                     {},
+                                     report,
+                                     position,
+                                     part_id,
+                                     beam_boundary,
+                                     glissando,
+                                     glissando_passes,
+                                     ties);
         return;
     }
 
@@ -1014,7 +1069,8 @@ void emit_written_note_group(std::ostringstream& out,
                                      part_id,
                                      beam_boundary,
                                      glissando,
-                                     glissando_passes);
+                                     glissando_passes,
+                                     ties);
     }
     out << inferred_tuplet_close(*written);
 }
@@ -1028,7 +1084,8 @@ void emit_note_group(std::ostringstream& out,
                      std::optional<PartId> part_id,
                      BeamBoundary beam_boundary,
                      const GlissandoLine* glissando,
-                     bool glissando_passes) {
+                     bool glissando_passes,
+                     const CrossVoiceTies& ties) {
     const auto grace = ng.notes.empty() ? std::nullopt : ng.notes.front().grace;
     // \acciaccatura and \appoggiatura differ from these only in drawing a slur
     // of their own; the Score stores every slur it has.
@@ -1041,7 +1098,8 @@ void emit_note_group(std::ostringstream& out,
                             part_id,
                             beam_boundary,
                             glissando,
-                            glissando_passes);
+                            glissando_passes,
+                            ties);
     if (!grace) return;
     out << " } ";
     // Sunny's grace duration is an explicit structural allocation. LilyPond grace
@@ -1252,7 +1310,8 @@ Result<std::vector<TempoMark>> collect_tempo_marks(const Score& score,
                         marks
                             .try_emplace(
                                 *time,
-                                TempoMark{part_index, voice.staff_index, position, nullptr, {}})
+                                TempoMark{
+                                    part_index, event_staff(voice, event), position, nullptr, {}})
                             .first->second;
                     if (std::ranges::find(mark.texts, *direction->text) == mark.texts.end())
                         mark.texts.push_back(*direction->text);
@@ -1380,7 +1439,7 @@ std::map<EventId, std::uint8_t> pedal_release_staves(const Part& part) {
                     endpoints.push_back({ScoreTime{measure.bar_number, event.offset},
                                          event.id,
                                          direction->type,
-                                         voice.staff_index});
+                                         event_staff(voice, event)});
     std::ranges::stable_sort(endpoints, [](const Endpoint& lhs, const Endpoint& rhs) {
         return lhs.position < rhs.position;
     });
@@ -1529,9 +1588,9 @@ void emit_annotation_layer(std::ostringstream& out,
                            CompilationReport& report) {
     const auto bar = measure.bar_number;
     const auto& pedal_staves = plan.pedal_staves[part_index];
-    const auto event_staff = [&](const Voice& voice, const Event& event) {
+    const auto annotation_staff = [&](const Voice& voice, const Event& event) {
         const auto released = pedal_staves.find(event.id);
-        return released == pedal_staves.end() ? voice.staff_index : released->second;
+        return released == pedal_staves.end() ? event_staff(voice, event) : released->second;
     };
     const auto owns_tempo = [&](const TempoMark& mark) {
         return mark.part_index == part_index && mark.staff_index == staff_index &&
@@ -1547,7 +1606,7 @@ void emit_annotation_layer(std::ostringstream& out,
             const auto* direction = std::get_if<ScoreDirection>(&event.payload);
             const bool annotates =
                 direction ? direction->type != DirectionType::TempoText : event.is_chord_symbol();
-            if (annotates && event_staff(voice, event) == staff_index)
+            if (annotates && annotation_staff(voice, event) == staff_index)
                 collect_annotation_offset(offsets, event.offset, measure_duration);
         }
     }
@@ -1656,7 +1715,8 @@ void emit_annotation_layer(std::ostringstream& out,
         bool barline_drawn = false;
         for (const auto& voice : measure.voices) {
             for (const auto& event : voice.events) {
-                if (event.offset != offset || event_staff(voice, event) != staff_index) continue;
+                if (event.offset != offset || annotation_staff(voice, event) != staff_index)
+                    continue;
                 if (const auto* direction = std::get_if<ScoreDirection>(&event.payload)) {
                     if (is_barline(direction->type)) {
                         if (!barline_drawn)
@@ -1694,6 +1754,8 @@ void emit_annotation_layer(std::ostringstream& out,
 // Voice emission
 // =============================================================================
 
+std::string staff_name(std::string_view part_name, std::uint8_t staff_index);
+
 /// Emit all events in a single voice for one measure.
 void emit_voice_events(std::ostringstream& out,
                        const Voice& voice,
@@ -1701,7 +1763,10 @@ void emit_voice_events(std::ostringstream& out,
                        CompilationReport& report,
                        std::uint32_t bar_number,
                        std::optional<PartId> part_id,
-                       const GlissandoPlan& glissandi) {
+                       const GlissandoPlan& glissandi,
+                       const std::map<std::uint64_t, CrossVoiceTies>& crossing,
+                       std::string_view part_name,
+                       std::uint8_t& current_staff) {
     const auto contexts = collect_tuplet_contexts(voice);
     std::vector<TupletId> active_tuplets;
 
@@ -1736,12 +1801,20 @@ void emit_voice_events(std::ostringstream& out,
         const Event& event = voice.events[ei];
         ScoreTime position{bar_number, event.offset};
 
+        // A note or rest on another staff than the last moves the context there.
+        if ((event.is_note_group() || event.is_rest()) &&
+            event_staff(voice, event) != current_staff) {
+            current_staff = event_staff(voice, event);
+            out << "\\change Staff = \"" << staff_name(part_name, current_staff) << "\" ";
+        }
+
         if (event.is_note_group()) {
             const NoteGroup& ng = *event.as_note_group();
             transition_tuplets(ng.tuplet_context ? &*ng.tuplet_context : nullptr);
 
             const auto beam = beam_boundary_for(voice, event.id);
             const auto line = glissandi.lines.find(event.id);
+            const auto joined = crossing.find(event.id.value);
             emit_note_group(out,
                             ng,
                             context_ratio(event),
@@ -1750,7 +1823,8 @@ void emit_voice_events(std::ostringstream& out,
                             part_id,
                             beam,
                             line == glissandi.lines.end() ? nullptr : &line->second,
-                            glissandi.passed.contains(event.id));
+                            glissandi.passed.contains(event.id),
+                            joined == crossing.end() ? CrossVoiceTies{} : joined->second);
             out << " ";
 
         } else if (event.is_rest()) {
@@ -1800,6 +1874,9 @@ std::vector<VoiceLane> collect_voice_lanes(const Part& part) {
                                           VoiceLane{voice.voice_index, voice.staff_index, false})
                              .first->second;
             lane.changes_staff = lane.changes_staff || lane.home_staff != voice.staff_index;
+            for (const auto& event : voice.events)
+                lane.changes_staff =
+                    lane.changes_staff || event_staff(voice, event) != lane.home_staff;
         }
     }
     std::vector<VoiceLane> result;
@@ -1850,13 +1927,10 @@ void emit_lane_bar(std::ostringstream& out,
                    std::string_view& current_style,
                    const std::string& annotations,
                    const GlissandoPlan& glissandi,
+                   const std::map<std::uint64_t, CrossVoiceTies>& crossing,
                    CompilationReport& report,
                    PartId part_id) {
     if (voice) {
-        if (voice->staff_index != current_staff) {
-            out << "\\change Staff = \"" << staff_name(part_name, voice->staff_index) << "\" ";
-            current_staff = voice->staff_index;
-        }
         const auto style = voice_style(measure, *voice);
         if (style != current_style) out << style;
         current_style = style;
@@ -1866,8 +1940,16 @@ void emit_lane_bar(std::ostringstream& out,
     if (!annotations.empty()) out << "<< { ";
     emit_grace_spacer(out, opening_grace(voice, longest_grace));
     if (voice)
-        emit_voice_events(
-            out, *voice, measure_duration, report, measure.bar_number, part_id, glissandi);
+        emit_voice_events(out,
+                          *voice,
+                          measure_duration,
+                          report,
+                          measure.bar_number,
+                          part_id,
+                          glissandi,
+                          crossing,
+                          part_name,
+                          current_staff);
     else
         emit_spacer(out, measure_duration);
     if (!annotations.empty()) out << "} { " << annotations << "} >> ";
@@ -2131,6 +2213,13 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
 
         const auto lanes = collect_voice_lanes(part);
         const auto glissandi = plan_glissandi(part);
+        const auto crossing = plan_cross_voice_ties(score, part);
+        if (!crossing.empty())
+            add_loss_diagnostic(report,
+                                "A tie into another Voice is drawn as two half ties: LilyPond "
+                                "ties do not leave a Voice context",
+                                SCORE_START,
+                                part.id);
         for (std::uint16_t staff = 0; staff < def.staff_count; ++staff) {
             const auto staff_index = static_cast<std::uint8_t>(staff);
             const auto lyric_lanes = lyric_lanes_for_staff(part, staff_index);
@@ -2220,6 +2309,7 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
                               lead_style,
                               annotation_out.str(),
                               glissandi,
+                              crossing,
                               report,
                               part.id);
             }
@@ -2244,6 +2334,7 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
                         current_style,
                         {},
                         glissandi,
+                        crossing,
                         report,
                         part.id);
                 }

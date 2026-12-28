@@ -16,6 +16,7 @@
 #include <memory>
 #include <set>
 #include <sunny/core/score/mutations.hpp>
+#include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/queries.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/tuplets.hpp>
@@ -420,24 +421,6 @@ Result<Beat> part_measure_duration(const Score& score, const Measure& measure) {
     return measure_duration(score.time_map, measure);
 }
 
-/// The note, chord or rest that follows an event in its own Voice, in the same
-/// or the next bar. Point events are passed over.
-const Event* next_measured_event(const Part& part,
-                                 std::size_t measure_index,
-                                 std::uint8_t voice_index,
-                                 std::size_t event_index) {
-    for (std::size_t mi = measure_index; mi < part.measures.size() && mi < measure_index + 2;
-         ++mi) {
-        for (const auto& voice : part.measures[mi].voices) {
-            if (voice.voice_index != voice_index) continue;
-            const std::size_t first = mi == measure_index ? event_index + 1 : 0;
-            for (std::size_t ei = first; ei < voice.events.size(); ++ei)
-                if (voice.events[ei].duration() > Beat::zero()) return &voice.events[ei];
-        }
-    }
-    return nullptr;
-}
-
 /// The notes at the end of a Voice's bar, which a tie can carry over the barline.
 template <typename MeasureT> auto last_group(MeasureT& measure, std::uint8_t voice_index) {
     decltype(std::get_if<NoteGroup>(&measure.voices[0].events[0].payload)) result = nullptr;
@@ -457,20 +440,9 @@ const Hairpin* hairpin_at(const Part& part, ScoreTime time) {
 }
 
 /// Whether a tie leads into a note, which then has no attack of its own.
-bool continues_tie(const Part& part, std::uint8_t voice_index, EventId event_id, const Note& note) {
-    const NoteGroup* previous = nullptr;
-    for (const auto& measure : part.measures)
-        for (const auto& voice : measure.voices) {
-            if (voice.voice_index != voice_index) continue;
-            for (const auto& event : voice.events) {
-                if (event.id == event_id)
-                    return previous && std::ranges::any_of(previous->notes, [&](const Note& tied) {
-                               return tied.tie_forward && tied.pitch == note.pitch;
-                           });
-                if (event.duration() > Beat::zero()) previous = event.as_note_group();
-            }
-        }
-    return false;
+bool continues_tie(const Score& score, const Part& part, NoteRef note) {
+    return std::ranges::any_of(resolve_ties(score, part),
+                               [&](const auto& tie) { return tie.second == note; });
 }
 
 /// Identities of the selected events whose ties lead out of the selection.
@@ -478,14 +450,9 @@ std::set<std::uint64_t> events_tied_out(const Score& score,
                                         const std::set<std::uint64_t>& selected) {
     std::set<std::uint64_t> result;
     for (const auto& part : score.parts)
-        for (std::size_t mi = 0; mi < part.measures.size(); ++mi)
-            for (const auto& voice : part.measures[mi].voices)
-                for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
-                    const auto& event = voice.events[ei];
-                    if (!selected.contains(event.id.value)) continue;
-                    const Event* next = next_measured_event(part, mi, voice.voice_index, ei);
-                    if (!next || !selected.contains(next->id.value)) result.insert(event.id.value);
-                }
+        for (const auto& [source, target] : resolve_ties(score, part))
+            if (selected.contains(source.first) && !selected.contains(target.first))
+                result.insert(source.first);
     return result;
 }
 
@@ -743,12 +710,12 @@ DirectionSpanPairs collect_direction_span_pairs(const Score& score) {
                     Endpoint endpoint{event_position(score, measure, event),
                                       voice.voice_index,
                                       order,
-                                      voice.staff_index,
+                                      event_staff(voice, event),
                                       event.id,
                                       direction->type};
                     if (direction->type == DirectionType::OttavaStart ||
                         direction->type == DirectionType::OttavaEnd)
-                        ottavas[voice.staff_index].push_back(endpoint);
+                        ottavas[endpoint.staff_index].push_back(endpoint);
                     if (direction->type == DirectionType::PedalDown ||
                         direction->type == DirectionType::PedalUp)
                         pedals.push_back(endpoint);
@@ -1113,7 +1080,7 @@ take_closing_marks(const Score& score, Measure& measure, ScoreTime position) {
             if (!direction || !is_closing_direction(direction->type) ||
                 event_position(score, measure, event) != position)
                 return false;
-            marks.push_back({voice.voice_index, voice.staff_index, event});
+            marks.push_back({voice.voice_index, event_staff(voice, event), event});
             return true;
         });
     return marks;
@@ -1577,7 +1544,7 @@ Result<MutationResult> modify_velocity(Score& score,
     const bool stated = new_velocity.written || is_valid_velocity(new_velocity.value);
     // A hairpin sets the velocity of its notes, and a tied note has no attack.
     if (stated && (hairpin_at(*loc.part, ScoreTime{loc.measure->bar_number, loc.event->offset}) ||
-                   continues_tie(*loc.part, loc.voice->voice_index, event_id, note)))
+                   continues_tie(score, *loc.part, {event_id.value, note_index})))
         return std::unexpected(ErrorCode::InvalidMutation);
 
     Score before_state = score;
@@ -1770,6 +1737,7 @@ set_tie(Score& score, EventId event_id, std::uint8_t note_index, bool tied, Undo
     Score before_state = score;
 
     ng->notes[note_index].tie_forward = tied;
+    ng->notes[note_index].tie_voice.reset();
     if (!is_compilable(score)) {
         score = std::move(before_state);
         return std::unexpected(ErrorCode::InvalidMutation);
@@ -2887,7 +2855,7 @@ assign_instrument(Score& score, PartId part_id, InstrumentType instrument, UndoS
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
     const detail::ScoreIdentityCommit identities(score);
-    if (static_cast<std::uint8_t>(instrument) > static_cast<std::uint8_t>(InstrumentType::Custom))
+    if (static_cast<std::uint8_t>(instrument) > static_cast<std::uint8_t>(InstrumentType::Voice))
         return std::unexpected(ErrorCode::InvalidMutation);
     Score candidate = score;
     Part* part = find_part(candidate, part_id);
@@ -3003,7 +2971,7 @@ place_region(Score& score, const ScoreRegion& src, ScoreTime dest, bool move, Un
                 allocation_error = event_id.error();
                 return;
             }
-            Event clone{*event_id, event.offset, std::move(cloned_group)};
+            Event clone{*event_id, event.offset, std::move(cloned_group), event.staff_index};
             records.push_back(
                 {part.id, measure.bar_number, voice.voice_index, event.offset, std::move(clone)});
         });
@@ -3116,22 +3084,19 @@ void detail::place_end_marks(Measure& measure, Beat offset, std::vector<EndMark>
 }
 
 void detail::clear_severed_ties(Score& score) {
-    for (auto& part : score.parts)
-        for (std::size_t mi = 0; mi < part.measures.size(); ++mi)
-            for (auto& voice : part.measures[mi].voices)
-                for (std::size_t ei = 0; ei < voice.events.size(); ++ei) {
-                    auto* group = std::get_if<NoteGroup>(&voice.events[ei].payload);
-                    if (!group || std::ranges::none_of(group->notes, &Note::tie_forward)) continue;
-                    const Event* next = next_measured_event(part, mi, voice.voice_index, ei);
-                    const auto* continuation = next ? next->as_note_group() : nullptr;
-                    for (auto& note : group->notes)
-                        if (note.tie_forward &&
-                            (!continuation ||
-                             std::ranges::none_of(continuation->notes, [&](const Note& target) {
-                                 return target.pitch == note.pitch;
-                             })))
-                            note.tie_forward = false;
-                }
+    for (auto& part : score.parts) {
+        const auto ties = resolve_ties(score, part);
+        for (auto& measure : part.measures)
+            for (auto& voice : measure.voices)
+                for (auto& event : voice.events)
+                    if (auto* group = std::get_if<NoteGroup>(&event.payload))
+                        for (std::size_t i = 0; i < group->notes.size(); ++i)
+                            if (auto& note = group->notes[i];
+                                note.tie_forward && !ties.contains({event.id.value, i})) {
+                                note.tie_forward = false;
+                                note.tie_voice.reset();
+                            }
+    }
 }
 
 void detail::keep_dynamics(const Part& source,
@@ -3273,16 +3238,17 @@ scale_velocity_region(Score& score, const ScoreRegion& region, double factor, Un
 
     MutationResult result;
     for_each_event_in_region(
-        score, region, [&](Part& part, Measure& measure, Voice& voice, Event& event) {
+        score, region, [&](Part& part, Measure& measure, Voice&, Event& event) {
             auto* ng = std::get_if<NoteGroup>(&event.payload);
             if (!ng) return;
 
             const ScoreTime position{measure.bar_number, event.offset};
-            for (auto& note : ng->notes) {
+            for (std::size_t index = 0; index < ng->notes.size(); ++index) {
+                auto& note = ng->notes[index];
                 const bool scales = is_valid_velocity(note.velocity.value) && !note.dynamic &&
                                     !note.velocity.written && !hairpin_at(part, position);
                 if (!scales && result.diagnostics.empty() &&
-                    !continues_tie(part, voice.voice_index, event.id, note))
+                    !continues_tie(score, part, {event.id.value, index}))
                     result.diagnostics.push_back(velocity_overridden(
                         "Notes that take their velocity from a dynamic or a hairpin do not scale",
                         position,

@@ -890,12 +890,30 @@ TEST_CASE("marks at the Score end change neither re-ingested music nor its analy
         last.push_back(Event{EventId{900002 + static_cast<std::uint64_t>(type)}, end, mark});
     }
     REQUIRE(is_compilable(marked));
-    // The marks are not carried, so the loss record names them; nothing else differs.
+    // The closing repeat is carried as a direction. The pedal marks are not, so
+    // the loss record names them; nothing else differs.
     auto with_marks = ingest(marked);
     auto without_marks = ingest(plain);
     CHECK(with_marks.at("ingestion_confidence") != without_marks.at("ingestion_confidence"));
     with_marks.erase("ingestion_confidence");
     without_marks.erase("ingestion_confidence");
+    std::size_t directions = 0;
+    for (auto* work : {&with_marks, &without_marks}) {
+        auto& score = work->at("score");
+        score.erase("identity_reservations");
+        for (auto& part : score.at("parts"))
+            for (auto& bar : part.at("measures"))
+                for (auto& voice : bar.at("voices")) {
+                    auto kept = nlohmann::json::array();
+                    for (auto& event : voice.at("events"))
+                        if (event.at("type") == "direction")
+                            ++directions;
+                        else
+                            kept.push_back(event);
+                    voice.at("events") = std::move(kept);
+                }
+    }
+    CHECK(directions == 1);
     CHECK(with_marks == without_marks);
 
     const auto analysed = analyze_score(marked);

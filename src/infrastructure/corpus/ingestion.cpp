@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -18,8 +19,10 @@
 #include <sunny/core/pitch/midi_note.hpp>
 #include <sunny/core/pitch/spelled_pitch.hpp>
 #include <sunny/core/scale/definitions.hpp>
+#include <sunny/core/score/projection.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/core/score/validation.hpp>
+#include <sunny/core/score/views.hpp>
 #include <sunny/core/score/workflows.hpp>
 #include <sunny/infrastructure/corpus/ingestion.hpp>
 #include <sunny/infrastructure/formats/midi_file.hpp>
@@ -975,17 +978,71 @@ struct StatedKey {
     bool operator==(const StatedKey&) const = default;
 };
 
-/// Losses of one MusicXML import, counted by what was lost.
-struct MusicXmlLosses {
-    std::uint64_t grace_notes = 0;
-    std::uint64_t cue_notes = 0;
-    std::uint64_t tie_starts = 0;
-    std::uint64_t tie_stops = 0;
-    std::uint64_t moved_staff = 0;
-    std::uint64_t clef_changes = 0;
-    std::uint64_t clef_shapes = 0;
-    std::uint64_t ungrouped_tuplet_notes = 0;
+/// What one MusicXML import left out or changed, counted by kind. Each kind
+/// becomes one `musicxml.<field>` record.
+class Losses {
+  public:
+    void add(const std::string& field, const char* description, std::uint64_t count = 1) {
+        if (count == 0) return;
+        auto& entry = entries_[field];
+        entry.first += count;
+        entry.second = description;
+    }
+    /// Name one of the things counted under `field`.
+    void example(const std::string& field, const std::string& text) {
+        auto& examples = examples_[field];
+        if (examples.size() < 8) examples.insert(text);
+    }
+    void write(IngestionConfidence& confidence) const {
+        for (const auto& [field, entry] : entries_) {
+            std::string text = std::to_string(entry.first) + " " + entry.second;
+            if (const auto found = examples_.find(field); found != examples_.end()) {
+                std::string list;
+                for (const auto& example : found->second)
+                    list += (list.empty() ? "" : ", ") + example;
+                text += ": " + list;
+            }
+            confidence.manual_corrections.push_back({"musicxml." + field, std::move(text)});
+        }
+    }
+
+  private:
+    std::map<std::string, std::pair<std::uint64_t, std::string>> entries_;
+    std::map<std::string, std::set<std::string>> examples_;
 };
+
+/// A source note and the Note the Score holds for it.
+struct Placed {
+    const MusicXmlNote* source = nullptr;
+    std::size_t bar = 0; ///< 0-indexed
+    std::uint8_t voice = 0;
+    EventId event{};
+    std::size_t index = 0; ///< Position in the NoteGroup
+    Beat offset{};
+    Beat end{};
+    std::uint8_t staff = 0;
+};
+
+/// Where one bar of a Part stands.
+struct BarSpan {
+    Beat start{};
+    Beat length{};
+};
+
+std::string trimmed(const std::string& text) {
+    std::string result;
+    bool space = false;
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            space = !result.empty();
+            continue;
+        }
+        if (space) result += ' ';
+        space = false;
+        result += c;
+    }
+    return result;
+}
 
 std::optional<Clef> score_clef(const MusicXmlClef& clef) {
     const auto at = [&](int line) { return clef.line == line || clef.line == 0; };
@@ -998,8 +1055,18 @@ std::optional<Clef> score_clef(const MusicXmlClef& clef) {
     return std::nullopt;
 }
 
+/// A clef that takes effect after the opening.
+struct ClefPoint {
+    std::size_t bar = 0;
+    Beat offset{};
+    std::uint8_t staff = 0;
+    Clef clef{};
+};
+
 /// Staff count and opening clefs of a Part, from its staves, notes and clefs.
-void read_staves(const MusicXmlPart& source, PartDefinition& definition, MusicXmlLosses& losses) {
+/// Returns the changes of clef that follow.
+std::vector<ClefPoint>
+read_staves(const MusicXmlPart& source, PartDefinition& definition, Losses& losses) {
     int staves = source.staves;
     for (const auto& measure : source.measures) {
         for (const auto& note : measure.notes)
@@ -1009,6 +1076,7 @@ void read_staves(const MusicXmlPart& source, PartDefinition& definition, MusicXm
     }
     std::vector<std::optional<Clef>> opening(static_cast<std::size_t>(staves));
     std::vector<std::optional<std::string>> current(static_cast<std::size_t>(staves));
+    std::vector<ClefPoint> changes;
     for (std::size_t bar = 0; bar < source.measures.size(); ++bar) {
         for (const auto& clef : source.measures[bar].clefs) {
             const auto staff = static_cast<std::size_t>(clef.staff - 1);
@@ -1017,11 +1085,14 @@ void read_staves(const MusicXmlPart& source, PartDefinition& definition, MusicXm
             if (current[staff] == shape) continue;
             current[staff] = shape;
             const auto known = score_clef(clef);
-            if (!known || clef.octave_change != 0) ++losses.clef_shapes;
+            if (!known || clef.octave_change != 0)
+                losses.add("clef_shapes",
+                           "clef(s) with an octave change or an unsupported sign or line "
+                           "approximated");
             if (bar == 0 && clef.offset == Beat::zero())
                 opening[staff] = known;
-            else
-                ++losses.clef_changes;
+            else if (known)
+                changes.push_back({bar, clef.offset, static_cast<std::uint8_t>(staff), *known});
         }
     }
     definition.staff_count = static_cast<std::uint8_t>(staves);
@@ -1029,6 +1100,59 @@ void read_staves(const MusicXmlPart& source, PartDefinition& definition, MusicXm
     if (staves > 1)
         for (const auto clef : opening)
             definition.staff_clefs.push_back(clef.value_or(Clef::Treble));
+    return changes;
+}
+
+/// The instrument a sound identifier of the MusicXML standard names.
+std::optional<InstrumentType> instrument_of_sound(const std::string& sound) {
+    static const std::map<std::string, InstrumentType, std::less<>> sounds{
+        {"voice.soprano", InstrumentType::SopranoVoice},
+        {"voice.mezzo-soprano", InstrumentType::MezzoSoprano},
+        {"voice.alto", InstrumentType::AltoVoice},
+        {"voice.tenor", InstrumentType::TenorVoice},
+        {"voice.baritone", InstrumentType::BaritoneVoice},
+        {"voice.bass", InstrumentType::BassVoice},
+        {"keyboard.piano", InstrumentType::Piano},
+        {"keyboard.piano.grand", InstrumentType::Piano},
+        {"keyboard.harpsichord", InstrumentType::Harpsichord},
+        {"keyboard.organ", InstrumentType::Organ},
+        {"strings.violin", InstrumentType::Violin},
+        {"strings.viola", InstrumentType::Viola},
+        {"strings.cello", InstrumentType::Cello},
+        {"strings.contrabass", InstrumentType::DoubleBass},
+        {"wind.flutes.flute", InstrumentType::Flute},
+        {"wind.reed.oboe", InstrumentType::Oboe},
+        {"wind.reed.clarinet", InstrumentType::Clarinet},
+        {"wind.reed.bassoon", InstrumentType::Bassoon},
+        {"brass.french-horn", InstrumentType::FrenchHorn},
+    };
+    if (const auto found = sounds.find(sound); found != sounds.end()) return found->second;
+    if (sound.starts_with("voice.")) return InstrumentType::Voice;
+    return std::nullopt;
+}
+
+/// The instrument a Part states: by its sound, or by having words to sing.
+InstrumentType read_instrument(const MusicXmlPart& source, Losses& losses) {
+    const auto stated = instrument_of_sound(source.instrument_sound);
+    const bool sung = std::ranges::any_of(source.measures, [](const MusicXmlMeasure& measure) {
+        return std::ranges::any_of(measure.notes,
+                                   [](const MusicXmlNote& note) { return !note.lyrics.empty(); });
+    });
+    if (stated && instrument_family(*stated) == InstrumentFamily::Voice) return *stated;
+    if (sung) {
+        if (stated) {
+            losses.add("instrument_sung",
+                       "part(s) with lyrics imported as a voice although the playback sound "
+                       "names an instrument");
+            losses.example("instrument_sung", trimmed(source.name) + " " + source.instrument_sound);
+        }
+        return InstrumentType::Voice;
+    }
+    if (stated) return *stated;
+    losses.add("instrument_default",
+               "part(s) state no known instrument sound and are imported as Piano by default");
+    losses.example("instrument_default", trimmed(source.name));
+    return InstrumentType::Piano;
 }
 
 /// Bracket each complete run of one tuplet ratio. A run is complete when its
@@ -1037,7 +1161,7 @@ void read_staves(const MusicXmlPart& source, PartDefinition& definition, MusicXm
 void group_tuplets(std::vector<Event>& events,
                    const std::map<std::uint64_t, std::pair<int, int>>& ratios,
                    std::uint64_t& next_tuplet,
-                   MusicXmlLosses& losses) {
+                   Losses& losses) {
     std::vector<std::size_t> run;
     std::pair<int, int> ratio{};
     Beat sounding = Beat::zero();
@@ -1045,7 +1169,10 @@ void group_tuplets(std::vector<Event>& events,
     const auto abandon = [&]() {
         for (const auto index : run)
             if (const auto* group = events[index].as_note_group())
-                losses.ungrouped_tuplet_notes += group->notes.size();
+                losses.add("tuplet_grouping",
+                           "tuplet note(s) keep their exact length but no bracket: the run is "
+                           "incomplete",
+                           group->notes.size());
         run.clear();
         sounding = Beat::zero();
         shortest.reset();
@@ -1098,14 +1225,36 @@ void group_tuplets(std::vector<Event>& events,
     abandon();
 }
 
+/// Count what a grace or cue note, which the Score does not hold, carried.
+void count_silent_note(const MusicXmlNote& note, Losses& losses) {
+    if (!note.is_rest)
+        losses.add(note.grace ? "grace_notes" : "cue_notes",
+                   note.grace ? "pitched grace note(s) left out"
+                              : "pitched cue note(s) left out as silent");
+    if (note.tie_start || note.tie_stop)
+        losses.add("ties_grace_or_cue", "tie end(s) on grace or cue notes not carried");
+    losses.add("lyrics_silent",
+               "lyric syllable(s) on rests, grace or cue notes not carried",
+               note.lyrics.size());
+    losses.add("dynamics_silent",
+               "dynamic mark(s) on grace or cue notes not carried",
+               note.dynamics.size());
+    losses.add("slurs",
+               "slur end(s) not carried: unpaired, overlapping or across voices",
+               note.slurs.size());
+}
+
 /// Build the voices of one bar whole. Each voice keeps its source number, stands
 /// on the staff that holds most of its events, and is filled with unprinted
-/// rests where the source moved the cursor or left out silent material.
+/// rests where the source moved the cursor or left out silent material. An
+/// event on another staff names it.
 Result<std::vector<Voice>> build_voices(const MusicXmlMeasure& source,
+                                        std::size_t bar,
                                         Beat length,
                                         std::uint64_t& next_event,
                                         std::uint64_t& next_tuplet,
-                                        MusicXmlLosses& losses,
+                                        std::vector<Placed>& placed,
+                                        Losses& losses,
                                         std::string& reason) {
     struct SourceVoice {
         std::vector<Event> events;
@@ -1118,24 +1267,44 @@ Result<std::vector<Voice>> build_voices(const MusicXmlMeasure& source,
     bool chord_sounds = false;
     for (const auto& note : source.notes) {
         if (!note.is_chord) chord_sounds = false;
-        if (note.grace) {
-            if (!note.is_rest) ++losses.grace_notes;
+        if (note.grace || note.cue) {
+            count_silent_note(note, losses);
             continue;
         }
-        if (note.cue) {
-            if (!note.is_rest) ++losses.cue_notes;
-            continue;
+        if (note.is_rest) {
+            losses.add("lyrics_silent",
+                       "lyric syllable(s) on rests, grace or cue notes not carried",
+                       note.lyrics.size());
+            losses.add(
+                "dynamics_silent", "dynamic mark(s) on rests not carried", note.dynamics.size());
+            losses.add("slurs",
+                       "slur end(s) not carried: unpaired, overlapping or across voices",
+                       note.slurs.size());
         }
         auto& voice = voices[note.voice];
-        if (!note.is_rest) {
-            losses.tie_starts += note.tie_start ? 1 : 0;
-            losses.tie_stops += note.tie_stop ? 1 : 0;
-        }
         Note pitched;
         pitched.pitch = note.pitch;
         pitched.velocity = VelocityValue{std::nullopt, 80};
+        const auto record = [&](const Event& event, std::size_t index, int staff) {
+            const auto end = checked_add(event.offset, event.duration());
+            if (!end) return;
+            placed.push_back({&note,
+                              bar,
+                              static_cast<std::uint8_t>(note.voice - 1),
+                              event.id,
+                              index,
+                              event.offset,
+                              *end,
+                              static_cast<std::uint8_t>(staff - 1)});
+        };
         if (note.is_chord && chord_sounds) {
-            std::get<NoteGroup>(voice.events.back().payload).notes.push_back(std::move(pitched));
+            auto& event = voice.events.back();
+            auto& notes = std::get<NoteGroup>(event.payload).notes;
+            notes.push_back(std::move(pitched));
+            if (note.staff != voice.staves.back())
+                losses.add("cross_staff_chords",
+                           "chord member(s) stand on the staff of their chord's first note");
+            record(event, notes.size() - 1, voice.staves.back());
             continue;
         }
         chord_sounds = !note.is_rest;
@@ -1147,6 +1316,7 @@ Result<std::vector<Voice>> build_voices(const MusicXmlMeasure& source,
             group.notes.push_back(std::move(pitched));
             group.duration = note.duration;
             event.payload = std::move(group);
+            record(event, 0, note.staff);
         }
         if (note.time_modification) voice.ratios.emplace(event.id.value, *note.time_modification);
         voice.events.push_back(std::move(event));
@@ -1164,7 +1334,10 @@ Result<std::vector<Voice>> build_voices(const MusicXmlMeasure& source,
         int home = voice.staves.front();
         for (const auto& [staff, count] : on_staff)
             if (count > on_staff[home]) home = staff;
-        losses.moved_staff += voice.staves.size() - on_staff[home];
+        for (std::size_t index = 0; index < voice.events.size(); ++index)
+            if (voice.staves[index] != home)
+                voice.events[index].staff_index =
+                    static_cast<std::uint8_t>(voice.staves[index] - 1);
 
         std::ranges::stable_sort(voice.events, {}, &Event::offset);
         std::vector<Event> tiled;
@@ -1213,6 +1386,699 @@ Result<std::vector<Voice>> build_voices(const MusicXmlMeasure& source,
         home->events.insert(after, Event{EventId{next_event++}, harmony.offset, harmony.symbol});
     }
     return result;
+}
+
+/// The Notes of a Part by Event.
+std::map<std::uint64_t, NoteGroup*> note_groups(Part& part) {
+    std::map<std::uint64_t, NoteGroup*> groups;
+    for (auto& measure : part.measures)
+        for (auto& voice : measure.voices)
+            for (auto& event : voice.events)
+                if (auto* group = std::get_if<NoteGroup>(&event.payload))
+                    groups.emplace(event.id.value, group);
+    return groups;
+}
+
+/// Join each tie start to the same spelled pitch that begins where it ends and
+/// states a tie stop: in its own voice first, else in another. Ties that find
+/// no such note stay untied.
+void apply_ties(Part& part,
+                const std::vector<Placed>& placed,
+                const std::vector<BarSpan>& bars,
+                Losses& losses) {
+    const auto groups = note_groups(part);
+    // A position is a bar and an offset; the end of a bar is the start of the next.
+    using Position = std::pair<std::size_t, Beat>;
+    std::map<Position, std::vector<const Placed*>> stops;
+    for (const auto& note : placed) {
+        if (note.source->let_ring)
+            losses.add("ties_let_ring", "let-ring tie(s) not carried: they join no second note");
+        if (note.source->tie_stop) stops[{note.bar, note.offset}].push_back(&note);
+    }
+    std::vector<const Placed*> starts;
+    for (const auto& note : placed)
+        if (note.source->tie_start) starts.push_back(&note);
+    std::ranges::stable_sort(starts, [](const Placed* a, const Placed* b) {
+        return std::tie(a->bar, a->offset, a->voice) < std::tie(b->bar, b->offset, b->voice);
+    });
+    std::set<const Placed*> joined_stops;
+    std::set<const Placed*> joined_starts;
+    for (const bool same_voice : {true, false}) {
+        for (const auto* source : starts) {
+            if (joined_starts.contains(source)) continue;
+            const Position position = source->end == bars[source->bar].length
+                                          ? Position{source->bar + 1, Beat::zero()}
+                                          : Position{source->bar, source->end};
+            const auto found = stops.find(position);
+            if (found == stops.end()) continue;
+            for (const auto* target : found->second) {
+                if (joined_stops.contains(target) ||
+                    (same_voice && target->voice != source->voice) ||
+                    !(target->source->pitch == source->source->pitch))
+                    continue;
+                joined_stops.insert(target);
+                joined_starts.insert(source);
+                auto& note = groups.at(source->event.value)->notes[source->index];
+                note.tie_forward = true;
+                if (target->voice != source->voice) note.tie_voice = target->voice;
+                break;
+            }
+        }
+    }
+    losses.add("ties_dangling",
+               "tie start(s) with no same pitch stating a stop at their end are left untied",
+               starts.size() - joined_starts.size());
+    std::size_t stated = 0;
+    for (const auto& [position, notes] : stops)
+        stated += notes.size();
+    losses.add("ties_unmatched_stop",
+               "tie stop(s) that no tie start reaches: the note is a separate attack",
+               stated - joined_stops.size());
+}
+
+/// Put each syllable on the first note of its chord, then close the words and
+/// extender lines the source leaves open.
+void apply_lyrics(Part& part,
+                  const std::vector<Placed>& placed,
+                  std::map<std::string, std::uint16_t>& verses,
+                  Losses& losses) {
+    const auto groups = note_groups(part);
+    std::map<std::uint64_t, std::map<std::uint16_t, LyricSyllable>> by_event;
+    for (const auto& note : placed) {
+        for (const auto& source : note.source->lyrics) {
+            if (source.text.empty()) {
+                losses.add("lyrics_empty", "empty lyric syllable(s) not carried");
+                continue;
+            }
+            if (source.elision)
+                losses.add("lyric_elisions",
+                           "elided syllable group(s) joined by a space into one syllable");
+            auto verse = verses.find(source.number);
+            if (verse == verses.end()) {
+                int number = 0;
+                const auto [end, error] = std::from_chars(
+                    source.number.data(), source.number.data() + source.number.size(), number);
+                const bool numeric = error == std::errc{} &&
+                                     end == source.number.data() + source.number.size() &&
+                                     number >= 1 && number < 1000;
+                if (!numeric && !source.number.empty())
+                    losses.add("lyric_verse_names",
+                               "named lyric line(s) given verse numbers from 1000");
+                verse = verses
+                            .emplace(source.number,
+                                     static_cast<std::uint16_t>(numeric ? number
+                                                                : source.number.empty()
+                                                                    ? 1
+                                                                    : 1000 + verses.size()))
+                            .first;
+            }
+            LyricSyllable syllable;
+            syllable.text = source.text;
+            syllable.verse = verse->second;
+            syllable.syllabic = source.syllabic == "begin"    ? LyricSyllabic::Begin
+                                : source.syllabic == "middle" ? LyricSyllabic::Middle
+                                : source.syllabic == "end"    ? LyricSyllabic::End
+                                                              : LyricSyllabic::Single;
+            syllable.extend = source.extend;
+            auto [entry, inserted] = by_event[note.event.value].emplace(syllable.verse, syllable);
+            if (!inserted) {
+                entry->second.text += " " + syllable.text;
+                losses.add("lyrics_merged",
+                           "syllable(s) of one verse on one chord joined into one");
+            }
+        }
+    }
+    for (auto& [event, syllables] : by_event) {
+        auto& lyrics = groups.at(event)->notes.front().lyrics;
+        for (auto& [verse, syllable] : syllables)
+            lyrics.push_back(std::move(syllable));
+    }
+}
+
+/// Carry the slurs that pair within one voice without overlapping.
+void apply_slurs(Part& part,
+                 const std::vector<Placed>& placed,
+                 const std::vector<BarSpan>& bars,
+                 Losses& losses) {
+    struct End {
+        Beat time{};
+        std::uint8_t voice = 0;
+        bool start = false;
+        int number = 1;
+        std::uint64_t event = 0;
+    };
+    std::vector<End> ends;
+    for (const auto& note : placed) {
+        const auto time = checked_add(bars[note.bar].start, note.offset);
+        if (!time) continue;
+        for (const auto& slur : note.source->slurs)
+            ends.push_back({*time, note.voice, slur.start, slur.number, note.event.value});
+    }
+    std::ranges::stable_sort(ends, [](const End& a, const End& b) {
+        return std::tie(a.time, a.start, a.voice) < std::tie(b.time, b.start, b.voice);
+    });
+    struct Slur {
+        Beat start{};
+        Beat end{};
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+    };
+    // Two voices may use one slur number at the same time.
+    std::map<std::pair<int, std::uint8_t>, End> open;
+    std::map<std::uint8_t, std::vector<Slur>> slurs;
+    for (const auto& end : ends) {
+        if (end.start) {
+            open.insert_or_assign({end.number, end.voice}, end);
+            continue;
+        }
+        const auto found = open.find({end.number, end.voice});
+        if (found == open.end()) continue;
+        if (found->second.time < end.time)
+            slurs[end.voice].push_back(
+                {found->second.time, end.time, found->second.event, end.event});
+        open.erase(found);
+    }
+    const auto groups = note_groups(part);
+    std::size_t carried = 0;
+    for (auto& [voice, lane] : slurs) {
+        std::ranges::stable_sort(lane, {}, &Slur::start);
+        std::optional<Beat> busy;
+        for (const auto& slur : lane) {
+            if (busy && slur.start < *busy) continue;
+            busy = slur.end;
+            groups.at(slur.first)->slur_start = true;
+            groups.at(slur.last)->slur_end = true;
+            carried += 2;
+        }
+    }
+    losses.add("slurs",
+               "slur end(s) not carried: unpaired, overlapping or across voices",
+               ends.size() - carried);
+}
+
+/// The Score dynamic a MusicXML mark names, and the name where it differs.
+std::optional<std::pair<DynamicLevel, bool>> score_dynamic(const std::string& name) {
+    static const std::map<std::string, DynamicLevel, std::less<>> exact{
+        {"pppp", DynamicLevel::pppp},
+        {"ppp", DynamicLevel::ppp},
+        {"pp", DynamicLevel::pp},
+        {"p", DynamicLevel::p},
+        {"mp", DynamicLevel::mp},
+        {"mf", DynamicLevel::mf},
+        {"f", DynamicLevel::f},
+        {"ff", DynamicLevel::ff},
+        {"fff", DynamicLevel::fff},
+        {"ffff", DynamicLevel::ffff},
+        {"fp", DynamicLevel::fp},
+        {"sfz", DynamicLevel::sfz},
+        {"sfp", DynamicLevel::sfp},
+        {"rfz", DynamicLevel::rfz}};
+    // Two spellings of one mark.
+    static const std::map<std::string, DynamicLevel, std::less<>> same{
+        {"sf", DynamicLevel::sfz}, {"fz", DynamicLevel::sfz}, {"rf", DynamicLevel::rfz}};
+    if (const auto found = exact.find(name); found != exact.end())
+        return std::pair{found->second, false};
+    if (const auto found = same.find(name); found != same.end())
+        return std::pair{found->second, true};
+    return std::nullopt;
+}
+
+/// A percentage or rate as written, to three decimals.
+std::optional<std::int64_t> thousandths(const std::string& text) {
+    double value = 0.0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) ||
+        value <= 0.0 || value > 1.0e6)
+        return std::nullopt;
+    const auto scaled = std::llround(value * 1000.0);
+    return scaled > 0 ? std::optional<std::int64_t>{scaled} : std::nullopt;
+}
+
+/// The score position of a point; the end of a bar is the start of the next.
+ScoreTime point_at(std::size_t bar, Beat offset, const std::vector<BarSpan>& bars) {
+    if (offset >= bars[bar].length)
+        return ScoreTime{static_cast<std::uint32_t>(bar + 2), Beat::zero()};
+    return ScoreTime{static_cast<std::uint32_t>(bar + 1), offset};
+}
+
+/// Put a point event into the voice it belongs to, naming its staff where the
+/// voice stands on another. `voice` and `staff` are as stated, or absent.
+void place_direction(Measure& measure,
+                     Beat offset,
+                     std::optional<std::uint8_t> voice,
+                     std::optional<std::uint8_t> staff,
+                     ScoreDirection direction,
+                     std::uint64_t& next_event) {
+    auto home = measure.voices.end();
+    if (voice) home = std::ranges::find(measure.voices, *voice, &Voice::voice_index);
+    if (home != measure.voices.end() && staff && home->staff_index != *staff)
+        home = measure.voices.end();
+    if (home == measure.voices.end())
+        home = std::ranges::find(measure.voices, staff.value_or(0), &Voice::staff_index);
+    if (home == measure.voices.end()) home = measure.voices.begin();
+    Event event{EventId{next_event++}, offset, std::move(direction)};
+    if (staff && *staff != home->staff_index) event.staff_index = *staff;
+    const auto at = std::ranges::lower_bound(home->events, offset, {}, &Event::offset);
+    home->events.insert(at, std::move(event));
+}
+
+/// Dynamics, velocities, words, wedges, repeats and clef changes of one Part.
+void apply_directions(Part& part,
+                      const MusicXmlPart& source,
+                      const std::vector<Placed>& placed,
+                      const std::vector<BarSpan>& bars,
+                      const std::vector<ClefPoint>& clefs,
+                      std::uint64_t& next_event,
+                      Losses& losses) {
+    using Kind = MusicXmlDirection::Kind;
+    const auto total = bars.size();
+
+    // Dynamic marks, from directions and from the notations of notes.
+    struct Mark {
+        Beat time{};
+        std::size_t bar = 0;
+        std::string name;
+        std::optional<std::uint8_t> staff;
+        std::optional<std::uint8_t> voice;
+        std::optional<std::uint64_t> event; ///< Stated on this note
+    };
+    std::vector<Mark> marks;
+    // Sound dynamics as a percentage of forte, by time.
+    std::vector<std::pair<Beat, std::string>> sounds;
+    struct Wedge {
+        Beat time{};
+        ScoreTime position;
+        Kind kind{};
+        int staff = 0;
+        int number = 1;
+    };
+    std::vector<Wedge> wedges;
+
+    for (std::size_t bar = 0; bar < total; ++bar) {
+        for (const auto& point : source.measures[bar].directions) {
+            const Beat offset = std::min(point.offset, bars[bar].length);
+            if (point.offset > bars[bar].length)
+                losses.add("direction_offsets", "mark(s) past the end of their bar moved to it");
+            const auto time = checked_add(bars[bar].start, offset);
+            if (!time) continue;
+            const auto staff = point.staff >= 1 && point.staff <= part.definition.staff_count
+                                   ? std::optional<std::uint8_t>(point.staff - 1)
+                                   : std::nullopt;
+            const auto voice =
+                point.voice >= 1 ? std::optional<std::uint8_t>(point.voice - 1) : std::nullopt;
+            const auto text = [&](const std::string& value) {
+                const auto words = trimmed(value);
+                if (words.empty()) return;
+                std::size_t at_bar = bar;
+                Beat at = offset;
+                // Only a closing mark may stand at the end of a bar.
+                if (at == bars[bar].length) {
+                    if (bar + 1 == total) {
+                        losses.add("words", "text mark(s) at the end of the score not carried");
+                        return;
+                    }
+                    ++at_bar;
+                    at = Beat::zero();
+                }
+                ScoreDirection direction;
+                direction.type = DirectionType::Text;
+                direction.text = words;
+                place_direction(
+                    part.measures[at_bar], at, voice, staff, std::move(direction), next_event);
+            };
+            switch (point.kind) {
+            case Kind::Dynamic:
+                if (point.value.starts_with("other:")) {
+                    losses.add("dynamic_words", "word(s) written as a dynamic carried as text");
+                    text(point.value.substr(6));
+                } else {
+                    marks.push_back({*time, bar, point.value, staff, voice, std::nullopt});
+                }
+                break;
+            case Kind::SoundDynamics:
+                sounds.emplace_back(*time, point.value);
+                break;
+            case Kind::Words:
+                text(point.value);
+                break;
+            case Kind::Crescendo:
+            case Kind::Diminuendo:
+            case Kind::WedgeStop:
+                wedges.push_back(
+                    {*time, point_at(bar, offset, bars), point.kind, point.staff, point.number});
+                break;
+            case Kind::RepeatForward:
+            case Kind::RepeatBackward: {
+                ScoreDirection direction;
+                const bool forward = point.kind == Kind::RepeatForward;
+                direction.type = forward ? DirectionType::RepeatStart : DirectionType::RepeatEnd;
+                std::size_t at_bar = bar;
+                Beat at = forward ? Beat::zero() : bars[bar].length;
+                if (!forward && bar + 1 < total) {
+                    ++at_bar;
+                    at = Beat::zero();
+                }
+                place_direction(part.measures[at_bar],
+                                at,
+                                std::nullopt,
+                                std::nullopt,
+                                std::move(direction),
+                                next_event);
+                break;
+            }
+            case Kind::Tempo:
+            case Kind::Metronome:
+            case Kind::Rehearsal:
+                break; // They belong to the whole score.
+            }
+        }
+    }
+
+    for (const auto& note : placed) {
+        const auto time = checked_add(bars[note.bar].start, note.offset);
+        if (!time) continue;
+        for (const auto& name : note.source->dynamics) {
+            if (name.starts_with("other:")) {
+                losses.add("dynamic_other", "unnamed dynamic(s) on notes not carried");
+                continue;
+            }
+            marks.push_back({*time, note.bar, name, note.staff, note.voice, note.event.value});
+        }
+    }
+    std::ranges::stable_sort(marks, {}, &Mark::time);
+
+    // Each mark goes on the note group it governs first.
+    struct Onset {
+        Beat time{};
+        std::size_t bar = 0;
+        std::uint8_t voice = 0;
+        std::uint8_t staff = 0;
+        std::uint64_t event = 0;
+    };
+    std::vector<Onset> onsets;
+    for (const auto& note : placed) {
+        if (note.index != 0) continue;
+        const auto time = checked_add(bars[note.bar].start, note.offset);
+        if (time) onsets.push_back({*time, note.bar, note.voice, note.staff, note.event.value});
+    }
+    std::ranges::stable_sort(onsets, [](const Onset& a, const Onset& b) {
+        return std::tie(a.time, a.staff, a.voice) < std::tie(b.time, b.staff, b.voice);
+    });
+    const auto groups = note_groups(part);
+    struct Level {
+        Beat time{};
+        DynamicLevel level{};
+    };
+    std::vector<Level> levels;
+    for (const auto& mark : marks) {
+        const auto level = score_dynamic(mark.name);
+        if (!level) {
+            losses.add("dynamic_unsupported", "dynamic mark(s) with no Score level not carried");
+            losses.example("dynamic_unsupported", mark.name);
+            continue;
+        }
+        if (level->second) {
+            losses.add("dynamic_spelling", "dynamic mark(s) stored under their other spelling");
+            losses.example("dynamic_spelling", mark.name);
+        }
+        const Onset* target = nullptr;
+        if (mark.event) {
+            const auto found = std::ranges::find(onsets, *mark.event, &Onset::event);
+            if (found != onsets.end()) target = &*found;
+        } else {
+            const auto first = std::ranges::lower_bound(onsets, mark.time, {}, &Onset::time);
+            // A note of its own voice or staff in the same bar, else the next of any.
+            auto found = std::find_if(first, onsets.end(), [&](const Onset& onset) {
+                return onset.bar == mark.bar && mark.voice && onset.voice == *mark.voice &&
+                       (!mark.staff || onset.staff == *mark.staff);
+            });
+            if (found == onsets.end() || (first != onsets.end() && first->time < found->time))
+                found = std::find_if(first, onsets.end(), [&](const Onset& onset) {
+                    return onset.bar == mark.bar && mark.staff && onset.staff == *mark.staff;
+                });
+            if (found == onsets.end()) found = first;
+            if (found != onsets.end()) target = &*found;
+        }
+        if (!target) {
+            losses.add("dynamic_unplaced", "dynamic mark(s) after the last note not carried");
+            continue;
+        }
+        if (mark.time < target->time)
+            losses.add("dynamic_moved",
+                       "dynamic mark(s) stated between notes stand on the next note");
+        auto& notes = groups.at(target->event)->notes;
+        if (notes.front().dynamic) {
+            if (*notes.front().dynamic != level->first)
+                losses.add("dynamic_collided",
+                           "dynamic mark(s) lost to another mark on the same note");
+            else
+                losses.add("dynamic_repeated", "repeated dynamic mark(s) on one note stored once");
+            continue;
+        }
+        for (auto& note : notes)
+            note.dynamic = level->first;
+        levels.push_back({target->time, level->first});
+    }
+    std::ranges::stable_sort(levels, {}, &Level::time);
+    std::ranges::stable_sort(sounds, {}, [](const auto& entry) { return entry.first; });
+
+    // Velocities: the sound dynamics in force, else the level of the mark in
+    // force, else the default.
+    const auto velocity_of = [](const std::string& percent) -> std::optional<std::uint8_t> {
+        const auto value = thousandths(percent);
+        if (!value) return std::nullopt;
+        // Percentages of the MusicXML default forte, velocity 90.
+        const auto velocity = (*value * 90 + 50'000) / 100'000;
+        return static_cast<std::uint8_t>(std::clamp<std::int64_t>(velocity, 1, 127));
+    };
+    const auto momentary = [](DynamicLevel level) {
+        return level == DynamicLevel::sfz || level == DynamicLevel::rfz ||
+               level == DynamicLevel::sfp || level == DynamicLevel::fp;
+    };
+    // A note's own sound dynamics come before either.
+    std::map<NoteRef, std::uint8_t> own;
+    for (const auto& note : placed)
+        if (note.source->sound_dynamics)
+            if (const auto velocity = velocity_of(*note.source->sound_dynamics))
+                own.emplace(NoteRef{note.event.value, note.index}, *velocity);
+    std::size_t next_level = 0;
+    std::size_t next_sound = 0;
+    std::optional<std::uint8_t> in_force;
+    bool from_sound = false;
+    for (const auto& onset : onsets) {
+        std::optional<std::uint8_t> attack;
+        while (next_level < levels.size() && levels[next_level].time <= onset.time) {
+            const auto level = levels[next_level].level;
+            if (momentary(level)) {
+                if (levels[next_level].time == onset.time) attack = default_velocity(level);
+                // fp and sfp leave the music soft.
+                if (level == DynamicLevel::fp || level == DynamicLevel::sfp) {
+                    in_force = default_velocity(DynamicLevel::p);
+                    from_sound = false;
+                }
+            } else {
+                in_force = default_velocity(level);
+                from_sound = false;
+            }
+            ++next_level;
+        }
+        while (next_sound < sounds.size() && sounds[next_sound].first <= onset.time) {
+            if (const auto velocity = velocity_of(sounds[next_sound].second)) {
+                in_force = velocity;
+                from_sound = true;
+                if (sounds[next_sound].first == onset.time) attack.reset();
+            }
+            ++next_sound;
+        }
+        auto& notes = groups.at(onset.event)->notes;
+        for (std::size_t index = 0; index < notes.size(); ++index) {
+            const auto stated = own.find({onset.event, index});
+            const bool sound = stated != own.end() || (from_sound && !attack);
+            const auto velocity = stated != own.end() ? std::optional{stated->second}
+                                  : attack            ? attack
+                                                      : in_force;
+            if (velocity) notes[index].velocity.value = *velocity;
+            losses.add(!velocity ? "velocity_default"
+                       : sound   ? "velocity_sound"
+                                 : "velocity_mark",
+                       !velocity ? "note(s) have velocity 80 by default: the source states no "
+                                   "dynamic before them"
+                       : sound   ? "note(s) take their velocity from the source's sound dynamics"
+                                 : "note(s) take their velocity from the level of a dynamic mark");
+        }
+    }
+    // Wedges that pair and do not overlap become hairpins.
+    std::ranges::stable_sort(wedges, [](const Wedge& a, const Wedge& b) {
+        return std::tuple{a.time, a.kind != Kind::WedgeStop} <
+               std::tuple{b.time, b.kind != Kind::WedgeStop};
+    });
+    std::map<std::pair<int, int>, Wedge> open;
+    struct Span {
+        Beat start{};
+        Beat end{};
+        Hairpin hairpin;
+    };
+    std::vector<Span> spans;
+    for (const auto& wedge : wedges) {
+        const std::pair key{wedge.staff, wedge.number};
+        if (wedge.kind != Kind::WedgeStop) {
+            if (!open.insert_or_assign(key, wedge).second)
+                losses.add("wedges", "wedge end(s) not carried: unpaired, empty or overlapping");
+            continue;
+        }
+        const auto found = open.find(key);
+        if (found == open.end() || !(found->second.time < wedge.time) ||
+            found->second.position.bar > total) {
+            losses.add("wedges", "wedge end(s) not carried: unpaired, empty or overlapping");
+            if (found != open.end()) {
+                losses.add("wedges", "wedge end(s) not carried: unpaired, empty or overlapping");
+                open.erase(found);
+            }
+            continue;
+        }
+        Hairpin hairpin;
+        hairpin.start = found->second.position;
+        hairpin.end = wedge.position;
+        hairpin.type = found->second.kind == Kind::Crescendo ? HairpinType::Crescendo
+                                                             : HairpinType::Diminuendo;
+        spans.push_back({found->second.time, wedge.time, hairpin});
+        open.erase(found);
+    }
+    losses.add("wedges", "wedge end(s) not carried: unpaired, empty or overlapping", open.size());
+    std::ranges::stable_sort(spans, {}, &Span::start);
+    std::optional<Beat> busy;
+    for (const auto& span : spans) {
+        if (busy && span.start < *busy) {
+            losses.add("wedges", "wedge end(s) not carried: unpaired, empty or overlapping", 2);
+            continue;
+        }
+        busy = span.end;
+        part.hairpins.push_back(span.hairpin);
+    }
+
+    for (const auto& clef : clefs) {
+        std::size_t bar = clef.bar;
+        Beat offset = clef.offset;
+        if (offset >= bars[bar].length) {
+            ++bar;
+            offset = Beat::zero();
+        }
+        if (bar >= total) {
+            losses.add("clef_changes", "clef change(s) at the end of the score not carried");
+            continue;
+        }
+        ScoreDirection direction;
+        direction.type = DirectionType::ClefChange;
+        direction.new_clef = clef.clef;
+        place_direction(
+            part.measures[bar], offset, std::nullopt, clef.staff, std::move(direction), next_event);
+    }
+}
+
+/// Tempo marks and rehearsal letters, which hold for the whole score. The first
+/// statement at a point wins.
+void apply_tempo(Score& score,
+                 const MusicXmlScore& source,
+                 const std::vector<BarSpan>& bars,
+                 Losses& losses) {
+    using Kind = MusicXmlDirection::Kind;
+    struct Stated {
+        ScoreTime position;
+        PositiveRational bpm;
+        bool from_metronome = false;
+    };
+    std::vector<Stated> stated;
+    const auto rate = [](std::int64_t numerator,
+                         std::int64_t denominator) -> std::optional<PositiveRational> {
+        const auto ratio = PositiveRational::from_ratio(numerator, denominator);
+        return ratio ? std::optional{*ratio} : std::nullopt;
+    };
+    for (const auto& part : source.parts) {
+        for (std::size_t bar = 0; bar < bars.size(); ++bar) {
+            for (const auto& point : part.measures[bar].directions) {
+                if (point.kind != Kind::Tempo && point.kind != Kind::Metronome &&
+                    point.kind != Kind::Rehearsal)
+                    continue;
+                const auto position = point_at(bar, std::min(point.offset, bars[bar].length), bars);
+                if (position.bar > bars.size()) {
+                    losses.add("tempo_end", "tempo or rehearsal mark(s) at the end not carried");
+                    continue;
+                }
+                if (point.kind == Kind::Rehearsal) {
+                    const auto label = trimmed(point.value);
+                    if (!label.empty() &&
+                        std::ranges::none_of(score.rehearsal_marks, [&](const RehearsalMark& mark) {
+                            return mark.position == position;
+                        }))
+                        score.rehearsal_marks.push_back({position, label});
+                    continue;
+                }
+                std::optional<PositiveRational> bpm;
+                const auto value = thousandths(trimmed(point.value));
+                if (point.kind == Kind::Tempo) {
+                    if (value) bpm = rate(*value, 1000);
+                } else {
+                    // The beat unit in quarter notes, as a ratio.
+                    static const std::map<std::string, std::pair<int, int>, std::less<>> units{
+                        {"whole", {4, 1}},
+                        {"half", {2, 1}},
+                        {"quarter", {1, 1}},
+                        {"eighth", {1, 2}},
+                        {"16th", {1, 4}}};
+                    const auto unit = units.find(point.unit);
+                    if (value && unit != units.end() && point.dots >= 0 && point.dots <= 2) {
+                        const std::int64_t dotted = (std::int64_t{2} << point.dots) - 1;
+                        bpm = rate(*value * unit->second.first * dotted,
+                                   1000 * unit->second.second * (std::int64_t{1} << point.dots));
+                    }
+                }
+                if (!bpm) {
+                    losses.add("tempo_unreadable", "tempo mark(s) without a usable rate");
+                    continue;
+                }
+                stated.push_back({position, *bpm, point.kind == Kind::Metronome});
+            }
+        }
+    }
+    // A sounding tempo governs over a printed metronome mark at the same point.
+    std::ranges::stable_sort(stated, [](const Stated& a, const Stated& b) {
+        if (a.position != b.position) return a.position < b.position;
+        return a.from_metronome < b.from_metronome;
+    });
+    std::ranges::sort(score.rehearsal_marks, {}, &RehearsalMark::position);
+
+    const auto entry = [](ScoreTime position, PositiveRational bpm) {
+        return TempoEvent{position,
+                          bpm,
+                          BeatUnit::Quarter,
+                          TempoTransitionType::Immediate,
+                          Beat::zero(),
+                          BeatUnit::Quarter,
+                          BeatUnit::Quarter};
+    };
+    TempoMap tempo;
+    std::optional<ScoreTime> previous;
+    for (const auto& mark : stated) {
+        if (previous == mark.position) {
+            if (!tempo.empty() && tempo.back().bpm != mark.bpm && !mark.from_metronome)
+                losses.add("tempo_conflicts",
+                           "tempo statement(s) differ from another at the same point");
+            continue;
+        }
+        previous = mark.position;
+        if (!tempo.empty() && tempo.back().bpm == mark.bpm) continue;
+        if (mark.from_metronome)
+            losses.add("tempo_metronome",
+                       "tempo(s) computed from a metronome mark without a sounding tempo");
+        tempo.push_back(entry(mark.position, mark.bpm));
+    }
+    if (tempo.empty() || tempo.front().position != SCORE_START) {
+        losses.add("tempo_default",
+                   "opening tempo of 120 quarter notes per minute is a default: the source "
+                   "states none at the start");
+        tempo.insert(tempo.begin(), entry(SCORE_START, PositiveRational{120, 1}));
+    }
+    score.tempo_map = std::move(tempo);
 }
 
 /// The smallest unit that counts every admitted position, kept small enough
@@ -1272,14 +2138,17 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
     if (measure_count >= std::numeric_limits<std::uint32_t>::max())
         return std::unexpected(ErrorCode::ArithmeticOverflow);
     const auto total_bars = static_cast<std::uint32_t>(measure_count);
+    const auto part_count = xml_score.parts.size();
+    Losses losses;
 
-    // Time signatures and keys in force at each bar. Parts must agree, except
-    // that a key mode stated by one part holds where another states none.
+    // Time signatures and keys in force in each part at each bar.
     auto default_time = make_time_signature(4, 4);
     if (!default_time) return std::unexpected(default_time.error());
-    std::vector<TimeSignature> times(measure_count, *default_time);
-    std::vector<std::optional<StatedKey>> keys(measure_count);
-    for (std::size_t part_index = 0; part_index < xml_score.parts.size(); ++part_index) {
+    std::vector<std::vector<TimeSignature>> times(
+        part_count, std::vector<TimeSignature>(measure_count, *default_time));
+    std::vector<std::vector<std::optional<StatedKey>>> keys(
+        part_count, std::vector<std::optional<StatedKey>>(measure_count));
+    for (std::size_t part_index = 0; part_index < part_count; ++part_index) {
         const auto& part = xml_score.parts[part_index];
         TimeSignature active_time = *default_time;
         std::optional<StatedKey> active_key;
@@ -1293,46 +2162,63 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
                 active_time = *parsed;
             }
             if (measure.key_fifths) active_key = StatedKey{*measure.key_fifths, measure.key_mode};
-            if (part_index == 0) {
-                times[bar] = active_time;
-                keys[bar] = active_key;
-                continue;
-            }
-            if (active_time.groups() != times[bar].groups() ||
-                active_time.denominator() != times[bar].denominator())
-                return refuse("parts differ in time signature", part.id, measure.label, "time");
-            auto& expected = keys[bar];
-            if (active_key.has_value() != expected.has_value() ||
-                (active_key &&
-                 (active_key->fifths != expected->fifths ||
-                  (active_key->mode && expected->mode && active_key->mode != expected->mode))))
-                return refuse("parts differ in key", part.id, measure.label, "key");
-            if (expected && !expected->mode) expected->mode = active_key->mode;
+            times[part_index][bar] = active_time;
+            keys[part_index][bar] = active_key;
         }
+    }
+    // A mode stated by one part holds where another states the same signature.
+    for (std::size_t bar = 0; bar < measure_count; ++bar) {
+        std::map<int, std::optional<std::string>> modes;
+        for (std::size_t part_index = 0; part_index < part_count; ++part_index)
+            if (const auto& key = keys[part_index][bar]; key && key->mode)
+                modes.try_emplace(key->fifths, key->mode);
+        for (std::size_t part_index = 0; part_index < part_count; ++part_index)
+            if (auto& key = keys[part_index][bar]; key && !key->mode)
+                if (const auto mode = modes.find(key->fifths); mode != modes.end())
+                    key->mode = mode->second;
     }
 
     // Bars by position, each with its source number and its actual length: as
     // far as any part's notes and cursor moves reach.
-    TimeSignatureMap time_map{{1, times.front()}};
+    const auto same_metre = [](const TimeSignature& a, const TimeSignature& b) {
+        return a.groups() == b.groups() && a.denominator() == b.denominator();
+    };
+    TimeSignatureMap time_map{{1, times.front().front()}};
+    std::vector<BarSpan> bars(measure_count);
     Beat previous_length = Beat::zero();
     Beat total_length = Beat::zero();
     bool previous_completes = false;
     for (std::size_t bar = 0; bar < measure_count; ++bar) {
         const auto position = static_cast<std::uint32_t>(bar + 1);
-        if (bar > 0 && (times[bar].groups() != times[bar - 1].groups() ||
-                        times[bar].denominator() != times[bar - 1].denominator()))
-            time_map.push_back({position, times[bar]});
-        const Beat nominal = times[bar].measure_duration();
+        const auto& metre = times.front()[bar];
+        if (bar > 0 && !same_metre(metre, times.front()[bar - 1]))
+            time_map.push_back({position, metre});
+        const Beat nominal = metre.measure_duration();
         Beat length = Beat::zero();
         for (const auto& part : xml_score.parts)
             length = std::max(length, part.measures[bar].extent);
         if (length == Beat::zero()) length = nominal;
+        // A part in another metre is a local reading of the same bar, which
+        // needs both metres to fill it.
+        for (std::size_t part_index = 1; part_index < part_count; ++part_index) {
+            const auto& local = times[part_index][bar];
+            if (same_metre(local, metre)) continue;
+            const auto& part = xml_score.parts[part_index];
+            if (local.measure_duration() != nominal || length != nominal)
+                return refuse("parts differ in time signature and in the length of the bar, and "
+                              "the source states no ratio between their note values",
+                              part.id,
+                              part.measures[bar].label,
+                              "time");
+            losses.add("local_time", "part bar(s) keep their own time signature");
+        }
         const auto reached = checked_add(total_length, length);
         if (!reached)
             return refuse("score length exceeds exact arithmetic",
                           first_part.id,
                           first_part.measures[bar].label,
                           "measure");
+        bars[bar] = {total_length, length};
         total_length = *reached;
 
         BarEntry entry;
@@ -1352,42 +2238,43 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
     }
 
     // Keys. Where the source states a signature without a mode, major and its
-    // relative minor are told apart from the notes it governs.
+    // relative minor are told apart from the notes it governs. A tied note is
+    // counted once.
+    const auto counted = [](const MusicXmlNote& note) {
+        return !note.is_rest && !note.grace && !note.cue && !note.tie_stop;
+    };
     std::array<std::uint32_t, 12> all_notes{};
     for (const auto& part : xml_score.parts)
         for (const auto& measure : part.measures)
             for (const auto& note : measure.notes)
-                if (!note.is_rest && !note.grace && !note.cue) all_notes[pc(note.pitch)]++;
+                if (counted(note)) all_notes[pc(note.pitch)]++;
     auto key_est = estimate_key(all_notes);
 
-    KeySignatureMap key_map;
     std::string estimated_keys;
     std::uint64_t estimated_key_count = 0;
-    std::optional<float> initial_confidence;
-    for (std::size_t bar = 0; bar < measure_count;) {
-        std::size_t end = bar + 1;
-        while (end < measure_count && keys[end] == keys[bar])
-            ++end;
-        const auto& stated = keys[bar];
-        if (!stated) {
-            bar = end;
-            continue;
-        }
-        const auto& label = first_part.measures[bar].label;
+    // The key of the bars [bar, end) that the given parts state as `stated`.
+    const auto read_key = [&](const StatedKey& stated,
+                              std::size_t bar,
+                              std::size_t end,
+                              std::size_t first,
+                              std::size_t last,
+                              float& confidence) -> Result<KeySignature> {
+        const auto& part = xml_score.parts[first];
+        const auto& label = part.measures[bar].label;
         KeySignature key;
-        key.accidentals = static_cast<std::int8_t>(stated->fifths);
+        key.accidentals = static_cast<std::int8_t>(stated.fifths);
         std::string mode_name;
-        float confidence = 1.0F;
-        if (stated->mode) {
-            mode_name = *stated->mode;
+        confidence = 1.0F;
+        if (stated.mode) {
+            mode_name = *stated.mode;
         } else {
             std::array<std::uint32_t, 12> governed{};
-            for (const auto& part : xml_score.parts)
-                for (std::size_t index = bar; index < end; ++index)
-                    for (const auto& note : part.measures[index].notes)
-                        if (!note.is_rest && !note.grace && !note.cue) governed[pc(note.pitch)]++;
-            const auto major = from_line_of_fifths(stated->fifths, 4);
-            const auto minor = from_line_of_fifths(stated->fifths + 3, 4);
+            for (std::size_t index = first; index < last; ++index)
+                for (std::size_t at = bar; at < end; ++at)
+                    for (const auto& note : xml_score.parts[index].measures[at].notes)
+                        if (counted(note)) governed[pc(note.pitch)]++;
+            const auto major = from_line_of_fifths(stated.fifths, 4);
+            const auto minor = from_line_of_fifths(stated.fifths + 3, 4);
             const float as_major = key_correlation(governed, pc(major), false);
             const float as_minor = key_correlation(governed, pc(minor), true);
             mode_name = as_minor > as_major ? "minor" : "major";
@@ -1395,23 +2282,50 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
             confidence = std::clamp((std::max(as_major, as_minor) + 1.0F) / 2.0F, 0.0F, 0.99F);
             ++estimated_key_count;
             estimated_keys += (estimated_keys.empty() ? "" : ", ") + std::string{"measure "} +
-                              label + " (" + std::to_string(stated->fifths) + " fifths, " +
+                              label + " (" + std::to_string(stated.fifths) + " fifths, " +
                               mode_name + ")";
         }
+        const auto failed = [&](std::string reason) {
+            (void)refuse(std::move(reason), part.id, label, "key");
+            return std::unexpected(ErrorCode::IngestionFailed);
+        };
         const auto mode = find_scale(mode_name);
-        if (!mode)
-            return refuse(
-                "key mode '" + mode_name + "' has no intervals", first_part.id, label, "key");
+        if (!mode) return failed("key mode '" + mode_name + "' has no intervals");
         key.mode = *mode;
         // The mode's tonic stands where its scale has this signature.
         KeySignature natural = key;
         natural.root = from_line_of_fifths(0, 4);
         const auto adjustment = expected_key_accidentals(natural);
-        if (!adjustment) return refuse("key has no tonic", first_part.id, label, "key");
-        key.root = from_line_of_fifths(stated->fifths - *adjustment, 4);
-        const ScoreTime position{static_cast<std::uint32_t>(bar + 1), Beat::zero()};
+        if (!adjustment) return failed("key has no tonic");
+        key.root = from_line_of_fifths(stated.fifths - *adjustment, 4);
+        return key;
+    };
+    // The score's key map is what the first part states. Parts that agree with
+    // it inform the mode.
+    const auto agreeing = [&](std::size_t bar) {
+        std::size_t count = 1;
+        while (count < part_count && keys[count][bar] == keys.front()[bar])
+            ++count;
+        return count;
+    };
+    KeySignatureMap key_map;
+    std::optional<float> initial_confidence;
+    for (std::size_t bar = 0; bar < measure_count;) {
+        std::size_t end = bar + 1;
+        while (end < measure_count && keys.front()[end] == keys.front()[bar] &&
+               agreeing(end) == agreeing(bar))
+            ++end;
+        const auto& stated = keys.front()[bar];
+        if (!stated) {
+            bar = end;
+            continue;
+        }
+        float confidence = 1.0F;
+        const auto key = read_key(*stated, bar, end, 0, agreeing(bar), confidence);
+        if (!key) return std::unexpected(key.error());
         if (bar == 0) initial_confidence = confidence;
-        key_map.push_back({position, key});
+        if (key_map.empty() || !(key_map.back().key == *key))
+            key_map.push_back({ScoreTime{static_cast<std::uint32_t>(bar + 1), Beat::zero()}, *key});
         bar = end;
     }
     if (key_map.empty() || key_map.front().position != SCORE_START) {
@@ -1424,19 +2338,22 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
         key_map.insert(key_map.begin(), {SCORE_START, initial});
     }
 
-    MusicXmlLosses losses;
     ScoreSpec spec;
     spec.title = options.title.empty() ? xml_score.title : options.title;
     spec.total_bars = total_bars;
     spec.bpm = 120.0;
-    spec.time_sig_num = times.front().numerator();
-    spec.time_sig_den = times.front().denominator();
+    spec.time_sig_num = times.front().front().numerator();
+    spec.time_sig_den = times.front().front().denominator();
+    std::vector<std::vector<ClefPoint>> clefs;
     for (const auto& xml_part : xml_score.parts) {
         PartDefinition definition;
-        definition.name = xml_part.name.empty() ? options.instrumentation : xml_part.name;
-        definition.abbreviation = utf8_prefix(definition.name, 3);
-        definition.instrument_type = InstrumentType::Piano;
-        read_staves(xml_part, definition, losses);
+        definition.name = trimmed(xml_part.name);
+        if (definition.name.empty()) definition.name = options.instrumentation;
+        definition.abbreviation = trimmed(xml_part.abbreviation);
+        if (definition.abbreviation.empty())
+            definition.abbreviation = utf8_prefix(definition.name, 3);
+        definition.instrument_type = read_instrument(xml_part, losses);
+        clefs.push_back(read_staves(xml_part, definition, losses));
         spec.parts.push_back(std::move(definition));
     }
 
@@ -1449,29 +2366,62 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
     // Voices are built whole and the Score is validated once.
     std::uint64_t next_event = 1;
     std::uint64_t next_tuplet = 1;
-    for (std::size_t part_index = 0; part_index < xml_score.parts.size(); ++part_index) {
+    std::vector<std::vector<Placed>> placed(part_count);
+    for (std::size_t part_index = 0; part_index < part_count; ++part_index) {
         const auto& source = xml_score.parts[part_index];
         for (std::size_t bar = 0; bar < measure_count; ++bar) {
-            const auto length = bar_duration(score.time_map, static_cast<std::uint32_t>(bar + 1));
-            if (!length) return std::unexpected(length.error());
             std::string reason;
-            auto voices = build_voices(
-                source.measures[bar], *length, next_event, next_tuplet, losses, reason);
+            auto voices = build_voices(source.measures[bar],
+                                       bar,
+                                       bars[bar].length,
+                                       next_event,
+                                       next_tuplet,
+                                       placed[part_index],
+                                       losses,
+                                       reason);
             if (!voices)
                 return refuse(std::move(reason), source.id, source.measures[bar].label, "note");
-            score.parts[part_index].measures[bar].voices = std::move(*voices);
+            auto& measure = score.parts[part_index].measures[bar];
+            measure.voices = std::move(*voices);
+            if (!same_metre(times[part_index][bar], times.front()[bar]))
+                measure.local_time = times[part_index][bar];
+            const auto& stated = keys[part_index][bar];
+            const auto& shared = keys.front()[bar];
+            if (stated && (!shared || !(*stated == *shared))) {
+                // The mode is estimated over the whole run of this part's key.
+                std::size_t first = bar;
+                while (first > 0 && keys[part_index][first - 1] == stated)
+                    --first;
+                std::size_t end = bar + 1;
+                while (end < measure_count && keys[part_index][end] == stated)
+                    ++end;
+                const auto estimated = estimated_key_count;
+                const auto text = estimated_keys;
+                float confidence = 1.0F;
+                const auto key =
+                    read_key(*stated, first, end, part_index, part_index + 1, confidence);
+                if (!key) return std::unexpected(key.error());
+                if (bar != first) {
+                    estimated_key_count = estimated;
+                    estimated_keys = text;
+                }
+                measure.local_key = *key;
+                losses.add("local_key", "part bar(s) keep their own key signature");
+            }
         }
     }
     // Analysis and the compilers add and subtract any two positions of a Score,
     // so all of them must be counts of one exact unit.
     CommonGrid grid{total_length};
-    for (std::size_t part_index = 0; part_index < score.parts.size(); ++part_index) {
+    for (std::size_t part_index = 0; part_index < part_count; ++part_index) {
         for (std::size_t bar = 0; bar < measure_count; ++bar) {
             const auto& measure = score.parts[part_index].measures[bar];
             bool exact = true;
             for (const auto& voice : measure.voices)
                 for (const auto& event : voice.events)
                     exact = exact && grid.admit(event.offset) && grid.admit(event.duration());
+            for (const auto& point : xml_score.parts[part_index].measures[bar].directions)
+                exact = exact && grid.admit(point.offset);
             if (!exact)
                 return refuse("positions have no common exact unit",
                               xml_score.parts[part_index].id,
@@ -1480,6 +2430,48 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
         }
     }
 
+    std::map<std::string, std::uint16_t> verses;
+    for (std::size_t part_index = 0; part_index < part_count; ++part_index) {
+        auto& part = score.parts[part_index];
+        apply_ties(part, placed[part_index], bars, losses);
+        apply_lyrics(part, placed[part_index], verses, losses);
+        apply_slurs(part, placed[part_index], bars, losses);
+        apply_directions(part,
+                         xml_score.parts[part_index],
+                         placed[part_index],
+                         bars,
+                         clefs[part_index],
+                         next_event,
+                         losses);
+    }
+    apply_tempo(score, xml_score, bars, losses);
+
+    // A word chain or extender line the source leaves open is closed.
+    std::vector<std::pair<LyricSyllabic, bool>> before;
+    const auto syllables = [&](auto&& visit) {
+        for (const auto& part : score.parts)
+            for (const auto& measure : part.measures)
+                for (const auto& voice : measure.voices)
+                    for (const auto& event : voice.events)
+                        if (const auto* group = event.as_note_group())
+                            for (const auto& note : group->notes)
+                                for (const auto& lyric : note.lyrics)
+                                    visit(lyric);
+    };
+    syllables(
+        [&](const LyricSyllable& lyric) { before.emplace_back(lyric.syllabic, lyric.extend); });
+    close_lyric_lanes(score);
+    std::size_t index = 0;
+    syllables([&](const LyricSyllable& lyric) {
+        const auto [syllabic, extend] = before[index++];
+        if (lyric.syllabic != syllabic)
+            losses.add("lyric_words",
+                       "syllable(s) lost their place in a word that the source does not close "
+                       "within one voice");
+        if (lyric.extend != extend)
+            losses.add("lyric_extenders", "extender line(s) with no following note dropped");
+    });
+
     score.identity_reservations = {};
     retain_score_identities(score, ScoreIdentityReservations{});
 
@@ -1487,8 +2479,8 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
         if (problem.severity != ValidationSeverity::Error) continue;
         std::string part;
         std::string measure;
-        for (std::size_t index = 0; index < score.parts.size(); ++index)
-            if (problem.part == score.parts[index].id) part = xml_score.parts[index].id;
+        for (std::size_t at = 0; at < score.parts.size(); ++at)
+            if (problem.part == score.parts[at].id) part = xml_score.parts[at].id;
         if (problem.location && problem.location->bar >= 1 && problem.location->bar <= total_bars)
             measure = first_part.measures[problem.location->bar - 1].label;
         return refuse(
@@ -1513,35 +2505,17 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
     confidence.duration_quantisation_residual = 0.0f;
     confidence.source_format = "musicxml";
 
-    const auto record = [&](std::uint64_t count, const std::string& field, std::string text) {
-        if (count == 0) return;
+    if (estimated_key_count != 0)
         confidence.manual_corrections.push_back(
-            {"musicxml." + field, std::to_string(count) + " " + std::move(text)});
-    };
-    record(estimated_key_count,
-           "key_mode",
-           "key signature(s) state no mode; major or minor is an estimate from the notes, not "
-           "read from the source: " +
-               estimated_keys);
-    record(losses.grace_notes, "grace_notes", "pitched grace note(s) left out");
-    record(losses.cue_notes, "cue_notes", "pitched cue note(s) left out as silent");
-    record(losses.tie_stops, "ties", "note(s) ending a tie are imported as separate attacks");
-    record(losses.tie_starts, "tie_starts", "tie(s) starting on a note are not carried");
-    record(losses.moved_staff,
-           "cross_staff",
-           "note(s) or rest(s) stand on their voice's majority staff for that bar");
-    record(losses.clef_changes, "clef_changes", "clef change(s) after the opening not carried");
-    record(losses.clef_shapes,
-           "clef_shapes",
-           "clef(s) with an octave change or an unsupported sign or line approximated");
-    record(losses.ungrouped_tuplet_notes,
-           "tuplet_grouping",
-           "tuplet note(s) keep their exact length but no bracket: the run is incomplete");
-    record(xml_score.parts.size(),
-           "instrument",
-           "part(s) imported as Piano at 120 quarter notes per minute, velocity 80");
+            {"musicxml.key_mode",
+             std::to_string(estimated_key_count) +
+                 " key signature(s) state no mode; major or minor is an estimate from the notes, "
+                 "not read from the source: " +
+                 estimated_keys});
+    losses.write(confidence);
     for (const auto& [name, count] : xml_score.unretained)
-        record(count, name, "element(s) not carried into the Score");
+        confidence.manual_corrections.push_back(
+            {"musicxml." + name, std::to_string(count) + " element(s) not carried into the Score"});
 
     auto analysis = analyze_score(*work.score);
     if (!analysis) {

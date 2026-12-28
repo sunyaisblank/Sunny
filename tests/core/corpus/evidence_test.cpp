@@ -61,7 +61,7 @@ TEST_CASE("Corpus v5 preserves exact thematic spans and analytical methods",
           "[corpus-ir][evidence][serialisation]") {
     const auto original = observed_work();
     const auto encoded = ingested_work_to_json(original);
-    REQUIRE(encoded["schema_version"] == 5);
+    REQUIRE(encoded["schema_version"] == CORPUS_IR_SCHEMA_VERSION);
     const auto restored = ingested_work_from_json(encoded);
     REQUIRE(restored);
     CHECK(ingested_work_to_json(*restored) == encoded);

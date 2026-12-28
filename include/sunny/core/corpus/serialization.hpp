@@ -39,7 +39,7 @@
 
 namespace sunny::core {
 
-constexpr int CORPUS_IR_SCHEMA_VERSION = 5;
+constexpr int CORPUS_IR_SCHEMA_VERSION = 6;
 
 /** Serialise the current embedded analysis record, without its enclosing Score. */
 [[nodiscard]] nlohmann::json work_analysis_to_json(const WorkAnalysis& analysis);

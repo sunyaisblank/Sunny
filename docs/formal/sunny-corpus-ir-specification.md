@@ -67,7 +67,7 @@ The ingestion pipeline converts external music representations into Score IR doc
 | Format | Fidelity | Primary Use Case |
 |--------|----------|-----------------|
 | MIDI (SMF Type 0/1) | Medium | Piano reductions, keyboard works, sequenced arrangements |
-| MusicXML (uncompressed text) | Structural subset | Parts, staves, numeric voices, bar numbers and actual lengths, notes/rests, chord ownership, tuplets, typed single-chord harmony points, integer durations and spellings, globally coherent traditional key/metre maps |
+| MusicXML (uncompressed text) | Structural subset | Parts, staves, numeric voices, bar numbers and actual lengths, notes/rests, chord ownership, tuplets, typed single-chord harmony points, integer durations and spellings, traditional key/metre maps with per-part keys and metres of the same bar length, ties, lyrics, dynamics, tempo and marks |
 
 MEI, ABC, Humdrum **kern, audio, and compressed MusicXML (`.mxl`) are outside the implemented ingestion boundary and are rejected rather than guessed.
 
@@ -203,9 +203,9 @@ reach; a bar with no content has its metre's length. A first bar shorter than it
 as is the second half of a bar split in two whose lengths sum to the metre (Score IR §2.5). All
 parts must have the same number of measures.
 
-**Staves and voices.** A part's staff count and opening clefs come from the file. Each MusicXML
-voice keeps its number. A voice holds one staff per bar, so a voice that changes staff within a bar
-takes the staff that holds most of its events, and the others are counted. Time the source covers
+**Staves and voices.** A part's staff count and opening clefs come from the file; later clefs become
+`ClefChange` directions. Each MusicXML voice keeps its number and stands, per bar, on the staff that
+holds most of its events; an event on another staff names it (Score IR §4.2). Time the source covers
 only by moving the cursor becomes rests that are not printed, as do rests with `print-object="no"`.
 Notes that overlap within one voice are refused.
 
@@ -218,26 +218,44 @@ voice of the top staff.
 **Keys and metre.** Every bar-level key and time-signature change is mapped. The signed `<fifths>`
 value is retained and the tonic follows from the mode. `<mode>` is optional in MusicXML. Where it is
 absent, the ingester tells major from its relative minor by correlating the notes the signature
-governs with the Krumhansl-Kessler profiles. This is an estimate, recorded as one. All parts must
-have the same time signature and key at each bar; a mode stated by one part holds for a part that
-states none.
+governs, each tied note once, with the Krumhansl-Kessler profiles. This is an estimate, recorded as
+one; a mode stated by one part holds for a part that states the same signature. The first part gives
+the Score's time and key maps. A part with another key keeps it as the bar's `local_key`. A part with
+another time signature of the same bar length keeps it as `local_time`; parts whose bar lengths
+differ are refused, because the file states no ratio between their note values.
 
-**Losses.** Every loss is an entry in `manual_corrections` with a count: grace notes and cue notes,
-which are left out of the sounding music; ties, whose notes are imported as separate attacks; clef
-changes after the opening; notes moved to another staff; tuplet notes without a bracket; the Piano
-instrument, 120 bpm tempo and velocity 80 given to every part; and each kind of element that is not
-carried, including lyrics, directions, barlines, notations and metadata. Elements that only draw
-what pitch and duration already state (`type`, `dot`, `accidental`, `stem`, `beam`, `print`) are not
+**Ties.** `<tie type="start">` joins the note to the same spelled pitch that begins where it ends and
+states `<tie type="stop">`: in its own voice first, else in another voice or on another staff of the
+part. The Score then holds one attack of the summed length (Score IR S7). A start with no such note,
+a stop that no start reaches, let-ring ties and ties on grace or cue notes stay untied and are
 counted.
+
+**Text and marks.** Lyrics keep their verse, syllabic place and extender; a word that the source does
+not close within one voice is closed, and counted. A dynamic mark stands on the first note it
+governs. A note's velocity is the source's sounding `dynamics` value (a percentage of velocity 90),
+else the level of the mark in force, else 80, and the record counts each of the three. Tempo comes
+from `<sound tempo>`, or from a metronome mark where there is none; 120 is a recorded default.
+Wedges that pair become hairpins, slurs that pair within one voice without overlapping are kept, and
+words, rehearsal marks and repeat barlines are carried. A part's instrument is read from
+`instrument-sound`; a part with lyrics is a voice; a part that states no known sound is Piano by
+default, and the record says so.
+
+**Losses.** Every loss is an entry in `manual_corrections` with a count: among them grace and cue
+notes, which are left out of the sounding music; unjoined ties; chord members on a second staff;
+tuplet notes without a bracket; marks with no Score form or no note to stand on; every default; and
+each kind of element that is not carried, including articulations, ornaments, fermatas,
+arpeggios, endings, jumps and metadata. Elements that only draw what pitch and duration already
+state (`type`, `dot`, `accidental`, `stem`, `beam`, `print`) are not counted.
 
 **Refusals.** A refusal names the reason, the part, the source measure number and the element. The
 MCP tools return them as `reason`, `part`, `measure` and `element`, and repeat them in `message`.
 Refused: decimal timing and microtonal alterations, additive or composite metre, string voice
-labels, key or time changes within a measure, transposing parts, unpitched notes, chords of unequal
-duration, non-traditional `key-step`/`key-alter` signatures, the interval-free `none` mode,
-malformed or missing numeric fields, and positions that have no common unit in exact 64-bit
-arithmetic. Harmony `function`, stacked chords, frames, fractional
-alterations, a staff other than the first and unretained attributes are also refused.
+labels, key or time changes within a measure, parts whose bars differ in length by metre,
+transposing parts, unpitched notes, chords of unequal duration, non-traditional `key-step`/`key-alter`
+signatures, the interval-free `none` mode, malformed or missing numeric fields, and positions that
+have no common unit in exact 64-bit arithmetic. Harmony `function`, stacked chords, frames,
+fractional alterations, a staff other than the first and unretained attributes are also refused. A
+harmony's `print-frame` and the display `text` of its root step are accepted and counted.
 
 This remains bounded corpus ingestion, not an inverse of the MusicXML compiler. The confidence
 record must not be read as publication-quality round-trip fidelity.
@@ -885,7 +903,7 @@ has no offsets identifying only its partial sections.
 | Domain | Deterministic aggregate from `WorkAnalysis` |
 |--------|------------------------------------------------|
 | Harmonic | Merge chord counts; normalise them and progression occurrence counts; rank progressions by descending occurrence then lexical sequence; union and lexically order their contexts. Average modulation count, harmonic-rhythm mean/variance, chromatic-event count divided by each work's chord count, and named chromatic/cadence event counts per work. Normalise modulation techniques, tonal-plan relationship entries, and cadence codes. Count tonal-plan key labels. `deceptive_cadence_frequency` is DC events per work. |
-| Melodic | Exclude an empty voice sentinel using `note_count` plus the legacy explicit-evidence fields. Merge and normalise interval, contour, and scale-degree counts; rank intervals by descending count then signed interval. Average voice conjunctness, chromaticism, and `range_high-range_low`. `sequence_frequency` is sequential thematic occurrences divided by all thematic occurrences. |
+| Melodic | Exclude an empty voice sentinel using `note_count` plus the legacy explicit-evidence fields. Merge and normalise interval, contour, and scale-degree counts; rank intervals by descending count then signed interval. Within a work, average voice conjunctness, chromaticism, and `range_high-range_low` weighted by each lane's `note_count` (weight 1 where none is stated), then average the works equally. `sequence_frequency` is sequential thematic occurrences divided by all thematic occurrences. |
 | Rhythmic | Merge and normalise duration counts; rank duration labels by descending count then lexical label; merge metre counts; compute base-2 Shannon entropy over duration frequencies. Average syncopation, metrical complexity, and rubato per work. Tempo is the population mean and population standard deviation of every tempo-profile sample. Motif consistency is motifs with more than one occurrence divided by all catalogued motifs. |
 | Formal | Count form codes and average total bars. For each section label, average the supplied proportional observations. Average recapitulation/exposition ratios only for works containing a positive exposition and a named recapitulation, and development only where a development observation is named; supplied zero recapitulation/development remains a measured zero. A slow introduction requires the earliest section to be labelled introduction and have a lower positive tempo than the next section; a coda must be the final section. Transition `character` values are ranked by descending work-record count then lexical value. Climax position is an evidence-only mean. Golden adherence per observed climax is `clamp(1 - abs(position - 0.618)/0.618, 0, 1)`. |
 | Voice leading | Average parallel-fifth, parallel-octave, and crossing counts per work; average common-tone retention and independence. The preferred motion is the greatest aggregate proportion in deterministic order contrary, oblique, similar, parallel and stays empty if all are zero. Leading-tone and seventh resolution rates are weighted by each `ResolutionPattern.frequency`. Spacing counts at or below 12 semitones are close; above 12 are open; at least 60% selects close/open, otherwise mixed. |
@@ -914,12 +932,12 @@ The current `analyze_score` boundary is exact:
 | Domain | Automatically produced from Score | Explicitly unavailable in automatic analysis |
 |---|---|---|
 | Harmonic | Exact sounding boundaries and active key/mode; supplied annotations or finite chord/Roman-numeral/cadence recognition; chord vocabulary, bigrams, cadence codes, harmonic rhythm, tonal plan | Modulation inventory, named chromatic techniques, tonicisation frequency, section rates, cadence approach and structural status |
-| Melodic | Every `(PartId, voice_index)` lane selects its highest newly attacked MIDI note at each exact onset after individual tie folding; directed intervals include the full ±127 domain; range, 10th/90th note-order-statistic tessitura, active-key degrees/chromaticism, primary lane by selected attack count | Contours, leap resolution, ascending/descending runs; range/tessitura/chromaticism for empty lanes and conjunctness with fewer than two attacks |
-| Rhythmic | Individual folded note durations and attacks retain chord/unison multiplicity; explicit-rest proportion counts voice allocations once; grouped-meter sustain syncopation; global/local metre inventory; instantaneous effective quarter-BPM at tempo events; section attacks per touched global bar | Rhythmic motifs, rubato |
+| Melodic | Every `(PartId, voice_index)` lane selects its highest newly attacked MIDI note at each exact onset after individual tie folding; directed intervals include the full ±127 domain; range, 10th/90th note-order-statistic tessitura, active-key degrees/chromaticism, primary lane by selected attack count, among voice parts where any has a note | Contours, leap resolution, ascending/descending runs; range/tessitura/chromaticism for empty lanes and conjunctness with fewer than two attacks |
+| Rhythmic | Individual folded note durations and attacks retain chord/unison multiplicity; printed-rest proportion counts voice allocations once; grouped-meter sustain syncopation; global/local metre inventory; instantaneous effective quarter-BPM at tempo events; section attacks per touched global bar | Rhythmic motifs, rubato |
 | Formal | Core finite label-pattern classifier, including ABACA rondo; supplied sections with bar-index lengths/proportions, exact section-start key/mode and effective quarter-BPM including ramps/metric modulation, declared tonal plan | Thematic assignment, symmetry, section character/subsections; form classification without sections, lengths/proportions for partial-bar sections |
 | Voice leading | Exact sounding-boundary slices select the highest sounding MIDI note per lane; all simultaneous lane pairs; moving consecutive-pair motion, equal nonzero displacement for parallel perfect intervals, strict order reversal for crossings, compound spacing, previous-slice unique-pitch retention | Independence and tendency-tone resolutions; all motion-dependent fields when no consecutive moving pair exists |
-| Textural | Global-bar Part presence and note-register inventories, their means and section density | Mono-/homo-/polyphonic classification and spacing profile |
-| Dynamic | Explicit written note marks and hairpins; typed intensity ordering; traversal-order changes per bar, latest visited mark carried by bar, first maximum as climax | Section dynamic ranges; mark-dependent fields when only hairpins are supplied |
+| Textural | Global-bar count of sounding (Part, voice) streams and note-register inventories, their means and section density | Mono-/homo-/polyphonic classification and spacing profile |
+| Dynamic | Explicit written note marks and hairpins, one mark per Part, time and level; typed intensity ordering; changes counted within each Part in time order, latest mark in time carried by bar, first maximum as climax | Section dynamic ranges; mark-dependent fields when only hairpins are supplied |
 | Orchestration | Multi-Part instrument-name bar presence (union across same-name Parts) and highest visited MIDI pitch as a bar melody-carrier heuristic | Combinations, doublings, orchestral crescendos, density/orchestration correlation; the whole domain for single-Part scores |
 | Motivic | Exhaustive contiguous 3–8 selected-note windows per lane, matched by exact directed intervals and rational duration ratios; greedy nonoverlap within a lane and independent occurrences across lanes; repetition, exact transposition and uniform duration scaling; exact Part/voice/start/end/key context and union-of-covered-attacks density | Thematic economy, developmental techniques, fragmentation and sequential-repetition classifications/frequencies (including the copied melodic sequence frequency); the whole domain when no eligible window exists |
 
@@ -1219,7 +1237,7 @@ There is no runtime SQLite pattern index, comparison cache, or binary storage ba
 
 #### 7.1.1 JSON schema and migration boundary
 
-Corpus JSON schema version 5 is the current write format. Its strict projection covers every
+Corpus JSON schema version 6 is the current write format. Its strict projection covers every
 authoritative field of `IngestedWork`, `WorkMetadata`, `IngestionConfidence`, `WorkAnalysis`,
 `ComposerProfile`, `PeriodProfile`, `StyleProfile`, and `SignaturePattern`, including optional
 orchestration, composer active periods, all tonal plans and thematic structures, and the complete
@@ -1245,9 +1263,12 @@ diagnostics for `validate_corpus`. Version-2 migration loads retain their histor
 validation contract and therefore skip C15. Version 5 adds required per-domain method/availability
 evidence and nullable exact melodic voice identities and thematic end positions. Versions 1–4
 retain supplied analysis values with absent evidence and voice/end provenance; they do not invent
-voice zero or a passage end. A v5 standalone work also rejects contradictory C17 evidence.
-Writers emit v5 only. A supported-schema document round-trips every value represented by that schema; only v5 is
-field-complete with respect to the current Corpus IR.
+voice zero or a passage end. A standalone work from version 5 on also rejects contradictory C17
+evidence. Version 6 changes no field. It weighs each melodic lane of a style profile by its note
+count, so a load of versions 3–5 derives the profile statistics again from the stored work analyses,
+keeping signature patterns, before it validates them.
+Writers emit v6 only. A supported-schema document round-trips every value represented by that
+schema; only versions 5 and 6 are field-complete with respect to the current Corpus IR.
 
 ### 7.2 Incremental Updates
 

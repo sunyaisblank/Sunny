@@ -41,7 +41,7 @@ TEST_CASE("Instrument admission matches the persisted Score domain",
         CAPTURE(value);
         spec.parts.front().instrument_type = static_cast<InstrumentType>(value);
         const auto created = create_score(spec);
-        if (value <= static_cast<int>(InstrumentType::Custom)) {
+        if (value <= static_cast<int>(InstrumentType::Voice)) {
             REQUIRE(created.has_value());
             const auto encoded = score_to_json(*created);
             const auto reopened = score_from_json(encoded);
