@@ -66,12 +66,12 @@ EventLocation find_event(Score& score, EventId id) {
 
 /// Create empty measure with a single voice containing a whole-measure rest
 Result<Measure> make_empty_measure(std::uint32_t bar_number,
-                                   const TimeSignature& ts,
+                                   Beat duration,
                                    detail::FreshIdAllocator<EventId>& event_ids,
                                    std::uint8_t staff_count = 1) {
     Measure measure{bar_number, {}, std::nullopt, std::nullopt};
     for (std::uint16_t staff = 0; staff < std::max<std::uint8_t>(staff_count, 1); ++staff) {
-        RestEvent rest{ts.measure_duration(), true};
+        RestEvent rest{duration, true};
         auto event_id = event_ids.allocate();
         if (!event_id) return std::unexpected(event_id.error());
         Event event{*event_id, Beat::zero(), rest};
@@ -82,18 +82,6 @@ Result<Measure> make_empty_measure(std::uint32_t bar_number,
     return measure;
 }
 
-/// Get the time signature in effect at a given bar
-const TimeSignatureEntry* find_time_signature(const Score& score, std::uint32_t bar) {
-    const TimeSignatureEntry* result = nullptr;
-    for (const auto& entry : score.time_map) {
-        if (entry.bar <= bar)
-            result = &entry;
-        else
-            break;
-    }
-    return result;
-}
-
 bool valid_part_point(const Score& score, const Part& part, ScoreTime point, bool allow_terminal) {
     if (point.bar < 1) return false;
     if (allow_terminal && score.metadata.total_bars < std::numeric_limits<std::uint32_t>::max() &&
@@ -101,11 +89,8 @@ bool valid_part_point(const Score& score, const Part& part, ScoreTime point, boo
         return point.beat == Beat::zero();
     if (point.bar > score.metadata.total_bars || point.bar > part.measures.size()) return false;
     const auto& measure = part.measures[point.bar - 1];
-    const auto* signature = find_time_signature(score, point.bar);
-    if (!measure.local_time && !signature) return false;
-    const Beat duration = measure.local_time ? measure.local_time->measure_duration()
-                                             : signature->time_signature.measure_duration();
-    return point.beat >= Beat::zero() && point.beat < duration;
+    const auto duration = measure_duration(score.time_map, measure);
+    return duration && point.beat >= Beat::zero() && point.beat < *duration;
 }
 
 bool valid_part_span(const Score& score, const Part& part, ScoreTime start, ScoreTime end) {
@@ -115,9 +100,7 @@ bool valid_part_span(const Score& score, const Part& part, ScoreTime start, Scor
 
 bool valid_global_point(const Score& score, ScoreTime point) {
     if (point.bar < 1 || point.bar > score.metadata.total_bars) return false;
-    const auto* signature = find_time_signature(score, point.bar);
-    if (!signature) return false;
-    auto duration = checked_measure_duration(signature->time_signature);
+    auto duration = bar_duration(score.time_map, point.bar);
     return duration && point.beat >= Beat::zero() && point.beat < *duration;
 }
 
@@ -434,9 +417,7 @@ void mark_orchestration_stale(Score& score, const ScoreRegion& region) {
 }
 
 Result<Beat> part_measure_duration(const Score& score, const Measure& measure) {
-    return checked_measure_duration(measure.local_time
-                                        ? *measure.local_time
-                                        : query_time_signature_at(score, measure.bar_number));
+    return measure_duration(score.time_map, measure);
 }
 
 /// The note, chord or rest that follows an event in its own Voice, in the same
@@ -1265,11 +1246,9 @@ Result<MutationResult> insert_note(Score& score,
 
     if (offset < Beat::zero() || duration <= Beat::zero())
         return std::unexpected(ErrorCode::InvalidMutation);
-    const auto measure_duration = checked_measure_duration(
-        measure.local_time ? *measure.local_time : query_time_signature_at(score, bar));
+    const auto length = part_measure_duration(score, measure);
     auto insertion_end = checked_add(offset, duration);
-    if (!measure_duration || !insertion_end || offset >= *measure_duration ||
-        *insertion_end > *measure_duration)
+    if (!length || !insertion_end || offset >= *length || *insertion_end > *length)
         return std::unexpected(ErrorCode::InvalidMutation);
 
     const auto* hairpin = hairpin_at(*part, ScoreTime{bar, offset});
@@ -1283,8 +1262,8 @@ Result<MutationResult> insert_note(Score& score,
     // span into unit rests under a fresh context, so the note joins a
     // complete, marked tuplet instead of floating without a written ratio.
     auto source_events = target_voice->events;
-    auto tupleted = materialise_tuplet_span(
-        source_events, offset, duration, *measure_duration, event_ids, score);
+    auto tupleted =
+        materialise_tuplet_span(source_events, offset, duration, *length, event_ids, score);
     if (!tupleted) return std::unexpected(tupleted.error());
 
     // Construct the complete replacement before mutating the document. A
@@ -1372,7 +1351,7 @@ Result<MutationResult> insert_note(Score& score,
         if (event.offset != cursor) return std::unexpected(ErrorCode::InvalidMutation);
         cursor = cursor + event.duration();
     }
-    if (cursor != *measure_duration) return std::unexpected(ErrorCode::InvalidMutation);
+    if (cursor != *length) return std::unexpected(ErrorCode::InvalidMutation);
 
     Score before_state = score;
     const auto removed_beam_groups = beam_group_ids_touching(*target_voice, overlapped_event_ids);
@@ -1439,8 +1418,7 @@ Result<MutationResult> insert_chord_symbol(Score& score,
                      [voice_index](const Voice& item) { return item.voice_index == voice_index; });
     if (voice == measure.voices.end()) return std::unexpected(ErrorCode::InvalidMutation);
 
-    const auto duration = checked_measure_duration(
-        measure.local_time ? *measure.local_time : query_time_signature_at(candidate, bar));
+    const auto duration = part_measure_duration(candidate, measure);
     if (!duration || offset < Beat::zero() || offset >= *duration)
         return std::unexpected(ErrorCode::InvalidMutation);
 
@@ -1559,13 +1537,11 @@ modify_duration(Score& score, EventId event_id, Beat new_duration, UndoStack* un
     }
 
     const std::uint32_t affected_bar = loc.measure->bar_number;
-    const Beat measure_duration =
-        loc.measure->local_time
-            ? loc.measure->local_time->measure_duration()
-            : query_time_signature_at(candidate, affected_bar).measure_duration();
+    const auto length = part_measure_duration(candidate, *loc.measure);
+    if (!length) return std::unexpected(length.error());
     auto event_ids = detail::event_id_allocator(candidate);
     auto resized = insert_group_replacing_rests(
-        *loc.voice, measure_duration, std::move(replacement), event_ids, event_id);
+        *loc.voice, *length, std::move(replacement), event_ids, event_id);
     if (!resized || !is_compilable(candidate))
         return std::unexpected(resized ? ErrorCode::InvalidMutation : resized.error());
 
@@ -1894,7 +1870,8 @@ insert_measures(Score& score, std::uint32_t after_bar, std::uint32_t count, Undo
         marks.erase(final_barlines.begin(), final_barlines.end());
         for (std::uint32_t i = 0; i < count; ++i) {
             std::uint32_t new_bar = after_bar + i + 1;
-            auto empty = make_empty_measure(new_bar, ts, event_ids, part.definition.staff_count);
+            auto empty = make_empty_measure(
+                new_bar, ts.measure_duration(), event_ids, part.definition.staff_count);
             if (!empty) return std::unexpected(empty.error());
             const auto insertion_offset =
                 static_cast<std::ptrdiff_t>(after_bar) + static_cast<std::ptrdiff_t>(i);
@@ -1931,6 +1908,10 @@ insert_measures(Score& score, std::uint32_t after_bar, std::uint32_t count, Undo
         if (entry.bar > after_bar) {
             entry.bar += count;
         }
+    }
+    // Exceptional bars keep their label and length wherever they move to.
+    for (auto& entry : candidate.time_map.bars) {
+        if (entry.bar > after_bar) entry.bar += count;
     }
     auto tempo_durations =
         recompute_linear_tempo_durations(candidate.tempo_map, candidate.time_map);
@@ -2103,6 +2084,11 @@ delete_measures(Score& score, std::uint32_t bar, std::uint32_t count, UndoStack*
             candidate.time_map.push_back(std::move(adjusted));
         }
     }
+    std::erase_if(candidate.time_map.bars, [bar, count](const BarEntry& entry) {
+        return entry.bar >= bar && entry.bar < bar + count;
+    });
+    for (auto& entry : candidate.time_map.bars)
+        if (entry.bar >= bar + count) entry.bar -= count;
 
     candidate.key_map.clear();
     for (const auto& entry : source_key_map)
@@ -2410,12 +2396,15 @@ Result<MutationResult> set_time_signature(Score& score,
                 // Marks at the Score end follow it to the bar's new length.
                 const bool last_bar = affected == candidate.metadata.total_bars;
                 auto end_marks = take_end_marks(score, measure);
+                // A bar with a length of its own keeps it under any signature.
+                const auto length = bar_duration(candidate.time_map, affected);
+                if (!length) return std::unexpected(length.error());
                 for (auto& voice : measure.voices) {
-                    auto retiled = retile_voice_to_measure_duration(
-                        voice, *requested_duration, last_bar, event_ids);
+                    auto retiled =
+                        retile_voice_to_measure_duration(voice, *length, last_bar, event_ids);
                     if (!retiled) return std::unexpected(retiled.error());
                 }
-                detail::place_end_marks(measure, *requested_duration, std::move(end_marks));
+                detail::place_end_marks(measure, *length, std::move(end_marks));
             }
             if (affected == final_affected_bar) break;
         }
@@ -2485,12 +2474,6 @@ add_part(Score& score, PartDefinition definition, std::size_t position_in_order,
     auto part_ids = detail::part_id_allocator(candidate);
     auto event_ids = detail::event_id_allocator(candidate);
 
-    // Determine time signature for empty measures
-    TimeSignature ts{{4}, 4};
-    if (!candidate.time_map.empty()) {
-        ts = candidate.time_map[0].time_signature;
-    }
-
     Part new_part;
     auto part_id = part_ids.allocate();
     if (!part_id) return std::unexpected(part_id.error());
@@ -2499,14 +2482,9 @@ add_part(Score& score, PartDefinition definition, std::size_t position_in_order,
 
     // Create empty measures
     for (std::uint32_t bar = 1; bar <= candidate.metadata.total_bars; ++bar) {
-        // Find applicable time signature
-        for (const auto& entry : candidate.time_map) {
-            if (entry.bar <= bar)
-                ts = entry.time_signature;
-            else
-                break;
-        }
-        auto measure = make_empty_measure(bar, ts, event_ids, new_part.definition.staff_count);
+        const auto length = bar_duration(candidate.time_map, bar);
+        if (!length) return std::unexpected(length.error());
+        auto measure = make_empty_measure(bar, *length, event_ids, new_part.definition.staff_count);
         if (!measure) return std::unexpected(measure.error());
         new_part.measures.push_back(std::move(*measure));
     }
@@ -3527,13 +3505,10 @@ augment_region(Score& score, const ScoreRegion& region, Beat factor, UndoStack* 
         if (!location.event) return std::unexpected(ErrorCode::InvalidMutation);
         Event replacement = *location.event;
         std::get<NoteGroup>(replacement.payload).duration = duration;
-        const Beat measure_duration =
-            location.measure->local_time
-                ? location.measure->local_time->measure_duration()
-                : query_time_signature_at(candidate, location.measure->bar_number)
-                      .measure_duration();
+        const auto length = part_measure_duration(candidate, *location.measure);
+        if (!length) return std::unexpected(length.error());
         auto resized = insert_group_replacing_rests(
-            *location.voice, measure_duration, std::move(replacement), event_ids, id);
+            *location.voice, *length, std::move(replacement), event_ids, id);
         if (!resized) return std::unexpected(resized.error());
     }
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
@@ -3600,13 +3575,10 @@ diminute_region(Score& score, const ScoreRegion& region, Beat factor, UndoStack*
         if (!location.event) return std::unexpected(ErrorCode::InvalidMutation);
         Event replacement = *location.event;
         std::get<NoteGroup>(replacement.payload).duration = duration;
-        const Beat measure_duration =
-            location.measure->local_time
-                ? location.measure->local_time->measure_duration()
-                : query_time_signature_at(candidate, location.measure->bar_number)
-                      .measure_duration();
+        const auto length = part_measure_duration(candidate, *location.measure);
+        if (!length) return std::unexpected(length.error());
         auto resized = insert_group_replacing_rests(
-            *location.voice, measure_duration, std::move(replacement), event_ids, id);
+            *location.voice, *length, std::move(replacement), event_ids, id);
         if (!resized) return std::unexpected(resized.error());
     }
     if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);

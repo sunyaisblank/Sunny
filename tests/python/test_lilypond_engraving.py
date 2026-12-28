@@ -894,6 +894,56 @@ def lines_score():
     return [violin], {"time_map": [_metre(1, [1] * 4, 4), _metre(9, [1] * 8, 4)]}
 
 
+def test_bars_of_their_own_length_engrave_without_bar_check_warnings(engraver):
+    """A pickup, a split bar, an overfull bar and a change of metre after it."""
+    quarter = Fraction(1, 4)
+    lengths = [quarter, 1, Fraction(3, 4), quarter, Fraction(5, 4), Fraction(3, 4)]
+    starts = [sum(lengths[:bar], Fraction(0)) for bar in range(len(lengths))]
+
+    def bar(number, name, grace=False):
+        notes = [_group(quarter, name) for _ in range(int(lengths[number - 1] / quarter))]
+        if grace:  # The grace takes half of the first quarter's time.
+            eighth = Fraction(1, 8)
+            notes[:1] = [_grace(eighth, ACCIACCATURA, "B4"), _group(eighth, name)]
+        return _voice(*notes)
+
+    violin = _part("Violin", VIOLIN, *(bar(n, "C5", grace=n == 6) for n in range(1, 7)))
+    cello = _part("Cello", CELLO, *(bar(n, "C3") for n in range(1, 7)))
+    bar_map = [
+        {"bar": 1, "label": "0", "duration": _beat(quarter), "upbeat": True},
+        {"bar": 3, "duration": _beat(Fraction(3, 4))},
+        {"bar": 4, "label": "X1", "duration": _beat(quarter), "upbeat": True},
+        {"bar": 5, "duration": _beat(Fraction(5, 4))},
+    ]
+    # Engraving fails on any warning, a failed bar check included.
+    _, engraved = engraver.engrave(
+        [violin, cello],
+        time_map=[_metre(1, [1] * 4, 4), _metre(6, [1] * 3, 4)],
+        key_map=[{"position": _time(1), "key": C_MAJOR}],
+        bar_map=bar_map,
+    )
+    end = starts[-1] + lengths[-1]
+    onsets = [quarter * index for index in range(int(end / quarter))]
+    for staff in (0, 1):
+        heads = [
+            row["start"]
+            for row in engraved.rows["NoteHead"]
+            if row["staff"] == staff and not row["start"][1]
+        ]
+        expected = [
+            starts[-1] + Fraction(1, 8) if staff == 0 and at == starts[-1] else at for at in onsets
+        ]
+        assert sorted(start[0] for start in heads) == expected
+    assert engraved.items("TimeSignature") == [
+        (staff, engraved_time, metre)
+        for staff in (0, 1)
+        for engraved_time, metre in (
+            ((Fraction(0), Fraction(0)), "4/4"),
+            ((starts[-1], Fraction(-1, 8)), "3/4"),
+        )
+    ]
+
+
 def test_lines_and_rhythms_survive_barlines_and_voice_changes(engraver):
     """Ties, slurs, glissandi, hairpins and tuplets keep both stored ends."""
     eighth, half = Fraction(1, 8), Fraction(1, 2)

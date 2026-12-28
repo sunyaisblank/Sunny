@@ -663,8 +663,7 @@ Result<Score> piano_reduction(const Score& score, ScoreId result_id) {
     SourceDynamics source_dynamics;
 
     for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
-        const auto* ts_entry = find_time_sig(score.time_map, bar);
-        Beat measure_dur = ts_entry ? ts_entry->time_signature.measure_duration() : Beat{1, 1};
+        const Beat measure_dur = bar_duration(score.time_map, bar).value_or(Beat{1, 1});
 
         // Collect notes from all parts at this bar
         std::vector<CollectedNote> treble_notes;
@@ -764,8 +763,7 @@ Result<Score> short_score(const Score& score, ScoreId result_id) {
         SourceDynamics source_dynamics;
 
         for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
-            const auto* ts_entry = find_time_sig(score.time_map, bar);
-            Beat measure_dur = ts_entry ? ts_entry->time_signature.measure_duration() : Beat{1, 1};
+            const Beat measure_dur = bar_duration(score.time_map, bar).value_or(Beat{1, 1});
 
             std::vector<CollectedNote> treble_notes;
             std::vector<CollectedNote> bass_notes;
@@ -814,8 +812,7 @@ Result<Score> short_score(const Score& score, ScoreId result_id) {
         empty.definition.instrument_type = InstrumentType::Custom;
 
         for (std::uint32_t bar = 1; bar <= score.metadata.total_bars; ++bar) {
-            const auto* ts_entry = find_time_sig(score.time_map, bar);
-            Beat measure_dur = ts_entry ? ts_entry->time_signature.measure_duration() : Beat{1, 1};
+            const Beat measure_dur = bar_duration(score.time_map, bar).value_or(Beat{1, 1});
 
             RestEvent rest{measure_dur, true};
             Event event{allocate_view_event_id(event_ids), Beat::zero(), rest};

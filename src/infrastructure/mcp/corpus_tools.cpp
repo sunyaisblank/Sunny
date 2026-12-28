@@ -438,6 +438,25 @@ bool read_metadata_fields(const json& params, WorkMetadata& metadata, std::strin
     return true;
 }
 
+/// The ingestion error with what was refused and where, when the source says.
+json musicxml_error_response(const formats::MusicXmlDiagnostic& refusal, ErrorCode code) {
+    auto response = ingestion_error_response("MusicXML", code);
+    if (refusal.reason.empty()) return response;
+    auto message = response.at("message").get<std::string>() + ": " + refusal.reason;
+    std::string where;
+    for (const auto& [key, value] : {std::pair{"part", &refusal.part},
+                                     std::pair{"measure", &refusal.measure},
+                                     std::pair{"element", &refusal.element}}) {
+        if (value->empty()) continue;
+        where += (where.empty() ? "" : ", ") + std::string{key} + " " + *value;
+        response[key] = *value;
+    }
+    if (!where.empty()) message += " (" + where + ")";
+    response["message"] = std::move(message);
+    response["reason"] = refusal.reason;
+    return response;
+}
+
 // Stage only new works. Existing scores can be large and need no decoding,
 // copying or serialisation when another work joins a composer.
 class WorkIngestion {
@@ -496,8 +515,9 @@ class WorkIngestion {
         } else {
             const auto xml = params.value("musicxml", "");
             if (xml.empty()) return error_response("musicxml is required");
-            auto result = corpus::ingest_musicxml(xml, id, options);
-            if (!result) return ingestion_error_response("MusicXML", result.error());
+            formats::MusicXmlDiagnostic refusal;
+            auto result = corpus::ingest_musicxml(xml, id, options, &refusal);
+            if (!result) return musicxml_error_response(refusal, result.error());
             work = std::move(*result);
         }
         work.metadata = std::move(metadata);

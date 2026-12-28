@@ -1128,6 +1128,31 @@ json time_map_to_json(const TimeSignatureMap& tm) {
     return arr;
 }
 
+json bar_map_to_json(const std::vector<BarEntry>& bars) {
+    json arr = json::array();
+    for (const auto& entry : bars) {
+        json j{{"bar", entry.bar}};
+        if (entry.label) j["label"] = *entry.label;
+        if (entry.duration) j["duration"] = beat_to_json(*entry.duration);
+        if (entry.upbeat) j["upbeat"] = true;
+        arr.push_back(std::move(j));
+    }
+    return arr;
+}
+
+std::vector<BarEntry> bar_map_from_json(const json& arr) {
+    std::vector<BarEntry> bars;
+    for (const auto& j : arr) {
+        BarEntry entry;
+        entry.bar = detail::checked_integer<std::uint32_t>(j.at("bar"), "bar-map bar");
+        if (j.contains("label")) entry.label = j.at("label").get<std::string>();
+        if (j.contains("duration")) entry.duration = beat_from_json(j.at("duration"));
+        entry.upbeat = j.value("upbeat", false);
+        bars.push_back(std::move(entry));
+    }
+    return bars;
+}
+
 TimeSignatureMap time_map_from_json(const json& arr) {
     TimeSignatureMap tm;
     for (const auto& j : arr) {
@@ -1249,6 +1274,7 @@ nlohmann::json score_to_json(const Score& score) {
     j["tempo_map"] = tempo_map_to_json(score.tempo_map);
     j["key_map"] = key_map_to_json(score.key_map);
     j["time_map"] = time_map_to_json(score.time_map);
+    if (!score.time_map.bars.empty()) j["bar_map"] = bar_map_to_json(score.time_map.bars);
 
     // Section map
     json sections = json::array();
@@ -1387,6 +1413,8 @@ Result<Score> score_from_json(const nlohmann::json& j) {
         score.tempo_map = tempo_map_from_json(j.at("tempo_map"));
         score.key_map = key_map_from_json(j.at("key_map"), version);
         score.time_map = time_map_from_json(j.at("time_map"));
+        // Schema 10. Older documents have only ordinary bars, so its absence loses nothing.
+        if (j.contains("bar_map")) score.time_map.bars = bar_map_from_json(j.at("bar_map"));
 
         // Section map
         if (j.contains("section_map")) {

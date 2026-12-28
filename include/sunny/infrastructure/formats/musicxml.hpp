@@ -6,12 +6,19 @@
  * Reads and writes MusicXML (score-partwise) using pugixml.
  * Preserves enharmonic spelling through SpelledPitch.
  *
+ * The reader keeps the timeline of a score: every note has its onset, voice and
+ * staff, so backup, forward, several attributes elements in a bar, more than one
+ * staff, ties, grace and cue notes and time-modification can all be read. The
+ * writer and the NoteEvent adapters keep a narrower sequential contract and
+ * reject those states.
+ *
  * Invariants:
  * - parse_musicxml ∘ write_musicxml = identity for notes, traditional keys,
- *   and time signatures in this low-level profile
+ *   and time signatures in the sequential profile
  * - SpelledPitch enharmonic spelling is preserved through round-trip
- * - source divisions declarations are normalized into exact Beat durations;
- *   they are encoding-local state rather than a public score property
+ * - source divisions declarations are normalized into exact Beat durations in
+ *   document order; they are encoding-local state rather than a score property
+ * - an absent <mode> stays absent: no tonic or mode family is assumed
  * - one non-stacked harmony chord per <harmony> is retained at an exact
  *   measure-local offset; root-or-numeral, kind, bass, inversion, and ordered
  *   integer-semitone degree operations are represented explicitly
@@ -21,18 +28,22 @@
  * - flat NoteEvent adapters accept one sequential part, preserve rests/gaps
  *   and equal-duration chords, and reject overlap or discarded attack/release
  *   velocity state
+ * - musical content the reader does not keep is counted by element
  * - non-traditional key-step/key-alter signatures are rejected because this
  *   compact model does not store their explicit diatonic alteration sequence
- * - harmony function/stacking/frame/multi-staff constructs, fractional
- *   harmony alterations, and unretained harmony attributes are rejected
+ * - harmony function/stacking/frame constructs, harmony on a staff other than
+ *   the first, fractional harmony alterations, and unretained harmony
+ *   attributes are rejected
  * - integer divisions/durations and integer pitch alterations only; MusicXML
  *   decimal timing, microtones, additive/composite metre, string voice labels,
- *   non-numeric measure labels, cursor backup/forward, multi-staff, grace/cue,
- *   unpitched, and transposition constructs are rejected rather than defaulted
+ *   mid-bar key or time changes, unpitched notes, chords of unequal duration
+ *   and transposition are rejected rather than defaulted
  */
 
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -52,6 +63,25 @@ struct MusicXmlNote {
     bool is_rest = false;
     bool is_chord = false; ///< part of a chord (not the first note)
     int voice = 1;
+    /// Start within the measure; absent where the note follows the previous one.
+    std::optional<sunny::core::Beat> onset{};
+    int staff = 1;          ///< 1 is the top staff
+    bool tie_start = false; ///< <tie type="start">
+    bool tie_stop = false;  ///< <tie type="stop">
+    bool grace = false;     ///< Takes no time; its duration is zero
+    bool cue = false;       ///< Silent, but takes its duration
+    bool visible = true;    ///< False for print-object="no"
+    /// time-modification: actual notes in the time of normal notes
+    std::optional<std::pair<int, int>> time_modification{};
+};
+
+/** A clef stated at a point within a measure. */
+struct MusicXmlClef {
+    sunny::core::Beat offset{};
+    int staff = 1;
+    std::string sign;
+    int line = 0; ///< Zero where not stated
+    int octave_change = 0;
 };
 
 /** One exact, measure-local harmony point in the compact profile. */
@@ -62,7 +92,7 @@ struct MusicXmlHarmony {
 
 /// A single measure
 struct MusicXmlMeasure {
-    int number;
+    int number = 0; ///< Zero where the source label is not a number
     std::vector<MusicXmlNote> notes;
     std::vector<MusicXmlHarmony> harmonies;
     std::optional<std::pair<int, int>> time_signature; ///< if changes
@@ -76,6 +106,9 @@ struct MusicXmlMeasure {
     // element verbatim from MusicXML's closed mode vocabulary.
     std::optional<int> key_fifths;
     std::optional<std::string> key_mode;
+    std::string label{};        ///< Source number; the writer prefers it to `number`
+    sunny::core::Beat extent{}; ///< Furthest point reached by notes and cursor moves
+    std::vector<MusicXmlClef> clefs{};
 };
 
 /// A single part
@@ -83,16 +116,28 @@ struct MusicXmlPart {
     std::string id;
     std::string name;
     std::vector<MusicXmlMeasure> measures;
+    int staves = 1;
 };
 
 /// A MusicXML score
 struct MusicXmlScore {
     std::string title;
     std::vector<MusicXmlPart> parts;
+    /// Source content the reader does not keep, counted by element
+    std::map<std::string, std::uint64_t> unretained{};
 };
 
-/// Parse MusicXML (score-partwise) from string
-[[nodiscard]] sunny::core::Result<MusicXmlScore> parse_musicxml(std::string_view xml);
+/** Why and where a source was refused. A field that does not apply is empty. */
+struct MusicXmlDiagnostic {
+    std::string reason;
+    std::string part;    ///< Part id
+    std::string measure; ///< Source measure number
+    std::string element;
+};
+
+/// Parse MusicXML (score-partwise) from string. A refusal fills `diagnostic`.
+[[nodiscard]] sunny::core::Result<MusicXmlScore>
+parse_musicxml(std::string_view xml, MusicXmlDiagnostic* diagnostic = nullptr);
 
 /// Serialise to MusicXML string
 [[nodiscard]] sunny::core::Result<std::string> write_musicxml(const MusicXmlScore& score);

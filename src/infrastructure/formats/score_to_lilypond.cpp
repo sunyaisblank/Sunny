@@ -366,10 +366,9 @@ Result<ScoreTimeline> make_timeline(const Score& score) {
                     longest = std::max(longest, event.duration());
                 }
             }
-            const auto length =
-                measure.local_time.value_or(time_at_bar(score.time_map, measure.bar_number))
-                    .measure_duration();
-            const auto end = checked_add(start, length);
+            const auto length = measure_duration(score.time_map, measure);
+            if (!length) return std::unexpected(length.error());
+            const auto end = checked_add(start, *length);
             if (!end) return std::unexpected(end.error());
             start = *end;
         }
@@ -1917,7 +1916,9 @@ void emit_lyric_anchor(std::ostringstream& out,
             measure.local_time.value_or(time_at_bar(score.time_map, measure.bar_number));
         const auto* voice = find_staff_voice(measure, staff_index, voice_index);
         if (!voice) {
-            emit_spacer(out, signature.measure_duration());
+            emit_spacer(
+                out,
+                measure_duration(score.time_map, measure).value_or(signature.measure_duration()));
             out << "| ";
             continue;
         }
@@ -2160,6 +2161,7 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
             std::string_view lead_style = ONE_VOICE;
             KeySignature prev_key = first_key;
             TimeSignature prev_ts = first_ts;
+            bool irregular = false;
 
             for (const auto& measure : part.measures) {
                 const std::uint32_t bar = measure.bar_number;
@@ -2186,7 +2188,14 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
                 }
                 prev_ts = current_ts;
 
-                const Beat measure_dur = current_ts.measure_duration();
+                const Beat measure_dur = measure_duration(score.time_map, measure)
+                                             .value_or(current_ts.measure_duration());
+                // A pickup or other bar of its own length, and the return from one.
+                const bool own_length = measure_dur != current_ts.measure_duration();
+                if (own_length || irregular)
+                    out << "\\set Timing.measureLength = #(ly:make-moment "
+                        << measure_dur.numerator() << "/" << measure_dur.denominator() << ") ";
+                irregular = own_length;
                 const auto lead_voice =
                     lead == lanes.end() ? std::nullopt : std::optional{lead->voice_index};
                 const auto* voice = lead_voice ? find_voice(measure, *lead_voice) : nullptr;
@@ -2228,7 +2237,7 @@ Result<LilyPondCompilationResult> compile_score_to_lilypond(const Score& score) 
                         out,
                         measure,
                         find_voice(measure, lane->voice_index),
-                        time.measure_duration(),
+                        measure_duration(score.time_map, measure).value_or(time.measure_duration()),
                         plan->timeline.grace_at(pi, ScoreTime{measure.bar_number, Beat::zero()}),
                         var_name,
                         current_staff,

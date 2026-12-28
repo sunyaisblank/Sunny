@@ -1124,7 +1124,7 @@ TEST_CASE("schema nine persists every typed identity reservation canonically",
     score.identity_reservations.beams.insert(BeamGroupId{17});
     const auto expected = collect_score_identities(score);
     auto encoded = score_to_json(score);
-    REQUIRE(encoded["schema_version"] == 9);
+    REQUIRE(encoded["schema_version"] == SCORE_IR_SCHEMA_VERSION);
     REQUIRE(encoded["identity_reservations"]["sections"] == nlohmann::json::array({17, 200}));
     auto restored = score_from_json(encoded);
     REQUIRE(restored);
@@ -1173,4 +1173,28 @@ TEST_CASE("legacy identity migration records represented IDs and preserves posit
         REQUIRE(migrated);
         REQUIRE(migrated->identity_reservations == live);
     }
+}
+
+TEST_CASE("schema ten persists exceptional bars and older documents have none",
+          "[score-ir][serialisation][bars]") {
+    const auto ordinary = make_serialisation_score();
+    auto encoded = score_to_json(ordinary);
+    CHECK_FALSE(encoded.contains("bar_map"));
+    encoded["schema_version"] = 9;
+    const auto migrated = score_from_json(encoded);
+    REQUIRE(migrated);
+    CHECK(migrated->time_map.bars.empty());
+
+    auto labelled = ordinary;
+    labelled.time_map.bars.push_back({1, "0", std::nullopt, false});
+    const auto written = score_to_json(labelled);
+    REQUIRE(written.at("bar_map").size() == 1);
+    CHECK(written.at("bar_map")[0].at("label") == "0");
+    const auto restored = score_from_json(written);
+    REQUIRE(restored);
+    CHECK(restored->time_map.bars == labelled.time_map.bars);
+
+    auto outside = written;
+    outside["bar_map"][0]["bar"] = 1000;
+    CHECK_FALSE(score_from_json(outside));
 }

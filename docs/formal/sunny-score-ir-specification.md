@@ -302,6 +302,22 @@ The TempoMap's `beat_unit` field (§2.3) resolves this ambiguity by explicitly s
 
 **Invariant**: At least one entry at bar 1.
 
+**Exceptional bars.** The map also lists, ordered by position and at most once each, the bars
+whose printed number or length differs from what their position and time signature give:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `bar` | `u32` | 1-indexed position in the score |
+| `label` | `Option<String>` | Source bar number where it is not the position, such as `0` or `X1` |
+| `duration` | `Option<Beat>` | Actual length where it is not the signature's: a pickup, a split bar, an irregular or overfull bar |
+| `upbeat` | `bool` | The content ends on the metre's last pulse rather than starting on its downbeat |
+
+Bars are always addressed by position, 1 to `total_bars`; a label is presentation only. The
+*length of a bar* is its `duration` where present and the signature's duration otherwise, and every
+absolute position, measure invariant and target compiler uses that length. For an `upbeat` bar
+shorter than its metre, metrical position is the offset plus the missing length, so a pickup carries
+no downbeat. Inserting and deleting bars moves each entry with its bar; an inserted bar is ordinary.
+
 ### 2.6 SectionMap
 
 **Definition 2.6.1**. The *SectionMap* annotates the formal structure of the work as a hierarchical set of labelled time spans.
@@ -546,8 +562,8 @@ Change because the file contains no corresponding Score articulation identity.
 **Invariants**:
 - Measures in each Part are stored in strict score order and `measures[i].bar_number == i + 1`.
 - `voices` is non-empty (at minimum, one voice containing rests).
-- Positive-duration NoteGroup/Rest intervals explicitly tile the measure duration derived from the
-  active time signature. Construction/mutation workflows materialise rests; validation does not
+- Positive-duration NoteGroup/Rest intervals explicitly tile the measure duration: that of
+  `local_time` where present, otherwise the length of the bar (§2.5). Construction/mutation workflows materialise rests; validation does not
   invent implicit rests for a malformed stored document.
 
 A local time signature is Part-specific notation and measure structure. MusicXML and LilyPond can
@@ -1631,6 +1647,9 @@ The implemented Score-to-MIDI behaviours are:
 
 ### 9.3 MidiCompiler
 
+Note times are exact in a score with exceptional bar lengths (§2.5), but SMF and Live derive bar
+lines from time signatures. Both compilers report the number of such bars as a diagnostic.
+
 **Definition 9.3.1**. The implemented *MidiCompiler* produces a deterministic `CompiledMidi` event model. The C++ API returns that type and `score_compile_to_midi` returns its JSON representation; it does not return `.mid` file bytes. `score_export_midi` uses the infrastructure SMF reader/writer to return actual type-0 file bytes as base64, with the same compilation loss report; its PPQ domain is 1–32767, while the event model admits 1–65535.
 
 Each note event retains both its requested MIDI channel and its source `PartId`. The Ableton compiler routes by `PartId`, so two parts that share a MIDI channel still deploy to separate tracks without duplicating or exchanging notes.
@@ -1816,6 +1835,8 @@ tuning definition and a compilation diagnostic while notation pitch remains pres
 The current notation profile also has no admitted release-velocity carrier. Every non-default
 Score value therefore remains visible as a location-aware compilation diagnostic; it is not
 reinterpreted as MusicXML playback metadata.
+A measure carries its bar's source label, or its position where there is none, and
+`implicit="yes"` when it is shorter than its metre.
 MusicXML numbers octaves 0 to 9. A Score with a written pitch outside them returns
 `TargetValueUnrepresentable`.
 Characters that XML 1.0 cannot carry (most C0 controls, U+FFFE and U+FFFF) become U+FFFD in the
@@ -1993,6 +2014,9 @@ retain the conventional summed numerator.
 
 **Definition 9.7.1**. The *LilyPondCompiler* produces LilyPond input files (.ly) for engraving-quality PDF score generation.
 
+A bar whose length is not its metre's sets `Timing.measureLength` for that bar, and the next
+ordinary bar restores it, so bar checks and bar lines follow the Score.
+
 The compilation maps the Score IR hierarchy to LilyPond 2.24 textual music notation. For the
 properties covered below, the target boundary has three dispositions: a lossless native construct;
 a visible textual construct plus a compilation diagnostic when LilyPond lacks the required
@@ -2116,6 +2140,7 @@ Validation produces a list of diagnostics, each classified by severity:
 | S26 | Error | Lyrics are first-note onset metadata with canonical unique verses; every verse lane has closed word chains and each melisma spans a later ordinary NoteGroup |
 | S27 | Error | Every Section node has a nonempty label, a non-empty in-score half-open span, and an in-domain optional FormFunction; empty or partial SectionMaps remain valid |
 | S28 | Error | ScoreTuning has an in-domain reference index, finite positive reference frequency, exactly 128 finite cent positions, zero at the reference index, and a finite positive derived frequency for every note |
+| S29 | Error | Exceptional-bar entries (§2.5) have ascending in-score positions, one per bar, a non-empty label and a positive length |
 
 ### 10.3 Musical Validation Rules
 
@@ -2488,7 +2513,7 @@ The implemented Score IR format is a single versioned JSON document for human re
 ### 13.2 Versioning
 
 The serialisation format includes a schema version number. The current library writes schema
-version 9 and accepts versions 1 through 9, applying its version-specific defaults while loading
+version 10 and accepts versions 1 through 10, applying its version-specific defaults while loading
 older documents. Schema versions 1–3 used one optional unstructured `lyric` string; loading
 migrates it to verse 1, `Single`, without an extender. Version 4 writes the structured `lyrics`
 array and persists the owned key-mode `name` and non-semantic `description`; an older key payload
@@ -2515,6 +2540,9 @@ one canonical encoding. Versions 1–8 without this metadata migrate by reservin
 represented in the loaded document: unavailable historical deletions cannot be reconstructed, and
 no ranges beneath an imported maximum are invented. A legacy-labelled file carrying explicit
 reservation metadata preserves and validates it, then unions actual IDs.
+Version 10 adds the optional `bar_map` array of exceptional bars (§2.5), omitted when empty.
+Versions 1–9 have only ordinary bars, so their absence migrates to an empty list; a
+legacy-labelled document already carrying one preserves and validates it.
 Missing, zero, or future versions are rejected explicitly; clients must not assume that an
 older runtime can read a newer document.
 

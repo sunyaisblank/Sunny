@@ -82,7 +82,7 @@ std::optional<Beat> global_measure_duration(const Score& score, std::uint32_t ba
         active = &entry;
     }
     if (!active) return std::nullopt;
-    auto duration = checked_measure_duration(active->time_signature);
+    auto duration = bar_duration(score.time_map, bar);
     return duration ? std::optional<Beat>{*duration} : std::nullopt;
 }
 
@@ -103,12 +103,8 @@ std::optional<Beat>
 scoped_part_measure_duration(const Score& score, const Part& part, std::uint32_t bar) {
     if (bar < 1 || bar > score.metadata.total_bars || bar > part.measures.size())
         return std::nullopt;
-    const auto& measure = part.measures[bar - 1];
-    if (measure.local_time) {
-        auto duration = checked_measure_duration(*measure.local_time);
-        return duration ? std::optional<Beat>{*duration} : std::nullopt;
-    }
-    return global_measure_duration(score, bar);
+    const auto duration = measure_duration(score.time_map, part.measures[bar - 1]);
+    return duration ? std::optional<Beat>{*duration} : std::nullopt;
 }
 
 bool valid_scoped_part_point(const Score& score,
@@ -159,10 +155,8 @@ void validate_s2(const Score& score, std::vector<Diagnostic>& out) {
             }
             if (!ts_entry) continue;
 
-            auto expected_result = checked_measure_duration(
-                measure.local_time ? *measure.local_time : ts_entry->time_signature);
-            if (!expected_result)
-                continue; // Defensive compatibility guard; construction makes this unreachable.
+            auto expected_result = measure_duration(score.time_map, measure);
+            if (!expected_result) continue; // S29 reports a bar without a positive length.
             const Beat expected = *expected_result;
 
             for (const auto& voice : measure.voices) {
@@ -2235,19 +2229,7 @@ void validate_s19(const Score& score, std::vector<Diagnostic>& out) {
 std::optional<Beat> part_measure_duration(const Score& score, const Part& part, std::uint32_t bar) {
     if (bar < 1 || bar > score.metadata.total_bars || bar > part.measures.size())
         return std::nullopt;
-    const auto& measure = part.measures[bar - 1];
-    if (measure.local_time) {
-        auto duration = checked_measure_duration(*measure.local_time);
-        return duration ? std::optional<Beat>{*duration} : std::nullopt;
-    }
-
-    const TimeSignatureEntry* active = nullptr;
-    for (const auto& entry : score.time_map) {
-        if (entry.bar > bar) break;
-        active = &entry;
-    }
-    if (!active) return std::nullopt;
-    auto duration = checked_measure_duration(active->time_signature);
+    const auto duration = measure_duration(score.time_map, part.measures[bar - 1]);
     return duration ? std::optional<Beat>{*duration} : std::nullopt;
 }
 
@@ -3122,6 +3104,28 @@ void sort_diagnostics(std::vector<Diagnostic>& diags) {
 // Public API
 // =============================================================================
 
+// =============================================================================
+// S29: Exceptional-bar entries
+// =============================================================================
+
+void validate_s29(const Score& score, std::vector<Diagnostic>& out) {
+    std::uint32_t previous = 0;
+    for (const auto& entry : score.time_map.bars) {
+        if (entry.bar <= previous || entry.bar > score.metadata.total_bars ||
+            (entry.label && entry.label->empty()) ||
+            (entry.duration && *entry.duration <= Beat::zero())) {
+            out.push_back(make_diagnostic(
+                ValidationSeverity::Error,
+                "S29",
+                "Bar entries require ascending in-score positions, one per bar, with a non-empty "
+                "label and a positive length",
+                ErrorCode::TimeMapGap,
+                ScoreTime{entry.bar, Beat::zero()}));
+        }
+        previous = entry.bar;
+    }
+}
+
 std::vector<Diagnostic> validate_structural(const Score& score) {
     std::vector<Diagnostic> diags;
 
@@ -3161,6 +3165,7 @@ std::vector<Diagnostic> validate_structural(const Score& score) {
     validate_s26(score, diags);
     validate_s27(score, diags);
     validate_s28(score, diags);
+    validate_s29(score, diags);
 
     sort_diagnostics(diags);
     return diags;

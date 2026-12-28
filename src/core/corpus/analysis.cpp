@@ -449,6 +449,8 @@ Result<MelodicAnalysisRecord> melodic_from_notes(const AnalysisNotes& notes) {
 }
 
 struct MetricalContext {
+    /// How far into its metre a pickup bar begins, by bar number.
+    std::map<std::uint32_t, Beat> leads;
     std::vector<Beat> downbeats;
     std::map<PartId, std::vector<Beat>> group_starts;
     std::map<std::pair<PartId, std::uint32_t>, TimeSignature> metres;
@@ -471,7 +473,23 @@ Result<MetricalContext> metrical_context(const Score& score) {
         auto end = score_time_to_absolute_beat({bar + 1, Beat::zero()}, score.time_map);
         if (!start) return std::unexpected(start.error());
         if (!end) return std::unexpected(end.error());
-        result.downbeats.push_back(*start);
+        // A pickup's content ends on the metre's last pulse, so its metre began
+        // before the bar did and the bar opens on no downbeat.
+        const auto* bar_entry = find_bar_entry(score.time_map, bar);
+        auto length = checked_sub(*end, *start);
+        if (!length) return std::unexpected(length.error());
+        Beat lead = Beat::zero();
+        if (bar_entry && bar_entry->upbeat && *length < global.measure_duration()) {
+            auto missing = checked_sub(global.measure_duration(), *length);
+            if (!missing) return std::unexpected(missing.error());
+            lead = *missing;
+        }
+        if (lead == Beat::zero())
+            result.downbeats.push_back(*start);
+        else
+            result.leads.emplace(bar, lead);
+        auto origin = checked_sub(*start, lead);
+        if (!origin) return std::unexpected(origin.error());
         for (const auto& part : score.parts) {
             const auto& local = part.measures[bar - 1].local_time;
             const auto& metre = local ? *local : global;
@@ -479,11 +497,12 @@ Result<MetricalContext> metrical_context(const Score& score) {
             int pulse = 0;
             for (const int group : metre.groups()) {
                 if (pulse > 0) {
-                    auto boundary = checked_add(*start, Beat{pulse, metre.denominator()});
+                    auto boundary = checked_add(*origin, Beat{pulse, metre.denominator()});
                     if (!boundary) return std::unexpected(boundary.error());
                     // Score's global bar frame owns the next downbeat. Local
                     // grouping affects pulses represented inside that frame.
-                    if (*boundary < *end) result.group_starts[part.id].push_back(*boundary);
+                    if (*boundary > *start && *boundary < *end)
+                        result.group_starts[part.id].push_back(*boundary);
                 }
                 pulse += group;
             }
@@ -498,10 +517,14 @@ Result<bool> is_metrically_syncopating(const SymbolicNoteSpan& note,
     const auto found = context.metres.find({note.part_id, note.source_position.bar});
     if (found == context.metres.end()) return std::unexpected(ErrorCode::InvalidMutation);
     const auto& metre = found->second;
-    auto pulses = checked_mul(note.source_position.beat, Beat{metre.denominator(), 1});
+    const auto lead = context.leads.find(note.source_position.bar);
+    const auto in_metre = checked_add(note.source_position.beat,
+                                      lead == context.leads.end() ? Beat::zero() : lead->second);
+    if (!in_metre) return std::unexpected(in_metre.error());
+    auto pulses = checked_mul(*in_metre, Beat{metre.denominator(), 1});
     if (!pulses) return std::unexpected(pulses.error());
     int strength = 0;
-    if (note.source_position.beat == Beat::zero())
+    if (*in_metre == Beat::zero())
         strength = 3;
     else if (pulses->denominator() == 1) {
         strength = 1;
@@ -530,7 +553,7 @@ Result<bool> is_metrically_syncopating(const SymbolicNoteSpan& note,
         const auto next_pulse = pulses->numerator() / pulses->denominator() + 1;
         const Beat offset{next_pulse, metre.denominator()};
         if (offset < metre.measure_duration()) {
-            auto bar_start = checked_sub(note.start, note.source_position.beat);
+            auto bar_start = checked_sub(note.start, *in_metre);
             if (!bar_start) return std::unexpected(bar_start.error());
             auto next = checked_add(*bar_start, offset);
             if (!next) return std::unexpected(next.error());

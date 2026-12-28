@@ -44,23 +44,9 @@ bool is_live_time_signature(const TimeSignature& signature) {
 
 /// Compute the total score length in ticks for clip duration
 std::int64_t score_length_ticks(const Score& score, int ppq) {
-    // Sum measure durations
-    Beat total = Beat::zero();
-    for (const auto& ts_entry : score.time_map) {
-        // Each time signature entry governs from its bar until the next entry
-        Beat measure_dur = ts_entry.time_signature.measure_duration();
-        std::uint32_t next_bar = score.metadata.total_bars + 1;
-        for (const auto& other : score.time_map) {
-            if (other.bar > ts_entry.bar && other.bar < next_bar) {
-                next_bar = other.bar;
-            }
-        }
-        std::uint32_t bar_count = next_bar - ts_entry.bar;
-        // multiply measure_dur by bar_count
-        total = total + Beat{measure_dur.numerator() * static_cast<int64_t>(bar_count),
-                             measure_dur.denominator()};
-    }
-    return absolute_beat_to_tick(total, ppq);
+    const auto total = score_time_to_absolute_beat(
+        ScoreTime{score.metadata.total_bars + 1, Beat::zero()}, score.time_map);
+    return absolute_beat_to_tick(total.value_or(Beat::zero()), ppq);
 }
 
 /// Convert tick to Ableton beat position (Ableton uses quarter notes)
@@ -428,6 +414,13 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
             }
         }
     }
+    if (const auto irregular = std::ranges::count_if(
+            score.time_map.bars, [](const BarEntry& entry) { return entry.duration.has_value(); });
+        irregular != 0)
+        result.warnings.push_back(
+            std::to_string(irregular) +
+            " bar(s) differ in length from their time signature: note times are exact, but Live's "
+            "bar lines do not follow these bars");
     if (local_time_signatures != 0)
         result.warnings.push_back(
             std::to_string(local_time_signatures) +

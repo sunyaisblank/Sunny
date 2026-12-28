@@ -165,6 +165,7 @@ target_sources(
         infrastructure/ableton/transport_test.cpp
         infrastructure/compilation_workflows_test.cpp
         infrastructure/corpus/ingestion_test.cpp
+        infrastructure/corpus/musicxml_timeline_test.cpp
         infrastructure/formats/abc_test.cpp
         infrastructure/formats/ableton_project_test.cpp
         infrastructure/formats/ableton_mix_test.cpp

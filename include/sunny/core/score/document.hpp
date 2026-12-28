@@ -746,8 +746,31 @@ using TempoMap = std::vector<TempoEvent>;
 /// KeySignatureMap: ordered by position; at least one entry at bar 1
 using KeySignatureMap = std::vector<KeySignatureEntry>;
 
-/// TimeSignatureMap: ordered by bar; at least one entry at bar 1
-using TimeSignatureMap = std::vector<TimeSignatureEntry>;
+/**
+ * @brief A bar whose printed number or length differs from its position and time signature
+ */
+struct BarEntry {
+    std::uint32_t bar = 0;            ///< 1-indexed position
+    std::optional<std::string> label; ///< Source bar number where it is not the position
+    std::optional<Beat> duration;     ///< Actual length where the bar is not as long as its metre
+    /// The content ends on the metre's last pulse, as in a pickup bar, rather than
+    /// starting on its downbeat. Only a bar shorter than its metre is affected.
+    bool upbeat = false;
+
+    [[nodiscard]] bool operator==(const BarEntry&) const = default;
+};
+
+/**
+ * @brief TimeSignature entries ordered by bar, with at least one at bar 1
+ *
+ * `bars` lists the exceptional bars, ordered by position with at most one entry
+ * each. It belongs to this map because the length of every bar, and so every
+ * absolute position, depends on both.
+ */
+struct TimeSignatureMap : std::vector<TimeSignatureEntry> {
+    using std::vector<TimeSignatureEntry>::vector;
+    std::vector<BarEntry> bars;
+};
 
 /// SectionMap: tree of ScoreSections covering entire score duration
 using SectionMap = std::vector<ScoreSection>;

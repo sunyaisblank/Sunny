@@ -890,7 +890,13 @@ TEST_CASE("marks at the Score end change neither re-ingested music nor its analy
         last.push_back(Event{EventId{900002 + static_cast<std::uint64_t>(type)}, end, mark});
     }
     REQUIRE(is_compilable(marked));
-    CHECK(ingest(marked) == ingest(plain));
+    // The marks are not carried, so the loss record names them; nothing else differs.
+    auto with_marks = ingest(marked);
+    auto without_marks = ingest(plain);
+    CHECK(with_marks.at("ingestion_confidence") != without_marks.at("ingestion_confidence"));
+    with_marks.erase("ingestion_confidence");
+    without_marks.erase("ingestion_confidence");
+    CHECK(with_marks == without_marks);
 
     const auto analysed = analyze_score(marked);
     const auto expected = analyze_score(plain);
@@ -1029,7 +1035,7 @@ TEST_CASE("MusicXML ingestion rejects a harmony point at the measure endpoint",
     CHECK(ingested.error() == ErrorCode::IngestionFailed);
 }
 
-TEST_CASE("MusicXML ingestion rejects an event that cannot tile its declared measure",
+TEST_CASE("MusicXML ingestion gives an overfull measure its actual length",
           "[corpus-ir][ingestion][musicxml][trust-boundary]") {
     MusicXmlScore source;
     MusicXmlPart part;
@@ -1045,8 +1051,12 @@ TEST_CASE("MusicXML ingestion rejects an event that cannot tile its declared mea
     REQUIRE(xml.has_value());
 
     const auto ingested = ingest_musicxml(*xml, IngestedWorkId{208}, IngestionOptions{});
-    REQUIRE_FALSE(ingested.has_value());
-    CHECK(ingested.error() == ErrorCode::IngestionFailed);
+    REQUIRE(ingested.has_value());
+    REQUIRE(ingested->score.has_value());
+    const auto& bars = ingested->score->time_map.bars;
+    REQUIRE(bars.size() == 1);
+    CHECK(bars[0] == BarEntry{1, std::nullopt, Beat{5, 4}, false});
+    CHECK(is_compilable(*ingested->score));
 }
 
 TEST_CASE("MusicXML ingestion preserves global metre and modal-key changes",
@@ -1116,7 +1126,7 @@ TEST_CASE("MusicXML corpus profile rejects divergent per-part metre",
     CHECK(ingested.error() == ErrorCode::IngestionFailed);
 }
 
-TEST_CASE("MusicXML corpus profile rejects measure labels it cannot retain",
+TEST_CASE("MusicXML ingestion retains a measure number that is not its position",
           "[corpus-ir][ingestion][musicxml][trust-boundary]") {
     MusicXmlScore source;
     MusicXmlPart part;
@@ -1132,8 +1142,11 @@ TEST_CASE("MusicXML corpus profile rejects measure labels it cannot retain",
     REQUIRE(xml.has_value());
 
     const auto ingested = ingest_musicxml(*xml, IngestedWorkId{214}, IngestionOptions{});
-    REQUIRE_FALSE(ingested.has_value());
-    CHECK(ingested.error() == ErrorCode::IngestionFailed);
+    REQUIRE(ingested.has_value());
+    REQUIRE(ingested->score.has_value());
+    const auto& bars = ingested->score->time_map.bars;
+    REQUIRE(bars.size() == 1);
+    CHECK(bars[0] == BarEntry{1, "0", std::nullopt, false});
 }
 
 // =============================================================================

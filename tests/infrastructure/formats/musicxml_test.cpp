@@ -382,8 +382,6 @@ TEST_CASE("MusicXML low-level key profile rejects unrepresentable or contradicto
 TEST_CASE("MusicXML compact reader rejects values outside its exact numeric and timing profile",
           "[musicxml][format][trust-boundary]") {
     const std::vector<std::pair<std::string, std::string>> cases = {
-        {"non-numeric measure label",
-         replace_once(SINGLE_NOTE_XML, "measure number=\"1\"", "measure number=\"X1\"")},
         {"decimal divisions",
          replace_once(SINGLE_NOTE_XML, "<divisions>1</divisions>", "<divisions>1.5</divisions>")},
         {"missing initial divisions",
@@ -396,9 +394,6 @@ TEST_CASE("MusicXML compact reader rejects values outside its exact numeric and 
         {"string voice", replace_once(SINGLE_NOTE_XML, "<voice>1</voice>", "<voice>upper</voice>")},
         {"decimal duration",
          replace_once(SINGLE_NOTE_XML, "<duration>1</duration>", "<duration>0.5</duration>")},
-        {"cursor backup",
-         replace_once(
-             SINGLE_NOTE_XML, "</note>", "</note><backup><duration>1</duration></backup>")},
         {"unpitched note",
          replace_once(SINGLE_NOTE_XML,
                       "<pitch><step>C</step><octave>4</octave></pitch>",

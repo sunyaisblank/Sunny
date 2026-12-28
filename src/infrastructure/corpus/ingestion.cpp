@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -18,6 +19,7 @@
 #include <sunny/core/pitch/spelled_pitch.hpp>
 #include <sunny/core/scale/definitions.hpp>
 #include <sunny/core/score/time.hpp>
+#include <sunny/core/score/validation.hpp>
 #include <sunny/core/score/workflows.hpp>
 #include <sunny/infrastructure/corpus/ingestion.hpp>
 #include <sunny/infrastructure/formats/midi_file.hpp>
@@ -952,225 +954,546 @@ Result<IngestedWork> ingest_midi(std::span<const std::uint8_t> midi_data,
 // MusicXML Ingestion
 // =========================================================================
 
+namespace {
+
+/// The correlation of a pitch-class histogram with one major or minor key.
+float key_correlation(const std::array<std::uint32_t, 12>& histogram, int tonic, bool minor) {
+    std::array<float, 12> observed{};
+    std::array<float, 12> profile{};
+    for (int i = 0; i < 12; ++i) {
+        observed[i] = static_cast<float>(histogram[i]);
+        profile[(i + tonic) % 12] = (minor ? KK_MINOR : KK_MAJOR)[i];
+    }
+    return pearson12(observed, profile);
+}
+
+/// A key signature as the source states it: the mode may be absent.
+struct StatedKey {
+    int fifths = 0;
+    std::optional<std::string> mode;
+
+    bool operator==(const StatedKey&) const = default;
+};
+
+/// Losses of one MusicXML import, counted by what was lost.
+struct MusicXmlLosses {
+    std::uint64_t grace_notes = 0;
+    std::uint64_t cue_notes = 0;
+    std::uint64_t tie_starts = 0;
+    std::uint64_t tie_stops = 0;
+    std::uint64_t moved_staff = 0;
+    std::uint64_t clef_changes = 0;
+    std::uint64_t clef_shapes = 0;
+    std::uint64_t ungrouped_tuplet_notes = 0;
+};
+
+std::optional<Clef> score_clef(const MusicXmlClef& clef) {
+    const auto at = [&](int line) { return clef.line == line || clef.line == 0; };
+    if (clef.sign == "G" && at(2)) return Clef::Treble;
+    if (clef.sign == "F" && at(4)) return Clef::Bass;
+    if (clef.sign == "C" && at(3)) return Clef::Alto;
+    if (clef.sign == "C" && clef.line == 4) return Clef::Tenor;
+    if (clef.sign == "percussion") return Clef::Percussion;
+    if (clef.sign == "TAB") return Clef::Tab;
+    return std::nullopt;
+}
+
+/// Staff count and opening clefs of a Part, from its staves, notes and clefs.
+void read_staves(const MusicXmlPart& source, PartDefinition& definition, MusicXmlLosses& losses) {
+    int staves = source.staves;
+    for (const auto& measure : source.measures) {
+        for (const auto& note : measure.notes)
+            staves = std::max(staves, note.staff);
+        for (const auto& clef : measure.clefs)
+            staves = std::max(staves, clef.staff);
+    }
+    std::vector<std::optional<Clef>> opening(static_cast<std::size_t>(staves));
+    std::vector<std::optional<std::string>> current(static_cast<std::size_t>(staves));
+    for (std::size_t bar = 0; bar < source.measures.size(); ++bar) {
+        for (const auto& clef : source.measures[bar].clefs) {
+            const auto staff = static_cast<std::size_t>(clef.staff - 1);
+            const auto shape =
+                clef.sign + std::to_string(clef.line) + "/" + std::to_string(clef.octave_change);
+            if (current[staff] == shape) continue;
+            current[staff] = shape;
+            const auto known = score_clef(clef);
+            if (!known || clef.octave_change != 0) ++losses.clef_shapes;
+            if (bar == 0 && clef.offset == Beat::zero())
+                opening[staff] = known;
+            else
+                ++losses.clef_changes;
+        }
+    }
+    definition.staff_count = static_cast<std::uint8_t>(staves);
+    definition.clef = opening.front().value_or(Clef::Treble);
+    if (staves > 1)
+        for (const auto clef : opening)
+            definition.staff_clefs.push_back(clef.value_or(Clef::Treble));
+}
+
+/// Bracket each complete run of one tuplet ratio. A run is complete when its
+/// sounding length holds the ratio's normal count of one binary note value no
+/// shorter than the shortest value written in it.
+void group_tuplets(std::vector<Event>& events,
+                   const std::map<std::uint64_t, std::pair<int, int>>& ratios,
+                   std::uint64_t& next_tuplet,
+                   MusicXmlLosses& losses) {
+    std::vector<std::size_t> run;
+    std::pair<int, int> ratio{};
+    Beat sounding = Beat::zero();
+    std::optional<Beat> shortest;
+    const auto abandon = [&]() {
+        for (const auto index : run)
+            if (const auto* group = events[index].as_note_group())
+                losses.ungrouped_tuplet_notes += group->notes.size();
+        run.clear();
+        sounding = Beat::zero();
+        shortest.reset();
+    };
+    for (std::size_t index = 0; index < events.size(); ++index) {
+        const auto found = ratios.find(events[index].id.value);
+        if (found == ratios.end()) {
+            abandon();
+            continue;
+        }
+        if (!run.empty() && found->second != ratio) abandon();
+        ratio = found->second;
+        const auto [actual, normal] = ratio;
+        run.push_back(index);
+        // A ratio that leaves the exact range only loses the bracket.
+        const auto total = checked_add(sounding, events[index].duration());
+        const auto written = checked_mul(events[index].duration(), Beat{actual, normal});
+        if (!total || !written) {
+            abandon();
+            continue;
+        }
+        sounding = *total;
+        if (!shortest || *written < *shortest) shortest = *written;
+
+        const auto unit = checked_mul(sounding, Beat{1, normal});
+        if (!unit) {
+            abandon();
+            continue;
+        }
+        const auto numerator = static_cast<std::uint64_t>(unit->numerator());
+        const auto denominator = static_cast<std::uint64_t>(unit->denominator());
+        if (!std::has_single_bit(numerator) || !std::has_single_bit(denominator) ||
+            *unit < *shortest)
+            continue;
+        const TupletContext context{TupletId{next_tuplet++},
+                                    static_cast<std::uint8_t>(actual),
+                                    static_cast<std::uint8_t>(normal),
+                                    *unit,
+                                    std::nullopt};
+        for (const auto member : run) {
+            if (auto* group = std::get_if<NoteGroup>(&events[member].payload))
+                group->tuplet_context = context;
+            else
+                std::get<RestEvent>(events[member].payload).tuplet_context = context;
+        }
+        run.clear();
+        sounding = Beat::zero();
+        shortest.reset();
+    }
+    abandon();
+}
+
+/// Build the voices of one bar whole. Each voice keeps its source number, stands
+/// on the staff that holds most of its events, and is filled with unprinted
+/// rests where the source moved the cursor or left out silent material.
+Result<std::vector<Voice>> build_voices(const MusicXmlMeasure& source,
+                                        Beat length,
+                                        std::uint64_t& next_event,
+                                        std::uint64_t& next_tuplet,
+                                        MusicXmlLosses& losses,
+                                        std::string& reason) {
+    struct SourceVoice {
+        std::vector<Event> events;
+        std::vector<int> staves; // one per event
+        std::map<std::uint64_t, std::pair<int, int>> ratios;
+    };
+    std::map<int, SourceVoice> voices;
+    // Whether the current chord has a sounding event. Its members follow one
+    // another, and any of them may be a silent cue note.
+    bool chord_sounds = false;
+    for (const auto& note : source.notes) {
+        if (!note.is_chord) chord_sounds = false;
+        if (note.grace) {
+            if (!note.is_rest) ++losses.grace_notes;
+            continue;
+        }
+        if (note.cue) {
+            if (!note.is_rest) ++losses.cue_notes;
+            continue;
+        }
+        auto& voice = voices[note.voice];
+        if (!note.is_rest) {
+            losses.tie_starts += note.tie_start ? 1 : 0;
+            losses.tie_stops += note.tie_stop ? 1 : 0;
+        }
+        Note pitched;
+        pitched.pitch = note.pitch;
+        pitched.velocity = VelocityValue{std::nullopt, 80};
+        if (note.is_chord && chord_sounds) {
+            std::get<NoteGroup>(voice.events.back().payload).notes.push_back(std::move(pitched));
+            continue;
+        }
+        chord_sounds = !note.is_rest;
+        Event event{EventId{next_event++}, note.onset.value_or(Beat::zero()), RestEvent{}};
+        if (note.is_rest) {
+            event.payload = RestEvent{note.duration, note.visible};
+        } else {
+            NoteGroup group;
+            group.notes.push_back(std::move(pitched));
+            group.duration = note.duration;
+            event.payload = std::move(group);
+        }
+        if (note.time_modification) voice.ratios.emplace(event.id.value, *note.time_modification);
+        voice.events.push_back(std::move(event));
+        voice.staves.push_back(note.staff);
+    }
+
+    const auto silence = [&](Beat offset, Beat duration) {
+        return Event{EventId{next_event++}, offset, RestEvent{duration, false}};
+    };
+    std::vector<Voice> result;
+    for (auto& [number, voice] : voices) {
+        std::map<int, std::size_t> on_staff;
+        for (const int staff : voice.staves)
+            ++on_staff[staff];
+        int home = voice.staves.front();
+        for (const auto& [staff, count] : on_staff)
+            if (count > on_staff[home]) home = staff;
+        losses.moved_staff += voice.staves.size() - on_staff[home];
+
+        std::ranges::stable_sort(voice.events, {}, &Event::offset);
+        std::vector<Event> tiled;
+        Beat cursor = Beat::zero();
+        const auto fill_to = [&](Beat point) {
+            if (point <= cursor) return true;
+            const auto gap = checked_sub(point, cursor);
+            if (gap) tiled.push_back(silence(cursor, *gap));
+            return gap.has_value();
+        };
+        const auto overflow = [&]() {
+            reason = "positions in voice " + std::to_string(number) + " exceed exact arithmetic";
+            return std::unexpected(ErrorCode::ArithmeticOverflow);
+        };
+        for (auto& event : voice.events) {
+            if (event.offset < cursor) {
+                reason = "notes overlap in voice " + std::to_string(number);
+                return std::unexpected(ErrorCode::IngestionFailed);
+            }
+            if (!fill_to(event.offset)) return overflow();
+            const auto end = checked_add(event.offset, event.duration());
+            if (!end) return overflow();
+            cursor = *end;
+            tiled.push_back(std::move(event));
+        }
+        if (!fill_to(length)) return overflow();
+        group_tuplets(tiled, voice.ratios, next_tuplet, losses);
+
+        Voice built{static_cast<std::uint8_t>(number - 1), std::move(tiled), {}};
+        built.staff_index = static_cast<std::uint8_t>(home - 1);
+        result.push_back(std::move(built));
+    }
+    if (result.empty()) result.push_back(Voice{0, {silence(Beat::zero(), length)}, {}});
+
+    // A chord symbol belongs to the part, not a voice: it goes to the first
+    // voice on the top staff, after anything already at its point.
+    auto home = std::ranges::find(result, std::uint8_t{0}, &Voice::staff_index);
+    if (home == result.end()) home = result.begin();
+    for (const auto& harmony : source.harmonies) {
+        if (harmony.offset >= length) {
+            reason = "harmony lies outside its measure";
+            return std::unexpected(ErrorCode::IngestionFailed);
+        }
+        const auto after =
+            std::ranges::upper_bound(home->events, harmony.offset, {}, &Event::offset);
+        home->events.insert(after, Event{EventId{next_event++}, harmony.offset, harmony.symbol});
+    }
+    return result;
+}
+
+/// The smallest unit that counts every admitted position, kept small enough
+/// that a count up to the Score's length times a tuplet term stays in range.
+class CommonGrid {
+  public:
+    explicit CommonGrid(Beat total)
+        : limit_(std::numeric_limits<std::int64_t>::max() / 256 /
+                 (total.numerator() / total.denominator() + 1)) {}
+
+    bool admit(Beat position) {
+        const std::int64_t factor =
+            position.denominator() / std::gcd(units_, position.denominator());
+        if (factor > limit_ / units_) return false;
+        units_ *= factor;
+        return true;
+    }
+
+  private:
+    std::int64_t limit_;
+    std::int64_t units_ = 1;
+};
+
+/// Cut a UTF-8 string to at most `characters` code points.
+std::string utf8_prefix(const std::string& text, std::size_t characters) {
+    std::size_t end = 0;
+    for (; end < text.size(); ++end)
+        if ((static_cast<unsigned char>(text[end]) & 0xC0) != 0x80 && characters-- == 0) break;
+    return text.substr(0, end);
+}
+
+} // namespace
+
 Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
                                      IngestedWorkId work_id,
-                                     const IngestionOptions& options) {
-    auto xml_result = parse_musicxml(musicxml);
+                                     const IngestionOptions& options,
+                                     MusicXmlDiagnostic* diagnostic) {
+    const auto refuse = [diagnostic](std::string reason,
+                                     std::string part,
+                                     std::string measure,
+                                     std::string element) {
+        if (diagnostic)
+            *diagnostic = {
+                std::move(reason), std::move(part), std::move(measure), std::move(element)};
+        return std::unexpected(ErrorCode::IngestionFailed);
+    };
+
+    auto xml_result = parse_musicxml(musicxml, diagnostic);
     if (!xml_result) return std::unexpected(ErrorCode::IngestionFailed);
 
     const auto& xml_score = *xml_result;
-    if (xml_score.parts.empty()) return std::unexpected(ErrorCode::IngestionFailed);
-    const auto measure_count = xml_score.parts.front().measures.size();
-    if (measure_count == 0 || std::any_of(xml_score.parts.begin(),
-                                          xml_score.parts.end(),
-                                          [measure_count](const auto& part) {
-                                              return part.measures.size() != measure_count;
-                                          }))
-        return std::unexpected(ErrorCode::IngestionFailed);
-
-    if (measure_count > std::numeric_limits<std::uint32_t>::max() ||
-        measure_count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    const auto& first_part = xml_score.parts.front();
+    const auto measure_count = first_part.measures.size();
+    for (const auto& part : xml_score.parts)
+        if (part.measures.size() != measure_count)
+            return refuse("parts have different measure counts", part.id, "", "part");
+    if (measure_count >= std::numeric_limits<std::uint32_t>::max())
         return std::unexpected(ErrorCode::ArithmeticOverflow);
     const auto total_bars = static_cast<std::uint32_t>(measure_count);
-    for (const auto& part : xml_score.parts) {
-        for (std::size_t index = 0; index < measure_count; ++index) {
-            if (part.measures[index].number != static_cast<int>(index + 1))
-                return std::unexpected(ErrorCode::IngestionFailed);
+
+    // Time signatures and keys in force at each bar. Parts must agree, except
+    // that a key mode stated by one part holds where another states none.
+    auto default_time = make_time_signature(4, 4);
+    if (!default_time) return std::unexpected(default_time.error());
+    std::vector<TimeSignature> times(measure_count, *default_time);
+    std::vector<std::optional<StatedKey>> keys(measure_count);
+    for (std::size_t part_index = 0; part_index < xml_score.parts.size(); ++part_index) {
+        const auto& part = xml_score.parts[part_index];
+        TimeSignature active_time = *default_time;
+        std::optional<StatedKey> active_key;
+        for (std::size_t bar = 0; bar < measure_count; ++bar) {
+            const auto& measure = part.measures[bar];
+            if (measure.time_signature) {
+                auto parsed = make_time_signature(measure.time_signature->first,
+                                                  measure.time_signature->second);
+                if (!parsed)
+                    return refuse("invalid time signature", part.id, measure.label, "time");
+                active_time = *parsed;
+            }
+            if (measure.key_fifths) active_key = StatedKey{*measure.key_fifths, measure.key_mode};
+            if (part_index == 0) {
+                times[bar] = active_time;
+                keys[bar] = active_key;
+                continue;
+            }
+            if (active_time.groups() != times[bar].groups() ||
+                active_time.denominator() != times[bar].denominator())
+                return refuse("parts differ in time signature", part.id, measure.label, "time");
+            auto& expected = keys[bar];
+            if (active_key.has_value() != expected.has_value() ||
+                (active_key &&
+                 (active_key->fifths != expected->fifths ||
+                  (active_key->mode && expected->mode && active_key->mode != expected->mode))))
+                return refuse("parts differ in key", part.id, measure.label, "key");
+            if (expected && !expected->mode) expected->mode = active_key->mode;
         }
     }
 
-    std::array<std::uint32_t, 12> pc_hist{};
+    // Bars by position, each with its source number and its actual length: as
+    // far as any part's notes and cursor moves reach.
+    TimeSignatureMap time_map{{1, times.front()}};
+    Beat previous_length = Beat::zero();
+    Beat total_length = Beat::zero();
+    bool previous_completes = false;
+    for (std::size_t bar = 0; bar < measure_count; ++bar) {
+        const auto position = static_cast<std::uint32_t>(bar + 1);
+        if (bar > 0 && (times[bar].groups() != times[bar - 1].groups() ||
+                        times[bar].denominator() != times[bar - 1].denominator()))
+            time_map.push_back({position, times[bar]});
+        const Beat nominal = times[bar].measure_duration();
+        Beat length = Beat::zero();
+        for (const auto& part : xml_score.parts)
+            length = std::max(length, part.measures[bar].extent);
+        if (length == Beat::zero()) length = nominal;
+        const auto reached = checked_add(total_length, length);
+        if (!reached)
+            return refuse("score length exceeds exact arithmetic",
+                          first_part.id,
+                          first_part.measures[bar].label,
+                          "measure");
+        total_length = *reached;
+
+        BarEntry entry;
+        entry.bar = position;
+        const auto& label = first_part.measures[bar].label;
+        if (label != std::to_string(position)) entry.label = label;
+        if (length != nominal) entry.duration = length;
+        // A short first bar is a pickup. So is the second half of a bar split
+        // in two, such as at a repeat.
+        const auto joined = checked_add(previous_length, length);
+        const bool second_half =
+            bar > 0 && length < nominal && previous_completes && joined && *joined == nominal;
+        entry.upbeat = length < nominal && (bar == 0 || second_half);
+        previous_completes = length < nominal && !entry.upbeat;
+        previous_length = length;
+        if (entry.label || entry.duration) time_map.bars.push_back(std::move(entry));
+    }
+
+    // Keys. Where the source states a signature without a mode, major and its
+    // relative minor are told apart from the notes it governs.
+    std::array<std::uint32_t, 12> all_notes{};
     for (const auto& part : xml_score.parts)
         for (const auto& measure : part.measures)
             for (const auto& note : measure.notes)
-                if (!note.is_rest) pc_hist[pc(note.pitch)]++;
-    auto key_est = estimate_key(pc_hist);
+                if (!note.is_rest && !note.grace && !note.cue) all_notes[pc(note.pitch)]++;
+    auto key_est = estimate_key(all_notes);
 
-    auto default_time = make_time_signature(4, 4);
-    if (!default_time) return std::unexpected(ErrorCode::IngestionFailed);
-    std::vector<TimeSignature> canonical_times(measure_count, *default_time);
-    std::vector<std::optional<KeySignature>> canonical_keys(measure_count);
-
-    for (std::size_t part_index = 0; part_index < xml_score.parts.size(); ++part_index) {
-        TimeSignature active_time = *default_time;
-        std::optional<KeySignature> active_key;
-        for (std::size_t measure_index = 0; measure_index < measure_count; ++measure_index) {
-            const auto& measure = xml_score.parts[part_index].measures[measure_index];
-            if (measure.time_signature) {
-                auto parsed_time = make_time_signature(measure.time_signature->first,
-                                                       measure.time_signature->second);
-                if (!parsed_time) return std::unexpected(ErrorCode::IngestionFailed);
-                active_time = *parsed_time;
-            }
-            if (measure.key_fifths) {
-                const auto mode_name = measure.key_mode.value_or("major");
-                const auto mode = find_scale(mode_name);
-                if (!mode || !measure.key_tonic ||
-                    *measure.key_fifths < std::numeric_limits<std::int8_t>::min() ||
-                    *measure.key_fifths > std::numeric_limits<std::int8_t>::max())
-                    return std::unexpected(ErrorCode::IngestionFailed);
-                active_key = KeySignature{
-                    *measure.key_tonic, *mode, static_cast<std::int8_t>(*measure.key_fifths)};
-            }
-
-            if (part_index == 0) {
-                canonical_times[measure_index] = active_time;
-                canonical_keys[measure_index] = active_key;
-            } else {
-                const auto& expected_time = canonical_times[measure_index];
-                if (active_time.groups() != expected_time.groups() ||
-                    active_time.denominator() != expected_time.denominator() ||
-                    active_key != canonical_keys[measure_index])
-                    return std::unexpected(ErrorCode::IngestionFailed);
-            }
+    KeySignatureMap key_map;
+    std::string estimated_keys;
+    std::uint64_t estimated_key_count = 0;
+    std::optional<float> initial_confidence;
+    for (std::size_t bar = 0; bar < measure_count;) {
+        std::size_t end = bar + 1;
+        while (end < measure_count && keys[end] == keys[bar])
+            ++end;
+        const auto& stated = keys[bar];
+        if (!stated) {
+            bar = end;
+            continue;
         }
-    }
-
-    TimeSignatureMap imported_time_map{{1, canonical_times.front()}};
-    for (std::size_t index = 1; index < canonical_times.size(); ++index) {
-        if (canonical_times[index].groups() != canonical_times[index - 1].groups() ||
-            canonical_times[index].denominator() != canonical_times[index - 1].denominator())
-            imported_time_map.push_back(
-                {static_cast<std::uint32_t>(index + 1), canonical_times[index]});
-    }
-
-    const auto estimated_mode = find_scale(key_est.is_minor ? "minor" : "major");
-    if (!estimated_mode) return std::unexpected(ErrorCode::IngestionFailed);
-    KeySignature initial_key{default_spelling(key_est.tonic, 0, 4), *estimated_mode, 0};
-    const auto estimated_fifths = expected_key_accidentals(initial_key);
-    if (!estimated_fifths || *estimated_fifths < std::numeric_limits<std::int8_t>::min() ||
-        *estimated_fifths > std::numeric_limits<std::int8_t>::max())
-        return std::unexpected(ErrorCode::IngestionFailed);
-    initial_key.accidentals = static_cast<std::int8_t>(*estimated_fifths);
-    if (canonical_keys.front()) initial_key = *canonical_keys.front();
-
-    KeySignatureMap imported_key_map{{SCORE_START, initial_key}};
-    std::optional<KeySignature> previous_key = canonical_keys.front();
-    for (std::size_t index = 1; index < canonical_keys.size(); ++index) {
-        if (canonical_keys[index] && canonical_keys[index] != previous_key) {
-            imported_key_map.push_back(
-                KeySignatureEntry{ScoreTime{static_cast<std::uint32_t>(index + 1), Beat::zero()},
-                                  *canonical_keys[index]});
+        const auto& label = first_part.measures[bar].label;
+        KeySignature key;
+        key.accidentals = static_cast<std::int8_t>(stated->fifths);
+        std::string mode_name;
+        float confidence = 1.0F;
+        if (stated->mode) {
+            mode_name = *stated->mode;
+        } else {
+            std::array<std::uint32_t, 12> governed{};
+            for (const auto& part : xml_score.parts)
+                for (std::size_t index = bar; index < end; ++index)
+                    for (const auto& note : part.measures[index].notes)
+                        if (!note.is_rest && !note.grace && !note.cue) governed[pc(note.pitch)]++;
+            const auto major = from_line_of_fifths(stated->fifths, 4);
+            const auto minor = from_line_of_fifths(stated->fifths + 3, 4);
+            const float as_major = key_correlation(governed, pc(major), false);
+            const float as_minor = key_correlation(governed, pc(minor), true);
+            mode_name = as_minor > as_major ? "minor" : "major";
+            // Never as certain as a stated mode.
+            confidence = std::clamp((std::max(as_major, as_minor) + 1.0F) / 2.0F, 0.0F, 0.99F);
+            ++estimated_key_count;
+            estimated_keys += (estimated_keys.empty() ? "" : ", ") + std::string{"measure "} +
+                              label + " (" + std::to_string(stated->fifths) + " fifths, " +
+                              mode_name + ")";
         }
-        previous_key = canonical_keys[index];
+        const auto mode = find_scale(mode_name);
+        if (!mode)
+            return refuse(
+                "key mode '" + mode_name + "' has no intervals", first_part.id, label, "key");
+        key.mode = *mode;
+        // The mode's tonic stands where its scale has this signature.
+        KeySignature natural = key;
+        natural.root = from_line_of_fifths(0, 4);
+        const auto adjustment = expected_key_accidentals(natural);
+        if (!adjustment) return refuse("key has no tonic", first_part.id, label, "key");
+        key.root = from_line_of_fifths(stated->fifths - *adjustment, 4);
+        const ScoreTime position{static_cast<std::uint32_t>(bar + 1), Beat::zero()};
+        if (bar == 0) initial_confidence = confidence;
+        key_map.push_back({position, key});
+        bar = end;
+    }
+    if (key_map.empty() || key_map.front().position != SCORE_START) {
+        const auto mode = find_scale(key_est.is_minor ? "minor" : "major");
+        if (!mode) return std::unexpected(mode.error());
+        KeySignature initial{default_spelling(key_est.tonic, 0, 4), *mode, 0};
+        const auto accidentals = expected_key_accidentals(initial);
+        if (!accidentals) return std::unexpected(ErrorCode::IngestionFailed);
+        initial.accidentals = static_cast<std::int8_t>(*accidentals);
+        key_map.insert(key_map.begin(), {SCORE_START, initial});
     }
 
-    const auto initial_intervals = initial_key.mode.get_intervals();
-    key_est.tonic = pc(initial_key.root);
-    key_est.is_minor = initial_intervals.size() >= 3 && initial_intervals[2] == 3;
-    const bool explicit_initial_key = canonical_keys.front().has_value();
-    const bool explicit_initial_metre =
-        xml_score.parts.front().measures.front().time_signature.has_value();
-    if (explicit_initial_key) key_est.confidence = 1.0f;
-
+    MusicXmlLosses losses;
     ScoreSpec spec;
     spec.title = options.title.empty() ? xml_score.title : options.title;
     spec.total_bars = total_bars;
     spec.bpm = 120.0;
-    spec.minor = key_est.is_minor;
-    spec.key_accidentals = initial_key.accidentals;
-    const int seed_adjustment = spec.minor ? -3 : 0;
-    spec.key_root =
-        from_line_of_fifths(static_cast<int>(initial_key.accidentals) - seed_adjustment, 4);
-    spec.time_sig_num = imported_time_map.front().time_signature.numerator();
-    spec.time_sig_den = imported_time_map.front().time_signature.denominator();
-
-    // Create one part per MusicXML part
+    spec.time_sig_num = times.front().numerator();
+    spec.time_sig_den = times.front().denominator();
     for (const auto& xml_part : xml_score.parts) {
-        PartDefinition pd;
-        pd.name = xml_part.name.empty() ? options.instrumentation : xml_part.name;
-        pd.abbreviation = pd.name.substr(0, 3);
-        pd.instrument_type = InstrumentType::Piano;
-        pd.clef = Clef::Treble;
-        spec.parts.push_back(pd);
-    }
-    if (spec.parts.empty()) {
-        PartDefinition pd;
-        pd.name = options.instrumentation;
-        pd.abbreviation = pd.name.substr(0, 3);
-        pd.instrument_type = InstrumentType::Piano;
-        pd.clef = Clef::Treble;
-        spec.parts.push_back(pd);
+        PartDefinition definition;
+        definition.name = xml_part.name.empty() ? options.instrumentation : xml_part.name;
+        definition.abbreviation = utf8_prefix(definition.name, 3);
+        definition.instrument_type = InstrumentType::Piano;
+        read_staves(xml_part, definition, losses);
+        spec.parts.push_back(std::move(definition));
     }
 
     auto score_result = create_score(spec);
-    if (!score_result) return std::unexpected(ErrorCode::IngestionFailed);
-
+    if (!score_result) return refuse("parts cannot form a Score", "", "", "part-list");
     Score score = std::move(*score_result);
-    for (std::size_t index = 1; index < imported_time_map.size(); ++index) {
-        auto changed = set_time_signature(
-            score, imported_time_map[index].bar, imported_time_map[index].time_signature);
-        if (!changed) return std::unexpected(ErrorCode::IngestionFailed);
+    score.time_map = std::move(time_map);
+    score.key_map = std::move(key_map);
+
+    // Voices are built whole and the Score is validated once.
+    std::uint64_t next_event = 1;
+    std::uint64_t next_tuplet = 1;
+    for (std::size_t part_index = 0; part_index < xml_score.parts.size(); ++part_index) {
+        const auto& source = xml_score.parts[part_index];
+        for (std::size_t bar = 0; bar < measure_count; ++bar) {
+            const auto length = bar_duration(score.time_map, static_cast<std::uint32_t>(bar + 1));
+            if (!length) return std::unexpected(length.error());
+            std::string reason;
+            auto voices = build_voices(
+                source.measures[bar], *length, next_event, next_tuplet, losses, reason);
+            if (!voices)
+                return refuse(std::move(reason), source.id, source.measures[bar].label, "note");
+            score.parts[part_index].measures[bar].voices = std::move(*voices);
+        }
     }
-    score.key_map = imported_key_map;
-    if (!is_compilable(score)) return std::unexpected(ErrorCode::IngestionFailed);
-
-    // Populate notes from MusicXML into Score
-    for (std::size_t pi = 0; pi < xml_score.parts.size() && pi < score.parts.size(); ++pi) {
-        PartId part_id = score.parts[pi].id;
-        const auto& xml_part = xml_score.parts[pi];
-
-        for (std::size_t mi = 0; mi < xml_part.measures.size() && mi < total_bars; ++mi) {
-            const auto& xml_measure = xml_part.measures[mi];
-            Beat offset = Beat::zero();
-            Beat last_note_offset = Beat::zero();
-
-            std::set<std::uint8_t> required_voices;
-            for (const auto& xml_note : xml_measure.notes) {
-                if (xml_note.voice < 1 || xml_note.voice > 256)
-                    return std::unexpected(ErrorCode::IngestionFailed);
-                required_voices.insert(static_cast<std::uint8_t>(xml_note.voice - 1));
-            }
-            for (const auto voice : required_voices) {
-                if (voice == 0) continue;
-                auto added = add_voice(score, static_cast<std::uint32_t>(mi + 1), part_id, voice);
-                if (!added) return std::unexpected(ErrorCode::IngestionFailed);
-            }
-
-            for (const auto& xml_note : xml_measure.notes) {
-                if (xml_note.is_rest) {
-                    offset = offset + xml_note.duration;
-                    continue;
-                }
-
-                Note note;
-                note.pitch = xml_note.pitch;
-                note.velocity = VelocityValue{std::nullopt, 80};
-
-                auto v = static_cast<std::uint8_t>(std::max(0, xml_note.voice - 1));
-
-                const Beat insertion_offset = xml_note.is_chord ? last_note_offset : offset;
-                auto inserted = insert_note(score,
-                                            part_id,
-                                            static_cast<std::uint32_t>(mi + 1),
-                                            v,
-                                            insertion_offset,
-                                            note,
-                                            xml_note.duration);
-                if (!inserted) return std::unexpected(ErrorCode::IngestionFailed);
-
-                if (!xml_note.is_chord) {
-                    last_note_offset = offset;
-                    offset = offset + xml_note.duration;
-                }
-            }
-
-            // MusicXML harmony has staff ownership but no independent voice
-            // identity in this compact single-staff profile. Place it in the
-            // primary Score voice at its reconstructed measure-local point.
-            for (const auto& xml_harmony : xml_measure.harmonies) {
-                auto inserted = insert_chord_symbol(score,
-                                                    part_id,
-                                                    static_cast<std::uint32_t>(mi + 1),
-                                                    0,
-                                                    xml_harmony.offset,
-                                                    xml_harmony.symbol);
-                if (!inserted) return std::unexpected(ErrorCode::IngestionFailed);
-            }
+    // Analysis and the compilers add and subtract any two positions of a Score,
+    // so all of them must be counts of one exact unit.
+    CommonGrid grid{total_length};
+    for (std::size_t part_index = 0; part_index < score.parts.size(); ++part_index) {
+        for (std::size_t bar = 0; bar < measure_count; ++bar) {
+            const auto& measure = score.parts[part_index].measures[bar];
+            bool exact = true;
+            for (const auto& voice : measure.voices)
+                for (const auto& event : voice.events)
+                    exact = exact && grid.admit(event.offset) && grid.admit(event.duration());
+            if (!exact)
+                return refuse("positions have no common exact unit",
+                              xml_score.parts[part_index].id,
+                              xml_score.parts[part_index].measures[bar].label,
+                              "duration");
         }
     }
 
-    if (!is_compilable(score)) return std::unexpected(ErrorCode::IngestionFailed);
+    score.identity_reservations = {};
+    retain_score_identities(score, ScoreIdentityReservations{});
+
+    for (const auto& problem : validate_structural(score)) {
+        if (problem.severity != ValidationSeverity::Error) continue;
+        std::string part;
+        std::string measure;
+        for (std::size_t index = 0; index < score.parts.size(); ++index)
+            if (problem.part == score.parts[index].id) part = xml_score.parts[index].id;
+        if (problem.location && problem.location->bar >= 1 && problem.location->bar <= total_bars)
+            measure = first_part.measures[problem.location->bar - 1].label;
+        return refuse(
+            problem.rule + ": " + problem.message, std::move(part), std::move(measure), "measure");
+    }
 
     // Populate IngestedWork
     IngestedWork work;
@@ -1181,16 +1504,50 @@ Result<IngestedWork> ingest_musicxml(std::string_view musicxml,
     work.metadata.instrumentation = options.instrumentation;
     work.metadata.source_format = "musicxml";
 
-    work.ingestion_confidence.key_confidence = key_est.confidence;
-    work.ingestion_confidence.metre_confidence = explicit_initial_metre ? 1.0f : 0.8f;
-    work.ingestion_confidence.spelling_confidence = 1.0f;
-    work.ingestion_confidence.voice_separation_confidence = 1.0f;
-    work.ingestion_confidence.quantisation_residual = 0.0f;
-    work.ingestion_confidence.duration_quantisation_residual = 0.0f;
-    work.ingestion_confidence.source_format = "musicxml";
+    auto& confidence = work.ingestion_confidence;
+    confidence.key_confidence = initial_confidence.value_or(key_est.confidence);
+    confidence.metre_confidence = first_part.measures.front().time_signature ? 1.0f : 0.8f;
+    confidence.spelling_confidence = 1.0f;
+    confidence.voice_separation_confidence = 1.0f;
+    confidence.quantisation_residual = 0.0f;
+    confidence.duration_quantisation_residual = 0.0f;
+    confidence.source_format = "musicxml";
+
+    const auto record = [&](std::uint64_t count, const std::string& field, std::string text) {
+        if (count == 0) return;
+        confidence.manual_corrections.push_back(
+            {"musicxml." + field, std::to_string(count) + " " + std::move(text)});
+    };
+    record(estimated_key_count,
+           "key_mode",
+           "key signature(s) state no mode; major or minor is an estimate from the notes, not "
+           "read from the source: " +
+               estimated_keys);
+    record(losses.grace_notes, "grace_notes", "pitched grace note(s) left out");
+    record(losses.cue_notes, "cue_notes", "pitched cue note(s) left out as silent");
+    record(losses.tie_stops, "ties", "note(s) ending a tie are imported as separate attacks");
+    record(losses.tie_starts, "tie_starts", "tie(s) starting on a note are not carried");
+    record(losses.moved_staff,
+           "cross_staff",
+           "note(s) or rest(s) stand on their voice's majority staff for that bar");
+    record(losses.clef_changes, "clef_changes", "clef change(s) after the opening not carried");
+    record(losses.clef_shapes,
+           "clef_shapes",
+           "clef(s) with an octave change or an unsupported sign or line approximated");
+    record(losses.ungrouped_tuplet_notes,
+           "tuplet_grouping",
+           "tuplet note(s) keep their exact length but no bracket: the run is incomplete");
+    record(xml_score.parts.size(),
+           "instrument",
+           "part(s) imported as Piano at 120 quarter notes per minute, velocity 80");
+    for (const auto& [name, count] : xml_score.unretained)
+        record(count, name, "element(s) not carried into the Score");
 
     auto analysis = analyze_score(*work.score);
-    if (!analysis) return std::unexpected(analysis.error());
+    if (!analysis) {
+        (void)refuse("analysis of the imported Score failed", "", "", "");
+        return std::unexpected(analysis.error());
+    }
     work.analysis = std::move(*analysis);
     work.analysis_complete = true;
 

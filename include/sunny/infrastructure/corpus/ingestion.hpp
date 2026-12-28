@@ -31,6 +31,7 @@
 #include <string_view>
 #include <sunny/core/corpus/document.hpp>
 #include <sunny/core/pitch/spelled_pitch.hpp>
+#include <sunny/infrastructure/formats/musicxml.hpp>
 
 namespace sunny::infrastructure::corpus {
 
@@ -47,9 +48,11 @@ ingest_midi(std::span<const std::uint8_t> midi_data,
             sunny::core::IngestedWorkId work_id,
             const IngestionOptions& options);
 
+/// A refusal fills `diagnostic` with its reason, part, measure and element.
 [[nodiscard]] sunny::core::Result<sunny::core::IngestedWork>
 ingest_musicxml(std::string_view musicxml,
                 sunny::core::IngestedWorkId work_id,
-                const IngestionOptions& options);
+                const IngestionOptions& options,
+                sunny::infrastructure::formats::MusicXmlDiagnostic* diagnostic = nullptr);
 
 } // namespace sunny::infrastructure::corpus

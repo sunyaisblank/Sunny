@@ -284,6 +284,9 @@ std::vector<sunny::core::Beat> collect_all_musicxml_timing_values(const sunny::c
     for (const auto& entry : score.time_map) {
         values.push_back(entry.time_signature.measure_duration());
     }
+    for (const auto& entry : score.time_map.bars) {
+        if (entry.duration) values.push_back(*entry.duration);
+    }
     for (const auto& entry : score.tempo_map) {
         values.push_back(entry.position.beat);
     }
@@ -2027,9 +2030,18 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
 
         for (const auto& measure : part.measures) {
             auto m = part_node.append_child("measure");
-            m.append_attribute("number") = static_cast<int>(measure.bar_number);
-
             std::uint32_t bar = measure.bar_number;
+            const auto* bar_entry = sunny::core::find_bar_entry(score.time_map, bar);
+            if (bar_entry && bar_entry->label)
+                m.append_attribute("number") = bar_entry->label->c_str();
+            else
+                m.append_attribute("number") = static_cast<int>(bar);
+            const auto length = sunny::core::measure_duration(score.time_map, measure);
+            const sunny::core::Beat bar_length = length.value_or(sunny::core::Beat::one());
+            // A bar shorter than its metre is not numbered in print, as a pickup is not.
+            if (const auto* te = time_at_bar(score.time_map, bar);
+                te && !measure.local_time && bar_length < te->time_signature.measure_duration())
+                m.append_attribute("implicit") = "yes";
 
             // A left barline is the measure's first element. What closes the
             // previous bar is that bar's right barline, except before bar 1.
@@ -2130,9 +2142,8 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                                                      hp.end.bar == bar + 1 &&
                                                      hp.end.beat == sunny::core::Beat::zero();
                 if (hp.end.bar == bar || terminal_score_endpoint) {
-                    const auto endpoint = terminal_score_endpoint && active_time
-                                              ? active_time->measure_duration()
-                                              : hp.end.beat;
+                    const auto endpoint =
+                        terminal_score_endpoint && active_time ? bar_length : hp.end.beat;
                     const int endpoint_units = beat_to_mxml_duration(endpoint, divisions);
                     emit_hairpin_stop(m, endpoint_units);
                     if (hp.target && !states_dynamic(part, hp.end, *hp.target))
@@ -2148,9 +2159,8 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                     bar == score.metadata.total_bars && directive.end.bar == bar + 1 &&
                     directive.end.beat == sunny::core::Beat::zero();
                 if (directive.end.bar == bar || terminal_score_endpoint) {
-                    const auto endpoint = terminal_score_endpoint && active_time
-                                              ? active_time->measure_duration()
-                                              : directive.end.beat;
+                    const auto endpoint =
+                        terminal_score_endpoint && active_time ? bar_length : directive.end.beat;
                     emit_part_directive(m,
                                         "end " + directive_label(directive),
                                         beat_to_mxml_duration(endpoint, divisions));
@@ -2168,7 +2178,7 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
             for (const auto& key_entry : score.key_map) {
                 if (key_entry.position.bar != bar ||
                     key_entry.position.beat == sunny::core::Beat::zero() ||
-                    (active_time && key_entry.position.beat >= active_time->measure_duration()))
+                    key_entry.position.beat >= bar_length)
                     continue; // The next bar of a shorter local metre opens in the new key.
                 const int offset_units = beat_to_mxml_duration(key_entry.position.beat, divisions);
                 emit_forward(m, offset_units, 1);
@@ -2470,8 +2480,7 @@ compile_score_to_musicxml(const sunny::core::Score& score) {
                         // (MusicXML <rest measure="yes"/>), so it has no <type>;
                         // other rests are written as consecutive rest values.
                         const bool whole_measure =
-                            tuplets.chain.empty() && active_time &&
-                            rest->duration == active_time->measure_duration();
+                            tuplets.chain.empty() && active_time && rest->duration == bar_length;
                         auto written = sunny::core::project_written_duration(
                             rest->duration, tuplets.cumulative_ratio);
                         if (whole_measure) written.reset();

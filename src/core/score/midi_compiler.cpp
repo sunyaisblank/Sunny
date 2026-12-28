@@ -384,7 +384,7 @@ Result<std::vector<CompilationDiagnostic>> local_meter_performance_residuals(con
             }
             if (global == nullptr) return std::unexpected(ErrorCode::InvalidTimeSignature);
             auto local_duration = checked_measure_duration(*measure.local_time);
-            auto global_duration = checked_measure_duration(global->time_signature);
+            auto global_duration = bar_duration(score.time_map, measure.bar_number);
             if (!local_duration || !global_duration)
                 return std::unexpected(ErrorCode::InvalidTimeSignature);
             if (*local_duration != *global_duration)
@@ -399,6 +399,19 @@ Result<std::vector<CompilationDiagnostic>> local_meter_performance_residuals(con
         }
     }
     return residuals;
+}
+
+/// Note times stay exact in a bar of its own length, but a target that derives
+/// bar lines from time signatures cannot place the ones that follow it.
+void report_irregular_bars(const Score& score, std::vector<CompilationDiagnostic>& diagnostics) {
+    const auto count = std::ranges::count_if(
+        score.time_map.bars, [](const BarEntry& entry) { return entry.duration.has_value(); });
+    if (count == 0) return;
+    diagnostics.push_back({std::to_string(count) +
+                               " bar(s) differ in length from their time signature: note times are "
+                               "exact, but the target's bar lines do not follow these bars",
+                           std::nullopt,
+                           std::nullopt});
 }
 
 Result<std::uint64_t> distinct_meter_grouping_requests(const Score& score) {
@@ -594,6 +607,7 @@ Result<CompiledMidiResult> compile_to_midi(const Score& score, int ppq) {
 
     CompiledMidi midi;
     CompilationReport report;
+    report_irregular_bars(score, report.diagnostics);
     report.tuning_definitions_requested = 1;
     if (is_standard_midi_tuning(score.tuning)) {
         report.tuning_definitions_written = 1;
@@ -1076,6 +1090,7 @@ Result<NoteEventResult> compile_to_note_events(const Score& score) {
 
     std::vector<NoteEvent> events;
     CompilationReport report;
+    report_irregular_bars(score, report.diagnostics);
     report.tuning_definitions_requested = 1;
     if (is_standard_midi_tuning(score.tuning)) {
         report.tuning_definitions_written = 1;

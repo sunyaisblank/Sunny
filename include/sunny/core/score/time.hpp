@@ -40,6 +40,21 @@ constexpr int DEFAULT_PPQ = 480;
 // AbsoluteBeat (SS-IR §5.2)
 // =============================================================================
 
+// =============================================================================
+// Bar length
+// =============================================================================
+
+/// The exceptional-bar entry at a position, or nullptr for an ordinary bar.
+[[nodiscard]] const BarEntry* find_bar_entry(const TimeSignatureMap& time_map,
+                                             std::uint32_t bar) noexcept;
+
+/// Length of a bar: its own where recorded, otherwise that of its time signature.
+[[nodiscard]] Result<Beat> bar_duration(const TimeSignatureMap& time_map, std::uint32_t bar);
+
+/// Length of a Part's measure: a local time signature, where present, states it.
+[[nodiscard]] Result<Beat> measure_duration(const TimeSignatureMap& time_map,
+                                            const Measure& measure);
+
 /**
  * @brief Compute cumulative beat position from score start
  *

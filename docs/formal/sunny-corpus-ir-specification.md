@@ -67,7 +67,7 @@ The ingestion pipeline converts external music representations into Score IR doc
 | Format | Fidelity | Primary Use Case |
 |--------|----------|-----------------|
 | MIDI (SMF Type 0/1) | Medium | Piano reductions, keyboard works, sequenced arrangements |
-| MusicXML (uncompressed text) | Structural subset | Parts, canonical measures, numeric voices, notes/rests, chord ownership, typed single-chord harmony points, integer durations and spellings, globally coherent traditional key/metre maps |
+| MusicXML (uncompressed text) | Structural subset | Parts, staves, numeric voices, bar numbers and actual lengths, notes/rests, chord ownership, tuplets, typed single-chord harmony points, integer durations and spellings, globally coherent traditional key/metre maps |
 
 MEI, ABC, Humdrum **kern, audio, and compressed MusicXML (`.mxl`) are outside the implemented ingestion boundary and are rejected rather than guessed.
 
@@ -183,19 +183,64 @@ Each ingested Score IR carries an *IngestionConfidence* record:
 | `source_format` | `String` | Original format |
 | `manual_corrections` | `Vec<ManualCorrection>` | Human corrections and machine-recorded source facts that the analytical Score projection did not preserve exactly |
 
-For MusicXML ingestion, metre, spelling, and voice-separation confidence are currently recorded as
-1.0. Key confidence is 1.0 when an explicit key is found; otherwise it is the global pitch-profile
-estimate. Both quantisation residuals are zero because this path retains the admitted exact
-MusicXML durations rather than applying Stage 2. These values describe the implemented structural
-extraction, not preservation of every notation field.
+For MusicXML ingestion, spelling and voice-separation confidence are recorded as 1.0, because both
+are read from the source. Metre confidence is 1.0 when the first bar states a time signature and 0.8
+otherwise. Key confidence is 1.0 when the opening key signature states a mode. Where it states none,
+or no key is stated, the value is that of the pitch-profile estimate, below 1.0. Both quantisation
+residuals are zero because this path retains the admitted exact MusicXML durations rather than
+applying Stage 2. These values describe the implemented structural extraction, not preservation of
+every notation field.
 
 ### 1.4 MusicXML Ingestion
 
-The current ingester accepts uncompressed `<score-partwise>` MusicXML and maps a fail-closed structural subset into Score IR: declared parts, canonical 1…N measure numbering, numeric voices, sequential pitched notes/rests, equal-duration chord ownership, typed single-chord harmony points, integer divisions/durations/alterations, spelled pitches, and every globally coherent bar-level traditional key and time-signature change. A harmony point retains its exact cursor-relative measure offset and maps root-or-numeral, explicit numeral key, kind, bass, inversion, and ordered add/alter/subtract degrees into a `ChordSymbolEvent` in the primary voice. The numeral root spelling is derived by the same core authority used by Score validation. All parts must have the same measure count and effective key/metre context at each bar; divergent part-local contexts are rejected because this Corpus profile does not project them into `Measure.local_key` or `Measure.local_time`.
+The ingester accepts uncompressed `<score-partwise>` MusicXML. It reads each part as a timeline:
+`backup`, `forward`, several `attributes` elements in a measure and changes of `divisions` are
+applied in document order.
 
-The low-level reader rejects cursor `backup`/`forward`, mid-measure attributes, decimal timing and microtonal alterations, additive/composite metre syntax, string voice labels, non-numeric measure labels, multi-staff/transposition state, grace/cue/unpitched notes, and malformed or missing numeric fields. Harmony `function`, stacked chords, frames, fractional alterations, non-primary staff assignment, and unretained semantic/display attributes are likewise rejected. These are legal in broader MusicXML but absent from the compact type algebra. Traditional key ingestion retains the exact signed `<fifths>` value and every registered MusicXML mode (major, minor, the seven church modes, Ionian/Aeolian aliases); the tonic is derived with that mode's line-of-fifths adjustment. MusicXML's alternative non-traditional `key-step`/`key-alter` branch and interval-free `none` mode are rejected, never reinterpreted as C major. Every note insertion must preserve exact measure tiling, and every harmony offset must lie strictly inside its declared measure, after which the populated Score is revalidated and analysed.
+**Bars.** Bars are numbered 1…N by position. The source `number` is kept as the bar's label, and
+need not be numeric. A bar's length is the furthest point that any part's notes and cursor moves
+reach; a bar with no content has its metre's length. A first bar shorter than its metre is a pickup,
+as is the second half of a bar split in two whose lengths sum to the metre (Score IR §2.5). All
+parts must have the same number of measures.
 
-This remains intentionally bounded corpus ingestion, not a total inverse of the MusicXML compiler. The typed harmony subset is invertible; free-form `kind` display text is retained only as one opaque extension where unambiguous and is never parsed as a second harmony language. Imported parts currently use Piano/Treble defaults, tempo defaults to 120 BPM, note velocity defaults to 80, and notation details such as dynamics, articulations, lyrics, slurs, ties, clef changes, and later map changes are not copied into the IngestedWork. The confidence record must not be interpreted as publication-quality round-trip fidelity.
+**Staves and voices.** A part's staff count and opening clefs come from the file. Each MusicXML
+voice keeps its number. A voice holds one staff per bar, so a voice that changes staff within a bar
+takes the staff that holds most of its events, and the others are counted. Time the source covers
+only by moving the cursor becomes rests that are not printed, as do rests with `print-object="no"`.
+Notes that overlap within one voice are refused.
+
+**Notes.** Pitches keep their spelling. Chord members must have equal durations. A tuplet bracket is
+made from each complete run of one `time-modification` ratio; a note of an incomplete run keeps its
+exact length without a bracket. A chord symbol maps root-or-numeral, explicit numeral key, kind,
+bass, inversion and ordered degrees into a `ChordSymbolEvent` at its cursor position, in the first
+voice of the top staff.
+
+**Keys and metre.** Every bar-level key and time-signature change is mapped. The signed `<fifths>`
+value is retained and the tonic follows from the mode. `<mode>` is optional in MusicXML. Where it is
+absent, the ingester tells major from its relative minor by correlating the notes the signature
+governs with the Krumhansl-Kessler profiles. This is an estimate, recorded as one. All parts must
+have the same time signature and key at each bar; a mode stated by one part holds for a part that
+states none.
+
+**Losses.** Every loss is an entry in `manual_corrections` with a count: grace notes and cue notes,
+which are left out of the sounding music; ties, whose notes are imported as separate attacks; clef
+changes after the opening; notes moved to another staff; tuplet notes without a bracket; the Piano
+instrument, 120 bpm tempo and velocity 80 given to every part; and each kind of element that is not
+carried, including lyrics, directions, barlines, notations and metadata. Elements that only draw
+what pitch and duration already state (`type`, `dot`, `accidental`, `stem`, `beam`, `print`) are not
+counted.
+
+**Refusals.** A refusal names the reason, the part, the source measure number and the element. The
+MCP tools return them as `reason`, `part`, `measure` and `element`, and repeat them in `message`.
+Refused: decimal timing and microtonal alterations, additive or composite metre, string voice
+labels, key or time changes within a measure, transposing parts, unpitched notes, chords of unequal
+duration, non-traditional `key-step`/`key-alter` signatures, the interval-free `none` mode,
+malformed or missing numeric fields, and positions that have no common unit in exact 64-bit
+arithmetic. Harmony `function`, stacked chords, frames, fractional
+alterations, a staff other than the first and unretained attributes are also refused.
+
+This remains bounded corpus ingestion, not an inverse of the MusicXML compiler. The confidence
+record must not be read as publication-quality round-trip fidelity.
 
 ### 1.5 Ingested Work
 
@@ -886,7 +931,9 @@ durations, while persisted float rhythmic cells retain original whole-note durat
 Syncopation is the share of nongrace attacks whose folded allocation sustains strictly beyond a
 later stronger boundary. Strength is 3 at the bar downbeat, 2 at a later grouped beat start, 1 at an
 interior denominator-unit pulse, and 0 elsewhere. Ending exactly at a boundary does not count;
-ties across bars do, and local grouping is evaluated within the global bar frame. Form classification
+ties across bars do, and local grouping is evaluated within the global bar frame. In a pickup or
+other upbeat bar (Score IR §2.5) metrical position is counted from where its metre would have begun,
+so the bar opens on no downbeat. Form classification
 uses supplied labels. Texture counts bar inventories and cannot establish sounding simultaneity.
 Voice leading examines all simultaneous structural lanes at exact event boundaries, using their
 highest sounding pitch. These are declared finite evidence functions, not musicological equivalence
