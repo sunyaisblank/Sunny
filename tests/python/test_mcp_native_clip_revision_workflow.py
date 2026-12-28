@@ -409,7 +409,7 @@ def test_compiled_articulation_tail_expands_to_full_sounding_endpoint(request, m
         values = tuple(
             tuple(parameter.value for parameter in device.parameters) for device in track._devices
         )
-        assert any(device is track.mixer_device for device in devices)
+        assert not any(device is track.mixer_device for device in devices)
         snapshots = _phase_observer(workflow, track, clip, monkeypatch)
         _ok(client, "score_insert_measures", score_id=1, after_bar=2, count=1)
         _ok(

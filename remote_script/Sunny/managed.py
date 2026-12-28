@@ -16,6 +16,7 @@ import re
 import struct
 import threading
 import uuid
+from collections.abc import Generator
 from typing import Any
 
 from .handler import (
@@ -627,7 +628,9 @@ class ManagedRegistry:
         self._ensure_document()
         return self._ordinary.dispatch(name, args[0])
 
-    def dispatch_legacy(self, name: str, args: list[Any]) -> dict[str, Any]:
+    def dispatch_legacy(
+        self, name: str, args: list[Any]
+    ) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:
         """Use the common main-thread epoch and shared operation-ID domain."""
         self._ensure_document()
         return self._legacy.dispatch(name, args[0])
@@ -752,7 +755,10 @@ class ManagedRegistry:
             notes = clip.get_all_notes_extended()
         else:
             notes = clip.get_notes_extended(
-                from_pitch=0, pitch_span=128, from_time=0.0, time_span=float(clip.end_marker)
+                from_pitch=0,
+                pitch_span=128,
+                from_time=0.0,
+                time_span=max(float(clip.end_marker), float(clip.loop_end)),
             )
             reasons.append(
                 "Entire Clip note population is unavailable outside the finite legacy range"
@@ -1228,7 +1234,7 @@ class ManagedRegistry:
                 )
                 lane = request["lane"]
                 if (
-                    float(lane["clip_end"]) != float(record["clip"].end_marker)
+                    float(lane["clip_end"]) != self._handler._step_clip_playback_end(record["clip"])
                     or domain["automation_state"] == 2
                     or any(
                         not domain["minimum"] <= float(point["value"]) <= domain["maximum"]
@@ -1708,6 +1714,7 @@ class ManagedRegistry:
         native_call(setattr, clip, "muted", False)
         record["requested_clip"] = {
             "end_marker": float(request["clip_end"]),
+            "loop_end": float(request["clip_end"]),
             "signature_numerator": request["signature_numerator"],
             "signature_denominator": request["signature_denominator"],
         }

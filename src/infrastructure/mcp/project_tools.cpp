@@ -1349,7 +1349,11 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
     server.register_tool(
         "legacy_ableton_request",
         "Execute one closed musical command with original-document authority and a durable "
-        "workflow fence",
+        "workflow fence. sunny_set_cue creates or renames a cue. While Live is stopped, it accepts "
+        "a new cue only on a bar line of the Song signature, and a widened Arrangement grid can "
+        "still move it; the reply then says which cues changed. While Live plays, it accepts one "
+        "only with Global Quantization at None and a playhead that stands still; playback with "
+        "audio is untested",
         json{{"type", "object"},
              {"additionalProperties", false},
              {"required", json::array({"command", "bridge_instance", "document_token"})},

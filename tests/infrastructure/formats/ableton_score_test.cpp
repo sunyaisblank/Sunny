@@ -1285,6 +1285,40 @@ TEST_CASE("section markers are created through the safe cue adapter", "[ableton]
     CHECK(deployed->marker_deployments[1].verified);
 }
 
+TEST_CASE("sections between Live's bar lines are reported and not sent", "[ableton][compiler]") {
+    auto score = make_test_score(4);
+    // Bar 3 starts at beat 8, bar 4 at beat 11: Live keeps its bar lines every four beats.
+    score.time_map.push_back(TimeSignatureEntry{3, *make_time_signature(3, 4)});
+    for (const std::size_t bar : {2U, 3U}) {
+        auto& event = score.parts[0].measures[bar].voices[0].events[0];
+        std::get<RestEvent>(event.payload).duration = Beat{3, 4};
+    }
+    for (std::uint32_t bar = 1; bar <= 4; ++bar) {
+        ScoreSection section;
+        section.id = SectionId{bar};
+        section.label = std::to_string(bar);
+        section.start = ScoreTime{bar, Beat::zero()};
+        section.end = ScoreTime{bar + 1, Beat::zero()};
+        score.section_map.push_back(section);
+    }
+    CommandBuffer buffer;
+
+    const auto result = compile_to_ableton(score, buffer);
+
+    REQUIRE(result.has_value());
+    CHECK(result->section_nodes_total == 4);
+    CHECK(result->section_nodes_projected == 3);
+    CHECK(result->section_nodes_unprojected == 1);
+    REQUIRE(result->marker_deployments.size() == 3);
+    CHECK(result->marker_deployments[2].requested_time == 8.0);
+    CHECK(std::ranges::any_of(result->warnings, [](const auto& warning) {
+        return warning.starts_with("1 section marker(s) were preserved but not written");
+    }));
+    CHECK(std::ranges::none_of(result->warnings, [](const auto& warning) {
+        return warning.find("nested section node") != std::string::npos;
+    }));
+}
+
 TEST_CASE("section marker positions are preflighted before Ableton mutation",
           "[ableton][compiler][target-value]") {
     auto score = make_test_score(2);

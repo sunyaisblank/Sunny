@@ -59,7 +59,7 @@ def _bridge(root: Path, module_bytes: bytes = b"VALUE = 23\n", native_schema=1) 
     (root / "__init__.py").write_bytes(module_bytes)
     _json(
         root / "bridge_contract.json",
-        {"bridge_protocol_version": 47, "target_snapshot_schema_version": 35},
+        {"bridge_protocol_version": 47, "target_snapshot_schema_version": 36},
     )
     (root / "configuration.py").write_bytes(
         (

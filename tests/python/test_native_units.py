@@ -1091,7 +1091,7 @@ def native_unit_bridge(monkeypatch):
     bind_host = os.environ.get("SUNNY_TEST_BRIDGE_BIND_HOST", "127.0.0.1")
     client_host = os.environ.get("SUNNY_TEST_BRIDGE_HOST", "127.0.0.1")
     monkeypatch.setattr(surface_module, "_server_configuration", lambda: (bind_host, 0))
-    main_thread = _LiveMainThread()
+    main_thread = _LiveMainThread(live)
     surface = main_thread.call(lambda: SunnyControlSurface(object()))
     surface.schedule_message = main_thread.schedule_message
     client = None

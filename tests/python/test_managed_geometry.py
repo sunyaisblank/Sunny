@@ -10,6 +10,8 @@ from Sunny.managed_geometry import GEOMETRY_METHOD, valid_managed_geometry_reque
 from test_managed_realization import call, intent, observe
 from test_managed_realization import target as managed_target
 
+WRITES = ("loop_end", "end_marker", "signature_numerator", "signature_denominator")
+
 
 @pytest.fixture
 def target(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -26,9 +28,8 @@ def geometry_target(target: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     record = target.registry._bindings[("project_a", "part_a")]
     target.record, target.clip = record, record["clip"]
     target.calls = []
-    target.mode = "independent"
     target.actions = {}
-    for name in ("end_marker", "signature_numerator", "signature_denominator"):
+    for name in WRITES:
         original = Clip.__dict__[name]
 
         def setter(clip: Any, value: Any, name: str = name, original: Any = original) -> None:
@@ -42,8 +43,6 @@ def geometry_target(target: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
             if action == "ignore":
                 return
             original.__set__(clip, value)
-            if name == "end_marker" and target.mode == "alias":
-                clip._loop_end = float(value)
             if callable(action):
                 action(clip)
             if action == "raise_after":
@@ -79,13 +78,9 @@ def request(
     }
 
 
-@pytest.mark.parametrize("mode", ["independent", "alias"])
-def test_geometry_extent_and_meter_preserve_literal_native_objects(
-    geometry_target: Any, mode: str
-) -> None:
-    """Distinguish native inactive-boundary and alias behavior while retaining opaque data."""
+def test_geometry_extent_and_meter_preserve_literal_native_objects(geometry_target: Any) -> None:
+    """Move the played end and its marker while retaining opaque data."""
     target = geometry_target
-    target.mode = mode
     clip, track, note1, note2 = (
         target.clip,
         target.record["track"],
@@ -96,20 +91,13 @@ def test_geometry_extent_and_meter_preserve_literal_native_objects(
     before = observe(target)["observation"]
     result = call(target, GEOMETRY_METHOD, request(target, 8.0, 3, 8))
     assert result["outcome"] == "acknowledged", result
-    assert target.calls == [
-        ("end_marker", 8.0),
-        ("signature_numerator", 3),
-        ("signature_denominator", 8),
-    ]
+    assert target.calls == list(zip(WRITES, (8.0, 8.0, 3, 8)))
+    # The Clip now plays its fifth to eighth beat, which end_marker alone does not cause.
+    assert (clip.length, clip.end_time) == (8.0, 8.0)
     assert result["native_mutation_started"] is True
     update = result["result"]["clip_geometry_update"]
-    assert (
-        update["loop_end_relationship"]
-        == {"independent": "unchanged_inactive_boundary", "alias": "followed_end_marker"}[mode]
-    )
-    assert (
-        result["result"]["manifest"]["clip"]["loop_end"] == {"independent": 4.0, "alias": 8.0}[mode]
-    )
+    assert update["submitted_properties"] == update["returned_properties"] == list(WRITES)
+    assert result["result"]["manifest"]["clip"]["loop_end"] == 8.0
     assert all(
         update[k] is True
         for k in (
@@ -130,7 +118,22 @@ def test_geometry_extent_and_meter_preserve_literal_native_objects(
     assert target.clip._envelopes == {"untouched user lane"}
     assert result["result"]["content_boundary_complete"] is False
     assert call(target, GEOMETRY_METHOD, request(target, 8.0, 3, 8)) == result
-    assert len(target.calls) == 3
+    assert len(target.calls) == 4
+
+
+@pytest.mark.parametrize("end_marker", [8.0, 6.0])
+def test_geometry_repairs_a_clip_whose_end_marker_was_moved_alone(
+    geometry_target: Any, end_marker: float
+) -> None:
+    """An earlier Sunny moved only end_marker, so the Clip still stops at its old end."""
+    target = geometry_target
+    target.clip._end_marker = end_marker
+    target.created["result"] = target.registry._seal(target.record)
+    assert target.clip.end_time == 4.0
+    result = call(target, GEOMETRY_METHOD, request(target))
+    assert result["outcome"] == "acknowledged", result
+    assert target.calls == [("loop_end", 8.0)] + [("end_marker", 8.0)] * (end_marker != 8.0)
+    assert (target.clip.end_marker, target.clip.end_time) == (8.0, 8.0)
 
 
 def test_geometry_meter_only_never_assigns_end_or_retimes_notes(geometry_target: Any) -> None:
@@ -180,13 +183,12 @@ def test_geometry_shrink_after_selected_deletion_preserves_retained_id(
     kept = target.clip._notes[1]
     result = call(target, GEOMETRY_METHOD, request(target, 1.0))
     assert result["outcome"] == "acknowledged"
-    assert target.calls == [("end_marker", 1.0)]
+    assert target.calls == [("loop_end", 1.0), ("end_marker", 1.0)]
+    assert (target.clip.end_marker, target.clip.end_time) == (1.0, 1.0)
     assert target.clip._notes == {1: kept}
 
 
-@pytest.mark.parametrize(
-    "property_name", ["end_marker", "signature_numerator", "signature_denominator"]
-)
+@pytest.mark.parametrize("property_name", WRITES)
 @pytest.mark.parametrize("failure", ["raise_before", "raise_after", "ignore"])
 def test_geometry_phase_failure_stops_without_replay_or_compensation(
     geometry_target: Any, property_name: str, failure: str
@@ -197,15 +199,12 @@ def test_geometry_phase_failure_stops_without_replay_or_compensation(
     payload = request(target, 8.0, 3, 8)
     result = call(target, GEOMETRY_METHOD, payload)
     assert result["outcome"] == "indeterminate" and result["native_mutation_started"] is True
-    index = ("end_marker", "signature_numerator", "signature_denominator").index(property_name)
-    assert [name for name, _ in target.calls] == [
-        "end_marker",
-        "signature_numerator",
-        "signature_denominator",
-    ][: index + 1]
+    index = WRITES.index(property_name)
+    assert tuple(name for name, _ in target.calls) == WRITES[: index + 1]
     assert result["progress"]["last_observation"]["note_identity"]["notes"][0]["note_id"] == 1
     if failure == "raise_after":
-        assert getattr(target.clip, property_name) == payload["geometry"][property_name]
+        requested = {**payload["geometry"], "loop_end": 8.0}
+        assert getattr(target.clip, property_name) == requested[property_name]
     assert call(target, GEOMETRY_METHOD, payload) == result
     queried = call(
         target,
@@ -254,7 +253,7 @@ def test_geometry_detects_unexpected_native_phase_effects(
     target.actions["end_marker"] = mutate
     result = call(target, GEOMETRY_METHOD, request(target, 8.0, 3, 8))
     assert result["outcome"] == "indeterminate"
-    assert target.calls == [("end_marker", 8.0)]
+    assert target.calls == [("loop_end", 8.0), ("end_marker", 8.0)]
     assert "PhaseMismatch" in result["error"]
     assert "last_observation" in result["progress"]
 
@@ -391,6 +390,7 @@ def test_explicit_four_domain_adoption_geometry_preserves_opaque_device_cohort(
     }
     result = call(target, GEOMETRY_METHOD, payload)
     assert result["outcome"] == "acknowledged", result
+    assert target.clip.end_time == 8.0
     assert target.slot.clip is target.clip and target.handler._device_chain(target.track) == (rack,)
     assert all(target.clip._notes[k] is note for k, note in original_notes.items())
     assert target.clip._user_mpe_expression == {41: {"pressure": [0.1, 0.8]}}

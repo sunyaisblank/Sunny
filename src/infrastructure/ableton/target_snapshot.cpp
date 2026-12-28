@@ -143,15 +143,29 @@ bool valid_track_meter_state(const json& track) {
             ? valid_level(track.at("input_meter_level")) &&
                   valid_level(track.at("output_meter_level"))
             : track.at("input_meter_level").is_null() && track.at("output_meter_level").is_null();
-    const bool has_audio_output = track.at("has_audio_output").get<bool>();
-    const auto valid_momentary_level = [&](std::string_view field) {
-        const auto& value = track.at(std::string(field));
-        return has_audio_output ? valid_level(value) : value.is_null();
+    // Live has left and right meters only on a side that carries audio.
+    const auto valid_momentary_level = [&](const char* side, const char* field) {
+        const auto& value = track.at(field);
+        return track.at(side).get<bool>() ? valid_level(value) : value.is_null();
     };
-    return valid_hold_levels && valid_momentary_level("input_meter_left") &&
-           valid_momentary_level("input_meter_right") &&
-           valid_momentary_level("output_meter_left") &&
-           valid_momentary_level("output_meter_right");
+    return valid_hold_levels && valid_momentary_level("has_audio_input", "input_meter_left") &&
+           valid_momentary_level("has_audio_input", "input_meter_right") &&
+           valid_momentary_level("has_audio_output", "output_meter_left") &&
+           valid_momentary_level("has_audio_output", "output_meter_right");
+}
+
+/** Equal but for the rounding of one sum of beats. */
+bool same_beats(double lhs, double rhs) {
+    return std::abs(lhs - rhs) <= 1e-9 * std::max({1.0, std::abs(lhs), std::abs(rhs)});
+}
+
+/** An unlooped MIDI Clip plays from loop_start to loop_end, whatever its end_marker. */
+bool valid_unlooped_extent(const json& clip) {
+    const auto start = clip.at("loop_start").get<double>();
+    const auto length = clip.at("loop_end").get<double>() - start;
+    return clip.at("start_marker").get<double>() == start &&
+           same_beats(clip.at("length").get<double>(), length) &&
+           same_beats(clip.at("end_time").get<double>(), length);
 }
 
 bool valid_live_signature_numerator(const json& value) {
@@ -280,6 +294,8 @@ bool valid_clip(const json& clip,
                        "signature_denominator",
                        "start_marker",
                        "end_marker",
+                       "loop_start",
+                       "loop_end",
                        "end_time",
                        "looping",
                        "muted",
@@ -304,7 +320,9 @@ bool valid_clip(const json& clip,
         !valid_live_signature_denominator(clip.at("signature_denominator")) ||
         !valid_finite_number(clip.at("start_marker")) ||
         !valid_finite_number(clip.at("end_marker")) || !clip.at("end_time").is_number_float() ||
-        !valid_finite_number(clip.at("end_time")) ||
+        !valid_finite_number(clip.at("end_time")) || !valid_finite_number(clip.at("loop_start")) ||
+        !valid_finite_number(clip.at("loop_end")) ||
+        clip.at("loop_end").get<double>() <= clip.at("loop_start").get<double>() ||
         clip.at("end_marker").get<double>() < clip.at("start_marker").get<double>() ||
         !clip.at("looping").is_boolean() || !clip.at("muted").is_boolean() ||
         !clip.at("has_envelopes").is_boolean() || !clip.at("is_playing").is_boolean() ||
@@ -330,8 +348,9 @@ bool valid_clip(const json& clip,
         (live_11_content_state_available ? !clip.at("has_groove").is_boolean()
                                          : !clip.at("has_groove").is_null()))
         return false;
-    if (!clip.at("looping").get<bool>() &&
-        clip.at("end_time").get<double>() != clip.at("end_marker").get<double>())
+    // Unwarped audio may state its extent in seconds, so audio is exempt.
+    if (clip.at("is_midi_clip").get<bool>() && !clip.at("looping").get<bool>() &&
+        !valid_unlooped_extent(clip))
         return false;
     const auto slot = clip.at("slot").get<std::uint32_t>();
     return slot < slot_count && slots.insert(slot).second;
@@ -367,6 +386,16 @@ bool valid_clip_slot(const json& slot, std::uint32_t expected_index, bool& has_c
     return true;
 }
 
+/** Live refuses arrangement_clips, arm and implicit_arm on a Group Track. */
+bool valid_group_dependent_state(const json& track, bool live_11_content_state_available) {
+    if (!track.at("is_foldable").is_boolean()) return false;
+    const auto& count = track.at("arrangement_clip_count");
+    if (track.at("is_foldable").get<bool>())
+        return count.is_null() && track.at("arm").is_null() && track.at("implicit_arm").is_null();
+    return (live_11_content_state_available ? valid_u32(count) : count.is_null()) &&
+           track.at("arm").is_boolean() && track.at("implicit_arm").is_boolean();
+}
+
 bool valid_track(const json& track,
                  bool live_11_content_state_available,
                  bool take_lane_state_available) {
@@ -399,6 +428,7 @@ bool valid_track(const json& track,
                        "has_audio_output",
                        "has_midi_output",
                        "is_frozen",
+                       "is_foldable",
                        "arm",
                        "implicit_arm",
                        "back_to_arranger",
@@ -409,8 +439,7 @@ bool valid_track(const json& track,
                        "muted_via_solo"}) ||
         !track.at("name").is_string() || !valid_devices(track.at("devices")) ||
         !valid_mixer(track.at("mixer"), true) || !valid_u32(track.at("clip_slot_count")) ||
-        (live_11_content_state_available ? !valid_u32(track.at("arrangement_clip_count"))
-                                         : !track.at("arrangement_clip_count").is_null()) ||
+        !valid_group_dependent_state(track, live_11_content_state_available) ||
         (take_lane_state_available ? !valid_u32(track.at("take_lane_count"))
                                    : !track.at("take_lane_count").is_null()) ||
         !track.at("clip_slots").is_array() || !track.at("clips").is_array() ||
@@ -423,8 +452,7 @@ bool valid_track(const json& track,
         !valid_routing_collection(track.at("available_output_routing_channels"),
                                   "available_output_routing_channels") ||
         !track.at("has_audio_output").is_boolean() || !track.at("has_midi_output").is_boolean() ||
-        !track.at("is_frozen").is_boolean() || !track.at("arm").is_boolean() ||
-        !track.at("implicit_arm").is_boolean() || !track.at("back_to_arranger").is_boolean() ||
+        !track.at("is_frozen").is_boolean() || !track.at("back_to_arranger").is_boolean() ||
         !track.at("mute").is_boolean() || !track.at("solo").is_boolean() ||
         !track.at("muted_via_solo").is_boolean())
         return false;

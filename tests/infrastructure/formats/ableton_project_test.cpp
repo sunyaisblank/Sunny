@@ -149,6 +149,8 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
                                       {"signature_denominator", 4},
                                       {"start_marker", 0.0},
                                       {"end_marker", 4.0},
+                                      {"loop_start", 0.0},
+                                      {"loop_end", 4.0},
                                       {"end_time", 4.0},
                                       {"looping", false},
                                       {"muted", false},
@@ -179,8 +181,8 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
                      {{"display_name", "Ch. 1"}, {"identifier", "channel_1"}}})}}},
              {"input_meter_level", 0.0},
              {"output_meter_level", 0.0},
-             {"input_meter_left", 0.0},
-             {"input_meter_right", 0.0},
+             {"input_meter_left", nullptr},
+             {"input_meter_right", nullptr},
              {"output_meter_left", 0.0},
              {"output_meter_right", 0.0},
              {"output_routing_type", {{"display_name", "Master"}, {"identifier", "master"}}},
@@ -199,6 +201,7 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
              {"has_audio_output", true},
              {"has_midi_output", false},
              {"is_frozen", false},
+             {"is_foldable", false},
              {"arm", false},
              {"implicit_arm", false},
              {"back_to_arranger", false},
@@ -948,12 +951,13 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
     CHECK(evidence->track_gates[0].input_meter_hold_quiescent_verified);
     CHECK(evidence->track_gates[0].output_meter_hold_quiescent_verified);
     CHECK(evidence->track_gates[0].meter_hold_quiescence_verified);
-    CHECK(evidence->track_gates[0].observed_input_meter_left == 0.0);
-    CHECK(evidence->track_gates[0].observed_input_meter_right == 0.0);
+    // The Track's input is MIDI, so Live has no stereo input meters to observe.
+    CHECK_FALSE(evidence->track_gates[0].observed_input_meter_left.has_value());
+    CHECK_FALSE(evidence->track_gates[0].observed_input_meter_right.has_value());
     CHECK(evidence->track_gates[0].observed_output_meter_left == 0.0);
     CHECK(evidence->track_gates[0].observed_output_meter_right == 0.0);
     CHECK(evidence->track_gates[0].momentary_meter_levels_observed);
-    CHECK(evidence->track_gates[0].input_stereo_momentary_quiescent_verified);
+    CHECK_FALSE(evidence->track_gates[0].input_stereo_momentary_quiescent_verified);
     CHECK(evidence->track_gates[0].output_stereo_momentary_quiescent_verified);
     CHECK(evidence->track_gates[0].meter_momentary_quiescence_verified);
     CHECK(evidence->track_gates[0].meter_quiescence_verified);
@@ -1465,6 +1469,7 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
         project, part_tracks, divergent_clip_snapshot, &*compilation);
     REQUIRE(clip_evidence.has_value());
     CHECK_FALSE(clip_evidence->clips[0].clip_identity_verified);
+    CHECK_FALSE(clip_evidence->clips[0].playback_end_verified);
     CHECK_FALSE(clip_evidence->clips[0].verified);
 
     divergent_clip_snapshot = snapshot;
@@ -1474,7 +1479,9 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
     CHECK(clip_evidence.error() == ErrorCode::ProtocolError);
 
     divergent_clip_snapshot = snapshot;
-    divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["end_marker"] = 3.0;
+    // The end marker alone does not make the Clip play to the requested end.
+    divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["loop_end"] = 3.0;
+    divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["length"] = 3.0;
     divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["end_time"] = 3.0;
     clip_evidence = evaluate_project_ableton_postconditions(
         project, part_tracks, divergent_clip_snapshot, &*compilation);
@@ -1674,6 +1681,18 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
     REQUIRE(evidence.has_value());
     CHECK(evidence->track_gates_verified == 1);
     CHECK_FALSE(evidence->track_gates[1].verified);
+
+    // A Group Track where the generated Track should be has no arm state to verify.
+    snapshot = make_post_snapshot(score, mix);
+    snapshot.song_state["tracks"][0]["is_foldable"] = true;
+    for (const auto* property : {"arrangement_clip_count", "arm", "implicit_arm"})
+        snapshot.song_state["tracks"][0][property] = nullptr;
+    evidence = evaluate_project_ableton_postconditions(project, part_tracks, snapshot);
+    REQUIRE(evidence.has_value());
+    CHECK_FALSE(evidence->track_gates[0].observed_arm.has_value());
+    CHECK_FALSE(evidence->track_gates[0].disarmed_verified);
+    CHECK_FALSE(evidence->track_gates[0].arrangement_content_absent_verified);
+    CHECK_FALSE(evidence->track_gates[0].verified);
 
     snapshot = make_post_snapshot(score, mix);
     snapshot.song_state["tracks"][0]["is_frozen"] = true;

@@ -146,7 +146,9 @@ breakpoint capture.
 `project_realization_update_geometry` changes the Clip extent and flat meter while retaining
 unchanged attacks. `project_realization_update` combines note, length and meter changes under
 the final owning revision: it extends before adding later notes and removes tails before
-shrinking. Each intermediate projection is fenced and read back separately. Reconcile a lost
+shrinking. It also repairs a Clip that an earlier Sunny extended without moving the point where
+Live stops playing it; inspection and adoption report such a Clip as `played_end_repair_required`.
+Each intermediate projection is fenced and read back separately. Reconcile a lost
 reply using its original attempt identifier; the next update resumes from the verified stage.
 `project_realization_preview_song_settings` and `project_realization_apply_song_settings`
 apply explicitly approved constant tempo and initial meter to the whole Set. Uncertain Set-setting

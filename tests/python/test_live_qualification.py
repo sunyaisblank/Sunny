@@ -177,7 +177,7 @@ def test_snapshot_timing_cli_validates_a_successful_actual_wire_response(running
     from Sunny.build_identity import BRIDGE_SOURCE_SHA256
 
     config.update(
-        expected_target_snapshot_schema_version=35,
+        expected_target_snapshot_schema_version=36,
         expected_bridge_source_sha256=BRIDGE_SOURCE_SHA256,
         evidence_directory=str(tmp_path / "evidence"),
     )
@@ -203,7 +203,7 @@ def test_snapshot_timing_cli_validates_a_successful_actual_wire_response(running
     evidence = list((tmp_path / "evidence").glob("*.jsonl"))
     rows = [json.loads(line) for line in evidence[0].read_text().splitlines()]
     response = next(row["response"] for row in rows if row["kind"] == "tcp_response")
-    assert response["success"] is True and response["value"]["schema_version"] == 35
+    assert response["success"] is True and response["value"]["schema_version"] == 36
 
 
 @pytest.fixture
@@ -240,7 +240,7 @@ def scratch_song(name="SUNNY_HOST_QUALIFICATION_LITERAL"):
     song.is_playing = False
     song.session_record = False
     song.record_mode = False
-    song.tracks = [SimpleNamespace(current_monitoring_state=71)]
+    song.tracks = [SimpleNamespace(is_foldable=False, current_monitoring_state=71)]
     return song
 
 
@@ -340,6 +340,28 @@ def test_missing_monitoring_observation_does_not_grant_mutation(probe):
         probe._scratch(request)
 
 
+def test_group_tracks_do_not_prevent_mutations_but_their_members_can(probe):
+    """Live refuses a Group's monitoring state; each Track inside it still has one."""
+    states = sys.modules["Live"].Track.Track.monitoring_states
+    model = LiveSet(midi_tracks=2)
+    states.OFF = model.song.tracks[0].current_monitoring_state
+    song = model.song
+    song.name = "SUNNY_HOST_QUALIFICATION_LITERAL"
+    song.group_tracks(song.tracks[1])
+    probe.song = lambda: song
+    request = authorization(probe, song)
+    assert probe._scratch(request) is song
+    observation = probe._monitoring_observation(song)
+    assert observation["all_off"] is True and observation["group_track_indices"] == [1]
+    assert len(observation["track_states"]) == 2
+    original = tuple(song.tracks)
+    created = song.create_midi_track(-1)
+    assert probe._scratch(request, (created, original)) is song
+    states.OFF += 1
+    with pytest.raises(RuntimeError, match="input monitoring"):
+        probe._scratch(request)
+
+
 @pytest.mark.parametrize("revocation", ["playing", "document", "monitoring", "getter"])
 def test_diagnostic_scene_stops_after_approval_changes(probe, revocation):
     """A first setter or getter cannot authorize a later setter after original approval ends."""
@@ -395,7 +417,7 @@ def test_created_track_can_only_receive_its_retained_first_monitoring_off_phase(
     probe.song = lambda: song
     original = tuple(song.tracks)
     request = {"op": "note_shapes", **authorization(probe, song)}
-    created = SimpleNamespace(current_monitoring_state=1)
+    created = SimpleNamespace(is_foldable=False, current_monitoring_state=1)
     song.tracks.append(created)
     with pytest.raises(RuntimeError, match="input monitoring"):
         probe._scratch(request)
@@ -408,7 +430,7 @@ def test_created_track_can_only_receive_its_retained_first_monitoring_off_phase(
     assert probe._scratch(request) is song
     assert original[0].current_monitoring_state == created.current_monitoring_state == 71
     assert probe._mutations[0]["started"] is True and probe._mutations[0]["returned"] is True
-    song.tracks.append(SimpleNamespace(current_monitoring_state=71))
+    song.tracks.append(SimpleNamespace(is_foldable=False, current_monitoring_state=71))
     with pytest.raises(RuntimeError, match="original Track cohort"):
         probe._native_phase(
             request,
@@ -426,6 +448,8 @@ def test_monitoring_getter_cannot_revoke_stopped_approval_then_enter_a_setter(pr
     request = {"op": "display_same_value_set", **authorization(probe, song)}
 
     class Track:
+        is_foldable = False
+
         @property
         def current_monitoring_state(self):
             song.is_playing = True

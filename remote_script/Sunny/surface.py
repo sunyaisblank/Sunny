@@ -13,7 +13,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING
 
 try:
@@ -55,7 +55,7 @@ from .handler import LomHandler
 from .managed import ManagedRegistry
 from .native_control import current_peer, peer_scope
 from .native_qualification import register_primary, unregister_primary
-from .server import TcpServer
+from .server import TcpServer, request_identity
 
 if TYPE_CHECKING:
     pass
@@ -115,6 +115,9 @@ class SunnyControlSurface(ControlSurface):
         self._disconnected = False
         # Cancellation and execution of each request that Live has not started.
         self._pending_requests: dict[Callable[[str], None], Callable[[], None]] = {}
+        # Ends the started request that needs further turns of Live's main thread.
+        # No other request starts before it has ended.
+        self._end_continuation: Callable[[str], None] | None = None
 
     def _start_server(self) -> None:
         """Start the TCP server in a background thread."""
@@ -145,12 +148,7 @@ class SunnyControlSurface(ControlSurface):
     @staticmethod
     def _log_outcome(request: dict, response: dict) -> None:
         """Record one line per request so remote clients can follow activity."""
-        if isinstance(request, dict):
-            operation = "{} {} {}".format(
-                request.get("type"), request.get("path"), request.get("name")
-            )
-        else:
-            operation = "malformed request"
+        operation = request_identity(request)
         value = response.get("value")
         ordinary_outcome = (
             value.get("outcome")
@@ -160,16 +158,6 @@ class SunnyControlSurface(ControlSurface):
             and isinstance(value, dict)
             else None
         )
-        args = request.get("args", []) if isinstance(request, dict) else []
-        if isinstance(args, list) and args and isinstance(args[0], dict):
-            for key in ("operation_id", "scope_id", "workflow_id"):
-                token = args[0].get(key)
-                if (
-                    type(token) is str
-                    and len(token) == 32
-                    and all(c in "0123456789abcdef" for c in token)
-                ):
-                    operation += f" {key}={token}"
         if response.get("success") and ordinary_outcome in {
             "declined",
             "partial",
@@ -198,10 +186,41 @@ class SunnyControlSurface(ControlSurface):
             self._pending_requests.pop(cancel, None)
             completed.set()
 
+        def conclude(response: dict) -> None:
+            outcome["response"] = response
+            with self._request_lock:
+                state["phase"] = "completed"
+            completed.set()
+
+        def advance(steps: Generator[None, None, dict]) -> None:
+            """Run one step now and the next in a later turn of Live's main thread."""
+            if state["phase"] != "started":
+                return
+            try:
+                with peer_scope(peer):
+                    next(steps)
+                self._end_continuation = lambda reason: end(steps, reason)
+                self.schedule_message(1, lambda: advance(steps))
+                return
+            except StopIteration as done:
+                response = done.value
+            except Exception as exc:
+                logger.error("Scheduled LOM request failed: %s", exc, exc_info=True)
+                steps.close()
+                response = {"success": False, "error": str(exc)}
+            self._end_continuation = None
+            conclude(response)
+            self._offer_pending_requests()
+
+        def end(steps: Generator[None, None, dict], reason: str) -> None:
+            self._end_continuation = None
+            steps.close()
+            conclude({"success": False, "error": reason})
+
         def handle_on_main_thread() -> None:
             with self._request_lock:
                 # Both Live's scheduler and this tick may offer the same request.
-                if state["phase"] != "queued":
+                if state["phase"] != "queued" or self._end_continuation is not None:
                     return
                 if peer is not None and not peer.check():
                     cancel("Native peer disconnected; queued request cancelled")
@@ -210,14 +229,14 @@ class SunnyControlSurface(ControlSurface):
                 self._pending_requests.pop(cancel, None)
             try:
                 with peer_scope(peer):
-                    outcome["response"] = self._handler.handle(request)
+                    response = self._handler.handle(request)
             except Exception as exc:
                 logger.error("Scheduled LOM request failed: %s", exc, exc_info=True)
-                outcome["response"] = {"success": False, "error": str(exc)}
-            finally:
-                with self._request_lock:
-                    state["phase"] = "completed"
-                completed.set()
+                response = {"success": False, "error": str(exc)}
+            if isinstance(response, dict):
+                conclude(response)
+            else:
+                advance(response)
 
         with self._request_lock:
             if self._disconnected:
@@ -253,6 +272,19 @@ class SunnyControlSurface(ControlSurface):
                     )
         return outcome["response"]
 
+    def _offer_pending_requests(self) -> None:
+        """Schedule the requests that waited for a request of several turns."""
+        with self._request_lock:
+            waiting = tuple(self._pending_requests.items())
+        for cancel, run in waiting:
+            try:
+                self.schedule_message(0, run)
+            except Exception as exc:
+                logger.error("Could not schedule LOM request: %s", exc, exc_info=True)
+                with self._request_lock:
+                    if cancel in self._pending_requests:
+                        cancel(f"Could not schedule LOM request: {exc}")
+
     def update_display(self) -> None:
         """Called by Live on every tick; run scheduled work, then the socket worker.
 
@@ -265,7 +297,7 @@ class SunnyControlSurface(ControlSurface):
             return
         deadline = time.monotonic() + TICK_SECONDS
         served = False
-        while True:
+        while self._end_continuation is None:
             server.share_interpreter(lambda: bool(self._pending_requests), served)
             with self._request_lock:
                 run = next(iter(self._pending_requests.values()), None)
@@ -281,6 +313,8 @@ class SunnyControlSurface(ControlSurface):
             self._disconnected = True
             for cancel in tuple(self._pending_requests):
                 cancel("Sunny Remote Script disconnected; queued request cancelled")
+        if self._end_continuation is not None:
+            self._end_continuation("Sunny Remote Script disconnected before the request ended")
         if self._server:
             self._server.shutdown()
         registry = getattr(self, "_managed_registry", None)

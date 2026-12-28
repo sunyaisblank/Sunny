@@ -227,7 +227,8 @@ The optional `SunnyHostProbe` on port 9002 is a separately installed mutation in
 host-only probes, not a health service. Its scratch approval must refer to the same primary B/D.
 Reviewed mutating kit requests use the C++ `legacy_ableton_request` authority gateway, durable
 workspace/history and typed stage receipts instead of generic raw TCP setters. A running-cue probe
-has its separate explicit running-scratch approval. Review each intended probe and pass its exact
+has its separate explicit running-scratch approval. With audio the playhead advances, so its expected
+result is a declined command that changed no cue; only renaming an existing cue succeeds. Review each intended probe and pass its exact
 approval; no script automatically refreshes authority or replays a lost mutation.
 
 For a managed-operation lost-reply check, run the paired `fault_proxy.py` with `--config`,

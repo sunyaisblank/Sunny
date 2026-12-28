@@ -633,6 +633,18 @@ def test_closed_query_rejects_invalid_sample_controls(
     assert target.clip.has_envelopes is False
 
 
+@pytest.mark.parametrize("played_end", [2.0, 6.0])
+def test_a_clip_that_stops_elsewhere_than_its_end_marker_is_refused(
+    target: SimpleNamespace, played_end: float
+) -> None:
+    """Live plays to loop_end, so part of the envelope would never sound."""
+    target.clip.loop_end = played_end
+    assert target.clip.end_marker == 4.0
+    refused = _request(target.handler, "sunny_author_step_envelope", _lane())
+    assert not refused["success"] and "repair the Clip geometry" in refused["error"], refused
+    assert target.clip.has_envelopes is False
+
+
 def test_float_conversion_cannot_collapse_positive_step_intervals(
     target: SimpleNamespace,
 ) -> None:

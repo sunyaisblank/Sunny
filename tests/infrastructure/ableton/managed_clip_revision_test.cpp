@@ -283,6 +283,32 @@ TEST_CASE("Managed staging checks literal tails against their own extents withou
     CHECK_FALSE(plan_managed_clip_revision(old_part(), old_keys, desired, old_keys));
 }
 
+TEST_CASE("Managed staging repairs a played end before any other stage",
+          "[managed][clip-revision][regression]") {
+    const auto phases = [](const auto& stages) {
+        std::vector<ManagedClipRevisionPhase> result;
+        for (const auto& stage : stages)
+            result.push_back(stage.phase);
+        return result;
+    };
+    using enum ManagedClipRevisionPhase;
+    auto stages = plan_managed_clip_revision(old_part(), old_keys, old_part(), old_keys, true);
+    REQUIRE(stages);
+    CHECK(phases(*stages) == std::vector{RepairPlayedEnd});
+
+    // Shrinking changes notes first, so the previous extent is restated before them.
+    stages = plan_managed_clip_revision(final_part(), final_keys, old_part(), old_keys, true);
+    REQUIRE(stages);
+    CHECK(phases(*stages) == std::vector{RepairPlayedEnd, UpdateNotePopulation, FinalizeGeometry});
+    CHECK(stages->front().projection.clip_end == final_part().clip_end);
+    CHECK(stages->front().projection.notes == final_part().notes);
+
+    // A stage that already sets the extent repairs it as well.
+    stages = plan_managed_clip_revision(old_part(), old_keys, final_part(), final_keys, true);
+    REQUIRE(stages);
+    CHECK(phases(*stages) == std::vector{ExpandGeometry, UpdateNotePopulation, FinalizeGeometry});
+}
+
 TEST_CASE("Managed staging rejects malformed missing or duplicate attack keys",
           "[managed][clip-revision]") {
     for (const auto& key :

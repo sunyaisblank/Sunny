@@ -1271,6 +1271,9 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 evidence.observed_input_meter_left = observed.at("input_meter_left").get<double>();
                 evidence.observed_input_meter_right =
                     observed.at("input_meter_right").get<double>();
+                evidence.momentary_meter_levels_observed = true;
+            }
+            if (!observed.at("output_meter_left").is_null()) {
                 evidence.observed_output_meter_left =
                     observed.at("output_meter_left").get<double>();
                 evidence.observed_output_meter_right =
@@ -1279,8 +1282,10 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
             }
             observe_output_routing(evidence.output_routing, observed);
             evidence.observed_is_frozen = observed.at("is_frozen").get<bool>();
-            evidence.observed_arm = observed.at("arm").get<bool>();
-            evidence.observed_implicit_arm = observed.at("implicit_arm").get<bool>();
+            if (!observed.at("arm").is_null()) {
+                evidence.observed_arm = observed.at("arm").get<bool>();
+                evidence.observed_implicit_arm = observed.at("implicit_arm").get<bool>();
+            }
             evidence.observed_back_to_arranger = observed.at("back_to_arranger").get<bool>();
             evidence.observed_fired_slot_index = observed.at("fired_slot_index").get<int>();
             evidence.observed_playing_slot_index = observed.at("playing_slot_index").get<int>();
@@ -1352,16 +1357,18 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 evidence.observed_output_meter_left && evidence.observed_output_meter_right &&
                 *evidence.observed_output_meter_left == evidence.requested_output_meter_left &&
                 *evidence.observed_output_meter_right == evidence.requested_output_meter_right;
+            // A MIDI input carries no audio, and Live has no stereo meter for it.
             evidence.meter_momentary_quiescence_verified =
-                evidence.input_stereo_momentary_quiescent_verified &&
+                (evidence.input_stereo_momentary_quiescent_verified ||
+                 !*evidence.observed_has_audio_input) &&
                 evidence.output_stereo_momentary_quiescent_verified;
             evidence.meter_quiescence_verified = evidence.meter_hold_quiescence_verified &&
                                                  evidence.meter_momentary_quiescence_verified;
             evidence.unfrozen_verified =
                 *evidence.observed_is_frozen == evidence.requested_is_frozen;
-            evidence.disarmed_verified = *evidence.observed_arm == evidence.requested_arm;
+            evidence.disarmed_verified = evidence.observed_arm == evidence.requested_arm;
             evidence.implicitly_disarmed_verified =
-                *evidence.observed_implicit_arm == evidence.requested_implicit_arm;
+                evidence.observed_implicit_arm == evidence.requested_implicit_arm;
             evidence.session_launch_quiescent_verified =
                 *evidence.observed_fired_slot_index == evidence.requested_fired_slot_index;
             evidence.track_arrangement_playback_aligned_verified =
@@ -1718,6 +1725,7 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 evidence.observed_end_marker = observed->at("end_marker").get<double>();
                 evidence.observed_end_time = observed->at("end_time").get<double>();
                 evidence.playback_end_verified =
+                    *evidence.observed_is_midi_clip &&
                     equivalent_float(evidence.requested_end_time, *evidence.observed_end_time);
                 evidence.observed_looping = observed->at("looping").get<bool>();
                 evidence.observed_muted = observed->at("muted").get<bool>();

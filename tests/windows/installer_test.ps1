@@ -18,7 +18,7 @@ function NewRelease([string]$Name, [string]$Body, [string]$Digit) {
     $bridge = Join-Path $directory 'native\Sunny'
     [IO.Directory]::CreateDirectory($bridge) | Out-Null
     WriteText (Join-Path $bridge '__init__.py') $Body
-    WriteText (Join-Path $bridge 'bridge_contract.json') '{"bridge_protocol_version":47,"target_snapshot_schema_version":35}'
+    WriteText (Join-Path $bridge 'bridge_contract.json') '{"bridge_protocol_version":47,"target_snapshot_schema_version":36}'
     WriteText (Join-Path $bridge 'source.sha256') ($Digit * 64)
     WriteText (Join-Path $directory 'image.tar') ('fixture archive ' + $Name)
     $files = [ordered]@{}
@@ -41,7 +41,7 @@ function NewRelease([string]$Name, [string]$Body, [string]$Digit) {
         release_manifest_schema_version = 1; product = @{ name = 'Sunny'; version = 'fixture' }
         source = @{ revision = ($Digit * 40); source_date_epoch = 1 }
         image = @{ platform = 'linux/amd64'; local_immutable_id = ('sha256:' + ($Digit * 64)); archive = 'image.tar' }
-        bridge = @{ source_sha256 = ($Digit * 64); contract = @{ bridge_protocol_version = 47; target_snapshot_schema_version = 35 }; files = $files }
+        bridge = @{ source_sha256 = ($Digit * 64); contract = @{ bridge_protocol_version = 47; target_snapshot_schema_version = 36 }; files = $files }
         files = $payload
     }
     $manifestPath = Join-Path $directory 'release.json'
@@ -105,7 +105,7 @@ try {
     [IO.Directory]::CreateDirectory($target) | Out-Null
     $ownedFile = Join-Path $tree '__init__.py'
     WriteText $ownedFile '# ordinary native file'
-    WriteText (Join-Path $tree 'bridge_contract.json') '{"bridge_protocol_version":47,"target_snapshot_schema_version":35}'
+    WriteText (Join-Path $tree 'bridge_contract.json') '{"bridge_protocol_version":47,"target_snapshot_schema_version":36}'
     WriteText (Join-Path $tree 'source.sha256') ('a' * 64)
     $sentinel = Join-Path $target 'preserve.txt'
     WriteText $sentinel 'Unrelated literal content'

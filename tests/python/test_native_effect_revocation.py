@@ -50,19 +50,20 @@ def test_managed_geometry_disconnect_after_first_field_preserves_literal_phases(
     left, right = socket.socketpair()
     peer = PeerControl(left)
     peer.phase("native")
-    target.actions["end_marker"] = lambda clip: right.close()
+    target.actions["loop_end"] = lambda clip: right.close()
     try:
         with peer_scope(peer):
             request = geometry_request(target, 8.0, 3, 8)
             journal = call(target, "sunny_managed_update_clip_geometry", request)
             assert journal["outcome"] == "indeterminate" and journal["native_mutation_started"]
-            assert target.calls == [("end_marker", 8.0)]
+            assert target.calls == [("loop_end", 8.0)]
+            assert target.clip.end_marker == 4.0
             assert target.clip.signature_numerator == 4
             assert target.clip.signature_denominator == 4
             assert call(target, "sunny_managed_update_clip_geometry", request) == journal
             operation = target.registry._operations[request["operation_id"]]
-            assert operation["progress"]["started_properties"] == ["end_marker"]
-            assert operation["progress"]["returned_properties"] == ["end_marker"]
+            assert operation["progress"]["started_properties"] == ["loop_end"]
+            assert operation["progress"]["returned_properties"] == ["loop_end"]
     finally:
         peer.close()
         left.close()

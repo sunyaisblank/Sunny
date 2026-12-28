@@ -242,7 +242,26 @@ class ManagedRouting:
         ):
             raise RuntimeError("RoutingUnavailable: actual native Track/type/parent differs")
 
-    def _route(self, value: Any, *, channel: bool, song: Any) -> dict[str, Any]:
+    def _destinations(self, song: Any) -> dict[Any, list[tuple[Any, dict[str, Any]]]]:
+        """Index every Track that a route can name by its Live pointer, for many routes."""
+        index: dict[Any, list[tuple[Any, dict[str, Any]]]] = {}
+        for kind, tracks in (("track", song.tracks), ("return", song.return_tracks)):
+            for position, track in enumerate(self._objects(tracks)):
+                named = (track, {"kind": kind, "index": position})
+                index.setdefault(getattr(track, "_live_ptr", None), []).append(named)
+        return index
+
+    def _named_destinations(self, attached: Any, destinations: Any) -> list[dict[str, Any]]:
+        def named(entries: Any) -> list[dict[str, Any]]:
+            return [target for track, target in entries if self.registry._same(track, attached)]
+
+        # The pointer only saves comparisons; equality alone identifies a Track.
+        found = named(destinations.get(getattr(attached, "_live_ptr", None), ()))
+        return found or named(entry for entries in destinations.values() for entry in entries)
+
+    def _route(
+        self, value: Any, *, channel: bool, song: Any, destinations: Any = None
+    ) -> dict[str, Any]:
         """Hash is in-epoch selection only; target identity uses attached_object."""
         name = value.display_name
         identifier = str(hash(value))
@@ -273,23 +292,22 @@ class ManagedRouting:
                     if self.registry._same(attached, song.master_track):
                         target = {"kind": "main", "index": None}
                     else:
-                        matches = [
-                            (kind, index)
-                            for kind, objects in (
-                                ("track", self._objects(song.tracks)),
-                                ("return", self._objects(song.return_tracks)),
-                            )
-                            for index, item in enumerate(objects)
-                            if self.registry._same(item, attached)
-                        ]
+                        matches = self._named_destinations(
+                            attached, destinations or self._destinations(song)
+                        )
                         if len(matches) != 1:
                             raise RuntimeError(
                                 "RoutingUnavailable: attached native Track is absent/ambiguous"
                             )
-                        target = {"kind": matches[0][0], "index": matches[0][1]}
+                        target = dict(matches[0])
         return {"display_name": name, "identifier": identifier, "attached_target": target}
 
-    def _routes(self, track: Any, song: Any) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    def _routes(
+        self, track: Any, song: Any, destinations: Any
+    ) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        def route(value: Any, channel: bool) -> dict[str, Any]:
+            return self._route(value, channel=channel, song=song, destinations=destinations)
+
         types = self._objects(track.available_output_routing_types)
         channels = self._objects(track.available_output_routing_channels)
         if not any(
@@ -297,10 +315,10 @@ class ManagedRouting:
         ) or not any(self.registry._same(track.output_routing_channel, item) for item in channels):
             raise RuntimeError("RoutingUnavailable: actual selected route is not advertised")
         value = {
-            "output_type": self._route(track.output_routing_type, channel=False, song=song),
-            "output_channel": self._route(track.output_routing_channel, channel=True, song=song),
-            "available_types": [self._route(item, channel=False, song=song) for item in types],
-            "available_channels": [self._route(item, channel=True, song=song) for item in channels],
+            "output_type": route(track.output_routing_type, False),
+            "output_channel": route(track.output_routing_channel, True),
+            "available_types": [route(item, False) for item in types],
+            "available_channels": [route(item, True) for item in channels],
         }
         if len({item["identifier"] for item in value["available_types"]}) != len(types) or len(
             {item["identifier"] for item in value["available_channels"]}
@@ -321,6 +339,7 @@ class ManagedRouting:
         before, common = self.song_capture._capture(song)
         self.song_capture._idle(before, before["settings"])
         tracks, returns = self._objects(song.tracks), self._objects(song.return_tracks)
+        destinations = self._destinations(song)
         rows, identities = [], []
         for kind, objects in (("track", tracks), ("return", returns)):
             for index, track in enumerate(objects):
@@ -337,7 +356,7 @@ class ManagedRouting:
                     for parameter in parameters
                 ):
                     raise RuntimeError("RoutingUnavailable: native parameter parent differs")
-                routing, route_objects = self._routes(track, song)
+                routing, route_objects = self._routes(track, song, destinations)
                 row = {
                     "kind": kind,
                     "index": index,
@@ -546,24 +565,31 @@ class ManagedRouting:
 
         helper = self
         baseline, witness = self._frame(song)
+        drift = "RoutingUnavailable: native cohort drift during send display search"
 
         class Observation:
+            """Watch the Part and the searched send at each step; the whole Set is read twice."""
+
             def __init__(self) -> None:
-                self.initial = {
-                    "descriptor": _descriptor(parameter, quantized=False, eligible=True)
-                }
+                self.initial = {"descriptor": self.descriptor()}
+
+            @staticmethod
+            def descriptor() -> dict[str, Any]:
+                descriptor: dict[str, Any] = _descriptor(parameter, quantized=False, eligible=True)
+                return descriptor
 
             def check(self) -> None:
                 helper.registry._require_in_place_guard(
                     record, request["expected_content_fingerprint"]
                 )
-                current, handles = helper._frame(song)
-                if current != baseline or not helper._witness_equal(witness, handles):
-                    raise RuntimeError(
-                        "RoutingUnavailable: native cohort drift during send display search"
-                    )
+                sends = record["track"].mixer_device.sends
+                if (
+                    not any(helper.registry._same(send, parameter) for send in sends)
+                    or self.descriptor() != self.initial["descriptor"]
+                ):
+                    raise RuntimeError(drift)
 
-        return _search_parameter_display(
+        candidate = _search_parameter_display(
             parameter,
             observation=Observation(),
             unit="Decibels",
@@ -571,6 +597,10 @@ class ManagedRouting:
             tolerance=request["intent"]["tolerance_db"],
             gain_infinity=True,
         )
+        current, handles = self._frame(song)
+        if current != baseline or not self._witness_equal(witness, handles):
+            raise RuntimeError(drift)
+        return candidate
 
     def candidates(self, request: dict[str, Any]) -> dict[str, Any]:
         """Inspect native in-epoch selection IDs without previews, writes or grants."""

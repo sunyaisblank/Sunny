@@ -34,10 +34,10 @@ def song_workflow(tmp_path, monkeypatch):
     parameter._canonical_parent = song.master_track.mixer_device
     song.master_track.mixer_device.song_tempo = parameter
     song.scenes[0].enable_launch_overrides(150.0, 7, 8)
-    song.current_song_time = 4.0
+    song.place_playhead(4.0)
     song.set_or_delete_cue()
     song.cue_points[0].name = "User cue"
-    song.current_song_time = 0.0
+    song.place_playhead(0.0)
     workflow.scalar_calls = watch_setters(monkeypatch)
     try:
         yield workflow

@@ -296,3 +296,74 @@ TEST_CASE("Legacy acknowledged journals need truthful phase counts and bounded d
                                    {"created", json::array()}};
     REQUIRE(reconcile_legacy_operation(r, peer)->outcome == LegacyOperationOutcome::Indeterminate);
 }
+namespace {
+/// Reconcile one command against a journal that differs from "prepared" as given.
+LegacyOperationOutcome outcome_of(const json& command, const json& journal) {
+    LiteralPeer peer;
+    LegacyOperationReceipt r;
+    r.intent = golden_intent();
+    r.intent["command"] = command;
+    peer.response.update(journal);
+    peer.response["fingerprint"] = *managed_detail::managed_digest(r.intent);
+    auto observed = reconcile_legacy_operation(r, peer);
+    REQUIRE(observed);
+    return observed->outcome;
+}
+} // namespace
+TEST_CASE("A cue that changed nothing may end declined after returned calls",
+          "[legacy_authority]") {
+    const json cue = {
+        {"type", "call"}, {"path", "song"}, {"name", "sunny_set_cue"}, {"args", {12.0, "Section"}}};
+    json journal = {{"outcome", "declined"},
+                    {"native_mutation_started", true},
+                    {"started_calls", 2},
+                    {"returned_calls", 2},
+                    {"diagnostic",
+                     {{"phase", "cue_move_playhead"},
+                      {"target_binding", std::string(32, 'f')},
+                      {"graph_revision", 0},
+                      {"created", json::array()}}},
+                    {"error", "Live did not move its playhead to beat 12"}};
+    CHECK(outcome_of(cue, journal) == LegacyOperationOutcome::Declined);
+    journal["started_calls"] = journal["returned_calls"] = 3;
+    CHECK(outcome_of(cue, journal) == LegacyOperationOutcome::Declined);
+    // The move alone was not undone; four calls created the cue.
+    for (const unsigned calls : {1U, 4U}) {
+        auto bad = journal;
+        bad["started_calls"] = bad["returned_calls"] = calls;
+        CHECK(outcome_of(cue, bad) == LegacyOperationOutcome::Indeterminate);
+    }
+    auto unreturned = journal;
+    unreturned["returned_calls"] = 2;
+    CHECK(outcome_of(cue, unreturned) == LegacyOperationOutcome::Indeterminate);
+    auto created = journal;
+    created["diagnostic"]["created"] = {
+        {{"binding_token", std::string(32, 'e')}, {"kind", "cue"}, {"path", "song/cue_points/0"}}};
+    CHECK(outcome_of(cue, created) == LegacyOperationOutcome::Indeterminate);
+    auto other = golden_intent()["command"];
+    CHECK(outcome_of(other, journal) == LegacyOperationOutcome::Indeterminate);
+}
+TEST_CASE("Moving a Clip's end marker takes one or two calls", "[legacy_authority]") {
+    const std::string path = "song/tracks/0/clip_slots/0/clip";
+    const auto acknowledged = [](const char* name, unsigned calls) {
+        return json{{"outcome", "acknowledged"},
+                    {"native_mutation_started", true},
+                    {"started_calls", calls},
+                    {"returned_calls", calls},
+                    {"result",
+                     {{"value", {{"property", name}, {"requested", 8.0}, {"observed", 8.0}}},
+                      {"target_binding", std::string(32, 'f')},
+                      {"graph_revision", 0}}}};
+    };
+    const auto set = [&](const char* name) {
+        return json{{"type", "set"}, {"path", path}, {"name", name}, {"args", {8.0}}};
+    };
+    CHECK(outcome_of(set("end_marker"), acknowledged("end_marker", 1)) ==
+          LegacyOperationOutcome::Acknowledged);
+    CHECK(outcome_of(set("end_marker"), acknowledged("end_marker", 2)) ==
+          LegacyOperationOutcome::Acknowledged);
+    CHECK(outcome_of(set("end_marker"), acknowledged("end_marker", 3)) ==
+          LegacyOperationOutcome::Indeterminate);
+    CHECK(outcome_of(set("start_marker"), acknowledged("start_marker", 2)) ==
+          LegacyOperationOutcome::Indeterminate);
+}

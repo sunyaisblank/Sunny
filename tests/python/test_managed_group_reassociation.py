@@ -23,7 +23,7 @@ def test_explicit_group_b_retires_stale_a_without_changing_native_members_or_his
     sibling.canonical_parent = state.song
     while len(sibling.mixer_device.sends) < len(state.song.return_tracks):
         sibling._mixer._add_send("Existing return send")
-    sibling._group_actual = group_a
+    sibling._group = group_a
     state.song._tracks.append(sibling)
     original = group_request()
     original["intent"]["member_binding_keys"] = ["part_a", "part_c"]
@@ -36,10 +36,9 @@ def test_explicit_group_b_retires_stale_a_without_changing_native_members_or_his
 
     group_b = Track(state.song, "Current brass", "group")
     group_b.canonical_parent = state.song
-    group_b._mixer._add_send("Existing return send")
     state.song._tracks.append(group_b)
     # External provider topology edit, not a Remote Script grouping setter.
-    state.track._group_actual = group_b
+    state.track._group = group_b
     assert not state.helper.verify_group_selection("project_a", "part_a", state.track)
     assert state.helper.capture_group_authority("project_a", "part_a", state.track) == {}
     with pytest.raises(RuntimeError, match="membership changed"):

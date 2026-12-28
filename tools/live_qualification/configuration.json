@@ -48,5 +48,5 @@
   "reopened_return_index": null,
   "configuration_schema_version": 1,
   "expected_bridge_protocol_version": 47,
-  "expected_target_snapshot_schema_version": 35
+  "expected_target_snapshot_schema_version": 36
 }

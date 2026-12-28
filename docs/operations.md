@@ -38,7 +38,7 @@ reparse types are refused. UNC installation trees, shared-network project volume
 ARM release images and future Live versions are outside this production profile. Paths may contain
 spaces and Unicode; Docker bind-mount paths in these examples must not contain commas.
 
-Current source exposes 199 MCP tools, bridge protocol 47 and target snapshot schema 35. Treat
+Current source exposes 199 MCP tools, bridge protocol 47 and target snapshot schema 36. Treat
 `release.json`, its bridge contract and actual `tools/list` as the selected artifact's authority.
 A version-floor capability claim is not proof of edition, licensing, installed devices, native
 acceptance or sound. No exact host/version combination has completed all final qualification gates.
@@ -474,7 +474,11 @@ refresh of native authority and no mutation replay after reconnect, timeout, can
 lost reply. Managed and ordinary tools use their durable attempt tokens. The legacy gateway records
 workflow/stage fences and typed receipts before native effects; expert generic commands use
 `legacy_ableton_request`, with `legacy_ableton_history` and `legacy_ableton_reconcile` for original-token
-queries. Direct raw TCP mutation is outside this path. After native identity changes, inspect and
+queries. A reply over the 16 MiB frame limit is replaced by an error that names the request and its
+operation identifiers; the outcome stays available by query. Creating a cue takes several turns of
+Live's main thread, about a second, and other requests wait for it: keep Live stopped, put the cue
+on a bar line, and leave the Arrangement grid at a bar or finer.
+Direct raw TCP mutation is outside this path. After native identity changes, inspect and
 explicitly run a new read-only doctor/adoption workflow; a historical receipt is query authority,
 not permission to dispatch again. An unresolved attempt remains uncertain until its original-token
 query supplies admissible evidence.
@@ -531,7 +535,7 @@ later changes in Live, so reconcile before writing again.
 | Production configuration | Schema 1; explicit legacy-environment migration into a new file |
 | Authored workspace | Reads versions 1/2; saves version 2 |
 | Realization ledger | Reads schemas 1/2/3; publishes schema 2 without legacy workflows, schema 3 with them |
-| Bridge / target snapshot | Protocol 47 / schema 35; paired build required |
+| Bridge / target snapshot | Protocol 47 / schema 36; paired build required |
 | Managed installer and Confirm report | Independent schema 1 contracts |
 
 Opening an older supported ledger reads it without rewriting. A later publication migrates its

@@ -3,6 +3,9 @@
 Public Max LOM12.4.5 and pinned Python source are separate candidate evidence.
 Unknown MPE/Follow/envelope populations and saved/reopened behavior are not
 verified. End-marker assignment never crops, removes or recreates native notes.
+
+An unlooped Clip plays up to loop_end; end_marker alone changes nothing audible.
+One requested end therefore sets both.
 """
 
 from __future__ import annotations
@@ -15,6 +18,13 @@ from .native_control import check_native_peer, native_call
 
 GEOMETRY_METHOD = "sunny_managed_update_clip_geometry"
 GEOMETRY_PROPERTIES = ("end_marker", "signature_numerator", "signature_denominator")
+WRITTEN_PROPERTIES = ("loop_end", *GEOMETRY_PROPERTIES)
+
+
+def written_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
+    """Return the native value of every property that realizes the requested geometry."""
+    end = float(geometry["end_marker"])
+    return {**geometry, "end_marker": end, "loop_end": end}
 
 
 def valid_geometry(value: Any) -> bool:
@@ -79,30 +89,21 @@ def geometry_note_admission(identity: dict[str, Any], geometry: dict[str, Any]) 
 
 
 def geometry_flags(
-    before: dict[str, Any], after: dict[str, Any], geometry: dict[str, Any], end_submitted: bool
-) -> dict[str, Any]:
+    before: dict[str, Any], after: dict[str, Any], expected: dict[str, Any]
+) -> dict[str, bool]:
     from .managed import _canonical_bytes, _digest
 
     old, actual = before["manifest"], after["manifest"]
-    old_loop, new_loop = old["clip"]["loop_end"], actual["clip"]["loop_end"]
-    if _digest(old_loop) == _digest(new_loop):
-        relationship = "unchanged_inactive_boundary"
-    elif end_submitted and new_loop == float(geometry["end_marker"]):
-        relationship = "followed_end_marker"
-    else:
-        relationship = "unexpected_change"
     protected = copy.deepcopy(actual)
-    for name in GEOMETRY_PROPERTIES:
+    for name in WRITTEN_PROPERTIES:
         protected["clip"][name] = old["clip"][name]
-    if relationship != "unexpected_change":
-        protected["clip"]["loop_end"] = old_loop
     # The separate note comparisons below locate value vs identity changes.
     protected["notes"] = old["notes"]
     old_ids = {n["note_id"] for n in before["note_identity"]["notes"]}
     new_ids = {n["note_id"] for n in after["note_identity"]["notes"]}
     return {
         "observed_geometry_matches_request": all(
-            actual["clip"][k] == geometry[k] for k in GEOMETRY_PROPERTIES
+            actual["clip"][k] == expected[k] for k in WRITTEN_PROPERTIES
         ),
         "note_values_preserved": _canonical_bytes(after["note_identity"])
         == _canonical_bytes(before["note_identity"]),
@@ -112,7 +113,6 @@ def geometry_flags(
         "other_finite_properties_preserved": _digest(protected) == _digest(old),
         "device_identity_preserved": after.get("device_identity_fingerprint")
         == before.get("device_identity_fingerprint"),
-        "loop_end_relationship": relationship,
     }
 
 
@@ -147,8 +147,8 @@ def guard_geometry_response_capacity(operation: dict[str, Any], before: dict[str
         "before_note_identity_fingerprint": before["note_identity_fingerprint"],
         "before_device_identity_fingerprint": before.get("device_identity_fingerprint"),
         "requested_geometry": geometry,
-        "submitted_properties": list(GEOMETRY_PROPERTIES),
-        "returned_properties": list(GEOMETRY_PROPERTIES),
+        "submitted_properties": list(WRITTEN_PROPERTIES),
+        "returned_properties": list(WRITTEN_PROPERTIES),
         **dict.fromkeys(
             (
                 "observed_geometry_matches_request",
@@ -160,11 +160,10 @@ def guard_geometry_response_capacity(operation: dict[str, Any], before: dict[str
             ),
             False,
         ),
-        "loop_end_relationship": "unchanged_inactive_boundary",
     }
     progress = {
-        "started_properties": list(GEOMETRY_PROPERTIES),
-        "returned_properties": list(GEOMETRY_PROPERTIES),
+        "started_properties": list(WRITTEN_PROPERTIES),
+        "returned_properties": list(WRITTEN_PROPERTIES),
     }
     acknowledged = {
         **operation,
@@ -208,8 +207,9 @@ class ManagedGeometry:
             )
         geometry = request["geometry"]
         geometry_note_admission(before["note_identity"], geometry)
+        requested = written_geometry(geometry)
         properties = [
-            k for k in GEOMETRY_PROPERTIES if before["manifest"]["clip"][k] != geometry[k]
+            k for k in WRITTEN_PROPERTIES if before["manifest"]["clip"][k] != requested[k]
         ]
         if not properties:
             raise RuntimeError(
@@ -219,18 +219,13 @@ class ManagedGeometry:
         progress: dict[str, Any] = {"started_properties": [], "returned_properties": []}
         operation["progress"] = progress
         actual = before
-        expected = {k: before["manifest"]["clip"][k] for k in GEOMETRY_PROPERTIES}
+        expected = {k: before["manifest"]["clip"][k] for k in WRITTEN_PROPERTIES}
         for name in properties:
             check_native_peer()
             progress["started_properties"].append(name)
             operation["native_mutation_started"] = True
             try:
-                native_call(
-                    setattr,
-                    record["clip"],
-                    name,
-                    float(geometry[name]) if name == "end_marker" else geometry[name],
-                )
+                native_call(setattr, record["clip"], name, requested[name])
             except Exception:
                 # Preserve actual finite evidence when the native setter raises
                 # after effect; no failure path resumes or compensates.
@@ -240,18 +235,20 @@ class ManagedGeometry:
                     pass
                 raise
             progress["returned_properties"].append(name)
-            expected[name] = geometry[name]
+            expected[name] = requested[name]
             actual = registry._capture(record)
             progress["last_observation"] = actual
-            flags = geometry_flags(
-                before, actual, expected, "end_marker" in progress["started_properties"]
-            )
             registry._devices.verify_retained_chain(record)
-            if not all(flags[k] for k in flags if k != "loop_end_relationship"):
+            if not all(geometry_flags(before, actual, expected).values()):
                 raise RuntimeError("ClipGeometryPhaseMismatch: stopped later native setters")
+        if (
+            registry._handler._lom_float(record["clip"].end_time, "Clip end_time")
+            != (requested["loop_end"])
+        ):
+            raise RuntimeError("ClipGeometryPhaseMismatch: the Clip does not play to the new end")
         del progress["last_observation"]
         result: dict[str, Any] = registry._seal(record)
-        flags = geometry_flags(before, result, geometry, "end_marker" in properties)
+        flags = geometry_flags(before, result, requested)
         result["clip_geometry_update"] = {
             "before_manifest": before["manifest"],
             "before_note_identity": before["note_identity"],

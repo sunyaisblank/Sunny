@@ -22,20 +22,8 @@ def state(monkeypatch: pytest.MonkeyPatch) -> Any:
             track._mixer._add_send("Existing return send")
     group = Track(current.song, "Current strings", "group")
     group.canonical_parent = current.song
-    group._mixer._add_send("Existing return send")
     current.song._tracks.append(group)
-    current.track._group_actual = group
-    monkeypatch.setattr(
-        Track, "is_foldable", property(lambda track: track._kind == "group"), raising=False
-    )
-    monkeypatch.setattr(
-        Track,
-        "is_grouped",
-        property(lambda track: getattr(track, "_group_actual", None) is not None),
-    )
-    monkeypatch.setattr(
-        Track, "group_track", property(lambda track: getattr(track, "_group_actual", None))
-    )
+    current.track._group = group
     current.song.loop_start, current.song.loop_length = 0.0, 8.0
     current.helper = ManagedRouting(current.registry)
     current.registry._routing = current.helper
@@ -72,9 +60,8 @@ def test_same_named_native_group_replacement_revokes_mixer_snapshot(state: Any) 
     apply(state, state.helper.preview_group(group_request()))
     replacement = Track(state.song, state.group.name, "group")
     replacement.canonical_parent = state.song
-    replacement._mixer._add_send("Existing return send")
     state.song._tracks[1] = replacement
-    state.track._group_actual = replacement
+    state.track._group = replacement
     assert not state.helper.verify_group_selection("project_a", "part_a", state.track)
     with pytest.raises(RuntimeError, match="exact current Group grant"):
         state.registry._mixer._snapshot(state.record, preview_request(state, {"mute": True}))

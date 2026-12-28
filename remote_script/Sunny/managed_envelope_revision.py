@@ -182,8 +182,7 @@ class ManagedEnvelopeRevision:
         domain["state"] = int(domain["state"])
         domain["automation_state"] = int(domain["automation_state"])
         if (
-            registry._handler._step_clip_interval(record["clip"], idle=True)
-            != float(lane["clip_end"])
+            registry._handler._step_clip_playback_end(record["clip"]) != float(lane["clip_end"])
             or record["track"].mixer_device.panning_mode != 0
             or domain["original_name"] != "Track Panning"
             or domain["minimum"] != -1.0

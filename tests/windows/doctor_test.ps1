@@ -319,14 +319,14 @@ exit 0
  $artifact=Join-Path $root 'fixture release';$null=[IO.Directory]::CreateDirectory((Join-Path $artifact 'installer\windows'));$null=[IO.Directory]::CreateDirectory((Join-Path $artifact 'native\Sunny'))
  foreach($name in @('Sunny.ps1','SunnyRemote.ps1','SunnyClient.ps1','SunnyDoctor.ps1')){[IO.File]::Copy((Join-Path $root $name),(Join-Path $artifact ('installer\windows\'+$name)))}
  Text (Join-Path $artifact 'native\Sunny\__init__.py') '# literal bridge fixture'
- Text (Join-Path $artifact 'native\Sunny\bridge_contract.json') '{"bridge_protocol_version":47,"target_snapshot_schema_version":35}'
+ Text (Join-Path $artifact 'native\Sunny\bridge_contract.json') '{"bridge_protocol_version":47,"target_snapshot_schema_version":36}'
  Text (Join-Path $artifact 'native\Sunny\source.sha256') ('a'*64)
  $artifact=(Get-Item -LiteralPath $artifact).FullName;$inventory=@();$bridgeFiles=@{}
  foreach($item in Get-ChildItem -LiteralPath $artifact -File -Recurse){
   $relative=$item.FullName.Substring($artifact.Length+1).Replace('\','/');$identity=@{path=$relative;bytes=$item.Length;sha256=(Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()};$inventory+=$identity
   if($relative.StartsWith('native/Sunny/')){$bridgeFiles[$item.Name]=@{bytes=$item.Length;sha256=$identity.sha256}}
  }
- $manifest=@{release_manifest_schema_version=1;product=@{name='Sunny';version='literal'};source=@{revision=('a'*40)};image=@{platform='linux/amd64';local_immutable_id=('sha256:'+('a'*64))};bridge=@{source_sha256=('a'*64);contract=@{bridge_protocol_version=47;target_snapshot_schema_version=35};files=$bridgeFiles};files=$inventory}
+ $manifest=@{release_manifest_schema_version=1;product=@{name='Sunny';version='literal'};source=@{revision=('a'*40)};image=@{platform='linux/amd64';local_immutable_id=('sha256:'+('a'*64))};bridge=@{source_sha256=('a'*64);contract=@{bridge_protocol_version=47;target_snapshot_schema_version=36};files=$bridgeFiles};files=$inventory}
  Text (Join-Path $artifact 'release.json') ($manifest|ConvertTo-Json -Depth 10 -Compress)
  $hash=(Get-FileHash -LiteralPath (Join-Path $artifact 'release.json')).Hash.ToLowerInvariant()
  $captured=Get-SunnyDoctorSources $artifact $hash;Check ($captured.sources.Count-eq4) 'Exact sources not captured'

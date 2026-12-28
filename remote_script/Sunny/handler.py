@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+from collections.abc import Generator
 from typing import Any
 
 from .build_identity import BRIDGE_SOURCE_SHA256
@@ -748,8 +749,12 @@ class LomHandler:
             and request.get("name") == "sunny_get_remote_log"
         )
 
-    def handle(self, request: dict) -> dict:
-        """Dispatch a single request and return a response dict."""
+    def handle(self, request: dict) -> dict | Generator[None, None, dict[str, Any]]:
+        """Dispatch a single request and return its response.
+
+        A request that needs later turns of Live's main thread returns the generator
+        of its remaining steps, which ends with the response.
+        """
         if not isinstance(request, dict):
             return {"success": False, "error": "Request must be an object"}
         unexpected = set(request) - {"bridge_protocol_version", "type", "path", "name", "args"}
@@ -802,10 +807,10 @@ class LomHandler:
             if req_type == "call" and name.startswith("sunny_legacy_"):
                 if self._managed_registry is None:
                     return {"success": False, "error": "Native ownership registry is unavailable"}
-                return {
-                    "success": True,
-                    "value": self._managed_registry.dispatch_legacy(name, args),
-                }
+                value = self._managed_registry.dispatch_legacy(name, args)
+                if isinstance(value, dict):
+                    return {"success": True, "value": value}
+                return self._later_turns(value)
 
             if req_type == "call" and name.startswith("sunny_managed_"):
                 if self._managed_registry is None:
@@ -856,9 +861,6 @@ class LomHandler:
                         "success": True,
                         "value": self._collection_count(obj.return_tracks, "return_tracks"),
                     }
-                if name == "sunny_set_cue":
-                    evidence = self._set_cue(obj, *args)
-                    return {"success": True, "value": self._serialise(evidence)}
                 if name == "sunny_get_device_count":
                     return {"success": True, "value": len(self._device_chain(obj))}
                 if name == "sunny_set_output_routing_type":
@@ -926,6 +928,20 @@ class LomHandler:
         except Exception as e:
             logger.error("Handler error: %s", e, exc_info=True)
             return {"success": False, "error": str(e)}
+
+    @staticmethod
+    def _later_turns(
+        steps: Generator[None, None, dict[str, Any]],
+    ) -> Generator[None, None, dict[str, Any]]:
+        """Resume started steps, one in each later turn of Live's main thread."""
+        try:
+            while True:
+                yield
+                next(steps)
+        except StopIteration as done:
+            return {"success": True, "value": done.value}
+        finally:
+            steps.close()
 
     def _resolve_path(self, path: str) -> Any:
         """Navigate the LOM hierarchy from a slash-separated path.
@@ -1423,26 +1439,20 @@ class LomHandler:
 
     @staticmethod
     def _track_meter_snapshot(
-        track: Any, audio_or_midi_track: bool, has_audio_output: bool
+        track: Any, audio_or_midi_track: bool, has_audio_input: bool, has_audio_output: bool
     ) -> dict[str, Any]:
-        hold_property_names = ("input_meter_level", "output_meter_level")
-        momentary_property_names = (
-            "input_meter_left",
-            "input_meter_right",
-            "output_meter_left",
-            "output_meter_right",
-        )
+        # Live refuses the left and right meters on a side that carries MIDI.
+        readable = {
+            "input_meter_level": audio_or_midi_track,
+            "output_meter_level": audio_or_midi_track,
+            "input_meter_left": has_audio_input,
+            "input_meter_right": has_audio_input,
+            "output_meter_left": has_audio_output,
+            "output_meter_right": has_audio_output,
+        }
         result: dict[str, Any] = {}
-        for property_name in hold_property_names:
-            if not audio_or_midi_track:
-                result[property_name] = None
-                continue
-            value = getattr(track, property_name)
-            if type(value) is not float or not math.isfinite(value) or not 0.0 <= value <= 1.0:
-                raise RuntimeError(f"Track returned invalid {property_name} state")
-            result[property_name] = value
-        for property_name in momentary_property_names:
-            if not has_audio_output:
+        for property_name, available in readable.items():
+            if not available:
                 result[property_name] = None
                 continue
             value = getattr(track, property_name)
@@ -1586,9 +1596,13 @@ class LomHandler:
         take_lane_state_available: bool,
     ) -> dict[str, Any]:
         result = cls._track_like_snapshot(track, crossfade_assign_available=True)
+        is_foldable = track.is_foldable
+        if not isinstance(is_foldable, bool):
+            raise RuntimeError("Track returned invalid is_foldable state")
         arrangement_clip_count = None
         take_lane_count = None
-        if live_11_content_state_available:
+        # Live refuses arrangement_clips, arm and implicit_arm on a Group Track.
+        if live_11_content_state_available and not is_foldable:
             arrangement_clips = _lom_sequence(track.arrangement_clips)
             if arrangement_clips is None:
                 raise RuntimeError("Track returned invalid arrangement_clips collection")
@@ -1690,10 +1704,25 @@ class LomHandler:
             start_marker = cls._lom_float(clip.start_marker, "Clip start_marker")
             end_marker = cls._lom_float(clip.end_marker, "Clip end_marker")
             end_time = cls._lom_float(clip.end_time, "Clip end_time")
+            loop_start = cls._lom_float(clip.loop_start, "Clip loop_start")
+            loop_end = cls._lom_float(clip.loop_end, "Clip loop_end")
+            length = cls._lom_float(clip.length, "Clip length")
             if end_marker < start_marker:
                 raise RuntimeError("Clip returned inverted start/end markers")
-            if not clip_state["looping"] and end_time != end_marker:
-                raise RuntimeError("Clip returned incoherent unlooped end_time")
+            if loop_end <= loop_start:
+                raise RuntimeError("Clip returned inverted loop points")
+            # An unlooped MIDI Clip plays from loop_start to loop_end, whatever its
+            # end_marker. Unwarped audio may state its extent in seconds, so audio is exempt.
+            if (
+                clip_state["is_midi_clip"]
+                and not clip_state["looping"]
+                and not (
+                    start_marker == loop_start
+                    and cls._same_beats(length, loop_end - loop_start)
+                    and cls._same_beats(end_time, loop_end - loop_start)
+                )
+            ):
+                raise RuntimeError("Clip returned incoherent unlooped extent")
             clips.append(
                 {
                     "slot": slot_index,
@@ -1703,7 +1732,7 @@ class LomHandler:
                     "is_arrangement_clip": clip_state["is_arrangement_clip"],
                     "is_session_clip": is_session_clip,
                     "is_take_lane_clip": is_take_lane_clip,
-                    "length": cls._lom_float(clip.length, "Clip length"),
+                    "length": length,
                     "signature_numerator": cls._lom_integer(
                         clip.signature_numerator, "Clip signature_numerator"
                     ),
@@ -1712,6 +1741,8 @@ class LomHandler:
                     ),
                     "start_marker": start_marker,
                     "end_marker": end_marker,
+                    "loop_start": loop_start,
+                    "loop_end": loop_end,
                     "end_time": end_time,
                     "looping": clip_state["looping"],
                     "muted": clip_state["muted"],
@@ -1738,12 +1769,13 @@ class LomHandler:
         is_frozen = track.is_frozen
         if not isinstance(is_frozen, bool):
             raise RuntimeError("Track returned invalid is_frozen state")
-        arm = track.arm
-        implicit_arm = track.implicit_arm
-        if not isinstance(arm, bool):
-            raise RuntimeError("Track returned invalid arm state")
-        if not isinstance(implicit_arm, bool):
-            raise RuntimeError("Track returned invalid implicit_arm state")
+        arm_state: dict[str, bool | None] = {"arm": None, "implicit_arm": None}
+        if not is_foldable:
+            for property_name in arm_state:
+                value = getattr(track, property_name)
+                if not isinstance(value, bool):
+                    raise RuntimeError(f"Track returned invalid {property_name} state")
+                arm_state[property_name] = value
         input_state = {}
         for property_name in ("has_audio_input", "has_midi_input"):
             value = getattr(track, property_name)
@@ -1787,14 +1819,17 @@ class LomHandler:
                 "group_track_index": group_index,
                 **cls._input_routing_snapshot(track, audio_or_midi_track),
                 **cls._track_meter_snapshot(
-                    track, audio_or_midi_track, output_state["has_audio_output"]
+                    track,
+                    audio_or_midi_track,
+                    input_state["has_audio_input"],
+                    output_state["has_audio_output"],
                 ),
                 **cls._output_routing_snapshot(track, advertised=False),
                 **input_state,
                 **output_state,
                 "is_frozen": is_frozen,
-                "arm": arm,
-                "implicit_arm": implicit_arm,
+                "is_foldable": is_foldable,
+                **arm_state,
                 "back_to_arranger": back_to_arranger,
                 **slot_state,
                 **gate_state,
@@ -2044,82 +2079,52 @@ class LomHandler:
         }
 
     @staticmethod
-    def _set_cue(
-        song: Any, beat: float, label: str, *, retained: Any = None, phase: Any = None
-    ) -> dict[str, Any]:
-        """Create or rename a cue without the toggle/delete ambiguity of LOM.
+    def _rename_cue(cue: Any, beat: float, label: str, phase: Any) -> dict[str, Any]:
+        """Rename a retained cue; ``LegacyAuthority`` creates one over several turns."""
+        phase("cue_rename", setattr, cue, "name", label)
+        return {
+            "action": "updated",
+            "requested_time": float(beat),
+            "observed_time": LomHandler._lom_float(cue.time, "CuePoint time"),
+            "requested_name": label,
+            "observed_name": LomHandler._lom_string(cue.name, "CuePoint name"),
+        }
 
-        ``Song.set_or_delete_cue`` only acts at ``current_song_time`` and takes
-        no arguments. This adapter preserves the playhead and updates an
-        existing cue at the requested time instead of deleting it.
+    @staticmethod
+    def _set_clip_marker(node: dict[str, Any], name: str, value: float, phase: Any) -> None:
+        """Move one end of a Clip, or refuse where Live could not make the exact change.
+
+        An unlooped Clip plays from loop_start to loop_end. Live ignores a start_marker
+        written to it, and an end_marker alone does not change what plays.
         """
-        beat = float(beat)
-        if type(label) is not str:
-            raise RuntimeError("Cue label must be a string")
-        if retained is not None:
-            call = phase
-            existing = retained["extra"]["cue"]
-            cue = existing["object"] if existing is not None else None
-            if cue is None:
-                call("cue_move_playhead", setattr, song, "current_song_time", beat)
-                call("cue_toggle", song.set_or_delete_cue)
-                # Restoration is an explicit phase only after a returned,
-                # verified toggle on the original Song; never compensation
-                # after a failed/lost native call or a replacement document.
-                call(
-                    "cue_restore_playhead",
-                    setattr,
-                    song,
-                    "current_song_time",
-                    retained["extra"]["previous_time"],
+        clip, before = node["object"], node["before"]
+        if name == "start_marker":
+            limit = min(before["end_marker"], before["loop_end"])
+            if value >= limit:
+                raise RuntimeError(
+                    f"start_marker {value:g} is not before this Clip's end at beat {limit:g}"
                 )
-                matches = [
-                    node
-                    for node in retained["scope"]["graph"].nodes.values()
-                    if node["kind"] == "cue" and abs(float(node["before"]["time"]) - beat) < 1e-7
-                ]
-                if len(matches) != 1:
-                    raise RuntimeError("Verified owned CuePoint is unavailable")
-                cue = matches[0]["object"]
-            call("cue_rename", setattr, cue, "name", label)
-            return {
-                "action": "updated" if existing else "created",
-                "requested_time": beat,
-                "observed_time": LomHandler._lom_float(cue.time, "CuePoint time"),
-                "requested_name": label,
-                "observed_name": LomHandler._lom_string(cue.name, "CuePoint name"),
-            }
-        for cue in song.cue_points:
-            cue_time = LomHandler._lom_float(cue.time, "CuePoint time")
-            if abs(cue_time - beat) < 1e-7:
-                native_call(setattr, cue, "name", label)
-                return {
-                    "action": "updated",
-                    "requested_time": beat,
-                    "observed_time": LomHandler._lom_float(cue.time, "CuePoint time"),
-                    "requested_name": label,
-                    "observed_name": LomHandler._lom_string(cue.name, "CuePoint name"),
-                }
-
-        previous_time = song.current_song_time
-        try:
-            native_call(setattr, song, "current_song_time", beat)
-            native_call(song.set_or_delete_cue)
-        finally:
-            native_call(setattr, song, "current_song_time", previous_time)
-
-        for cue in song.cue_points:
-            cue_time = LomHandler._lom_float(cue.time, "CuePoint time")
-            if abs(cue_time - beat) < 1e-7:
-                native_call(setattr, cue, "name", label)
-                return {
-                    "action": "created",
-                    "requested_time": beat,
-                    "observed_time": LomHandler._lom_float(cue.time, "CuePoint time"),
-                    "requested_name": label,
-                    "observed_name": LomHandler._lom_string(cue.name, "CuePoint name"),
-                }
-        raise RuntimeError(f"Ableton did not create a cue at beat {beat}")
+        else:
+            limit = before["start_marker"]
+            if value <= limit:
+                raise RuntimeError(
+                    f"end_marker {value:g} is not after this Clip's start at beat {limit:g}"
+                )
+        if clip.looping:
+            writes = {name: (name,)}
+        elif name == "start_marker":
+            writes = {"loop_start": ("loop_start", "start_marker")}
+        elif LomHandler._same_beats(before["loop_end"], value):
+            writes = {"end_marker": ("end_marker",)}
+        else:
+            writes = {"loop_end": ("loop_end",), "end_marker": ("end_marker",)}
+        for field, moved in writes.items():
+            phase("property_set", assign_property, clip, field, value)
+            for changed in moved:
+                observed = getattr(clip, changed)
+                if not LomHandler._same_beats(observed, value):
+                    raise RuntimeError(f"Live kept {changed} at {observed!r}, not {value!r}")
+                before[changed] = observed
 
     @staticmethod
     def _resolve_device_parameter(device: Any, parameter_name: str) -> Any:
@@ -2177,6 +2182,16 @@ class LomHandler:
             ):
                 if getattr(clip, name) is not False:
                     raise RuntimeError(f"Step envelope authoring requires an idle clip ({name})")
+        return end
+
+    @classmethod
+    def _step_clip_playback_end(cls, clip: Any) -> float:
+        """Return the end of an idle Clip that plays exactly up to its end marker."""
+        end = cls._step_clip_interval(clip, idle=True)
+        if cls._lom_float(clip.loop_end, "Step envelope clip loop end") != end:
+            raise RuntimeError(
+                "Clip does not play up to its end marker; repair the Clip geometry first"
+            )
         return end
 
     def _step_envelope_target(
@@ -2270,7 +2285,7 @@ class LomHandler:
             path, clip, lane["parameter"]
         )
         call = phase or (lambda _label, callback, *values: native_call(callback, *values))
-        end = self._step_clip_interval(clip, idle=True)
+        end = self._step_clip_playback_end(clip)
         if end != float(lane["clip_end"]):
             raise RuntimeError("Step envelope marker interval differs from the authored clip_end")
         if domain["automation_state"] == 2:
@@ -2373,7 +2388,11 @@ class LomHandler:
         if command["type"] == "get":
             return self._serialise(getattr(obj, name))
         if command["type"] == "set":
-            phase("property_set", assign_property, obj, name, args[0])
+            node = graph.node(path)
+            if node["kind"] == "clip" and name in {"start_marker", "end_marker"}:
+                self._set_clip_marker(node, name, args[0], phase)
+            else:
+                phase("property_set", assign_property, obj, name, args[0])
             observed = self._serialise(getattr(obj, name))
             if not _request_allowed("set", path, name, [observed]):
                 raise RuntimeError("Native property readback is outside its closed scalar domain")
@@ -2442,7 +2461,7 @@ class LomHandler:
                 phase=phase,
             )
         if name == "sunny_set_cue":
-            return self._set_cue(obj, *args, retained=prepared, phase=phase)
+            return self._rename_cue(prepared["extra"]["cue"]["object"], *args, phase=phase)
         if name == "insert_device":
             return self._insert_device(obj, *args, phase=phase)
         if name in {"sunny_set_output_routing_type", "sunny_set_output_routing_channel"}:
@@ -2676,6 +2695,11 @@ class LomHandler:
         if not math.isfinite(value):
             raise RuntimeError(f"Live returned non-finite {property_name}")
         return value
+
+    @staticmethod
+    def _same_beats(first: float, second: float) -> bool:
+        """Compare two beat values that differ only by the rounding of one sum."""
+        return math.isclose(first, second, rel_tol=1e-9, abs_tol=1e-9)
 
     @staticmethod
     def _serialise(value: Any) -> Any:

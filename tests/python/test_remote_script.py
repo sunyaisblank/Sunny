@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import socket
 import struct
 import threading
@@ -41,6 +42,7 @@ from live_model import (
     native_device,
     restore,
 )
+from Sunny import server as server_module
 from Sunny import surface as surface_module
 from Sunny.handler import (
     BRIDGE_PROTOCOL_VERSION,
@@ -317,7 +319,7 @@ def _native_journal(handler, command):
         # so native IntEnum facts become plain wire integers without relaxing
         # the caller's scalar assertions. The owned peer sees no pipelined
         # input: replies flow from its native socket to the opposite socket.
-        response = _call(authorized, "song", name, *args)
+        response = handler._surface.song().finish(_call(authorized, "song", name, *args))
         _send_frame(left, _versioned(response))
         received = _recv_frame(right)
         assert received.pop("bridge_protocol_version") == BRIDGE_PROTOCOL_VERSION
@@ -1266,10 +1268,71 @@ def test_response_serialisation_rejects_private_or_non_json_host_values(live):
     assert "unsupported private object" in response["error"]
 
 
+CLIP_PATH = "song/tracks/0/clip_slots/0/clip"
+
+
+def _clip_extent(clip):
+    return {
+        name: getattr(clip, name)
+        for name in ("start_marker", "end_marker", "loop_start", "loop_end")
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "calls", "expected"),
+    [
+        ("end_marker", 6.0, 2, (0.0, 6.0, 0.0, 6.0)),
+        ("end_marker", 2.0, 2, (0.0, 2.0, 0.0, 2.0)),
+        ("end_marker", 4.0, 1, (0.0, 4.0, 0.0, 4.0)),
+        ("start_marker", 1.0, 1, (1.0, 4.0, 1.0, 4.0)),
+    ],
+)
+def test_markers_of_an_unlooped_clip_move_what_it_plays(live, name, value, calls, expected):
+    """Live ignores its start_marker, and its end_marker alone does not change its end."""
+    _, clip = _midi_track_with_clip(live)
+    clip.looping = False
+    command = {"type": "set", "path": CLIP_PATH, "name": name, "args": [value]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == "acknowledged", journal
+    assert journal["started_calls"] == journal["returned_calls"] == calls
+    assert journal["result"]["value"] == {"property": name, "requested": value, "observed": value}
+    assert tuple(_clip_extent(clip).values()) == expected
+    assert clip.length == expected[3] - expected[2]
+
+
+@pytest.mark.parametrize(
+    ("looping", "name", "value", "reason"),
+    [
+        (False, "start_marker", 4.0, "not before"),
+        (True, "start_marker", 4.0, "not before"),
+        (False, "end_marker", 0.0, "not after"),
+        (True, "end_marker", 0.0, "not after"),
+    ],
+)
+def test_impossible_clip_markers_are_refused_before_any_change(live, looping, name, value, reason):
+    """Live would raise, or put the marker at another beat."""
+    _, clip = _midi_track_with_clip(live)
+    clip.looping = looping
+    before = _clip_extent(clip)
+    command = {"type": "set", "path": CLIP_PATH, "name": name, "args": [value]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == "declined" and reason in journal["error"], journal
+    assert journal["started_calls"] == 0 and _clip_extent(clip) == before
+
+
+def test_a_looped_clip_start_beyond_its_loop_is_refused(live):
+    """Live folds such a start into the loop, so the readback would differ."""
+    _, clip = _midi_track_with_clip(live)
+    clip.loop_end = 2.0
+    command = {"type": "set", "path": CLIP_PATH, "name": "start_marker", "args": [3.0]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == "declined" and clip.start_marker == 0.0, journal
+
+
 def test_sunny_set_cue_creates_named_cue_and_restores_playhead(live):
     """The bridge adapter gives Song's toggle-only cue API safe set semantics."""
     song = live.song
-    song.current_song_time = 9.0
+    song.place_playhead(9.0)
     handler = LomHandler(live.surface)
 
     assert _native_call(handler, "song", "sunny_set_cue", 16.0, "Verse") == {
@@ -1532,13 +1595,14 @@ def test_sunny_get_device_count_excludes_the_mixer_device_and_rejects_args(live)
     track = live.song.create_midi_track(-1)
     for name in ("Operator", "Saturator", "Reverb"):
         track.insert_device(name)
-    assert len(track.devices) == 4
     handler = LomHandler(live.surface)
-
-    assert _call(handler, "song/tracks/0", "sunny_get_device_count") == {
-        "success": True,
-        "value": 3,
-    }
+    # Live 12.4.5 lists only the three; the documentation includes the mixer device.
+    for devices in (track.devices, (*track.devices, track.mixer_device)):
+        inject(track, "devices", devices)
+        assert _call(handler, "song/tracks/0", "sunny_get_device_count") == {
+            "success": True,
+            "value": 3,
+        }
     response = _call(handler, "song/tracks/0", "sunny_get_device_count", "unexpected")
     assert response["success"] is False
     assert "outside Sunny bridge protocol" in response["error"]
@@ -1714,7 +1778,7 @@ def _snapshot_fixture(live, instrument="Operator"):
     track.name = "Part"
     clip.name = "Verse"
     clip.looping = False
-    song.current_song_time = 0.0
+    song.place_playhead(0.0)
     song.set_or_delete_cue()
     song.cue_points[0].name = "Start"
     return track, clip
@@ -1823,6 +1887,8 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
             "signature_denominator": 4,
             "start_marker": 0.0,
             "end_marker": 4.0,
+            "loop_start": 0.0,
+            "loop_end": 4.0,
             "end_time": 4.0,
             "looping": False,
             "muted": False,
@@ -1855,6 +1921,9 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
         "has_midi_output": False,
     }
     assert part["input_meter_level"] == 0.0 and part["output_meter_right"] == 0.0
+    # Live has no stereo input meters on a MIDI Track.
+    assert part["input_meter_left"] is None and part["input_meter_right"] is None
+    assert part["is_foldable"] is False and part["arm"] is False
     assert song_state["return_tracks"][0]["name"] == "A-Return"
     assert song_state["return_tracks"][0]["output_routing_type"] == _type_route(
         "Master", RoutingTypeCategory.master
@@ -1930,7 +1999,12 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
     rejected(clip, "is_take_lane_clip", 0, "invalid Live 12+ take-lane identity")
     rejected(clip, "is_take_lane_clip", True, "returned a Take Lane Clip")
     rejected(clip, "end_time", 4, "invalid Clip end_time")
-    rejected(clip, "end_time", 3.0, "incoherent unlooped end_time")
+    rejected(clip, "end_time", 3.0, "incoherent unlooped extent")
+    rejected(clip, "length", 3.0, "incoherent unlooped extent")
+    rejected(clip, "loop_start", 1.0, "incoherent unlooped extent")
+    rejected(clip, "loop_end", 0.0, "inverted loop points")
+    rejected(clip, "loop_end", 4, "invalid Clip loop_end")
+    rejected(track, "is_foldable", 0, "invalid is_foldable")
     rejected(clip, "launch_mode", True, "invalid launch_mode")
     rejected(clip, "launch_quantization", 15, "invalid launch_quantization")
     rejected(clip, "legato", 0, "invalid legato")
@@ -1970,6 +2044,84 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
     response = handler.handle(request)
     assert response["success"] is False
     assert "outside Sunny bridge protocol" in response["error"]
+
+
+def test_target_snapshot_reads_every_track_kind_as_live_exposes_it(live, sunny_native_module):
+    """Null stands only where Live refuses the property on that Track kind."""
+    song = live.song
+    song.create_return_track()
+    instrument, _ = _midi_track_with_clip(live, instrument="Operator")
+    bare = song.create_midi_track(-1)
+    audio = song.create_audio_track(-1)
+    unlooped = audio.clip_slots[0].hold_audio_clip(32.0)
+    unlooped.end_marker = 512.0
+    audio.hold_arrangement_clip(16.0, 8.0)
+    inner = song.group_tracks(bare, audio)
+    outer = song.group_tracks(inner)
+
+    response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(response["value"]))
+    observed = dict(zip(song.tracks, response["value"]["song"]["tracks"]))
+
+    def nulls(track):
+        names = ("arm", "implicit_arm", "arrangement_clip_count")
+        meters = [
+            f"{side}_meter_{end}" for side in ("input", "output") for end in ("left", "right")
+        ]
+        return {name for name in (*names, *meters) if observed[track][name] is None}
+
+    no_audio_input = {"input_meter_left", "input_meter_right"}
+    no_audio_output = {"output_meter_left", "output_meter_right"}
+    group_only = {"arm", "implicit_arm", "arrangement_clip_count"}
+    assert nulls(instrument) == no_audio_input
+    assert nulls(bare) == no_audio_input | no_audio_output
+    assert nulls(audio) == set()
+    assert nulls(inner) == nulls(outer) == group_only
+    assert {track: state["is_foldable"] for track, state in observed.items()} == {
+        instrument: False,
+        outer: True,
+        inner: True,
+        bare: False,
+        audio: False,
+    }
+    assert observed[audio]["arrangement_clip_count"] == 1
+    [clip] = observed[audio]["clips"]
+    assert (clip["end_marker"], clip["loop_end"], clip["end_time"]) == (512.0, 32.0, 32.0)
+    # A Group's slot launches the Clip below it without holding one.
+    slot = observed[inner]["clip_slots"][0]
+    assert slot["is_group_slot"] and slot["controls_other_clips"] and not slot["has_clip"]
+
+
+def test_target_snapshot_accepts_an_unwarped_audio_clip_in_other_units(live, sunny_native_module):
+    """Assumed, not measured: length and end_time are not in the unit of the loop points."""
+    song = live.song
+    clip = song.create_audio_track(-1).clip_slots[0].hold_audio_clip(16.0)
+    for name, beats in (("length", 32.0), ("end_time", 32.0)):
+        inject(clip, name, beats)
+    handler = LomHandler(live.surface)
+
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    accepted = response["value"]
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(accepted))
+    [observed] = [clip for track in accepted["song"]["tracks"] for clip in track["clips"]]
+    assert (observed["loop_end"], observed["length"], observed["end_time"]) == (16.0, 32.0, 32.0)
+
+    # The same readings of a MIDI Clip are incoherent to both readers.
+    _, midi = _midi_track_with_clip(live)
+    midi.looping = False
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    incoherent = response["value"]
+    [state] = [c for t in incoherent["song"]["tracks"] for c in t["clips"] if c["is_midi_clip"]]
+    state["length"] = state["end_time"] = state["length"] * 2
+    with pytest.raises(ValueError, match="violates"):
+        sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(incoherent))
+    inject(midi, "length", state["length"])
+    inject(midi, "end_time", state["end_time"])
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert "incoherent unlooped extent" in response["error"], response
 
 
 def test_target_snapshot_records_a_route_whose_audio_device_is_disconnected(
@@ -2234,6 +2386,150 @@ def test_control_surface_disconnect_preserves_started_request_outcome():
             callback.join(timeout=1)
     assert not worker.is_alive()
     assert results == [{"success": True, "value": "finished"}]
+
+
+def test_a_reply_over_the_frame_limit_becomes_an_error_that_names_the_request(monkeypatch):
+    """Closing the connection without a reply would hide the reason and the operation."""
+    monkeypatch.setattr(server_module, "MAX_PAYLOAD", 2000)
+    size = 2000
+    server = TcpServer(
+        host="127.0.0.1", port=0, handler=lambda request: {"success": True, "value": "x" * size}
+    )
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    assert server._ready.wait(1)
+    token = "e" * 32
+    request = _versioned(
+        {
+            "type": "call",
+            "path": "song",
+            "name": "sunny_legacy_operation",
+            "args": [{"operation_id": token}],
+        }
+    )
+    try:
+        with socket.create_connection(("127.0.0.1", server.bound_port), 1) as client:
+            client.settimeout(2)
+            _send_frame(client, request)
+            refused = _recv_frame(client)
+            assert refused["success"] is False and set(refused) == {
+                "bridge_protocol_version",
+                "success",
+                "error",
+            }
+            assert f"call song sunny_legacy_operation operation_id={token}" in refused["error"]
+            assert "at most 2000" in refused["error"]
+            size = 10
+            _send_frame(client, request)
+            assert _recv_frame(client)["value"] == "x" * 10
+    finally:
+        server.shutdown()
+        worker.join(timeout=2)
+
+
+def _stepwise_surface(handle):
+    """A surface whose scheduler keeps every callback until the test runs it."""
+    surface = SunnyControlSurface.__new__(SunnyControlSurface)
+    surface._initialise_request_lifecycle()
+    surface._server = SimpleNamespace(
+        shutdown=lambda: None, share_interpreter=lambda *arguments: None
+    )
+    surface._handler = SimpleNamespace(handle=handle)
+    queued = queue.Queue()
+    surface.schedule_message = lambda delay, callback: queued.put((delay, callback))
+    return surface, queued
+
+
+def _start_request(surface, name, results):
+    worker = threading.Thread(
+        target=lambda: results.append((name, surface._process_request({"name": name}))),
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
+def test_control_surface_runs_nothing_between_the_turns_of_one_request():
+    """A second request, such as one after a reconnect, waits for the whole first request."""
+    events, results = [], []
+
+    def handle(request):
+        if request["name"] == "second":
+            events.append("second")
+            return {"success": True}
+
+        def steps():
+            for turn in range(3):
+                events.append(turn)
+                yield
+            return {"success": True, "value": "first"}
+
+        return steps()
+
+    surface, queued = _stepwise_surface(handle)
+    first = _start_request(surface, "first", results)
+    delay, begin = queued.get(timeout=1)
+    assert delay == 0
+    begin()
+    second = _start_request(surface, "second", results)
+    turn = queued.get(timeout=1)
+    offered = queued.get(timeout=1)
+    assert (turn[0], offered[0]) == (1, 0)
+    offered[1]()
+    surface.update_display()
+    assert events == [0] and results == []
+    while first.is_alive():
+        turn[1]()
+        turn = queued.get(timeout=1)
+        first.join(timeout=0.2 if events[-1] == 2 else 0)
+    assert events == [0, 1, 2]
+    turn[1]()
+    second.join(timeout=1)
+    assert events == [0, 1, 2, "second"]
+    assert results == [
+        ("first", {"success": True, "value": "first"}),
+        ("second", {"success": True}),
+    ]
+
+
+@pytest.mark.parametrize("end", ["disconnect", "scheduler", "step"])
+def test_control_surface_ends_a_request_whose_later_turns_cannot_run(end):
+    """The operation concludes its own record and its waiting client gets an answer."""
+    concluded, results = [], []
+
+    def handle(request):
+        def steps():
+            try:
+                yield
+                if end == "step":
+                    raise RuntimeError("step failed")
+                yield
+            finally:
+                concluded.append(True)
+
+        return steps()
+
+    surface, queued = _stepwise_surface(handle)
+    worker = _start_request(surface, "first", results)
+    _, begin = queued.get(timeout=1)
+    if end == "scheduler":
+
+        def refuse(delay, callback):
+            raise RuntimeError("scheduler closed")
+
+        surface.schedule_message = refuse
+    begin()
+    if end != "scheduler":
+        _, turn = queued.get(timeout=1)
+        if end == "disconnect":
+            surface.disconnect()
+        turn()
+    worker.join(timeout=1)
+    assert not worker.is_alive() and concluded == [True]
+    ((_, response),) = results
+    reason = {"disconnect": "disconnected", "scheduler": "closed", "step": "failed"}[end]
+    assert response["success"] is False and reason in response["error"]
+    assert surface._end_continuation is None
 
 
 def test_remote_script_defaults_to_loopback(monkeypatch):

@@ -60,7 +60,7 @@ class NativeWorkflow:
         self.native_apply_calls: list[tuple[int, ...]] = []
         self.managed_calls: list[str] = []
         self.drop_next_reply: str | None = None
-        self.main_thread = _LiveMainThread()
+        self.main_thread = _LiveMainThread(self.live)
 
         def select(clip: Any, note_ids: Any) -> MidiNoteVector:
             assert threading.get_ident() == self.main_thread._thread.ident
@@ -405,3 +405,42 @@ def test_native_user_drift_is_preserved_and_declined_history_does_not_erase_bind
         assert retained["receipt"]["outcome"] == "declined"
         _ok(client, "project_realization_inspect", attempt_id=created["attempt_id"])
         assert len(workflow.live.song.tracks) == 2
+
+
+def test_a_cue_that_changed_nothing_leaves_the_workspace_free(native_workflow, monkeypatch):
+    """Only a change that is not accounted for may block later writes."""
+    workflow = native_workflow
+    song = workflow.live.song
+    toggle = type(song).set_or_delete_cue
+    with workflow.process() as client:
+        doctor = client.call("doctor_ableton")
+        origin = {key: doctor["session"][key] for key in ("bridge_instance", "document_token")}
+        assert client.call("workspace_save", path=workflow.server_workspace)["success"]
+
+        def request(name, *args, kind="call"):
+            command = {"type": kind, "path": "song", "name": name, "args": list(args)}
+            return client.call("legacy_ableton_request", command=command, **origin)
+
+        off_bar = request("sunny_set_cue", 5.0, "Verse")
+        assert off_bar["success"] is False, off_bar
+        assert off_bar["receipt"]["outcome"] == "declined"
+        assert "bar line" in off_bar["receipt"]["error"]
+
+        monkeypatch.setattr(type(song), "set_or_delete_cue", lambda song: None)
+        ignored = request("sunny_set_cue", 8.0, "Verse")
+        assert ignored["receipt"]["outcome"] == "declined", ignored
+        assert ignored["receipt"]["journal"]["started_calls"] == 3
+        assert song.current_song_time == 0.0 and song.cue_points == ()
+
+        monkeypatch.setattr(type(song), "set_or_delete_cue", toggle)
+        created = request("sunny_set_cue", 8.0, "Verse")
+        assert created["success"] is True and created["value"]["action"] == "created", created
+        assert request("tempo", 90.0, kind="set")["success"] is True
+        assert [(cue.time, cue.name) for cue in song.cue_points] == [(8.0, "Verse")]
+
+        song.cue_snap_bars = 4
+        moved = request("sunny_set_cue", 20.0, "Chorus")
+        assert moved["receipt"]["outcome"] == "partial", moved
+        assert "beat 16" in moved["receipt"]["error"]
+        assert request("tempo", 100.0, kind="set")["success"] is False
+        assert song.tempo == 90.0

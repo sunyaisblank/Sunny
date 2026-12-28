@@ -46,14 +46,16 @@ def target(monkeypatch, request):
 
 def call(target, name, value=None):
     """Require a valid native outer envelope; inner failure remains distinct."""
-    response = target.handler.handle(
-        {
-            "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
-            "type": "call",
-            "path": "song",
-            "name": name,
-            "args": [] if value is None else [value],
-        }
+    response = target.live.song.finish(
+        target.handler.handle(
+            {
+                "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
+                "type": "call",
+                "path": "song",
+                "name": name,
+                "args": [] if value is None else [value],
+            }
+        )
     )
     assert response["success"], response
     return response["value"]
@@ -512,36 +514,6 @@ def test_new_document_reports_original_unknown_epoch_without_rebinding(target):
     assert replacement.song.tempo == 120.0
 
 
-def test_revocation_between_cue_phases_stops_without_compensation(target, monkeypatch):
-    """A disconnected playhead phase cannot toggle or restore the original Song."""
-    descriptor = type(target.live.song).current_song_time
-    original = descriptor._setter
-    entered = []
-
-    def move(song, value):
-        entered.append(value)
-        original(song, value)
-        target.remote.close()
-
-    monkeypatch.setattr(descriptor, "_setter", move)
-    result = execute(
-        target,
-        intent(
-            target,
-            command={
-                "type": "call",
-                "path": "song",
-                "name": "sunny_set_cue",
-                "args": [8.0, "Section"],
-            },
-        ),
-    )
-    assert result["outcome"] == "partial"
-    assert result["started_calls"] == result["returned_calls"] == 1
-    assert entered == [8.0] and target.live.song.current_song_time == 8.0
-    assert target.live.song.cue_points == ()
-
-
 def test_graph_accounting_and_identity_reservation_precede_creation(target, monkeypatch):
     """Exact settled bytes release reservations and refuse exhausted nodes before creation."""
     from Sunny import legacy
@@ -938,6 +910,25 @@ def _fresh_scope(target):
     target.scope["scope_id"], target.revision = captured["scope_id"], 0
 
 
+def test_a_set_with_a_group_is_captured_and_its_tracks_stay_writable(target):
+    """Live refuses to read a Group's arm state, which is then no writable baseline."""
+    song = target.live.song
+    group = song.group_tracks(song.tracks[1])
+    position = song.tracks.index(group)
+    _fresh_scope(target)
+
+    def set_track(number, index, name, value):
+        command = {"type": "set", "path": f"song/tracks/{index}", "name": name, "args": [value]}
+        return execute(target, intent(target, number, command))
+
+    assert set_track(1, position + 1, "arm", False)["outcome"] == "acknowledged"
+    assert set_track(2, position, "name", "Strings")["outcome"] == "acknowledged"
+    assert group.name == "Strings"
+    command = {"type": "set", "path": f"song/tracks/{position}", "name": "arm", "args": [False]}
+    refused = call(target, "sunny_legacy_prepare", intent(target, 3, command))
+    assert refused["outcome"] == "declined" and "unavailable" in refused["error"], refused
+
+
 def test_parameter_without_a_native_display_value_is_captured_and_written(target, monkeypatch):
     """Live 12.4.5 refuses the display value of, for example, Delay's "LFO Synced"."""
     track = target.live.song.tracks[0]
@@ -994,97 +985,187 @@ def test_other_refused_parameter_getters_still_decline_the_capture(target, monke
     assert captured["error"] == "Native getter failed"
 
 
-@pytest.mark.parametrize("running", [False, True])
-def test_guarded_new_cue_records_exact_four_phases_without_start_stop(target, monkeypatch, running):
-    """Running P0 freezes at execute; this model supplies no actual Live timing proof."""
-    song = target.live.song
+def _cue(target, beat=12.0):
+    """Describe the creation or rename of one cue."""
+    command = {"type": "call", "path": "song", "name": "sunny_set_cue", "args": [beat, "Section"]}
+    return intent(target, command=command)
+
+
+def _cue_calls(monkeypatch, song, after=lambda calls: None, toggle=None):
+    """Record every native cue call in order, with ``after`` run once each has taken effect."""
+    calls = []
+    move, rename = type(song).current_song_time._setter, CuePoint.name._setter
+    toggle = toggle or type(song).set_or_delete_cue
+
+    def wrap(callback, entry):
+        def call(*args):
+            calls.append(entry or args[1])
+            callback(*args)
+            after(calls)
+
+        return call
+
+    monkeypatch.setattr(type(song).current_song_time, "_setter", wrap(move, None))
+    monkeypatch.setattr(type(song), "set_or_delete_cue", wrap(toggle, "toggle"))
+    monkeypatch.setattr(CuePoint.name, "_setter", wrap(rename, None))
+    return calls
+
+
+def _play(song, running=True):
+    """Start transport at a constant position, with Global Quantization at None."""
     song.set_transport_flag("is_playing", running)
-    _fresh_scope(target)
-    request = intent(
-        target,
-        command={
-            "type": "call",
-            "path": "song",
-            "name": "sunny_set_cue",
-            "args": [12.0, "Section"],
-        },
-    )
-    assert call(target, "sunny_legacy_prepare", request)["outcome"] == "prepared"
     if running:
-        song._current_song_time = 7.0  # naturally advanced after planning/preparation
-    initial = song.current_song_time
-    entered = []
-    move, toggle = type(song).current_song_time._setter, type(song).set_or_delete_cue
-    monkeypatch.setattr(
-        type(song).current_song_time,
-        "_setter",
-        lambda obj, value: entered.append(value) or move(obj, value),
-    )
-    monkeypatch.setattr(
-        type(song), "set_or_delete_cue", lambda obj: entered.append("toggle") or toggle(obj)
-    )
-    result = call(target, "sunny_legacy_execute", token(request))
+        song.clip_trigger_quantization = 0
+
+
+@pytest.mark.parametrize(("running", "beat"), [(False, 12.0), (True, 12.0), (True, 41.5)])
+def test_new_cue_is_toggled_only_after_the_playhead_arrived(target, monkeypatch, running, beat):
+    """Live applies a playhead move two turns later; an early toggle hits the old position."""
+    song = target.live.song
+    song.set_or_delete_cue()  # An early toggle would delete this cue at the old position.
+    original = song.cue_points[0]
+    _play(song, running)
+    _fresh_scope(target)
+    calls = _cue_calls(monkeypatch, song)
+    result = execute(target, _cue(target, beat))
     assert result["outcome"] == "acknowledged", result
     assert result["started_calls"] == result["returned_calls"] == 4
-    assert entered == [12.0, "toggle", initial]
-    assert song.current_song_time == initial and song.is_playing is running
-    assert song.cue_points[0].time == 12.0 and song.cue_points[0].name == "Section"
+    assert result["result"]["value"] == {
+        "action": "created",
+        "requested_time": beat,
+        "observed_time": beat,
+        "requested_name": "Section",
+        "observed_name": "Section",
+    }
+    assert calls == [beat, "toggle", "Section", 0.0]
+    assert song.current_song_time == 0.0 and song.is_playing is running
+    assert [cue.time for cue in song.cue_points] == [0.0, beat]
+    assert song.cue_points[0] is original
+    tempo = execute(target, intent(target, 2))
+    assert tempo["outcome"] == "acknowledged", tempo
 
 
-@pytest.mark.parametrize("boundary", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("numerator", "beat", "exact"), [(4, 41.5, False), (3, 8.0, False), (3, 9.0, True)]
+)
+def test_stopped_cue_off_a_bar_line_is_refused_before_any_change(
+    target, monkeypatch, numerator, beat, exact
+):
+    """While stopped, Live rounds a new cue to a bar line."""
+    song = target.live.song
+    song.signature_numerator = numerator
+    _fresh_scope(target)
+    calls = _cue_calls(monkeypatch, song)
+    result = execute(target, _cue(target, beat))
+    if exact:
+        assert result["outcome"] == "acknowledged", result
+        assert song.cue_points[0].time == beat
+        return
+    assert result["outcome"] == "declined" and "bar line" in result["error"], result
+    assert result["native_mutation_started"] is False and result["started_calls"] == 0
+    assert calls == [] and song.cue_points == ()
+
+
+@pytest.mark.parametrize(
+    ("quantization", "speed", "reason"),
+    [(4, 0.0, "Global Quantization"), (0, 0.5, "playhead moves on")],
+)
+def test_playing_cue_that_cannot_be_exact_is_refused_before_any_change(
+    target, monkeypatch, quantization, speed, reason
+):
+    """Launch quantization and an advancing position both make the toggle inexact."""
+    song = target.live.song
+    _play(song)
+    song.clip_trigger_quantization, song.beats_per_turn = quantization, speed
+    _fresh_scope(target)
+    calls = _cue_calls(monkeypatch, song)
+    result = execute(target, _cue(target))
+    assert result["outcome"] == "declined" and reason in result["error"], result
+    assert result["started_calls"] == 0 and calls == [] and song.cue_points == ()
+
+
+def test_cue_moved_by_a_wide_grid_reports_the_cue_it_deleted(target, monkeypatch):
+    """The grid is not readable, so its effect is reported from the whole cue list."""
+    song = target.live.song
+    song.place_cue(16.0, "Verse")
+    song.cue_snap_bars = 4
+    _fresh_scope(target)
+    calls = _cue_calls(monkeypatch, song)
+    result = execute(target, _cue(target, 20.0))
+    assert result["outcome"] == "partial", result
+    assert "Deleted cues: 'Verse' at beat 16" in result["error"]
+    assert calls == [20.0, "toggle"] and song.cue_points == ()
+
+
+@pytest.mark.parametrize("effect", ["no move", "no toggle", "peer left"])
+def test_cue_that_changed_nothing_ends_declined_with_its_playhead_restored(
+    target, monkeypatch, effect
+):
+    """A verified return to the original state leaves no partial result behind."""
+    song = target.live.song
+    song.place_playhead(7.0)
+    _fresh_scope(target)
+
+    def after(calls):
+        if effect == "no move" and len(calls) == 1:
+            song.place_playhead(7.0)
+        if effect == "peer left" and len(calls) == 1:
+            target.remote.close()
+
+    toggle = (lambda obj: None) if effect == "no toggle" else None
+    calls = _cue_calls(monkeypatch, song, after, toggle)
+    request = _cue(target)
+    result = execute(target, request)
+    assert result["outcome"] == "declined" and result["error"], result
+    assert result["native_mutation_started"] is True and result["result"] is None
+    assert result["diagnostic"]["created"] == []
+    expected = [12.0, "toggle", 7.0] if effect == "no toggle" else [12.0, 7.0]
+    assert calls == expected
+    assert result["started_calls"] == result["returned_calls"] == len(expected)
+    assert song.current_song_time == 7.0 and song.cue_points == ()
+    assert call(target, "sunny_legacy_execute", token(request)) == result
+    assert calls == expected
+
+
+@pytest.mark.parametrize("boundary", [1, 2, 3, 4])
 @pytest.mark.parametrize("running", [False, True])
 @pytest.mark.parametrize(
-    "drift", ["is_playing", "session_record", "record_mode", "playhead", "peer"]
+    "drift", ["is_playing", "session_record", "record_mode", "playhead", "peer", "name", "time"]
 )
-def test_cue_boundary_drift_keeps_original_partial_and_stops_forward_phases(
-    target, monkeypatch, boundary, drift, running
-):
-    """Each returned phase may reenter; no later restoration or rename is compensation."""
+def test_cue_drift_between_phases_stops_later_phases(target, monkeypatch, boundary, drift, running):
+    """Another change during the operation is never overwritten or compensated."""
     song = target.live.song
-    song.set_transport_flag("is_playing", running)
-    song._current_song_time = 7.0
+    original = song.place_cue(0.0, "Original")
+    _play(song, running)
+    song.place_playhead(8.0)
     _fresh_scope(target)
-    entered = []
-    move, toggle = type(song).current_song_time._setter, type(song).set_or_delete_cue
 
-    def after():
-        if len(entered) == boundary:
-            if drift == "peer":
-                target.remote.close()
-            elif drift == "playhead":
-                song._current_song_time += 0.5
-            else:
-                song.set_transport_flag(drift, not running if drift == "is_playing" else True)
+    def after(calls):
+        if len(calls) != boundary:
+            return
+        if drift == "peer":
+            target.remote.close()
+        elif drift == "playhead":
+            song.place_playhead(20.0)
+        elif drift == "name":
+            original._name = "External edit"
+        elif drift == "time":
+            original._time = 2.0
+        else:
+            song.set_transport_flag(drift, not running if drift == "is_playing" else True)
 
-    def write(obj, value):
-        entered.append(value)
-        move(obj, value)
-        after()
-
-    def create(obj):
-        entered.append("toggle")
-        toggle(obj)
-        after()
-
-    monkeypatch.setattr(type(song).current_song_time, "_setter", write)
-    monkeypatch.setattr(type(song), "set_or_delete_cue", create)
-    result = execute(
-        target,
-        intent(
-            target,
-            command={
-                "type": "call",
-                "path": "song",
-                "name": "sunny_set_cue",
-                "args": [12.0, "Section"],
-            },
-        ),
-    )
+    calls = _cue_calls(monkeypatch, song, after)
+    result = execute(target, _cue(target))
+    if (drift, boundary) == ("peer", 1):
+        assert result["outcome"] == "declined" and calls == [12.0, 8.0], result
+        return
+    if (drift, boundary) in {("peer", 4), ("playhead", 2), ("playhead", 3)}:
+        # The cue is right and its last effect can be observed without the peer.
+        assert result["outcome"] == "acknowledged", result
+        return
     assert result["outcome"] == "partial", result
+    assert calls == [12.0, "toggle", "Section", 8.0][:boundary]
     assert result["started_calls"] == result["returned_calls"] == boundary
-    assert entered == [12.0, "toggle", 7.0][:boundary]
-    if song.cue_points:
-        assert song.cue_points[0].name != "Section"
 
 
 def test_wrong_time_created_cue_is_not_restored_or_renamed(target, monkeypatch):
@@ -1096,22 +1177,11 @@ def test_wrong_time_created_cue_is_not_restored_or_renamed(target, monkeypatch):
         toggle(obj)
         obj._cue_points[-1]._time += 1.0
 
-    monkeypatch.setattr(type(song), "set_or_delete_cue", create_elsewhere)
-    result = execute(
-        target,
-        intent(
-            target,
-            command={
-                "type": "call",
-                "path": "song",
-                "name": "sunny_set_cue",
-                "args": [12.0, "Section"],
-            },
-        ),
-    )
-    assert result["outcome"] == "partial", result
+    calls = _cue_calls(monkeypatch, song, toggle=create_elsewhere)
+    result = execute(target, _cue(target))
+    assert result["outcome"] == "partial" and "New cues: beat 13" in result["error"], result
     assert result["started_calls"] == result["returned_calls"] == 2
-    assert song.current_song_time == 12.0
+    assert calls == [12.0, "toggle"] and song.current_song_time == 12.0
     assert song.cue_points[0].time == 13.0 and song.cue_points[0].name != "Section"
 
 
@@ -1154,96 +1224,21 @@ def test_existing_cue_before_state_drift_is_rechecked_before_rename(target, monk
 def test_cue_setter_exception_keeps_started_count_and_never_compensates(
     target, monkeypatch, boundary
 ):
-    """An effect may occur before a call raises; restoration never runs from finally."""
-    song = target.live.song
-    entered = []
-    move, toggle, rename = (
-        type(song).current_song_time._setter,
-        type(song).set_or_delete_cue,
-        CuePoint.name._setter,
-    )
+    """An effect may occur before a call raises; nothing is undone after that."""
 
-    def native(callback, *args):
-        entered.append(callback)
-        callback(*args)
-        if len(entered) == boundary:
+    def after(calls):
+        if len(calls) == boundary:
             raise RuntimeError("Native raised after effect")
 
-    monkeypatch.setattr(
-        type(song).current_song_time, "_setter", lambda obj, value: native(move, obj, value)
-    )
-    monkeypatch.setattr(type(song), "set_or_delete_cue", lambda obj: native(toggle, obj))
-    monkeypatch.setattr(CuePoint.name, "_setter", lambda obj, value: native(rename, obj, value))
-    request = intent(
-        target,
-        command={
-            "type": "call",
-            "path": "song",
-            "name": "sunny_set_cue",
-            "args": [12.0, "Section"],
-        },
-    )
+    calls = _cue_calls(monkeypatch, target.live.song, after)
+    request = _cue(target)
     result = execute(target, request)
     assert result["outcome"] == "partial", result
     assert result["started_calls"] == boundary and result["returned_calls"] == boundary - 1
-    assert len(entered) == boundary
-
+    assert len(calls) == boundary
     assert call(target, "sunny_legacy_execute", token(request)) == result
     assert call(target, "sunny_legacy_operation", token(request)) == result
-    assert len(entered) == boundary
-
-
-@pytest.mark.parametrize("running", [False, True])
-@pytest.mark.parametrize("boundary", [1, 2, 3])
-@pytest.mark.parametrize("field", ["name", "time"])
-def test_unrelated_original_cue_scalar_drift_stops_creation_phases(
-    target, monkeypatch, running, boundary, field
-):
-    """An original cue edited by a returned setter never becomes refreshed authority."""
-    song = target.live.song
-    song.set_or_delete_cue()
-    original_cue = song.cue_points[0]
-    original_cue.name = "Original"
-    song.set_transport_flag("is_playing", running)
-    _fresh_scope(target)
-    entered = []
-    move, toggle = type(song).current_song_time._setter, type(song).set_or_delete_cue
-
-    def after():
-        if len(entered) == boundary:
-            if field == "name":
-                original_cue._name = "External edit"
-            else:
-                original_cue._time = 2.0
-
-    def write(obj, value):
-        entered.append(value)
-        move(obj, value)
-        after()
-
-    def create(obj):
-        entered.append("toggle")
-        toggle(obj)
-        after()
-
-    monkeypatch.setattr(type(song).current_song_time, "_setter", write)
-    monkeypatch.setattr(type(song), "set_or_delete_cue", create)
-    request = intent(
-        target,
-        command={
-            "type": "call",
-            "path": "song",
-            "name": "sunny_set_cue",
-            "args": [12.0, "Section"],
-        },
-    )
-    result = execute(target, request)
-    assert result["outcome"] == "partial", result
-    assert result["started_calls"] == result["returned_calls"] == boundary
-    assert entered == [12.0, "toggle", 0.0][:boundary]
-    assert call(target, "sunny_legacy_operation", token(request)) == result
-    assert call(target, "sunny_legacy_execute", token(request)) == result
-    assert len(entered) == boundary
+    assert len(calls) == boundary
 
 
 @pytest.mark.parametrize("other_drift", [False, True])
@@ -1254,7 +1249,7 @@ def test_existing_cue_rename_excludes_only_its_owned_target_from_after_guard(
     song = target.live.song
     song.set_or_delete_cue()
     target_cue = song.cue_points[0]
-    song.current_song_time = 4.0
+    song.place_playhead(4.0)
     song.set_or_delete_cue()
     other = next(cue for cue in song.cue_points if cue is not target_cue)
     _fresh_scope(target)

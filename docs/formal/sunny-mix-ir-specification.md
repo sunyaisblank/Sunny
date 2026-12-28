@@ -1044,9 +1044,10 @@ successful-call counters remain distinct from verified target state.
   Mix IR has no input-source carrier, so membership is not promoted to source identity or external
   input neutrality and no input-routing write is admitted.
 - The current protocol and snapshot schema also retains exact `[0,1]` floating input/output one-second hold peaks on
-  audio/MIDI normal Tracks. It retains exact left/right momentary input/output meter floats only
-  when the normal Track reports audio output, with explicit nulls otherwise. Generated Parts
-  require both hold peaks and all four channel values to be exactly zero, under separate hold,
+  audio/MIDI normal Tracks. Live exposes left/right momentary meters separately for each side: input
+  only with audio input, output only with audio output. The snapshot retains exact floats there and
+  explicit nulls otherwise. Generated Parts, which have MIDI input, require both hold peaks and both
+  output channel values to be exactly zero and both input channel values null, under separate hold,
   momentary-stereo, and conjunctive verdicts. The adapter reads each documented meter once because
   Live warns that the channel meters add GUI load. Continuous input/output silence stays false:
   this is bounded sequential activity evidence, not the Mix IR's loudness/true-peak model, a

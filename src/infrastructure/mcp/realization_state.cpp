@@ -249,7 +249,8 @@ std::map<std::string, json> native_note_associations(const std::vector<std::stri
     return native;
 }
 
-bool projection_matches(const json& desired, const json& observation) {
+namespace {
+bool authored_content_matches(const json& desired, const json& observation) {
     const auto& manifest = observation.at("manifest");
     const auto& clip = manifest.at("clip");
     if (manifest.at("entire_clip_population_observed") != true || clip.at("start_marker") != 0.0 ||
@@ -269,6 +270,21 @@ bool projection_matches(const json& desired, const json& observation) {
     return notes(desired.at("notes")) == notes(manifest.at("notes"));
 }
 
+bool played_end_matches(const json& desired, const json& observation) {
+    return observation.at("manifest").at("clip").at("loop_end") == desired.at("clip_end");
+}
+} // namespace
+
+bool projection_matches(const json& desired, const json& observation) {
+    return played_end_matches(desired, observation) &&
+           authored_content_matches(desired, observation);
+}
+
+bool played_end_needs_repair(const json& desired, const json& observation) {
+    return !played_end_matches(desired, observation) &&
+           authored_content_matches(desired, observation);
+}
+
 bool verified_outcome(const ManagedOperationReceipt& receipt, const DesiredPart& desired) {
     if (receipt.outcome != ManagedOperationOutcome::Acknowledged || !receipt.journal) return false;
     const auto& actual = receipt.journal->at("result");
@@ -279,6 +295,11 @@ bool verified_outcome(const ManagedOperationReceipt& receipt, const DesiredPart&
         return routing.at("desired_match") == true &&
                routing.at("untouched_observed_state_preserved") == true;
     }
+    if (receipt.request.property_or_method == "sunny_managed_adopt_clip")
+        // Adoption writes nothing; a played end that needs repair stays for a revision.
+        return (projection_matches(desired.encoded, actual) ||
+                played_end_needs_repair(desired.encoded, actual)) &&
+               actual.at("adoption").at("authority_origin") == "explicit_adoption";
     if (!projection_matches(desired.encoded, actual)) return false;
     if (receipt.request.property_or_method == "sunny_managed_create_clip")
         return actual.at("observed_notes_match_request") == true &&
@@ -318,8 +339,6 @@ bool verified_outcome(const ManagedOperationReceipt& receipt, const DesiredPart&
         return actual.at("device_mode_update").at("clip_and_note_ids_preserved") == true;
     if (receipt.request.property_or_method == "sunny_managed_adopt_devices")
         return actual.at("device_adoption").at("current_values_match_approved_intent") == true;
-    if (receipt.request.property_or_method == "sunny_managed_adopt_clip")
-        return actual.at("adoption").at("authority_origin") == "explicit_adoption";
     if (receipt.request.property_or_method == "sunny_managed_update_clip_geometry") {
         const auto& update = actual.at("clip_geometry_update");
         constexpr std::array flags{"observed_geometry_matches_request",
@@ -498,7 +517,8 @@ DesiredPart historical_part(DesiredPart desired, const RealizationStoredAttempt&
     // automation population remains outside the separately qualified lane.
     if (prior.bindings.empty() ||
         last_receipt(prior).outcome != ManagedOperationOutcome::Acknowledged ||
-        !projection_matches(desired.encoded, prior.bindings.back().observation))
+        !(projection_matches(desired.encoded, prior.bindings.back().observation) ||
+          played_end_needs_repair(desired.encoded, prior.bindings.back().observation)))
         throw std::runtime_error(
             "Part has no independently verified historical musical projection");
     static_cast<void>(
@@ -638,6 +658,10 @@ NotePopulationChanges note_population_changes(const RealizationStoredAttempt& pr
         old.at("signature_denominator") != desired.encoded.at("signature_denominator"))
         throw std::runtime_error("Clip length or meter revision requires a "
                                  "separately supported operation");
+    if (played_end_needs_repair(old, binding.observation))
+        throw std::runtime_error("The native Clip does not play up to its end marker; run "
+                                 "project_realization_update or "
+                                 "project_realization_update_geometry first");
     if (!projection_matches(old, binding.observation))
         throw std::runtime_error("Retained native clip or notes differ from the "
                                  "desired projection; inspect the "

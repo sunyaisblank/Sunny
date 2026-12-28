@@ -139,20 +139,6 @@ def routing_workflow(request, monkeypatch):
         "output_routing_channel",
         property(lambda track: channel_property.__get__(track), write_channel),
     )
-    monkeypatch.setattr(
-        Track, "is_foldable", property(lambda track: track._kind == "group"), raising=False
-    )
-    monkeypatch.setattr(
-        Track,
-        "is_grouped",
-        property(lambda track: getattr(track, "_group_actual", None) is not None),
-    )
-    monkeypatch.setattr(
-        Track,
-        "group_track",
-        property(lambda track: getattr(track, "_group_actual", None)),
-        raising=False,
-    )
     return workflow
 
 
@@ -275,11 +261,9 @@ def _second_project(client, *, create=False):
 def _native_group(workflow, members, name="Current native strings"):
     song = workflow.live.song
     group = Track(song, name, "group")
-    for ordinal in range(len(song.return_tracks)):
-        group._mixer._add_send(f"Existing send {ordinal}")
     song._tracks.append(group)
     for member in members:
-        member._group_actual = group
+        member._group = group
     return group
 
 
@@ -579,7 +563,7 @@ def test_group_bootstrap_grants_only_hierarchy_then_separate_clip_adoption(routi
             replacement._mixer._add_send(f"Existing send {ordinal}")
         group_index = workflow.live.song.tracks.index(group)
         workflow.live.song._tracks[group_index] = replacement
-        track._group_actual = replacement
+        track._group = replacement
         denied = _route(client, "preview", "adopt_group", **arguments)
         assert denied["success"] is False and "replacement" in denied["error"], denied
         assert len(workflow.native_route_calls) == 1 and workflow.native_return_calls == []

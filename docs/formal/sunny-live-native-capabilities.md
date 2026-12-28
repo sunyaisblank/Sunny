@@ -198,8 +198,9 @@ removal or reorder.
 
 Geometry revision changes only Clip end and flat meter with unchanged attack keys,
 full note values and native IDs; all tails must fit. End, numerator and denominator
-are checked after each changed setter. Inactive loop-end state may remain independent
-or reflect the actual unlooped Clip end; unexpected coupling stops the operation.
+are checked after each changed setter. The end is two values, `loop_end` where the unlooped Clip
+stops and `end_marker`; both are written and both must equal the requested end. A Clip with the
+requested markers but another played end is repaired.
 Fresh Clip adoption grants geometry as a fourth touched domain. Saved historical
 two- or three-domain grants retain their exact scope until fresh explicit adoption.
 Combined musical revision derives at most three intermediate projections under one final

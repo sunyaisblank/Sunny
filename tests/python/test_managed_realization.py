@@ -1881,7 +1881,7 @@ def test_creation_frame_capacity_witness_uses_actual_native_readback(
     record["requested_notes"] = [
         {k: (v if k in ("pitch", "mute") else float(v)) for k, v in n.items()} for n in notes
     ]
-    record["requested_clip"]["end_marker"] = 100000.0
+    record["requested_clip"].update(end_marker=100000.0, loop_end=100000.0)
     actual = target.registry._seal(record)
     assert actual["observed_notes_match_request"] is True
     assert actual["observed_clip_properties_match_request"] is True

@@ -176,6 +176,7 @@ def correlation_witness(monkeypatch):
         tracks=[
             SimpleNamespace(
                 name="SUNNY_HOST_PROBE_GROOVE",
+                is_foldable=False,
                 current_monitoring_state=71,
                 clip_slots=[SimpleNamespace(clip=Clip())],
             )

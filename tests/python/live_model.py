@@ -31,7 +31,10 @@ Sources:
       ``DeviceParameter.state``/``automation_state``, ``ClipSlot.playing_status``,
       ``Clip.launch_mode``/``launch_quantization``, ``MixerDevice.crossfade_assign``
       0=A 1=none 2=B, ``panning_mode``), ``create_clip`` only on empty slots,
-      ``Song.tempo`` 20..999, clip ``end_time`` semantics.
+      ``Song.tempo`` 20..999.
+    * Readings of Live 12.4.5 on 28 December 2026: which Track kinds refuse which
+      properties and with what message, how a Clip's markers, loop points, length
+      and end depend on each other, and how the playhead and cues behave.
     * AbletonOSC (ideoforms/AbletonOSC) as a cross-check: routing is selected by
       assigning an object taken from ``available_*_routing_*``.
 
@@ -118,6 +121,12 @@ def restore(obj: Any, name: str) -> None:
 
 class ArgumentError(TypeError):
     """Mirror of ``Boost.Python.ArgumentError``, raised for C++ signature mismatches."""
+
+
+def _refuse(refused: bool, message: str) -> None:
+    """Raise as Live does for a property that exists but does not apply to this object."""
+    if refused:
+        raise RuntimeError(message)
 
 
 # =============================================================================
@@ -218,6 +227,25 @@ class Quantization(enum.IntEnum):
     q_sixtenth = 12
     q_sixtenth_triplet = 13
     q_thirtytwoth = 14
+
+
+class SongQuantization(enum.IntEnum):
+    """``Song.clip_trigger_quantization``: Global Quantization, from none to 1/32."""
+
+    q_no_q = 0
+    q_8_bars = 1
+    q_4_bars = 2
+    q_2_bars = 3
+    q_bar = 4
+    q_half = 5
+    q_half_triplet = 6
+    q_quarter = 7
+    q_quarter_triplet = 8
+    q_eight = 9
+    q_eight_triplet = 10
+    q_sixtenth = 11
+    q_sixtenth_triplet = 12
+    q_thirtytwoth = 13
 
 
 class CrossfadeAssignment(enum.IntEnum):
@@ -759,7 +787,7 @@ class AutomationEnvelope:
 
 
 class Clip:
-    """``Live.Clip.Clip`` in a Session clip slot of a MIDI track."""
+    """``Live.Clip.Clip``: a MIDI or audio Clip in a Session slot or in the Arrangement."""
 
     def __init__(
         self,
@@ -767,7 +795,12 @@ class Clip:
         live_version: tuple[int, int, int] = (12, 3, 5),
         *,
         python_envelope_api: bool = False,
+        audio: bool = False,
+        arrangement_start: float | None = None,
     ) -> None:
+        self._is_audio = audio
+        self._arrangement_start = arrangement_start
+        self._arrangement_extent = length
         self._live_version = live_version
         self._python_envelope_api = python_envelope_api
         self._canonical_parent: Any = None
@@ -786,6 +819,8 @@ class Clip:
         self._loop_end = length
         # A new Session MIDI clip loops by default.
         self._looping = True
+        # What the loop points were before looping was switched off.
+        self._stored_loop = (0.0, length)
         self._muted = False
         self._launch_mode = LaunchMode.trigger
         self._launch_quantization = Quantization.q_global
@@ -906,19 +941,19 @@ class Clip:
 
     @live_property
     def is_audio_clip(self) -> bool:
-        return False
+        return self._is_audio
 
     @live_property
     def is_midi_clip(self) -> bool:
-        return True
+        return not self._is_audio
 
     @live_property
     def is_arrangement_clip(self) -> bool:
-        return False
+        return self._arrangement_start is not None
 
     @live_property
     def is_session_clip(self) -> bool:
-        return True
+        return self._arrangement_start is None
 
     @live_property
     def is_take_lane_clip(self) -> bool:
@@ -948,6 +983,11 @@ class Clip:
             raise RuntimeError("Invalid signature denominator")
         self._signature_denominator = int(value)
 
+    # --- extent --------------------------------------------------------------
+    #
+    # An unlooped Clip plays from loop_start to loop_end; its end_marker does not
+    # affect what plays, length or end_time.
+
     @live_property
     def start_marker(self) -> float:
         return self._start_marker
@@ -956,7 +996,13 @@ class Clip:
     def start_marker(self, value: Any) -> None:
         value = _float(value)
         if value >= self._end_marker:
-            raise RuntimeError("Invalid marker position: start marker must precede end marker")
+            raise IndexError("StartMarker out of range")
+        if not self._looping:
+            return  # Live ignores this without an exception.
+        if value > self._loop_end:
+            value = self._loop_start + (value - self._loop_start) % (
+                self._loop_end - self._loop_start
+            )
         self._start_marker = value
 
     @live_property
@@ -967,16 +1013,30 @@ class Clip:
     def end_marker(self, value: Any) -> None:
         value = _float(value)
         if value <= self._start_marker:
-            raise RuntimeError("Invalid marker position: end marker must follow start marker")
+            raise IndexError("EndMarker out of range")
         self._end_marker = value
 
     @live_property
     def loop_start(self) -> float:
         return self._loop_start
 
+    @loop_start.setter
+    def loop_start(self, value: Any) -> None:
+        value = _float(value)
+        _refuse(value >= self._loop_end, "Cannot set LoopStart behind LoopEnd")
+        self._loop_start = value
+        if not self._looping:
+            self._start_marker = value
+
     @live_property
     def loop_end(self) -> float:
         return self._loop_end
+
+    @loop_end.setter
+    def loop_end(self, value: Any) -> None:
+        value = _float(value)
+        _refuse(value <= self._loop_start, "Cannot set LoopEnd before LoopStart")
+        self._loop_end = value
 
     @live_property
     def looping(self) -> bool:
@@ -984,19 +1044,34 @@ class Clip:
 
     @looping.setter
     def looping(self, value: Any) -> None:
-        self._looping = _bool(value)
+        value = _bool(value)
+        if value == self._looping:
+            return
+        if value:
+            self._loop_start, self._loop_end = self._stored_loop
+        else:
+            self._stored_loop = (self._loop_start, self._loop_end)
+            self._loop_start, self._loop_end = self._start_marker, self._end_marker
+        self._looping = value
 
     @live_property
     def length(self) -> float:
-        # Cycling '74: loop length when looped, else the marker distance.
-        if self._looping:
-            return self._loop_end - self._loop_start
-        return self._end_marker - self._start_marker
+        return self._loop_end - self._loop_start
+
+    @live_property
+    def position(self) -> float:
+        return self._loop_start
+
+    @live_property
+    def start_time(self) -> float:
+        return self._arrangement_start or 0.0
 
     @live_property
     def end_time(self) -> float:
-        # Cycling '74: for Session clips, Loop End when looped, else End Marker.
-        return self._loop_end if self._looping else self._end_marker
+        if self._arrangement_start is None:
+            return self._loop_end - min(self._start_marker, self._loop_start)
+        extent = self._arrangement_extent if self._looping else self.length
+        return self._arrangement_start + extent
 
     @live_property
     def muted(self) -> bool:
@@ -1116,7 +1191,7 @@ class Clip:
 
 
 class ClipSlot:
-    """``Live.ClipSlot.ClipSlot`` of a (non-group) track."""
+    """``Live.ClipSlot.ClipSlot``; a Group's slots launch those of its member Tracks."""
 
     def __init__(self, track: Track) -> None:
         self._track = track
@@ -1163,11 +1238,23 @@ class ClipSlot:
 
     @live_property
     def is_group_slot(self) -> bool:
-        return False
+        return self._track._kind == "group"
 
     @live_property
     def controls_other_clips(self) -> bool:
-        return False
+        index = self._track._clip_slots.index(self)
+        return any(
+            member._clip_slots[index].has_clip or member._clip_slots[index].controls_other_clips
+            for member in self._track._members()
+        )
+
+    def hold_audio_clip(self, length: float) -> Clip:
+        """Model-only helper: put an unlooped audio Clip here, as dropping a sample does."""
+        clip = Clip(length, self._track._song._application.version_tuple(), audio=True)
+        clip.looping = False
+        clip._canonical_parent = self
+        self._clip = clip
+        return clip
 
     @live_property
     def is_playing(self) -> bool:
@@ -1253,12 +1340,20 @@ _MIDI_CHANNELS = ("All Channels",) + tuple(f"Ch. {n}" for n in range(1, 17))
 
 
 class Track:
-    """``Live.Track.Track``: a MIDI track, a Return Track, or the Main track."""
+    """``Live.Track.Track``: a MIDI, Audio, Group or Return Track, or the Main track."""
 
     def __init__(self, song: Song, name: str, kind: str) -> None:
+        self._live_ptr = id(self)
         self._song = song
-        self._kind = kind  # "midi", "return" or "master"
+        self._kind = kind  # "midi", "audio", "group", "return" or "master"
         self._is_midi = kind == "midi"
+        # In Song.tracks, as opposed to a Return Track or Main.
+        self._is_regular = kind in ("midi", "audio", "group")
+        self._group: Track | None = None
+        self._frozen = False
+        self._back_to_arranger = kind == "group"
+        self._playing_slot_index = -1
+        self._arrangement_clips: list[Clip] = []
         self._name = name
         self._mute = False
         self._solo = False
@@ -1267,16 +1362,18 @@ class Track:
         self._devices: list[Device] = []
         self._mixer = MixerDevice(
             (f"Send {chr(ord('A') + i)}" for i in range(len(song._return_tracks)))
-            if self._is_midi
+            if self._is_regular
             else (),
             crossfade_assignable=kind != "master",
         )
         self._mixer._canonical_parent = self
-        self._clip_slots = tuple(ClipSlot(self) for _ in song._scenes) if self._is_midi else ()
+        self._clip_slots = tuple(ClipSlot(self) for _ in song._scenes) if self._is_regular else ()
         self._output_type: tuple[Any, ...] | None = None
         self._output_channel: tuple[Any, ...] | None = None
-        self._input_type: tuple[Any, ...] = ("all_ins",)
-        self._input_channel: tuple[Any, ...] = ("all_channels",)
+        self._input_type: tuple[Any, ...] = ("all_ins",) if self._is_midi else ("ext_in",)
+        self._input_channel: tuple[Any, ...] = (
+            ("all_channels",) if self._is_midi else ("input", "1/2")
+        )
         self._meters = dict.fromkeys(
             (
                 "input_meter_level",
@@ -1304,8 +1401,7 @@ class Track:
 
     @live_property
     def mute(self) -> bool:
-        if self._kind == "master":
-            raise AttributeError("mute")
+        _refuse(self._kind == "master", "Main track has no 'mute' property!")
         return self._mute
 
     @mute.setter
@@ -1314,8 +1410,7 @@ class Track:
 
     @live_property
     def solo(self) -> bool:
-        if self._kind == "master":
-            raise AttributeError("solo")
+        _refuse(self._kind == "master", "Main track has no 'solo' property!")
         return self._solo
 
     @solo.setter
@@ -1324,53 +1419,81 @@ class Track:
 
     @live_property
     def muted_via_solo(self) -> bool:
+        _refuse(self._kind == "master", "Main track has no 'muted_via_solo' property!")
         return False
 
     @live_property
     def can_be_armed(self) -> bool:
-        return self._is_midi
+        return self._kind in ("midi", "audio") and not self._frozen
+
+    def _require_arm_state(self) -> None:
+        # Live gives this message for Group Tracks too.
+        _refuse(
+            self._kind not in ("midi", "audio"),
+            "Main and Return Tracks have no 'Arm' state!",
+        )
 
     @live_property
     def arm(self) -> bool:
+        self._require_arm_state()
         return self._arm
 
     @arm.setter
     def arm(self, value: Any) -> None:
-        if not self._is_midi:
-            raise RuntimeError("Track cannot be armed")
+        self._require_arm_state()
         self._arm = _bool(value)
 
     @live_property
     def implicit_arm(self) -> bool:
+        self._require_arm_state()
         return self._implicit_arm
 
     @implicit_arm.setter
     def implicit_arm(self, value: Any) -> None:
+        self._require_arm_state()
         self._implicit_arm = _bool(value)
 
     @live_property
+    def current_monitoring_state(self) -> int:
+        _refuse(
+            self._kind not in ("midi", "audio"),
+            "Main and Return Tracks have no monitoring state!",
+        )
+        return 1
+
+    @live_property
     def is_frozen(self) -> bool:
-        return False
+        return self._frozen
+
+    @live_property
+    def is_foldable(self) -> bool:
+        return self._kind == "group"
 
     @live_property
     def is_grouped(self) -> bool:
-        return False
+        return self._group is not None
 
     @live_property
     def group_track(self) -> Track | None:
-        return None
+        return self._group
+
+    def _members(self) -> list[Track]:
+        return [track for track in self._song._tracks if track._group is self]
 
     @live_property
     def back_to_arranger(self) -> bool:
-        return False
+        return self._back_to_arranger
 
     @live_property
     def fired_slot_index(self) -> int:
+        _refuse(not self._is_regular, "Main and Return Tracks have no Clip Slots to fire")
         return -1
 
     @live_property
     def playing_slot_index(self) -> int:
-        return -1
+        # -1 for none, -2 after the Track was stopped.
+        _refuse(not self._is_regular, "Main and Return Tracks have no Clips")
+        return self._playing_slot_index
 
     # --- content -------------------------------------------------------------
 
@@ -1384,8 +1507,25 @@ class Track:
         self._clip_slots = tuple(slots)
 
     @live_property
-    def arrangement_clips(self) -> tuple[Clip, ...]:
-        return ()
+    def arrangement_clips(self) -> Vector:
+        _refuse(
+            self._kind not in ("midi", "audio"),
+            "Main, Group and Return Tracks have no arrangement clips",
+        )
+        return Vector(self._arrangement_clips)
+
+    def hold_arrangement_clip(self, start: float, length: float) -> Clip:
+        """Model-only helper: put an unlooped Clip of this Track's kind in the Arrangement."""
+        clip = Clip(
+            length,
+            self._song._application.version_tuple(),
+            audio=not self._is_midi,
+            arrangement_start=start,
+        )
+        clip.looping = False
+        clip._canonical_parent = self
+        self._arrangement_clips.append(clip)
+        return clip
 
     @live_property
     def take_lanes(self) -> Vector:
@@ -1401,9 +1541,8 @@ class Track:
 
     @live_property
     def devices(self) -> tuple[Any, ...]:
-        # Cycling '74 documents Track.devices as including the mixer device.
-        # Its position is not documented, so the model reports it last.
-        return tuple(self._devices) + (self._mixer,)
+        # Cycling '74 documents the mixer as a member; Live 12.4.5 never lists it.
+        return tuple(self._devices)
 
     def insert_device(self, device_name: Any, target_index: Any = None) -> None:
         # Track.insert_device inserts native devices only (Live 12.3+).
@@ -1425,15 +1564,11 @@ class Track:
 
     @live_property
     def has_midi_input(self) -> bool:
-        if not self._is_midi:
-            raise AttributeError("has_midi_input")
-        return True
+        return self._is_midi
 
     @live_property
     def has_audio_input(self) -> bool:
-        if not self._is_midi:
-            raise AttributeError("has_audio_input")
-        return False
+        return not self._is_midi
 
     @live_property
     def has_audio_output(self) -> bool:
@@ -1520,7 +1655,10 @@ class Track:
 
     def _input_types(self) -> list[tuple[tuple[Any, ...], str, RoutingTypeCategory, Any]]:
         if not self._is_midi:
-            raise AttributeError("available_input_routing_types")
+            return [
+                (("ext_in",), "Ext. In", RoutingTypeCategory.external, None),
+                (("none",), "No Input", RoutingTypeCategory.none, None),
+            ]
         return [
             (("all_ins",), "All Ins", RoutingTypeCategory.external, None),
             (("computer_keyboard",), "Computer Keyboard", RoutingTypeCategory.external, None),
@@ -1530,6 +1668,8 @@ class Track:
     def _input_channels(self, type_key: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
         if type_key == ("none",):
             return [(("none",), "")]
+        if not self._is_midi:
+            return [(("input", name), name) for name in _STEREO_CHANNELS]
         return [
             (("all_channels",) if name == "All Channels" else ("channel", name), name)
             for name in _MIDI_CHANNELS
@@ -1582,9 +1722,17 @@ class Track:
             self._meters[name] = float(level)
 
     def _meter(self, name: str) -> float:
-        # Input meters exist only where the track has an input.
-        if name.startswith("input") and not self._is_midi:
-            raise AttributeError(name)
+        # The peak-hold levels exist on every Track, the left and right meters
+        # only where that side of the Track carries audio.
+        if not name.endswith("_level"):
+            _refuse(
+                name.startswith("input") and self._is_midi,
+                f"MIDI tracks have no '{name}' property!",
+            )
+            _refuse(
+                name.startswith("output") and self.has_midi_output,
+                f"Tracks with MIDI output have no '{name}' property!",
+            )
         return self._meters[name]
 
     @live_property
@@ -1719,6 +1867,14 @@ class Song:
         self._numerator = 4
         self._denominator = 4
         self._current_song_time = 0.0
+        # A playhead move that Live has accepted: position, turns until it shows.
+        self._playhead_move: tuple[float, int] | None = None
+        # Beats that a running transport advances in one turn; 0 without an audio device.
+        self.beats_per_turn = 0.0
+        # Bars between the lines that a stopped set_or_delete_cue snaps to; Live
+        # takes them from the Arrangement grid, which no script can read.
+        self.cue_snap_bars = 1
+        self.clip_trigger_quantization = SongQuantization.q_bar
         self._flags = dict.fromkeys(
             (
                 "is_playing",
@@ -1790,7 +1946,33 @@ class Song:
 
     @current_song_time.setter
     def current_song_time(self, value: Any) -> None:
-        self._current_song_time = max(0.0, _float(value))
+        # The getter returns the new position from the second following turn on.
+        self._playhead_move = (max(0.0, _float(value)), 2)
+
+    def advance_turn(self) -> None:
+        """Model-only helper: pass one ``schedule_message(1)`` step of Live's main thread."""
+        if self._flags["is_playing"]:
+            self._current_song_time += self.beats_per_turn
+        if self._playhead_move is not None:
+            position, turns = self._playhead_move
+            self._playhead_move = (position, turns - 1) if turns > 1 else None
+            if turns == 1:
+                self._current_song_time = position
+
+    def finish(self, response: Any) -> Any:
+        """Model-only helper: pass turns until a request that needs several has ended."""
+        while not isinstance(response, dict):
+            try:
+                next(response)
+            except StopIteration as done:
+                return done.value
+            self.advance_turn()
+        return response
+
+    def place_playhead(self, value: float) -> None:
+        """Model-only helper: start a scenario with the playhead at this beat."""
+        self._playhead_move = None
+        self._current_song_time = float(value)
 
     def _flag(name: str) -> _LiveProperty:  # type: ignore[misc]
         def read(self: Song) -> bool:
@@ -1882,6 +2064,22 @@ class Song:
         self._tracks.insert(position, track)
         return track
 
+    def create_audio_track(self, index: Any = -1) -> Track:
+        position = self._insertion_index(index, len(self._tracks))
+        track = Track(self, f"{position + 1}-Audio", "audio")
+        self._tracks.insert(position, track)
+        return track
+
+    def group_tracks(self, *members: Track) -> Track:
+        """Model-only helper: put Tracks or Groups in a new Group, which precedes them."""
+        position = self._tracks.index(members[0])
+        group = Track(self, f"{position + 1}-Group", "group")
+        group._group = members[0]._group
+        for member in members:
+            member._group = group
+        self._tracks.insert(position, group)
+        return group
+
     def delete_track(self, index: Any) -> None:
         # Live keeps at least one Track in the Set.
         if len(self._tracks) < 2:
@@ -1906,12 +2104,27 @@ class Song:
         return scene
 
     def set_or_delete_cue(self) -> None:
-        # Toggles a cue at the current song time; takes no arguments.
+        """Toggle a cue where the getter says the playhead is; takes no arguments.
+
+        While stopped, Live first moves the playhead to a bar line. While playing,
+        Global Quantization other than None left most toggles without effect.
+        """
+        if not self._flags["is_playing"]:
+            snap = self.cue_snap_bars * self._numerator * 4.0 / self._denominator
+            self._current_song_time = snap * math.floor(self._current_song_time / snap + 0.5)
+        elif self.clip_trigger_quantization != SongQuantization.q_no_q:
+            return
         for cue in self._cue_points:
             if cue._time == self._current_song_time:
                 self._cue_points.remove(cue)
                 return
         self._cue_points.append(CuePoint(self._current_song_time))
+
+    def place_cue(self, time: float, name: str = "") -> CuePoint:
+        """Model-only helper: start a scenario with a cue at this beat."""
+        cue = CuePoint(float(time), name)
+        self._cue_points.append(cue)
+        return cue
 
     def set_transport_flag(self, name: str, value: bool) -> None:
         """Model-only helper: change a transport or recording predicate."""

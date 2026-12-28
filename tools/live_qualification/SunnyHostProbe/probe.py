@@ -271,7 +271,11 @@ class HostProbe(ControlSurface):
             ):
                 raise RuntimeError("Diagnostic creation changed the original Track cohort")
             off = Live.Track.Track.monitoring_states.OFF
-            monitoring = {"all_off": all(t.current_monitoring_state == off for t in current[:-1])}
+            monitoring = {
+                "all_off": all(
+                    t.current_monitoring_state == off for t in current[:-1] if not t.is_foldable
+                )
+            }
         if monitoring.get("all_off") is not True:
             raise RuntimeError("Disable input monitoring on all scratch Tracks before mutations")
         # Monitoring observations can invoke native callbacks. Close the
@@ -332,9 +336,13 @@ class HostProbe(ControlSurface):
             # Source observation: pinned Live Remote Scripts Push2/routing.py
             # refers to this native enum. Exact-host binding remains unqualified.
             off = Live.Track.Track.monitoring_states.OFF
-            values = [track.current_monitoring_state for track in song.tracks]
+            # A Group Track has no monitoring, and Live refuses the reading.
+            tracks = tuple(song.tracks)
+            groups = [index for index, track in enumerate(tracks) if track.is_foldable]
+            values = [track.current_monitoring_state for track in tracks if not track.is_foldable]
             return {
                 "off_state": observed(off),
+                "group_track_indices": groups,
                 "track_states": [observed(value) for value in values],
                 "all_off": all(value == off for value in values),
             }

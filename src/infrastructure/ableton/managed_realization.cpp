@@ -400,6 +400,7 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
         const auto& clip = manifest.at("clip");
         const bool clip_matches =
             clip.at("end_marker").get<double>() == intent.at("clip_end").get<double>() &&
+            clip.at("loop_end").get<double>() == intent.at("clip_end").get<double>() &&
             clip.at("signature_numerator") == intent.at("signature_numerator") &&
             clip.at("signature_denominator") == intent.at("signature_denominator");
         return observation.at("observed_notes_match_request").get<bool>() ==
@@ -412,7 +413,10 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
         if (!observation.contains("note_identity") || !observation.contains("clip_geometry_update"))
             return false;
         const auto& update = observation.at("clip_geometry_update");
-        if (!fields(update,
+        const bool earlier_receipt = managed_detail::earlier_geometry_receipt(update);
+        auto current_fields = update;
+        current_fields.erase("loop_end_relationship");
+        if (!fields(current_fields,
                     {"before_manifest",
                      "before_note_identity",
                      "before_note_identity_fingerprint",
@@ -425,8 +429,7 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
                      "note_ids_preserved",
                      "note_cardinality_preserved",
                      "other_finite_properties_preserved",
-                     "device_identity_preserved",
-                     "loop_end_relationship"}) ||
+                     "device_identity_preserved"}) ||
             !identity_evidence_valid(update.at("before_note_identity"),
                                      update.at("before_note_identity_fingerprint")) ||
             (!update.at("before_device_identity_fingerprint").is_null() &&
@@ -448,7 +451,7 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
             before_notes.push_back(managed_detail::semantic_note(note));
         if (!notes_match(before_notes, update.at("before_manifest").at("notes"))) return false;
         const auto properties = managed_detail::changed_geometry_properties(
-            update.at("before_manifest").at("clip"), intent.at("geometry"));
+            update.at("before_manifest").at("clip"), intent.at("geometry"), earlier_receipt);
         if (properties.empty() || update.at("submitted_properties") != properties ||
             update.at("returned_properties") != properties)
             return false;
@@ -458,6 +461,7 @@ bool result_matches_intent(const json& observation, const json& intent, std::str
             update.at("before_device_identity_fingerprint"),
             observation,
             intent.at("geometry"),
+            earlier_receipt,
             std::ranges::find(properties, json("end_marker")) != properties.end());
         for (const auto& [flag, expected] : flags.items())
             if (update.at(flag) != expected) return false;
@@ -1223,8 +1227,10 @@ Result<LomRequest> make_managed_envelope_request(const ManagedBridgeContext& con
               {"expected_content_fingerprint", binding.observation.at("content_fingerprint")},
               {"lane", lane}}});
     if (!LomProtocol::validate_request(request) ||
-        lane.at("clip_end").get<double>() !=
-            binding.observation.at("manifest").at("clip").at("end_marker").get<double>())
+        std::ranges::any_of(std::array{"end_marker", "loop_end"}, [&](const auto* end) {
+            return binding.observation.at("manifest").at("clip").at(end).template get<double>() !=
+                   lane.at("clip_end").get<double>();
+        }))
         return std::unexpected(ErrorCode::ProtocolError);
     try {
         if (!managed_detail::envelope_author_response_fits(std::get<json>(request.args[0]),

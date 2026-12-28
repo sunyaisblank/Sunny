@@ -66,16 +66,22 @@ def main():
         if Path(config["host_workspace"]).exists():
             ok(client, "workspace_open", path=config["server_workspace"])
         ok(client, "workspace_save", path=config["server_workspace"])
-        response = legacy_call(
-            client,
-            config,
-            {
-                "type": "call",
-                "path": "song",
-                "name": "sunny_set_cue",
-                "args": [args.beat, args.label],
-            },
-        )
+        try:
+            response = legacy_call(
+                client,
+                config,
+                {
+                    "type": "call",
+                    "path": "song",
+                    "name": "sunny_set_cue",
+                    "args": [args.beat, args.label],
+                },
+            )
+        except RuntimeError as refused:
+            # An advancing playhead makes a new cue inexact, so Sunny declines it.
+            response = refused.args[0]["result"]
+            if (response.get("receipt") or {}).get("outcome") != "declined":
+                raise
         # Keep the full stage-aware receipt, including failed prepare/execute/query
         # provenance. This command is sent once and never compensated or replayed.
         record(log, "running_cue_actual_response", response=response)

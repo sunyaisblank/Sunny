@@ -171,6 +171,13 @@ name/blanket-envelope-clear requests remain explicitly unapplied; tempo, Scenes,
 other Parts, instruments, effects and routing are not silently claimed as realized.
 Unsupported selected-Clip semantics reject projection.
 
+`clip_end` is where the Clip stops playing. Live 12.4.5 stops an unlooped Clip at `loop_end`, so the
+managed operations write and read back both `loop_end` and `end_marker`, for growth and for
+shrinkage. An earlier Sunny moved `end_marker` alone; its geometry receipts stay valid history. A
+retained Clip whose played end differs from `clip_end` is reported as
+`played_end_repair_required`, refuses new Step envelopes, and is repaired by the next update even
+when its requested geometry otherwise matches.
+
 ## 4. Source evidence and host obligations
 
 The current [public LOM](https://docs.cycling74.com/apiref/lom/) reference describes

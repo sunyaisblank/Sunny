@@ -1167,14 +1167,17 @@ json prepare_project_realization(const McpSession& session,
         }
         const auto& prior = *retained.acknowledged;
         const auto binding = current_native_baseline(*store, prior, *context, *transport);
-        if (!projection_matches(prior.intent.desired_projection, binding.observation))
+        const bool repair =
+            played_end_needs_repair(prior.intent.desired_projection, binding.observation);
+        if (!repair && !projection_matches(prior.intent.desired_projection, binding.observation))
             throw std::runtime_error("Retained musical baseline is not verified");
         static_cast<void>(native_note_associations(
             prior.intent.desired_note_keys, prior.intent.desired_projection, binding.observation));
         const auto stages = plan_managed_clip_revision(retained_projection(prior),
                                                        prior.intent.desired_note_keys,
                                                        desired.projection,
-                                                       desired.keys);
+                                                       desired.keys,
+                                                       repair);
         if (!stages)
             throw std::runtime_error("Unsupported retained Event cardinality/probability revision "
                                      "or malformed Clip geometry");
@@ -2751,7 +2754,9 @@ void register_project_realization_tools(McpServer& server,
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
                 const auto* prior = retained.acknowledged;
                 const auto& binding = current_binding(*store, *prior);
-                if (!projection_matches(prior->intent.desired_projection, binding.observation) ||
+                if (!(projection_matches(prior->intent.desired_projection, binding.observation) ||
+                      played_end_needs_repair(prior->intent.desired_projection,
+                                              binding.observation)) ||
                     desired.keys != prior->intent.desired_note_keys ||
                     desired.encoded.at("notes") != prior->intent.desired_projection.at("notes"))
                     return decline("GeometryOnlyRevisionRequired: keep attack keys and values "
@@ -3124,7 +3129,8 @@ void register_project_realization_tools(McpServer& server,
                                                         *transport);
                 if (!preview) return decline("Current native adoption preview is unavailable");
                 const auto& observation = preview->evidence.at("observation");
-                const bool matches = projection_matches(desired.encoded, observation);
+                const bool repair = played_end_needs_repair(desired.encoded, observation);
+                const bool matches = repair || projection_matches(desired.encoded, observation);
                 bool associations_available = false;
                 std::optional<std::string> association_error;
                 if (matches) {
@@ -3144,6 +3150,7 @@ void register_project_realization_tools(McpServer& server,
                     {"project_revision", desired.revision},
                     {"current_score_projection_matches",
                      desired.historical_projection_attempt ? json(nullptr) : json(matches)},
+                    {"played_end_repair_required", repair},
                     {"attack_associations_available", associations_available},
                     {"eligible_for_explicit_adoption", matches && associations_available},
                     {"authority_granted", false},
@@ -3203,7 +3210,9 @@ void register_project_realization_tools(McpServer& server,
                     preview->project_key != project_key(session, desired.score_id) ||
                     preview->binding_key != binding_key(desired.part_id))
                     return decline("Approved preview does not belong to this current Part context");
-                if (!projection_matches(desired.encoded, preview->evidence.at("observation")))
+                const auto& approved = preview->evidence.at("observation");
+                const bool repair = played_end_needs_repair(desired.encoded, approved);
+                if (!repair && !projection_matches(desired.encoded, approved))
                     return decline("Approved native Clip differs from authored Score or the "
                                    "selected verified historical musical projection");
                 static_cast<void>(native_note_associations(
@@ -3219,6 +3228,7 @@ void register_project_realization_tools(McpServer& server,
                                        : "Approved current native adoption intent is unsupported");
                 auto output = dispatch(store, desired, *context, *request, *transport);
                 output["scope"] = "explicit_current_part_ownership";
+                output["played_end_repair_required"] = repair;
                 recovery_provenance(output, session, desired);
                 output["historical_native_identity_restored"] = false;
                 output["earlier_attempt_history_retained"] = true;
@@ -3321,10 +3331,12 @@ void register_project_realization_tools(McpServer& server,
                         "Reconcile the latest fenced operation before dependent mutation",
                         "reconciliation_required");
                 auto binding = current_binding(*store, *prior);
+                const bool repair =
+                    played_end_needs_repair(prior->intent.desired_projection, binding.observation);
                 const auto& prior_method = last_receipt(*prior).request.property_or_method;
-                if (prior_method == "sunny_managed_update_clip_geometry" ||
-                    prior_method == "sunny_managed_update_notes" ||
-                    prior_method == "sunny_managed_revise_note_population") {
+                if (!repair && (prior_method == "sunny_managed_update_clip_geometry" ||
+                                prior_method == "sunny_managed_update_notes" ||
+                                prior_method == "sunny_managed_revise_note_population")) {
                     auto previous_desired = desired;
                     previous_desired.encoded = prior->intent.desired_projection;
                     previous_desired.keys = prior->intent.desired_note_keys;
@@ -3334,7 +3346,8 @@ void register_project_realization_tools(McpServer& server,
                                        "continuing; an ACK alone does not verify its preservation "
                                        "or intermediate projection");
                 }
-                if (!projection_matches(prior->intent.desired_projection, binding.observation))
+                if (!repair &&
+                    !projection_matches(prior->intent.desired_projection, binding.observation))
                     return decline("Retained native notes or geometry differ from verified intent; "
                                    "inspect or explicitly adopt the current objects first");
                 static_cast<void>(native_note_associations(prior->intent.desired_note_keys,
@@ -3343,7 +3356,8 @@ void register_project_realization_tools(McpServer& server,
                 const auto stages = plan_managed_clip_revision(retained_projection(*prior),
                                                                prior->intent.desired_note_keys,
                                                                desired.projection,
-                                                               desired.keys);
+                                                               desired.keys,
+                                                               repair);
                 if (!stages)
                     return decline(
                         stages.error() == ErrorCode::TargetValueUnrepresentable

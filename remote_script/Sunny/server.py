@@ -64,6 +64,24 @@ _KEEPALIVE_OPTIONS = (
 )
 
 
+def request_identity(request: object) -> str:
+    """Name one request in a log line or an error, with the tokens that retrieve its outcome."""
+    if not isinstance(request, dict):
+        return "malformed request"
+    operation = "{} {} {}".format(request.get("type"), request.get("path"), request.get("name"))
+    args = request.get("args", [])
+    if isinstance(args, list) and args and isinstance(args[0], dict):
+        for key in ("operation_id", "scope_id", "workflow_id"):
+            token = args[0].get(key)
+            if (
+                type(token) is str
+                and len(token) == 32
+                and all(c in "0123456789abcdef" for c in token)
+            ):
+                operation += f" {key}={token}"
+    return operation
+
+
 def _versioned_response(response: object) -> dict:
     """Validate and version the exact response envelope emitted on the wire."""
     if not isinstance(response, dict):
@@ -367,7 +385,17 @@ class TcpServer:
         # Send response
         if peer is not None:
             peer.phase("responding")
-        self._send_frame(client, json.dumps(response))
+        data = json.dumps(response)
+        size = len(data.encode("utf-8"))
+        if size > MAX_PAYLOAD:
+            # Closing the connection instead would hide the reason from the client.
+            error = (
+                f"The reply to {request_identity(request)} has {size} bytes; "
+                f"the bridge sends at most {MAX_PAYLOAD}"
+            )
+            logger.error("%s", error)
+            data = json.dumps(_versioned_response({"success": False, "error": error}))
+        self._send_frame(client, data)
         if peer is not None:
             peer.phase("receiving")
 

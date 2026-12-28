@@ -49,12 +49,15 @@ def _sunny_mcp_binary() -> Path:
 class _LiveMainThread:
     """Run callbacks scheduled with ``schedule_message`` serially on one thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, live: LiveSet | None = None) -> None:
+        self._live = live
         self._callbacks: queue.Queue[Any] = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="LiveMainThread", daemon=True)
         self._thread.start()
 
     def schedule_message(self, delay: int, callback: Any) -> None:
+        if delay and self._live is not None:
+            self._callbacks.put(self._live.song.advance_turn)
         self._callbacks.put(callback)
 
     def call(self, callback: Any) -> Any:
@@ -168,7 +171,7 @@ def bridge(request, monkeypatch, tmp_path):
     # Port 0 asks the OS for an ephemeral port; the surface's own parser
     # accepts only 1..65535, so the configuration is supplied directly.
     monkeypatch.setattr(surface_module, "_server_configuration", lambda: (bind_host, 0))
-    main_thread = _LiveMainThread()
+    main_thread = _LiveMainThread(live)
     surface = main_thread.call(lambda: SunnyControlSurface(object()))
     # The test framework exposes no native c_instance.song binding. Supply only
     # that host boundary; registry ownership still belongs to the callback thread.

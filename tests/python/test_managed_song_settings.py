@@ -43,10 +43,10 @@ def state(monkeypatch: pytest.MonkeyPatch) -> Any:
     scene = song.scenes[0]
     scene.name = "User scene"
     scene.enable_launch_overrides(150.0, 7, 8)
-    song.current_song_time = 4.0
+    song.place_playhead(4.0)
     song.set_or_delete_cue()
     song.cue_points[0].name = "User cue"
-    song.current_song_time = 0.0
+    song.place_playhead(0.0)
     tokens = count(1)
     monkeypatch.setattr(
         "Sunny.managed_song_settings.uuid.uuid4",
@@ -309,7 +309,7 @@ def test_current_baseline_or_handles_change_after_preview_declines_before_setter
         replacement_track._clip_slots = state.foreign._clip_slots
         state.song._tracks[1] = replacement_track
     if drift == "time":
-        state.song.current_song_time = 2.0
+        state.song.place_playhead(2.0)
     if drift == "native_note":
         state.clip._notes[41].velocity = 12.0
     calls = watch_setters(monkeypatch)
@@ -323,7 +323,7 @@ def test_settings_refused_for_an_active_flag_name_that_flag(
 ) -> None:
     """Live's Automation Arm button blocks the settings, so the reason must be actionable."""
     monkeypatch.setattr(type(state.song), "session_automation_record", True)
-    state.song.current_song_time = 4.0
+    state.song.place_playhead(4.0)
     with pytest.raises(
         RuntimeError, match="turn off or reset: session_automation_record, current_song_time$"
     ):

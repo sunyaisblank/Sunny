@@ -76,6 +76,9 @@ std::map<std::string, json> native_note_associations(const std::vector<std::stri
                                                      const json& projection,
                                                      const json& observation);
 bool projection_matches(const json& desired, const json& observation);
+/// Notes, meter and markers match, but the Clip stops before or after its end
+/// marker. An earlier Sunny left Clips so when it moved end_marker alone.
+bool played_end_needs_repair(const json& desired, const json& observation);
 struct NotePopulationChanges {
     json changes = json::array();
     json deletions = json::array();

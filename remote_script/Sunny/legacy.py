@@ -9,16 +9,22 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import uuid
+from collections.abc import Generator
 from typing import Any
 
 from .native_control import require_peer
+
+logger = logging.getLogger("sunny.remote_script.legacy")
 
 MAX_SCOPES = 256
 MAX_NODES = 65536
 MAX_BYTES = 64 * 1024 * 1024
 MAX_FRAME = 16 * 1024 * 1024
 MIN_JOURNAL_BYTES = 8192
+# Live 12.4.5 reports a moved playhead two turns later, about half a second.
+CUE_TURNS = 8
 SCOPE_KEYS = frozenset({"schema_version", "bridge_instance", "document_token", "scope_id"})
 INTENT_KEYS = SCOPE_KEYS | {"workflow_id", "operation_id", "ordinal", "graph_revision", "command"}
 TOKEN_KEYS = (INTENT_KEYS - {"command"}) | {"fingerprint"}
@@ -186,6 +192,10 @@ def _error(error: Any) -> str:
     )
 
 
+class _CueUnchanged(RuntimeError):
+    """The cue operation ended with Live's cues and playhead verified as before."""
+
+
 def _same(first: Any, second: Any) -> bool:
     return first is second or first == second
 
@@ -307,9 +317,11 @@ class NativeGraph:
                 # Live 12.4.5 raises "Invalid display value" for some Device
                 # parameters, among them Delay's "LFO Synced", and "Main track
                 # has no crossfader assignment!" for that Track's mixer.
-                if name != "display_value" and (path, name) != (
-                    "song/master_track/mixer_device",
-                    "crossfade_assign",
+                # A Group Track raises for its arm properties.
+                if not (
+                    name == "display_value"
+                    or (path, name) == ("song/master_track/mixer_device", "crossfade_assign")
+                    or (kind == "track" and name in {"arm", "implicit_arm"} and obj.is_foldable)
                 ):
                     raise
                 value = _UNAVAILABLE
@@ -377,8 +389,11 @@ class NativeGraph:
                 )
                 span = None
                 if not entire:
-                    span = self.owner._handler._lom_float(
-                        before["end_marker"], "retained legacy Clip note range"
+                    span = max(
+                        self.owner._handler._lom_float(
+                            before[name], "retained legacy Clip note range"
+                        )
+                        for name in ("end_marker", "loop_end")
                     )
                     if span <= 0.0:
                         raise RuntimeError("Retained legacy Clip note range is not positive")
@@ -883,7 +898,10 @@ class LegacyAuthority:
             "error": None,
         }
 
-    def dispatch(self, name: str, request: Any) -> dict[str, Any]:
+    def dispatch(
+        self, name: str, request: Any
+    ) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:
+        """Answer one request, or return the started steps that later turns must resume."""
         if not self._epoch(request):
             if name in {"sunny_legacy_scope", "sunny_legacy_finish"}:
                 return self._scope_reply(request, "unknown_epoch")
@@ -915,7 +933,12 @@ class LegacyAuthority:
             ):
                 raise RuntimeError("Operation token belongs to another immutable intent or family")
             if name == "sunny_legacy_execute" and existing["journal"]["outcome"] == "prepared":
-                self._execute(existing)
+                steps = self._execute(existing)
+                try:
+                    next(steps)
+                except StopIteration as done:
+                    return done.value
+                return steps
             return copy.deepcopy(existing["journal"])
         if name != "sunny_legacy_prepare":
             return journal
@@ -1083,14 +1106,10 @@ class LegacyAuthority:
                     raise RuntimeError(
                         "New CuePoint creation requires the original stopped playhead"
                     )
-            record["extra"].update(cue=cue)
+            record["extra"]["cue"] = cue
             record["original_cues"] = tuple(
                 node for node in graph.nodes.values() if node["kind"] == "cue"
             )
-            if cue is None:
-                record["extra"].setdefault(
-                    "previous_time", graph.song_time if before["is_playing"] is False else None
-                )
         elif name in {"sunny_set_output_routing_type", "sunny_set_output_routing_channel"}:
             graph.check_before(target)
             requested = args[-1]
@@ -1178,6 +1197,8 @@ class LegacyAuthority:
             if name == "sunny_author_step_envelope"
             else 4
             if name == "sunny_set_cue" and record["extra"]["cue"] is None
+            else 2
+            if kind == "set" and target["kind"] == "clip" and name == "end_marker"
             else 1
         )
 
@@ -1437,7 +1458,8 @@ class LegacyAuthority:
             candidate.close()
             raise
 
-    def _execute(self, record: Any) -> None:
+    def _execute(self, record: Any) -> Generator[None, None, dict[str, Any]]:
+        """Run one operation; each ``yield`` leaves the rest to a later turn of Live."""
         journal, request, scope = record["journal"], record["request"], record["scope"]
         command = request["command"]
 
@@ -1462,7 +1484,7 @@ class LegacyAuthority:
             if command["name"] == "sunny_set_device_parameter":
                 scope["graph"].check_before(record["parameter"])
             if command["name"] == "sunny_set_cue":
-                self._cue_before_phase(record, label)
+                self._cue_before_phase(record)
             # Native getters above may block. Recheck this exact generation
             # after observation and immediately before publishing setter entry.
             require_peer(record["peer"])
@@ -1479,18 +1501,14 @@ class LegacyAuthority:
             journal["started_calls"] += 1
             result = callback(*args)
             journal["returned_calls"] += 1
-            if (
-                command["name"]
-                in {
-                    "create_scene",
-                    "create_midi_track",
-                    "create_return_track",
-                    "insert_device",
-                    "create_clip",
-                    "delete_clip",
-                }
-                or label == "cue_toggle"
-            ):
+            if command["name"] in {
+                "create_scene",
+                "create_midi_track",
+                "create_return_track",
+                "insert_device",
+                "create_clip",
+                "delete_clip",
+            }:
                 self._transition(record)
             if command["name"] == "sunny_set_cue":
                 self._cue_after_phase(record, label)
@@ -1500,9 +1518,12 @@ class LegacyAuthority:
             require_peer(record["peer"])
             self._find_scope(request)
             self._prepare(record)
-            value = self.owner._handler.handle_retained(
-                command, scope["graph"], phase=phase, prepared=record
-            )
+            if command["name"] == "sunny_set_cue" and record["extra"]["cue"] is None:
+                value = yield from self._create_cue(record, phase)
+            else:
+                value = self.owner._handler.handle_retained(
+                    command, scope["graph"], phase=phase, prepared=record
+                )
             if (
                 len(_bytes(value)) > record["result_budget"]
                 or len(_bytes(journal)) + len(_bytes(value)) + 1024 > MAX_FRAME
@@ -1518,15 +1539,10 @@ class LegacyAuthority:
                     node["before"][command["name"]] = getattr(
                         record["target"]["object"], command["name"]
                     )
-                coupled = {"end_marker": "loop_end", "start_marker": "loop_start"}.get(
-                    command["name"]
-                )
-                if coupled:
-                    node = graph.node(command["path"])
-                    actual = getattr(node["object"], coupled)
-                    if actual not in (node["before"][coupled], node["before"][command["name"]]):
-                        raise RuntimeError("Native marker changed an unrelated loop boundary")
-                    node["before"][coupled] = actual
+                if node["kind"] == "clip" and command["name"] == "looping":
+                    # Live exchanges the loop points and the markers.
+                    for field in ("start_marker", "end_marker", "loop_start", "loop_end"):
+                        node["before"][field] = getattr(node["object"], field)
             elif command["name"] == "sunny_set_device_parameter":
                 node = graph.parameter(command["path"], command["args"][0])
                 self._retain_parameter_pair(node)
@@ -1557,13 +1573,6 @@ class LegacyAuthority:
                         raise RuntimeError("Native inserted note readback differs")
                 node["before"]["notes"] = notes
                 graph.dirty.discard(command["path"])
-            elif command["name"] == "sunny_set_cue":
-                for node in graph.nodes.values():
-                    if (
-                        node["kind"] == "cue"
-                        and abs(float(node["before"]["time"]) - float(command["args"][0])) < 1e-7
-                    ):
-                        node["before"]["name"] = node["object"].name
             elif command["name"] == "sunny_author_step_envelope":
                 graph.node(command["path"])["before"]["has_envelopes"] = record["target"][
                     "object"
@@ -1581,14 +1590,19 @@ class LegacyAuthority:
             }
             if journal["diagnostic"] and not journal["diagnostic"]["created"]:
                 journal["diagnostic"] = None
-        except Exception as error:
-            journal["outcome"] = "partial" if journal["native_mutation_started"] else "declined"
+        except BaseException as error:
+            changed = journal["native_mutation_started"] and not isinstance(error, _CueUnchanged)
+            journal["outcome"] = "partial" if changed else "declined"
             journal["result"], journal["error"] = None, _error(error)
             scope["poisoned"] = True
+            if isinstance(error, GeneratorExit):
+                journal["error"] = "Sunny closed before this operation ended"
+                raise
         finally:
             for key in ("scope", "target", "parameter", "peer", "extra", "original_cues"):
                 record.pop(key, None)
             self._settle_record(record)
+        return copy.deepcopy(journal)
 
     def _retain_parameter_pair(self, node: Any) -> None:
         """Retain only the exact written parameter's verified coupled readback."""
@@ -1629,72 +1643,186 @@ class LegacyAuthority:
     def _cue_current_time(self, graph: NativeGraph) -> float:
         return self.owner._handler._lom_float(graph.song.current_song_time, "cue phase playhead")
 
-    def _cue_before_phase(self, record: Any, label: str) -> None:
+    def _cue_before_phase(self, record: Any) -> None:
         graph, extra = record["scope"]["graph"], record["extra"]
         self._cue_flags(graph)
         self._cue_original_before(record)
-        if extra["cue"] is not None:
-            graph.check_before(extra["cue"])
-            return
-        actual = self._cue_current_time(graph)
-        if label == "cue_move_playhead":
-            if extra["previous_time"] is None:
-                # Running transport has one volatile witness frozen at this
-                # execute entry, not a new scope or refreshed musical target.
-                extra["previous_time"] = actual
-            expected = extra["previous_time"]
-        else:
-            expected = extra["expected_time"]
-        if not self._cue_time_equal(actual, expected):
-            raise RuntimeError("Cue phase playhead differs from its retained expectation")
-        if label in {"cue_restore_playhead", "cue_rename"}:
-            cue = extra.get("created_cue")
-            if cue is None:
-                raise RuntimeError("Verified owned CuePoint is unavailable before next phase")
+        cue = extra["cue"] or extra.get("created_cue")
+        if cue is not None:
             graph.check_before(cue)
 
     @staticmethod
-    def _cue_original_before(record: Any, *, renamed_target: bool = False) -> None:
+    def _cue_original_before(record: Any) -> None:
         """Preserve every original CuePoint scalar across owned forward phases."""
-        target = record["extra"]["cue"]
         for node in record["original_cues"]:
-            if renamed_target and node is target:
-                continue
             NativeGraph.check_before(node)
 
     def _cue_after_phase(self, record: Any, label: str) -> None:
         graph, extra = record["scope"]["graph"], record["extra"]
-        self._cue_flags(graph)
-        self._cue_original_before(record, renamed_target=label == "cue_rename")
         beat, wanted_name = record["request"]["command"]["args"]
-        beat = float(beat)
-        if extra["cue"] is not None:
-            cue = extra["cue"]
-        else:
-            expected = (
-                extra["previous_time"] if label in {"cue_restore_playhead", "cue_rename"} else beat
-            )
-            if not self._cue_time_equal(self._cue_current_time(graph), expected):
-                raise RuntimeError("Returned cue phase changed its expected playhead")
-            extra["expected_time"] = expected
-            if label == "cue_toggle":
-                original = {node["binding"] for node in record["original_cues"]}
-                created = [
-                    node
-                    for node in graph.nodes.values()
-                    if node["kind"] == "cue" and node["binding"] not in original
-                ]
-                if len(created) != 1 or not self._cue_time_equal(
-                    created[0]["before"]["time"], beat
-                ):
-                    raise RuntimeError("Native toggle did not create the exact requested CuePoint")
-                extra["created_cue"] = created[0]
-            cue = extra.get("created_cue")
+        cue = extra["cue"] or extra.get("created_cue")
+        if label == "cue_rename":
+            if cue["object"].name != wanted_name:
+                raise RuntimeError("Native CuePoint name differs from requested name")
+            cue["before"]["name"] = wanted_name
+        self._cue_flags(graph)
+        self._cue_original_before(record)
         if cue is not None:
-            if not self._cue_time_equal(cue["object"].time, beat):
+            graph.check_before(cue)
+            if not self._cue_time_equal(cue["object"].time, float(beat)):
                 raise RuntimeError("Retained CuePoint time changed during its operation")
-            if label == "cue_rename":
-                if cue["object"].name != wanted_name:
-                    raise RuntimeError("Native CuePoint name differs from requested name")
-            else:
-                graph.check_before(cue)
+
+    # --- creating a cue ----------------------------------------------------------
+    #
+    # Song.set_or_delete_cue toggles a cue where Live's playhead is. A playhead move
+    # takes effect in a later turn of Live's main thread than the call that asks for
+    # it, so these steps span turns. Each ``yield`` ends one turn.
+
+    def _create_cue(self, record: Any, phase: Any) -> Generator[None, None, Any]:
+        """Create one named cue exactly at the requested beat, or change nothing."""
+        song = record["scope"]["graph"].song
+        beat, label = record["request"]["command"]["args"]
+        beat = float(beat)
+        previous = yield from self._exact_cue_playhead(record, beat)
+        phase("cue_move_playhead", setattr, song, "current_song_time", beat)
+        try:
+            if not (yield from self._playhead_arrives(record, beat)):
+                raise RuntimeError(f"Live did not move its playhead to beat {beat:g}")
+            phase("cue_toggle", song.set_or_delete_cue)
+            for _ in range(3):
+                created = self._created_cue(record, beat)
+                if created:
+                    break
+                yield
+                self._cue_turn(record)
+        except Exception as error:
+            if record["journal"]["started_calls"] == record["journal"]["returned_calls"] and (
+                yield from self._cue_undo_move(record, beat, previous)
+            ):
+                raise _CueUnchanged(_error(error)) from error
+            raise
+        if not created:
+            if (yield from self._cue_undo_move(record, beat, previous)):
+                raise _CueUnchanged(f"Live created no cue at beat {beat:g}; nothing changed")
+            raise RuntimeError("Live created no cue, and its playhead could not be put back")
+        self._transition(record)
+        record["extra"]["created_cue"] = next(
+            node
+            for node in record["scope"]["graph"].nodes.values()
+            if _same(node["object"], created)
+        )
+        # Named in the turn that creates it, so that nothing can come between the two.
+        phase("cue_rename", setattr, created, "name", label)
+        phase("cue_restore_playhead", setattr, song, "current_song_time", previous)
+        # A returned effect can still be observed after its peer leaves.
+        if not (yield from self._playhead_arrives(record, previous, admission=False)):
+            raise RuntimeError("Live did not put its playhead back")
+        handler = self.owner._handler
+        return {
+            "action": "created",
+            "requested_time": beat,
+            "observed_time": handler._lom_float(created.time, "CuePoint time"),
+            "requested_name": label,
+            "observed_name": handler._lom_string(created.name, "CuePoint name"),
+        }
+
+    def _cue_turn(self, record: Any, admission: bool = True) -> None:
+        """Require the original authority and transport state in a later turn."""
+        if admission:
+            require_peer(record["peer"])
+        if not self._epoch(record["request"]) or record["scope"]["closed"]:
+            raise RuntimeError("Original native effect authority is revoked")
+        self._cue_flags(record["scope"]["graph"])
+
+    def _exact_cue_playhead(self, record: Any, beat: float) -> Generator[None, None, float]:
+        """Return the playhead, or refuse where a cue would not land exactly on the beat."""
+        graph = record["scope"]["graph"]
+        song, playhead = graph.song, self._cue_current_time(graph)
+        if graph.node("song")["before"]["is_playing"] is False:
+            bar = song.signature_numerator * 4.0 / song.signature_denominator
+            if abs(beat / bar - round(beat / bar)) * bar >= 1e-7:
+                raise RuntimeError(
+                    f"While stopped, Live puts a new cue on a bar line; beat {beat:g} is not on "
+                    f"one, as each bar has {bar:g} beats"
+                )
+            return playhead
+        if int(song.clip_trigger_quantization) != 0:
+            raise RuntimeError(
+                "While Live plays, a new cue is exact only with Global Quantization set to None; "
+                "stop playback, or set it to None"
+            )
+        for _ in range(2):
+            yield
+            self._cue_turn(record)
+            if self._cue_current_time(graph) != playhead:
+                raise RuntimeError(
+                    "Live's playhead moves on while it plays, so a new cue cannot be exact; "
+                    "stop playback first"
+                )
+        return playhead
+
+    def _playhead_arrives(
+        self, record: Any, beat: float, admission: bool = True
+    ) -> Generator[None, None, bool]:
+        """Wait a few turns until Live reports the playhead at this beat."""
+        for _ in range(CUE_TURNS):
+            yield
+            self._cue_turn(record, admission)
+            if self._cue_time_equal(self._cue_current_time(record["scope"]["graph"]), beat):
+                return True
+        return False
+
+    def _created_cue(self, record: Any, beat: float) -> Any:
+        """Return the cue that the toggle created, or None while Live's cues are unchanged."""
+        cues = _objects(record["scope"]["graph"].song.cue_points)
+        original = [node["object"] for node in record["original_cues"]]
+        created = [cue for cue in cues if not any(_same(cue, old) for old in original)]
+        lost = [
+            node["before"]
+            for node in record["original_cues"]
+            if not any(_same(cue, node["object"]) for cue in cues)
+        ]
+        if not created and not lost:
+            return None
+        if len(created) == 1 and not lost and self._cue_time_equal(created[0].time, beat):
+            return created[0]
+        found = ", ".join(f"beat {cue.time:g}" for cue in created) or "none"
+        missing = ", ".join(f"{cue['name']!r} at beat {cue['time']:g}" for cue in lost) or "none"
+        raise RuntimeError(
+            f"Live did not create the cue at beat {beat:g}. New cues: {found}. Deleted cues: "
+            f"{missing}. Correct them in Live's Arrangement; Sunny does not try again"
+        )
+
+    def _cue_undo_move(
+        self, record: Any, beat: float, previous: float
+    ) -> Generator[None, None, bool]:
+        """Put the playhead back after a move that led to nothing, and verify no change.
+
+        This concludes an effect that already happened, so it does not need the peer.
+        """
+        journal, graph = record["journal"], record["scope"]["graph"]
+
+        def unchanged() -> bool:
+            if not self._epoch(record["request"]) or record["scope"]["closed"]:
+                return False
+            self._cue_flags(graph)
+            self._cue_original_before(record)
+            return self._created_cue(record, beat) is None
+
+        try:
+            now = self._cue_current_time(graph)
+            # Another position is the user's own.
+            if not unchanged() or not any(
+                self._cue_time_equal(now, position) for position in (beat, previous)
+            ):
+                return False
+            journal["started_calls"] += 1
+            setattr(graph.song, "current_song_time", previous)
+            journal["returned_calls"] += 1
+            for _ in range(CUE_TURNS):
+                yield
+                if self._cue_time_equal(self._cue_current_time(graph), previous):
+                    return unchanged()
+        except Exception as error:
+            logger.warning("The playhead could not be put back: %s", error)
+        return False

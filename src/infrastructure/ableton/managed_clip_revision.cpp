@@ -64,7 +64,8 @@ sunny::core::Result<std::vector<ManagedClipRevisionStage>>
 plan_managed_clip_revision(const ManagedClipProjection& previous,
                            const std::vector<std::string>& previous_note_keys,
                            const ManagedClipProjection& desired,
-                           const std::vector<std::string>& desired_note_keys) {
+                           const std::vector<std::string>& desired_note_keys,
+                           bool repair_played_end) {
     const auto previous_notes = keyed_notes(previous, previous_note_keys);
     const auto desired_notes = keyed_notes(desired, desired_note_keys);
     if (!previous_notes || !desired_notes)
@@ -83,6 +84,12 @@ plan_managed_clip_revision(const ManagedClipProjection& previous,
             result.push_back({ManagedClipRevisionPhase::ExpandGeometry,
                               std::move(expanded),
                               previous_note_keys});
+        } else if (repair_played_end) {
+            auto repaired = previous;
+            repaired.outside_clip_requests = desired.outside_clip_requests;
+            result.push_back({ManagedClipRevisionPhase::RepairPlayedEnd,
+                              std::move(repaired),
+                              previous_note_keys});
         }
         auto population = desired;
         population.clip_end = admitted_end;
@@ -98,6 +105,9 @@ plan_managed_clip_revision(const ManagedClipProjection& previous,
     } else if (desired.clip_end == previous.clip_end &&
                desired.signature_numerator == previous.signature_numerator &&
                desired.signature_denominator == previous.signature_denominator) {
+        if (repair_played_end)
+            result.push_back(
+                {ManagedClipRevisionPhase::RepairPlayedEnd, desired, desired_note_keys});
         return result;
     }
     result.push_back({ManagedClipRevisionPhase::FinalizeGeometry, desired, desired_note_keys});

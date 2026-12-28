@@ -421,20 +421,8 @@ def current_group(state: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Official read-only Group flags/topology, explicitly supplied native seams."""
     group = Track(state.song, "Current strings", "group")
     group.canonical_parent = state.song
-    group._mixer._add_send("Existing return send")
     state.song._tracks.append(group)
-    state.track._group_actual = group
-    monkeypatch.setattr(
-        Track, "is_foldable", property(lambda track: track._kind == "group"), raising=False
-    )
-    monkeypatch.setattr(
-        Track,
-        "is_grouped",
-        property(lambda track: getattr(track, "_group_actual", None) is not None),
-    )
-    monkeypatch.setattr(
-        Track, "group_track", property(lambda track: getattr(track, "_group_actual", None))
-    )
+    state.track._group = group
     # A reopened/current grouped Clip has no historical registry binding grant.
     state.registry._bindings.clear()
     return group
@@ -483,9 +471,8 @@ def test_current_group_same_name_replacement_cannot_inherit_approved_members(
     apply(state, state.helper.preview_group(group_request()))
     replacement = Track(state.song, group.name, "group")
     replacement.canonical_parent = state.song
-    replacement._mixer._add_send("Existing return send")
     state.song._tracks[1] = replacement
-    state.track._group_actual = replacement
+    state.track._group = replacement
     assert not state.helper.verify_group_selection("project_a", "part_a", state.track)
     assert state.helper.capture_group_authority("project_a", "part_a", state.track) == {}
     # Same-key replacement still cannot be explicitly approved in this epoch.
@@ -816,3 +803,62 @@ def test_send_inspection_rejects_native_formatter_and_handle_drift(
         state.helper.inspect_send(payload)
     assert parameter.writes == []
     assert state.helper._previews == {}
+
+
+def _count(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str) -> list[Any]:
+    """Record every native read of one property."""
+    descriptor, reads = getattr(owner, name), []
+    original = descriptor._getter
+    monkeypatch.setattr(descriptor, "_getter", lambda obj: reads.append(obj) or original(obj))
+    return reads
+
+
+def test_send_search_reads_the_whole_set_a_fixed_number_of_times(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A search takes about fifty steps, and a large Set has thousands of routes."""
+    adopt_return(state)
+    parameter = send_parameter(state)
+    formatted = []
+    formatter = parameter.str_for_value
+    monkeypatch.setattr(
+        parameter, "str_for_value", lambda value: formatted.append(value) or formatter(value)
+    )
+    routes = _count(monkeypatch, Track, "available_output_routing_types")
+    state.helper.preview(
+        preview_request(
+            state,
+            {
+                "kind": "send_level",
+                "aux_key": "aux_room",
+                "level_db": -12.0,
+                "tolerance_db": 0.1,
+                "requested_pre_fader": False,
+            },
+        )
+    )
+    assert len(formatted) >= 20
+    tracks = len(state.song.tracks) + len(state.song.return_tracks)
+    assert len(routes) == 4 * tracks
+
+
+def test_route_destinations_are_found_without_comparing_every_track(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Track list is read once per observation, not once per advertised route."""
+    for _ in range(20):
+        state.song.create_midi_track(-1).canonical_parent = state.song
+    same = state.registry._same
+    calls = []
+    monkeypatch.setattr(
+        state.registry, "_same", lambda a, b: calls.append((a, b)) or same(a, b), raising=False
+    )
+    routed = state.song.tracks[-2]
+    destinations = state.helper._destinations(state.song)
+    assert state.helper._named_destinations(routed, destinations) == [
+        {"kind": "track", "index": len(state.song.tracks) - 2}
+    ]
+    assert calls == [(routed, routed)]
+    reads = _count(monkeypatch, Song, "tracks")
+    state.helper._frame(state.song)
+    assert len(reads) < len(state.song.tracks)

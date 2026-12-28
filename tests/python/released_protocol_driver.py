@@ -65,7 +65,7 @@ def main():
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("SUNNY_CONFIG_PATH", str(configuration))
     live = LiveSet((12, 4, 0), midi_tracks=1).install(monkeypatch)
-    callbacks = _LiveMainThread()
+    callbacks = _LiveMainThread(live)
     surface = callbacks.call(lambda: SunnyControlSurface(object()))
     monkeypatch.setattr(surface, "song", live.surface.song, raising=False)
     surface.schedule_message = callbacks.schedule_message

@@ -458,11 +458,18 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
     std::vector<std::pair<double, std::string>> cues;
     cues.reserve(score.section_map.size());
     std::vector<const ScoreSection*> pending_sections;
+    std::uint64_t sections_off_bar_lines = 0;
     for (const auto& section : score.section_map) {
         auto tick = score_time_to_tick(section.start, score.time_map, ppq);
         if (!tick) return std::unexpected(tick.error());
-        cues.emplace_back(tick_to_ableton_beats(*tick, ppq), section.label);
         pending_sections.push_back(&section);
+        // While stopped, Live puts a new cue on a bar line of the Song signature,
+        // which is the initial signature of the score.
+        const auto& signature = score.time_map.front().time_signature;
+        if (*tick * signature.denominator() % (std::int64_t{4} * ppq * signature.numerator()) != 0)
+            sections_off_bar_lines++;
+        else
+            cues.emplace_back(tick_to_ableton_beats(*tick, ppq), section.label);
     }
     while (!pending_sections.empty()) {
         const auto* section = pending_sections.back();
@@ -473,9 +480,14 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
     }
     result.section_nodes_projected = static_cast<std::uint64_t>(cues.size());
     result.section_nodes_unprojected = result.section_nodes_total - result.section_nodes_projected;
-    if (result.section_nodes_unprojected != 0)
+    if (sections_off_bar_lines != 0)
         result.warnings.push_back(
-            std::to_string(result.section_nodes_unprojected) +
+            std::to_string(sections_off_bar_lines) +
+            " section marker(s) were preserved but not written: Live creates a cue only on a bar "
+            "line of its one Song signature, and these sections start between such bar lines");
+    if (const auto nested = result.section_nodes_unprojected - sections_off_bar_lines; nested != 0)
+        result.warnings.push_back(
+            std::to_string(nested) +
             " nested section node(s) were preserved but not projected: Live CuePoints are a flat "
             "time-keyed structure and cannot retain SectionMap hierarchy or coincident labels");
 
@@ -489,8 +501,8 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
         result.warnings.push_back(
             std::to_string(result.notes_requested) +
             " note index/indices will be written, but audible pitch is unverified: Live 12 can "
-            "reinterpret existing MIDI note indices through the Set's active tuning; project "
-            "snapshot schema 29 retains version-available scale and exact opaque TuningSystem "
+            "reinterpret existing MIDI note indices through the Set's active tuning; the "
+            "project snapshot retains version-available scale and exact opaque TuningSystem "
             "state but cannot map its dictionary semantics, per-track bypass, or device/MPE "
             "support");
 

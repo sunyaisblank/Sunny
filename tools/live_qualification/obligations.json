@@ -92,7 +92,7 @@
     },
     {
       "id": "running_cue",
-      "obligation": "sunny_set_cue temporarily changes current_song_time while running",
+      "obligation": "sunny_set_cue while running creates the exact cue or declines without changing any cue",
       "probe": "running_cue.py in separately saved silent scratch Set",
       "required_evidence": "before/after time/cues/playback, actual native response, UI/audible record",
       "boundary": "no unrelated performance Set; no implicit retry",

@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_geometry.hpp>
 #include <sunny/infrastructure/ableton/managed_realization.hpp>
 
 using namespace sunny::infrastructure;
@@ -12,6 +13,26 @@ const ManagedBridgeContext geometry_context{"bridge_a", "document_a"};
 json fixture() {
     return json::parse(MANAGED_CLIP_GEOMETRY_FIXTURE);
 }
+void rehash_actual(json& observation) {
+    observation["content_fingerprint"] =
+        *managed_detail::managed_digest(observation.at("manifest"));
+    observation["note_identity_fingerprint"] =
+        *managed_detail::managed_digest(observation.at("note_identity"));
+}
+/// The literal fixture is a receipt of an earlier Sunny, which moved end_marker alone.
+json current_journal() {
+    auto journal = fixture().at("journal");
+    const json properties{"loop_end", "end_marker", "signature_numerator", "signature_denominator"};
+    journal["progress"]["started_properties"] = properties;
+    journal["progress"]["returned_properties"] = properties;
+    auto& update = journal["result"]["clip_geometry_update"];
+    update["submitted_properties"] = properties;
+    update["returned_properties"] = properties;
+    update.erase("loop_end_relationship");
+    journal["result"]["manifest"]["clip"]["loop_end"] = 8.0;
+    rehash_actual(journal["result"]);
+    return journal;
+}
 ManagedBindingReceipt before_binding() {
     return {geometry_context, "project_a", "part_a", fixture().at("before")};
 }
@@ -20,15 +41,9 @@ LomRequest fixture_request() {
                                     "sunny_managed_update_clip_geometry",
                                     {fixture().at("journal").at("request")});
 }
-void rehash_actual(json& observation) {
-    observation["content_fingerprint"] =
-        *managed_detail::managed_digest(observation.at("manifest"));
-    observation["note_identity_fingerprint"] =
-        *managed_detail::managed_digest(observation.at("note_identity"));
-}
 class GeometryPeer final : public LomTransport {
   public:
-    json response = fixture().at("journal");
+    json response = current_journal();
     bool lose_reply = false;
     std::vector<LomRequest> sent;
     LomResponse send(const LomRequest& request) override {
@@ -80,6 +95,43 @@ TEST_CASE("Managed Clip geometry literal native receipt retains identities",
     CHECK(binding->observation.at("manifest").at("clip").at("loop_end") == 4.0);
     REQUIRE(managed_binding_from_json(managed_binding_to_json(*binding)));
     REQUIRE(managed_receipt_from_json(managed_receipt_to_json(receipt)));
+}
+
+TEST_CASE("Managed Clip geometry moves the played end with the end marker",
+          "[managed][geometry][regression]") {
+    const auto receipt = execute(current_journal());
+    REQUIRE(receipt.outcome == ManagedOperationOutcome::Acknowledged);
+    REQUIRE(managed_receipt_from_json(managed_receipt_to_json(receipt)));
+
+    // A receipt in the current form may not leave the played end behind.
+    auto stale = current_journal();
+    stale["result"]["manifest"]["clip"]["loop_end"] = 4.0;
+    rehash_actual(stale["result"]);
+    CHECK(execute(stale).outcome == ManagedOperationOutcome::Indeterminate);
+    stale["result"]["clip_geometry_update"]["observed_geometry_matches_request"] = false;
+    CHECK(execute(stale).outcome == ManagedOperationOutcome::Acknowledged);
+
+    // A Part revised by the earlier Sunny asks for the played end alone.
+    const auto earlier = managed_binding_receipt(execute(fixture().at("journal")));
+    REQUIRE(earlier);
+    const auto repair =
+        make_managed_clip_geometry_request(geometry_context, "geometry_b", *earlier, 8.0, 3, 8);
+    REQUIRE(repair);
+    CHECK(managed_detail::changed_geometry_properties(
+              earlier->observation.at("manifest").at("clip"),
+              std::get<json>(repair->args.at(0)).at("geometry")) == json{"loop_end"});
+    const json lane{{"parameter", {{"kind", "panning"}}},
+                    {"clip_end", 8.0},
+                    {"interpolation", "step"},
+                    {"points", json::array({{{"time", 0.0}, {"value", 0.0}}})}};
+    CHECK_FALSE(
+        make_managed_envelope_request(geometry_context, "envelope_a", *earlier, lane).has_value());
+    const auto repaired = managed_binding_receipt(receipt);
+    REQUIRE(repaired);
+    CHECK_FALSE(
+        make_managed_clip_geometry_request(geometry_context, "geometry_b", *repaired, 8.0, 3, 8));
+    CHECK(
+        make_managed_envelope_request(geometry_context, "envelope_a", *repaired, lane).has_value());
 }
 
 TEST_CASE("Managed Clip geometry guards every actual note tail and native state",
@@ -134,46 +186,46 @@ TEST_CASE("Managed Clip geometry rejects contradictory phase or hashed flag evid
     const auto reject = [](json malformed) {
         CHECK(execute(malformed).outcome == ManagedOperationOutcome::Indeterminate);
     };
-    auto value = fixture().at("journal");
+    auto value = current_journal();
     value["native_mutation_started"] = false;
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["progress"]["started_properties"] = {
-        "signature_numerator", "end_marker", "signature_denominator"};
+        "end_marker", "loop_end", "signature_numerator", "signature_denominator"};
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["result"]["clip_geometry_update"]["returned_properties"] = {"end_marker"};
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["result"]["clip_geometry_update"]["before_device_identity_fingerprint"] = 1;
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["result"]["manifest"]["clip"]["end_marker"] = 7.0;
     rehash_actual(value["result"]);
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["result"]["note_identity"]["notes"][0]["velocity"] = 42.0;
     value["result"]["manifest"]["notes"][0]["velocity"] = 42.0;
     rehash_actual(value["result"]);
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     auto& identities = value["result"]["note_identity"]["notes"];
     const auto first_id = identities[0]["note_id"];
     identities[0]["note_id"] = identities[1]["note_id"];
     identities[1]["note_id"] = first_id;
     rehash_actual(value["result"]);
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["result"]["manifest"]["clip"]["loop_end"] = 7.0;
     rehash_actual(value["result"]);
     reject(value);
-    value = fixture().at("journal");
+    value = current_journal();
     value["result"]["clip_geometry_update"]["before_note_identity_fingerprint"] =
         std::string(64, '0');
     reject(value);
 }
 
-TEST_CASE("Managed Clip geometry truthful mismatches and alias observations remain evidence",
+TEST_CASE("Managed Clip geometry truthful mismatches of an earlier receipt remain evidence",
           "[managed][geometry]") {
     auto value = fixture().at("journal");
     value["result"]["manifest"]["clip"]["end_marker"] = 7.0;

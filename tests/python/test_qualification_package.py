@@ -136,7 +136,7 @@ def test_selected_release_is_verified_before_any_child(tmp_path, producer, monke
         "configuration_schema_version": 1,
         "expected_bridge_source_sha256": manifest["bridge"]["source_sha256"],
         "expected_bridge_protocol_version": 47,
-        "expected_target_snapshot_schema_version": 35,
+        "expected_target_snapshot_schema_version": 36,
         "image_local_immutable_id": manifest["image"]["local_immutable_id"],
     }
 

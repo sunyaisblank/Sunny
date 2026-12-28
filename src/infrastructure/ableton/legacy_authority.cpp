@@ -124,10 +124,16 @@ bool journal_valid(const json& v, const LegacyOperationReceipt& receipt) {
     unsigned maximum = method == "sunny_set_cue" ? 4U
                        : method == "sunny_author_step_envelope"
                            ? static_cast<unsigned>(command.at("args").at(0).at("points").size() + 1)
-                           : 1U;
+                       : method == "end_marker" ? 2U // An unlooped Clip needs its loop_end too.
+                                                : 1U;
     if (started > maximum || returned > started || v.at("native_mutation_started") != (started > 0))
         return false;
     const auto& outcome = v.at("outcome");
+    // A cue that Live did not create, with the moved playhead verified as put back.
+    if (outcome == "declined" && method == "sunny_set_cue" && started)
+        return (started == 2 || started == 3) && returned == started && v.at("result").is_null() &&
+               v.at("diagnostic").is_object() && v.at("diagnostic").at("created").empty() &&
+               bounded_text(v.at("error"));
     if (outcome == "prepared" || outcome == "declined" || outcome == "unknown_epoch" ||
         outcome == "unknown_operation") {
         if (started || !v.at("result").is_null() || !v.at("diagnostic").is_null()) return false;
@@ -158,7 +164,7 @@ bool journal_valid(const json& v, const LegacyOperationReceipt& receipt) {
         required = static_cast<unsigned>(command.at("args").at(0).at("points").size()) +
                    (result_value.at("action") == "created" ? 1U : 0U);
     }
-    if (started != required) return false;
+    if (started != required && !(method == "end_marker" && started <= maximum)) return false;
     const auto& r = v.at("result");
     return exact(r, {"value", "target_binding", "graph_revision"}) &&
            hex(r.at("target_binding"), 32) && integer(r.at("graph_revision")) &&
