@@ -1274,7 +1274,7 @@ TEST_CASE("ingest_midi stores work and assigns to composer", "[corpus-ir][ingest
     REQUIRE(result.has_value());
 
     CHECK(db.works.count(1) == 1);
-    CHECK(db.works[1].analysis_complete);
+    CHECK(db.works[1]->analysis_complete);
     CHECK(db.composers[1].works.size() == 1);
 }
 
@@ -1328,7 +1328,7 @@ TEST_CASE("ingestion wrappers reject missing composers and duplicate work IDs tr
     REQUIRE_FALSE(duplicate.has_value());
     CHECK(duplicate.error() == ErrorCode::CorpusDuplicateId);
     CHECK(db.works.size() == 1);
-    CHECK(db.works[1].metadata.title == "Existing");
+    CHECK(db.works[1]->metadata.title == "Existing");
     CHECK(db.composers[1].works.empty());
 }
 
@@ -1352,7 +1352,7 @@ TEST_CASE("ingest_musicxml stores work and assigns to composer",
     REQUIRE(result.has_value());
 
     CHECK(db.works.count(1) == 1);
-    CHECK(db.works[1].analysis_complete);
+    CHECK(db.works[1]->analysis_complete);
     CHECK(db.composers[1].works.size() == 1);
 }
 
@@ -1381,7 +1381,7 @@ TEST_CASE("a corpus holding a freshly ingested sparsely harmonised work reloads"
                         ComposerProfileId{1},
                         options)
                 .has_value());
-    REQUIRE(db.works[1].analysis_complete);
+    REQUIRE(db.works[1]->analysis_complete);
 
     const auto encoded = corpus_to_json(db);
     const auto reloaded = corpus_from_json(encoded);

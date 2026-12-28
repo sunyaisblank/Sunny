@@ -185,6 +185,7 @@ target_sources(
         infrastructure/mcp/realization_tools_test.cpp
         infrastructure/mcp/project_timeline_test.cpp
         infrastructure/mcp/workspace_state_test.cpp
+        infrastructure/mcp/workspace_records_test.cpp
         infrastructure/mcp/score_tools_test.cpp
         infrastructure/mcp/score_notation_tools_test.cpp
         infrastructure/mcp/server_test.cpp

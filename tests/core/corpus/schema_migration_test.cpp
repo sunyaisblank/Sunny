@@ -1143,8 +1143,8 @@ TEST_CASE("v1 CorpusDatabase fixture still loads", "[corpus-ir][serialisation][v
     REQUIRE(c.composers.size() == 1);
     REQUIRE(c.works.size() == 1);
     CHECK(c.composers[1].name == "Frederic Chopin");
-    CHECK(c.works[42].metadata.title == "Moonlight Sonata");
-    CHECK(c.works[42].analysis.formal_analysis.total_duration_bars == 200);
+    CHECK(c.works[42]->metadata.title == "Moonlight Sonata");
+    CHECK(c.works[42]->analysis.formal_analysis.total_duration_bars == 200);
 }
 
 TEST_CASE("v1 corpus load skips validate-on-load", "[corpus-ir][serialisation][v1]") {
@@ -1154,7 +1154,7 @@ TEST_CASE("v1 corpus load skips validate-on-load", "[corpus-ir][serialisation][v
     j["works"]["42"]["analysis"]["harmonic_analysis"]["chord_vocabulary"] = {{"I", 10}};
     auto result = corpus_from_json(j);
     REQUIRE(result.has_value());
-    CHECK(result->works[42].analysis.harmonic_analysis.chord_vocabulary.at("I") == 10);
+    CHECK(result->works[42]->analysis.harmonic_analysis.chord_vocabulary.at("I") == 10);
 }
 
 // =============================================================================
@@ -1611,8 +1611,8 @@ TEST_CASE("v4 CorpusDatabase round-trip", "[corpus-ir][serialisation][v4]") {
     REQUIRE(c.composers.size() == 1);
     REQUIRE(c.works.size() == 1);
     CHECK(c.composers[1].name == "Frederic Chopin");
-    CHECK(c.works[42].metadata.title == "Moonlight Sonata");
-    CHECK(c.works[42].analysis.harmonic_analysis.modulation_inventory.size() == 1);
+    CHECK(c.works[42]->metadata.title == "Moonlight Sonata");
+    CHECK(c.works[42]->analysis.harmonic_analysis.modulation_inventory.size() == 1);
 }
 
 // =============================================================================
@@ -1652,7 +1652,7 @@ TEST_CASE("v2 CorpusDatabase fixture still validates and loads",
     REQUIRE(result.has_value());
     CHECK(result->composers.at(1).name == "Frederic Chopin");
     CHECK(result->composers.at(1).style_profile.harmonic_profile.chord_vocabulary_size == 999);
-    CHECK(result->works.at(42).metadata.title == "Moonlight Sonata");
+    CHECK(result->works.at(42)->metadata.title == "Moonlight Sonata");
 }
 
 TEST_CASE("v3 IngestedWork migrates the historically unobserved duration residual",
@@ -1667,7 +1667,7 @@ TEST_CASE("v3 CorpusDatabase remains a strict migration input",
           "[corpus-ir][serialisation][v3][migration]") {
     auto result = corpus_from_json(legacy_corpus_v3(make_corpus()));
     REQUIRE(result.has_value());
-    CHECK(result->works.at(42).ingestion_confidence.duration_quantisation_residual == 0.0f);
+    CHECK(result->works.at(42)->ingestion_confidence.duration_quantisation_residual == 0.0f);
 }
 
 // =============================================================================
@@ -1832,9 +1832,15 @@ TEST_CASE("v4 corpus analysis-quality diagnostics do not block loading",
     auto db = make_corpus();
     // C6 Error: harmonic coverage below 80% is an analysis-quality finding about
     // the work, not a broken document, so the saved corpus reloads unchanged.
-    db.works[42].analysis.harmonic_analysis.chord_vocabulary = {{"I", 10}};
-    db.works[42].analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar.assign(200, 0.0f);
-    db.works[42].analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar[0] = 10.0f;
+    db.works[42].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.chord_vocabulary = {{"I", 10}};
+    });
+    db.works[42].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar.assign(200, 0.0f);
+    });
+    db.works[42].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar[0] = 10.0f;
+    });
     // Keep the composer aggregate fresh (C15) so C6 is the only Error.
     auto signatures = std::move(db.composers[1].style_profile.signature_patterns);
     REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}).has_value());

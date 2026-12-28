@@ -2,11 +2,13 @@
 
 ## 1. Envelope and identities
 
-The `sunny-workspace` envelope version 2 persists the authored workspace. Required fields are
-`format`, `version`, `scores`, `timbre_profiles`, `mix_graphs`, `preset_library`, `corpus`,
+The `sunny-workspace` file version 3 persists the authored workspace. It holds the version-2
+document described here, with one change: the corpus works stand in records of their own (§1.1).
+Versions 1 and 2 are single documents; they still open, and the next save writes version 3.
+Required fields of the document are `format`, `version`, `scores`, `timbre_profiles`, `mix_graphs`, `preset_library`, `corpus`,
 `projects`, `namespace_history`, `counters`, and `native_realization`. Unknown envelope fields and
 duplicate JSON fields are refused. Version 1 migrates through the same strict authored-state
-reader and receives a fresh native workspace namespace. Both versions require the complete
+reader and receives a fresh native workspace namespace. All versions require the complete
 namespace history; it is not inferred from absent active documents.
 
 The three document-store arrays contain `{id, document}` records. A positive wrapper ID equals
@@ -51,6 +53,39 @@ domain is reported without wrapping. Local effect,
 Part, and bus identity duplication across different documents is permitted. Corpus structural
 admission uses `blocks_corpus_load`; evidence-quality diagnostics alone do not prevent reload.
 
+### 1.1 Version 3 file
+
+The file is one JSON object with its records on their own lines:
+
+```
+{"format":"sunny-workspace","version":3,
+<every other field except the works>,
+"works":[
+["1","<sha256 of the record>",<record>],
+["7","<sha256 of the record>",<record>]
+],
+"digest":"<sha256>"}
+```
+
+The second line holds `scores`, `timbre_profiles`, `mix_graphs`, `preset_library`, `corpus`,
+`projects`, `namespace_history`, `counters` and `native_realization`; `corpus` holds only
+`schema_version` and `composers`. A record is one work in the compact Corpus codec, in ascending
+ID order. Each thematic occurrence is an array of ten places: `bar`, beat numerator, beat
+denominator, end bar, end beat numerator, end beat denominator (all three null without an end),
+`part_id`, `voice_index` (or null), `transformation` and `key`. `thematic_material` is left out of
+a record only when it is the same as `thematic_units`; otherwise it is stored as it is.
+
+Every SHA-256 is lowercase hexadecimal. `digest` is the SHA-256 of these lines, each ended by a
+newline: the SHA-256 of the second line's content as an object (with its braces), then
+`<id> <sha256>` for each record in order. A reader refuses the file unless the fixed lines match
+byte for byte, each record matches its hash and names the ID in front of it, IDs ascend, the
+digest matches and nothing follows it. Duplicate fields, unknown fields and non-finite numbers are
+refused in the second line and in every record. The second line takes at most 1 GiB and a record at
+most 256 MiB. The hashes detect damage and incomplete edits; they are not a signature.
+
+Records are hashed and decoded on several threads, at most one for each hardware thread. The error
+reported is that of the first failing record. The restored corpus is then validated once as a whole.
+
 ## 2. Publication and import
 
 Opening parses and validates a private owning candidate before replacing the authored stores.
@@ -88,9 +123,13 @@ persisted document identity and configuration.
 
 ## 3. Durable replacement and recovery
 
-`workspace_save` first produces a validated canonical text snapshot. A supported, valid previous
-main file is preserved as `.bak`; a corrupt or unsupported previous main never overwrites the
-last valid backup. A version-1 previous main is backed up as a canonical version-2 envelope
+`workspace_save` first validates the live state and encodes what it will write. A record is kept
+with the unchanged work value that it encodes, so an unchanged work is not encoded again; each
+corpus change makes a new value. A supported, valid previous main file is preserved as `.bak`; a
+corrupt or unsupported previous main never overwrites the last valid backup. The previous main is
+copied without being decoded only when its hashes and digest hold and it is the file that this
+process last opened or wrote; any other previous main is decoded and validated in full.
+A version-1 previous main is backed up as a canonical version-2 envelope
 with its old authored content and the current native namespace and history location. This prevents
 backup recovery from inventing another namespace and losing existing dispatch fences. Each replacement creates an exclusive temporary file in the same directory,
 checks complete writes, synchronizes the file, atomically renames it over the destination, and

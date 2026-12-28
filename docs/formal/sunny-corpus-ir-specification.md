@@ -293,6 +293,7 @@ record must not be read as publication-quality round-trip fidelity.
 | `year_composed` | `Option<u16>` | Year of composition (approximate) |
 | `period` | `Option<String>` | Stylistic period (for secondary classification only) |
 | `genre` | `Option<String>` | Genre label (secondary) |
+| `work_identifier` | `Option<String>` | Names the work that this entry is, or is part of; entries with equal identifiers are one work (§3.15) |
 | `instrumentation` | `String` | Original instrumentation |
 | `source_format` | `String` | Format of the ingested file |
 | `source_description` | `Option<String>` | e.g., "Piano reduction by the composer", "MIDI arrangement by [username]", "Urtext edition" |
@@ -894,8 +895,13 @@ The v3–v4 JSON tags are respectively `string_sequence`, `interval_sequence`, `
 ### 3.15 Deterministic aggregation and tractability boundary
 
 For a composer or period, let W be its unique member works whose `analysis_complete` flag is true.
-A rebuild starts from a neutral `StyleProfile`, sets `sample_size` to `n`, the number of works in
-W, and sets `confidence = min(0.95, 1 - 1/(0.2n + 1))` when W is non-empty. It then applies the closed
+A rebuild starts from a neutral `StyleProfile`, sets `sample_size` to `n`, the number of distinct
+works in W: the number of distinct `work_identifier` values plus the number of members without
+one. It sets `confidence = min(0.95, 1 - 1/(0.2n + 1))` when W is non-empty: 0.5 at 5 works, 0.667
+at 10, 0.8 at 20 and the limit of 0.95 from 95. Confidence states only how many distinct works the
+statistics rest on; it does not measure how representative or accurate they are. Movements of one
+work given as separate entries count once, and every member's analysis still enters the statistics
+below. The rebuild then applies the closed
 rules below. A normalised count distribution divides each merged count by the merged total. A
 per-work mean divides by the number of eligible observations for that individual field. The
 runtime dependency catalogue maps each profile field to the analysis fields its producer consumes.
@@ -1248,7 +1254,7 @@ There is no runtime SQLite pattern index, comparison cache, or binary storage ba
 
 #### 7.1.1 JSON schema and migration boundary
 
-Corpus JSON schema version 6 is the current write format. Its strict projection covers every
+Corpus JSON schema version 7 is the current write format. Its strict projection covers every
 authoritative field of `IngestedWork`, `WorkMetadata`, `IngestionConfidence`, `WorkAnalysis`,
 `ComposerProfile`, `PeriodProfile`, `StyleProfile`, and `SignaturePattern`, including optional
 orchestration, composer active periods, all tonal plans and thematic structures, and the complete
@@ -1280,8 +1286,9 @@ composer without statistics, so a catalogue of many unanalysed works stays small
 each as empty, and still requires the analysis of a work marked complete. It also weighs each melodic lane of a style profile by its note
 count, so a load of versions 3–5 derives the profile statistics again from the stored work analyses,
 keeping signature patterns, before it validates them.
-Writers emit v6 only. A supported-schema document round-trips every value represented by that
-schema; only versions 5 and 6 are field-complete with respect to the current Corpus IR.
+Version 7 adds the optional `work_identifier`; earlier works have none, so each counts as itself.
+Writers emit v7 only. A supported-schema document round-trips every value represented by that
+schema; only version 7 and, apart from that field, versions 5 and 6 are field-complete with respect to the current Corpus IR.
 
 ### 7.2 Incremental Updates
 

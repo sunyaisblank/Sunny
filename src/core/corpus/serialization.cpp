@@ -145,6 +145,7 @@ json metadata_j(const WorkMetadata& m) {
     if (m.source_description) j["source_description"] = *m.source_description;
     if (m.original_instrumentation) j["original_instrumentation"] = *m.original_instrumentation;
     if (m.movement) j["movement"] = *m.movement;
+    if (m.work_identifier) j["work_identifier"] = *m.work_identifier;
     return j;
 }
 
@@ -161,6 +162,7 @@ void metadata_optionals_f(const json& j, WorkMetadata& m) {
     if (j.contains("original_instrumentation"))
         m.original_instrumentation = j["original_instrumentation"].get<std::string>();
     if (j.contains("movement")) m.movement = j["movement"].get<std::string>();
+    if (j.contains("work_identifier")) m.work_identifier = j["work_identifier"].get<std::string>();
 }
 
 WorkMetadata metadata_f_v1(const json& j) {
@@ -2087,7 +2089,7 @@ Result<CorpusDatabase> corpus_from_json(const json& j) {
             corpus.works[id] = std::move(*work);
         }
 
-        // Validate-on-load (v2-v4): structural errors block loading; analysis
+        // Validate-on-load (v2+): structural errors block loading; analysis
         // quality findings stay diagnostics so saved corpora always reload.
         // Version 6 weighs each melodic lane by its notes. An older document
         // holds the same work analyses, so its statistics are derived again.

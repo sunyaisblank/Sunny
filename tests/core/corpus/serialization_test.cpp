@@ -119,7 +119,7 @@ TEST_CASE("CorpusDatabase round-trip", "[corpus-ir][serialisation]") {
     CHECK(c.composers.size() == 1);
     CHECK(c.works.size() == 1);
     CHECK(c.composers[1].name == "J.S. Bach");
-    CHECK(c.works[1].metadata.title == "WTC Prelude 1");
+    CHECK(c.works[1]->metadata.title == "WTC Prelude 1");
 }
 
 // =============================================================================

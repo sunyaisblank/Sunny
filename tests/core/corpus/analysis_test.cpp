@@ -505,13 +505,13 @@ TEST_CASE("analyze_work with Score populates analysis", "[corpus-ir][analysis][w
     auto r = analyze_work(db, IngestedWorkId{1}, &score);
     REQUIRE(r.has_value());
 
-    CHECK(db.works[1].analysis_complete);
+    CHECK(db.works[1]->analysis_complete);
     // Melodic analysis should have found notes
-    CHECK(!db.works[1].analysis.melodic_analysis.per_voice_analysis.empty());
+    CHECK(!db.works[1]->analysis.melodic_analysis.per_voice_analysis.empty());
     // Formal analysis should know total bars
-    CHECK(db.works[1].analysis.formal_analysis.total_duration_bars == 4);
+    CHECK(db.works[1]->analysis.formal_analysis.total_duration_bars == 4);
     // Rhythmic analysis should have duration data
-    CHECK(!db.works[1].analysis.rhythmic_analysis.onset_density.empty());
+    CHECK(!db.works[1]->analysis.rhythmic_analysis.onset_density.empty());
     CHECK(db.composers[1].style_profile.sample_size == 1);
     CHECK(db.composers[1].period_profiles[0].profile.sample_size == 1);
 }

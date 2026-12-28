@@ -38,8 +38,13 @@ checked_session_id_batch(std::uint64_t next, std::uint64_t observed_max, std::ui
 template <typename Store>
 [[nodiscard]] std::uint64_t maximum_session_store_id(const Store& documents) {
     std::uint64_t maximum = 0;
-    for (const auto& [id, document] : documents)
-        maximum = std::max({maximum, id, document.id.value});
+    for (const auto& [id, document] : documents) {
+        // A store holds its documents directly or as shared immutable values.
+        if constexpr (requires { document->id; })
+            maximum = std::max({maximum, id, document->id.value});
+        else
+            maximum = std::max({maximum, id, document.id.value});
+    }
     return maximum;
 }
 

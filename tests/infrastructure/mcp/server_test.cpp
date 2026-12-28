@@ -4009,7 +4009,9 @@ TEST_CASE("Every MCP validation surface preserves the complete diagnostic contra
                                 {{"title", "Low confidence"}, {"source_format", "manual"}},
                                 984);
     session.corpus->corpus.works.at(work["work_id"].get<std::uint64_t>())
-        .ingestion_confidence.key_confidence = 0.1F;
+        .revise([](sunny::core::IngestedWork& stored_work) {
+            stored_work.ingestion_confidence.key_confidence = 0.1F;
+        });
 
     const std::array responses = {
         call_tool(server, "score_validate", {{"score_id", score["score_id"]}}, 985),

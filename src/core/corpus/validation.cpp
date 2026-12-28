@@ -175,6 +175,29 @@ std::vector<Diagnostic> validate_ingested_work(const IngestedWork& work) {
     for (const auto& lane : melodic.per_voice_analysis)
         if (lane.voice_index) check_melodic_lane(lane.part_id, *lane.voice_index);
 
+    // Bar lengths are summed once per work, however many passages it names.
+    std::vector<Result<Beat>> bar_starts;
+    const auto absolute_beat = [&](ScoreTime time) -> Result<Beat> {
+        const auto& time_map = work.score->time_map;
+        const auto refused = [] { return std::unexpected(ErrorCode::InvalidTimeSignature); };
+        if (time_map.empty() || time.bar < 1 || time.beat < Beat::zero()) return refused();
+        const auto duration = bar_duration(time_map, time.bar);
+        if (!duration || time.beat >= *duration) return refused();
+        if (bar_starts.empty()) bar_starts.push_back(Beat::zero());
+        while (bar_starts.size() < time.bar) {
+            const auto& start = bar_starts.back();
+            if (!start) return std::unexpected(start.error());
+            const auto length =
+                bar_duration(time_map, static_cast<std::uint32_t>(bar_starts.size()));
+            if (!length) return std::unexpected(length.error());
+            auto next = checked_add(*start, *length);
+            if (!next) return std::unexpected(next.error());
+            bar_starts.push_back(*next);
+        }
+        const auto& start = bar_starts[time.bar - 1];
+        if (!start) return std::unexpected(start.error());
+        return checked_add(*start, time.beat);
+    };
     const auto check_themes = [&](const std::vector<ThematicUnit>& themes) {
         for (const auto& theme : themes) {
             for (const auto& occurrence : theme.occurrences) {
@@ -203,14 +226,10 @@ std::vector<Diagnostic> validate_ingested_work(const IngestedWork& work) {
                     invalid_analysis("Thematic passage lies outside its embedded Score");
                     continue;
                 }
-                const auto start =
-                    score_time_to_absolute_beat(occurrence.position, work.score->time_map);
-                const auto end = occurrence.end ? score_time_to_absolute_beat(*occurrence.end,
-                                                                              work.score->time_map)
-                                                : start;
-                const auto score_end = score_time_to_absolute_beat(
-                    ScoreTime{static_cast<std::uint32_t>(final_bar), Beat::zero()},
-                    work.score->time_map);
+                const auto start = absolute_beat(occurrence.position);
+                const auto end = occurrence.end ? absolute_beat(*occurrence.end) : start;
+                const auto score_end =
+                    absolute_beat(ScoreTime{static_cast<std::uint32_t>(final_bar), Beat::zero()});
                 if (!start || !end || !score_end || *start >= *score_end || *end > *score_end)
                     invalid_analysis("Thematic passage lies outside its embedded Score");
                 if (occurrence.voice_index) {
@@ -352,7 +371,8 @@ std::vector<Diagnostic> validate_corpus(const CorpusDatabase& corpus) {
     std::map<std::uint64_t, std::uint64_t> owner_by_work;
     std::map<std::uint64_t, std::pair<std::uint64_t, std::string>> period_by_work;
 
-    for (const auto& [work_key, work] : corpus.works) {
+    for (const auto& [work_key, stored] : corpus.works) {
+        const IngestedWork& work = *stored;
         if (work.id.value != work_key)
             inconsistent("Work map key " + std::to_string(work_key) +
                          " does not match embedded id " + std::to_string(work.id.value));
@@ -379,7 +399,7 @@ std::vector<Diagnostic> validate_corpus(const CorpusDatabase& corpus) {
                              " references missing work " + std::to_string(work_id.value));
                 continue;
             }
-            if (work->second.metadata.composer.value != composer_key)
+            if (work->second->metadata.composer.value != composer_key)
                 inconsistent("Work " + std::to_string(work_id.value) +
                              " metadata owner disagrees with composer " +
                              std::to_string(composer_key));
@@ -459,7 +479,8 @@ std::vector<Diagnostic> validate_corpus(const CorpusDatabase& corpus) {
                     inconsistent("Period '" + period.label + "' references work " +
                                  std::to_string(work_id.value) +
                                  " outside its composer membership");
-                if (!work->second.metadata.period || *work->second.metadata.period != period.label)
+                if (!work->second->metadata.period ||
+                    *work->second->metadata.period != period.label)
                     inconsistent("Work " + std::to_string(work_id.value) +
                                  " period metadata disagrees with period '" + period.label + "'");
 
@@ -478,7 +499,8 @@ std::vector<Diagnostic> validate_corpus(const CorpusDatabase& corpus) {
         diags.insert(diags.end(), prof_diags.begin(), prof_diags.end());
     }
 
-    for (const auto& [work_key, work] : corpus.works) {
+    for (const auto& [work_key, stored] : corpus.works) {
+        const IngestedWork& work = *stored;
         const auto owner = owner_by_work.find(work_key);
         if (work.metadata.composer.value == 0) {
             if (owner != owner_by_work.end())

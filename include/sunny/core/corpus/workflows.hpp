@@ -55,7 +55,7 @@ namespace sunny::core {
 
 /** Invalidate explicit contrasts when new owned analyses join their baseline. */
 void invalidate_signature_baseline(CorpusDatabase& corpus,
-                                   const std::map<std::uint64_t, IngestedWork>& additions);
+                                   const std::map<std::uint64_t, StoredWork>& additions);
 
 /**
  * @brief Assign a work to a composer profile.

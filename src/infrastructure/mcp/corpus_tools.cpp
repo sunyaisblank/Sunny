@@ -168,9 +168,9 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
         for (const auto id : composer.works) {
             if (!seen.insert(id.value).second) continue;
             const auto found = corpus.works.find(id.value);
-            if (found == corpus.works.end() || !found->second.analysis_complete) continue;
-            const auto evidence = found->second.analysis.evidence.find(domain);
-            if (evidence == found->second.analysis.evidence.end() ||
+            if (found == corpus.works.end() || !found->second->analysis_complete) continue;
+            const auto evidence = found->second->analysis.evidence.find(domain);
+            if (evidence == found->second->analysis.evidence.end() ||
                 evidence->second.kind == AnalysisEvidenceKind::Unqualified) {
                 ++unqualified;
             } else if (evidence->second.kind == AnalysisEvidenceKind::Unavailable) {
@@ -194,9 +194,9 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
         for (const auto id : composer.works) {
             if (!seen.insert(id.value).second) continue;
             const auto found = corpus.works.find(id.value);
-            if (found == corpus.works.end() || !found->second.analysis_complete) continue;
+            if (found == corpus.works.end() || !found->second->analysis_complete) continue;
             const auto kind =
-                style_profile_field_evidence(found->second.analysis, field.domain, field.name);
+                style_profile_field_evidence(found->second->analysis, field.domain, field.name);
             if (kind == AnalysisEvidenceKind::Unavailable)
                 ++unavailable;
             else if (kind == AnalysisEvidenceKind::Unqualified)
@@ -206,8 +206,8 @@ json profile_availability(const CorpusDatabase& corpus, const ComposerProfile& c
             if (kind != AnalysisEvidenceKind::Unavailable) {
                 for (const auto source : style_profile_field_sources(field.domain, field.name)) {
                     const auto evidence =
-                        found->second.analysis.evidence.find(std::string{source.domain});
-                    if (evidence != found->second.analysis.evidence.end() &&
+                        found->second->analysis.evidence.find(std::string{source.domain});
+                    if (evidence != found->second->analysis.evidence.end() &&
                         !evidence->second.method.empty())
                         methods.insert(evidence->second.method);
                 }
@@ -415,6 +415,10 @@ json with_metadata_fields(json schema) {
                    {"is_reduction", "boolean (optional)"},
                    {"original_instrumentation", "string (optional)"},
                    {"movement", "string (optional)"},
+                   {"work_identifier",
+                    "string naming the musical work, such as a catalogue page; entries sharing it "
+                    "count once in a profile's sample_size, and an empty string clears it "
+                    "(optional)"},
                    {"tags", "array of strings (optional)"}});
     return schema;
 }
@@ -434,6 +438,15 @@ bool read_metadata_fields(const json& params, WorkMetadata& metadata, std::strin
         metadata.original_instrumentation =
             params.at("original_instrumentation").get<std::string>();
     if (params.contains("movement")) metadata.movement = params.at("movement").get<std::string>();
+    if (params.contains("work_identifier")) {
+        auto identifier = params.at("work_identifier").get<std::string>();
+        if (identifier.size() > 1024) {
+            error = "work_identifier must be at most 1024 bytes";
+            return false;
+        }
+        metadata.work_identifier =
+            identifier.empty() ? std::nullopt : std::optional{std::move(identifier)};
+    }
     if (params.contains("tags")) metadata.tags = params.at("tags").get<std::vector<std::string>>();
     return true;
 }
@@ -730,28 +743,29 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             const auto found = session->corpus.works.find(wid);
             if (found == session->corpus.works.end())
                 return error_response("work not found: " + std::to_string(wid));
-            auto metadata = found->second.metadata;
+            auto metadata = found->second->metadata;
             std::string error;
             if (!read_metadata_fields(params, metadata, error)) return error_response(error);
             (void)work_metadata_to_json(metadata).dump();
             if (!params.contains("period")) {
-                found->second.metadata = std::move(metadata);
+                found->second.revise(
+                    [&](IngestedWork& next) { next.metadata = std::move(metadata); });
                 return ok_response();
             }
 
             // Only a period edit also changes the reverse membership graph.
             auto candidate = session->corpus;
             auto& work = candidate.works.at(wid);
-            work.metadata = std::move(metadata);
+            work.revise([&](IngestedWork& next) { next.metadata = std::move(metadata); });
             const auto period = params["period"].get<std::string>();
             Result<void> period_result;
             if (period.empty()) {
                 period_result = clear_work_period_assignment(candidate, IngestedWorkId{wid});
-            } else if (work.metadata.composer.value == 0) {
+            } else if (work->metadata.composer.value == 0) {
                 return error_response("period assignment requires a composer owner");
             } else {
                 period_result = assign_work_to_period(
-                    candidate, IngestedWorkId{wid}, work.metadata.composer, period);
+                    candidate, IngestedWorkId{wid}, work->metadata.composer, period);
             }
             if (!period_result) {
                 if (period_result.error() == ErrorCode::CorpusNotFound)
@@ -777,13 +791,13 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
             const auto found = session->corpus.works.find(id);
             if (found == session->corpus.works.end()) return error_response("work not found");
             return {{"work_id", id},
-                    {"metadata", work_metadata_to_json(found->second.metadata)},
+                    {"metadata", work_metadata_to_json(found->second->metadata)},
                     {"ingestion_confidence",
-                     ingestion_confidence_to_json(found->second.ingestion_confidence)},
-                    {"analysis_complete", found->second.analysis_complete},
+                     ingestion_confidence_to_json(found->second->ingestion_confidence)},
+                    {"analysis_complete", found->second->analysis_complete},
                     {"schema_version", CORPUS_IR_SCHEMA_VERSION},
                     {"availability", analysis_availability(found->second)},
-                    {"analysis", work_analysis_to_json(found->second.analysis)}};
+                    {"analysis", work_analysis_to_json(found->second->analysis)}};
         });
 
     server.register_tool("analyze_work",
@@ -796,7 +810,7 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                              auto wit = session->corpus.works.find(wid.value);
                              if (wit == session->corpus.works.end())
                                  return error_response("analysis failed: work not found");
-                             const Score* sp = wit->second.score ? &*wit->second.score : nullptr;
+                             const Score* sp = wit->second->score ? &*wit->second->score : nullptr;
                              auto r = analyze_work(session->corpus, wid, sp);
                              if (!r) return error_response("analysis failed");
                              return {{"work_id", wid.value}, {"analysis_complete", true}};
@@ -976,7 +990,7 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
                       {"section_proportions", fp.section_proportions}};
             json plans = json::array();
             for (const auto id : session->corpus.composers.at(cid.value).works) {
-                const auto& work = session->corpus.works.at(id.value);
+                const IngestedWork& work = session->corpus.works.at(id.value);
                 if (!work.analysis_complete || work.analysis.formal_analysis.form_type != *ft)
                     continue;
                 plans.push_back({{"work_id", id.value},
@@ -1161,7 +1175,8 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
           "array of {title, composer_id, format (midi, musicxml or metadata), midi_base64 (legacy "
           "data), musicxml or, for a catalogue entry without a score, source_format; "
           "quantise_grid?, instrumentation?, opus?, year_composed?, genre?, "
-          "source_description?, is_reduction?, original_instrumentation?, movement?, tags?}"}},
+          "source_description?, is_reduction?, original_instrumentation?, movement?, "
+          "work_identifier?, tags?}"}},
         [session](const json& params) -> json {
             WorkIngestion ingestion(*session);
             json results = json::array();

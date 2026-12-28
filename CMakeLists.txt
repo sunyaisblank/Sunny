@@ -302,6 +302,7 @@ target_sources(
         src/infrastructure/mcp/realization_tools.cpp
         src/infrastructure/mcp/realization_coordinator.cpp
         src/infrastructure/mcp/project_timeline.cpp
+        src/infrastructure/mcp/workspace_records.cpp
         src/infrastructure/mcp/workspace_state.cpp
         src/infrastructure/mcp/workspace_tools.cpp
         src/infrastructure/mcp/evidence_encoding.cpp

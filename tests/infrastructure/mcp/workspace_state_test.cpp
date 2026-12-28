@@ -207,8 +207,8 @@ TEST_CASE(
     CHECK(restarted.timbre.get() == timbre_store);
     CHECK(restarted.mix.get() == mix_store);
     CHECK(snapshot(restarted) == original);
-    CHECK(restarted.corpus->corpus.works.at(1).score.has_value());
-    CHECK_FALSE(restarted.corpus->corpus.works.at(1).analysis_complete);
+    CHECK(restarted.corpus->corpus.works.at(1)->score.has_value());
+    CHECK_FALSE(restarted.corpus->corpus.works.at(1)->analysis_complete);
     CHECK(restarted.score->find(1)->identity_reservations.events.contains(EventId{10}));
     CHECK(restarted.score->find(1)->identity_reservations.beams.contains(BeamGroupId{13}));
     CHECK(restarted.project->projects.at(1).reserved_channel_ids.contains(7));
@@ -477,10 +477,12 @@ TEST_CASE("Workspace import invalidates both signature baselines when merging an
     Fixture second(2);
     for (auto* fixture : {&first, &second}) {
         auto& corpus = fixture->session.corpus->corpus;
-        auto& work = corpus.works.begin()->second;
-        work.analysis_complete = true;
-        work.analysis.harmonic_analysis.progression_inventory = {
-            {{"I", "V"}, 2, {{1, Beat::zero()}}, "C"}};
+        corpus.works.begin()->second.revise([](IngestedWork& stored_work) {
+            stored_work.analysis_complete = true;
+            stored_work.analysis.harmonic_analysis.progression_inventory = {
+                {{"I", "V"}, 2, {{1, Beat::zero()}}, "C"}};
+        });
+        const IngestedWork& work = corpus.works.begin()->second;
         REQUIRE(rebuild_style_profile(corpus, work.metadata.composer));
         SignaturePattern signature;
         signature.id = SignaturePatternId{1};

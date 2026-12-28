@@ -248,16 +248,19 @@ def test_legacy_migration_remains_owned_before_and_after_save(processes):
     save(processes, seed)
     seed.close()
     path = processes.directory / "workspace.json"
+    # A version-one file is one document that holds its works in the corpus.
     legacy = json.loads(path.read_text())
+    assert legacy.pop("works") == []
+    del legacy["digest"], legacy["native_realization"]
+    legacy["corpus"]["works"] = {}
     legacy["version"] = 1
-    del legacy["native_realization"]
     path.write_text(json.dumps(legacy))
     owner = processes.start()
     before = processes.files()
     processes.refused_start()
     assert processes.files() == before
     save(processes, owner)
-    assert json.loads(path.read_text())["version"] == 2
+    assert json.loads(path.read_text())["version"] == 3
     before = processes.files()
     processes.refused_start()
     assert processes.files() == before

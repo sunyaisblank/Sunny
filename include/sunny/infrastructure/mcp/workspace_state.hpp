@@ -9,7 +9,12 @@
 
 namespace sunny::infrastructure {
 
-inline constexpr int WORKSPACE_SCHEMA_VERSION = 2;
+/** The version of the workspace file that save_workspace writes. */
+inline constexpr int WORKSPACE_SCHEMA_VERSION = 3;
+
+/** The version of the single JSON document that workspace_to_json returns and
+ * workspace_from_json reads. Versions 1 and 2 of the file are such documents. */
+inline constexpr int WORKSPACE_DOCUMENT_VERSION = 2;
 
 struct WorkspaceError {
     std::string message;
@@ -36,6 +41,9 @@ struct WorkspaceState {
     NativeWorkspaceMetadata native_realization;
     bool native_namespace_is_new = false;
     std::uint64_t next_plan_id = 1;
+    /** Identifies the validated bytes of the file read. Empty when the file
+     * must be migrated before its bytes can be kept. */
+    std::string source_identity;
 };
 
 [[nodiscard]] WorkspaceResult<nlohmann::json> workspace_to_json(const McpSession& session);

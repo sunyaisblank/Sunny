@@ -81,6 +81,9 @@ struct WorkMetadata {
     std::optional<std::string> original_instrumentation;
     std::optional<std::string> movement;
     std::vector<std::string> tags;
+    /// Which musical work this is, such as a catalogue page. Entries that share
+    /// it count once in a profile's sample_size; an entry without one is its own.
+    std::optional<std::string> work_identifier;
 };
 
 // =============================================================================

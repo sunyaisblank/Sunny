@@ -37,14 +37,14 @@ const ComposerProfile* find_composer(const CorpusDatabase& corpus, ComposerProfi
     return it != corpus.composers.end() ? &it->second : nullptr;
 }
 
-IngestedWork* find_work(CorpusDatabase& corpus, IngestedWorkId id) {
+StoredWork* find_work(CorpusDatabase& corpus, IngestedWorkId id) {
     auto it = corpus.works.find(id.value);
     return it != corpus.works.end() ? &it->second : nullptr;
 }
 
 const IngestedWork* find_work(const CorpusDatabase& corpus, IngestedWorkId id) {
     auto it = corpus.works.find(id.value);
-    return it != corpus.works.end() ? &it->second : nullptr;
+    return it != corpus.works.end() ? &*it->second : nullptr;
 }
 
 std::string lowercase(std::string value) {
@@ -1171,25 +1171,39 @@ void aggregate_motivic(StyleProfile& out, const std::vector<const WorkAnalysis*>
             static_cast<float>(sequences) / static_cast<float>(sequence_observations);
 }
 
-std::vector<const WorkAnalysis*> collect_analyses(const CorpusDatabase& corpus,
+std::vector<const IngestedWork*> collect_analysed(const CorpusDatabase& corpus,
                                                   const std::vector<IngestedWorkId>& work_ids) {
-    std::vector<const WorkAnalysis*> analyses;
+    std::vector<const IngestedWork*> analysed;
     std::set<std::uint64_t> seen;
     for (const auto work_id : work_ids) {
         if (!seen.insert(work_id.value).second) continue;
-        const auto* work = find_work(corpus, work_id);
-        if (work && work->analysis_complete) analyses.push_back(&work->analysis);
+        const auto* work = find_work(std::as_const(corpus), work_id);
+        if (work && work->analysis_complete) analysed.push_back(work);
     }
-    return analyses;
+    return analysed;
 }
 
-StyleProfile build_style_profile(const std::vector<const WorkAnalysis*>& analyses) {
+StyleProfile build_style_profile(const std::vector<const IngestedWork*>& analysed) {
     StyleProfile profile;
-    profile.sample_size = static_cast<std::uint32_t>(analyses.size());
+    // Statistics pool every analysis. The sample is the number of distinct works,
+    // so that movements or versions of one work given separately count once.
+    std::vector<const WorkAnalysis*> analyses;
+    analyses.reserve(analysed.size());
+    std::set<std::string_view> identified;
+    std::size_t unidentified = 0;
+    for (const auto* work : analysed) {
+        analyses.push_back(&work->analysis);
+        if (const auto& identifier = work->metadata.work_identifier)
+            identified.insert(*identifier);
+        else
+            ++unidentified;
+    }
+    const auto sample = identified.size() + unidentified;
+    profile.sample_size = static_cast<std::uint32_t>(sample);
 
     if (!analyses.empty()) {
         // Confidence scales with sample size: 5 works = 0.5, 10 = 0.67, 20 = 0.8
-        const float n = static_cast<float>(analyses.size());
+        const float n = static_cast<float>(sample);
         profile.confidence = std::min(0.95f, 1.0f - 1.0f / (0.2f * n + 1.0f));
 
         // Each producer admits its own source fields. Cross-domain outputs,
@@ -1211,11 +1225,11 @@ StyleProfile build_style_profile(const std::vector<const WorkAnalysis*>& analyse
 
 void refresh_period_aggregates(const CorpusDatabase& corpus, ComposerProfile& composer) {
     for (auto& period : composer.period_profiles)
-        period.profile = build_style_profile(collect_analyses(corpus, period.works));
+        period.profile = build_style_profile(collect_analysed(corpus, period.works));
 }
 
 void refresh_composer_aggregates(const CorpusDatabase& corpus, ComposerProfile& composer) {
-    composer.style_profile = build_style_profile(collect_analyses(corpus, composer.works));
+    composer.style_profile = build_style_profile(collect_analysed(corpus, composer.works));
     refresh_period_aggregates(corpus, composer);
 }
 
@@ -1371,9 +1385,9 @@ IngestedWork create_ingested_work(IngestedWorkId id, const WorkMetadata& metadat
 }
 
 void invalidate_signature_baseline(CorpusDatabase& corpus,
-                                   const std::map<std::uint64_t, IngestedWork>& additions) {
+                                   const std::map<std::uint64_t, StoredWork>& additions) {
     if (!std::ranges::any_of(additions, [](const auto& item) {
-            return item.second.analysis_complete && item.second.metadata.composer.value != 0;
+            return item.second->analysis_complete && item.second->metadata.composer.value != 0;
         }))
         return;
     for (auto& [_, composer] : corpus.composers)
@@ -1385,7 +1399,7 @@ Result<void> append_ingested_works(CorpusDatabase& corpus,
     // Existing Scores and analyses stay in place. Prepare replacement composer
     // nodes and their exact memberships before publishing any new work.
     std::map<std::uint64_t, ComposerProfile> updated;
-    std::map<std::uint64_t, std::vector<const WorkAnalysis*>> analysed;
+    std::map<std::uint64_t, std::vector<const IngestedWork*>> analysed;
     for (const auto& [key, work] : additions) {
         if (key == 0 || key != work.id.value || work.metadata.period)
             return std::unexpected(ErrorCode::CorpusInvalidParameter);
@@ -1396,19 +1410,22 @@ Result<void> append_ingested_works(CorpusDatabase& corpus,
         if (composer == corpus.composers.end()) return std::unexpected(not_found());
         auto& profile = updated.try_emplace(owner, composer->second).first->second;
         profile.works.push_back(work.id);
-        if (work.analysis_complete) analysed[owner].push_back(&work.analysis);
+        if (work.analysis_complete) analysed[owner].push_back(&work);
     }
     // A catalogue entry without an analysis leaves the profile and its signatures as they are.
     for (const auto& [owner, incoming] : analysed) {
-        auto analyses = collect_analyses(corpus, corpus.composers.at(owner).works);
-        analyses.insert(analyses.end(), incoming.begin(), incoming.end());
-        updated.at(owner).style_profile = build_style_profile(analyses);
+        auto works = collect_analysed(corpus, corpus.composers.at(owner).works);
+        works.insert(works.end(), incoming.begin(), incoming.end());
+        updated.at(owner).style_profile = build_style_profile(works);
     }
 
     // Transfer already allocated nodes. The maps use the same allocator and
     // integer ordering, and the new work keys are disjoint.
-    invalidate_signature_baseline(corpus, additions);
-    corpus.works.merge(additions);
+    std::map<std::uint64_t, StoredWork> stored;
+    for (auto& [key, work] : additions)
+        stored.emplace(key, std::move(work));
+    invalidate_signature_baseline(corpus, stored);
+    corpus.works.merge(stored);
     for (const auto& [owner, _] : updated)
         corpus.composers.erase(owner);
     corpus.composers.merge(updated);
@@ -1426,11 +1443,11 @@ Result<void> assign_work_to_composer(CorpusDatabase& corpus,
 
     // A work has at most one composer owner. Reassignment removes all stale
     // reverse references. An idempotent assignment preserves a valid period.
-    const bool same_owner = work->metadata.composer == composer_id;
+    const bool same_owner = (*work)->metadata.composer == composer_id;
     std::optional<std::string> preserved_period;
-    if (same_owner && work->metadata.period) {
+    if (same_owner && (*work)->metadata.period) {
         const auto period = std::ranges::find(
-            composer->period_profiles, *work->metadata.period, &PeriodProfile::label);
+            composer->period_profiles, *(*work)->metadata.period, &PeriodProfile::label);
         if (period != composer->period_profiles.end()) preserved_period = period->label;
     }
 
@@ -1441,8 +1458,10 @@ Result<void> assign_work_to_composer(CorpusDatabase& corpus,
     }
 
     composer->works.push_back(work_id);
-    work->metadata.composer = composer_id;
-    work->metadata.period = preserved_period;
+    work->revise([&](IngestedWork& next) {
+        next.metadata.composer = composer_id;
+        next.metadata.period = preserved_period;
+    });
     if (preserved_period) {
         auto period =
             std::ranges::find(composer->period_profiles, *preserved_period, &PeriodProfile::label);
@@ -1462,7 +1481,7 @@ Result<void> assign_work_to_period(CorpusDatabase& corpus,
     auto* work = find_work(corpus, work_id);
     if (!work) return std::unexpected(not_found());
 
-    if (work->metadata.composer != composer_id) {
+    if ((*work)->metadata.composer != composer_id) {
         return std::unexpected(ErrorCode::InvalidMutation);
     }
     if (std::ranges::count(composer->works, work_id) != 1) {
@@ -1477,7 +1496,7 @@ Result<void> assign_work_to_period(CorpusDatabase& corpus,
         for (auto& period : profile.period_profiles)
             std::erase(period.works, work_id);
     target->works.push_back(work_id);
-    work->metadata.period = period_label;
+    work->revise([&](IngestedWork& next) { next.metadata.period = period_label; });
     refresh_all_period_aggregates(corpus);
     return {};
 }
@@ -1500,7 +1519,7 @@ Result<void> add_period_profile(CorpusDatabase& corpus,
     for (const auto work_id : period.works) {
         if (!requested_works.insert(work_id.value).second)
             return std::unexpected(ErrorCode::CorpusInvalidParameter);
-        const auto* work = find_work(corpus, work_id);
+        const auto* work = find_work(std::as_const(corpus), work_id);
         if (!work) return std::unexpected(not_found());
         if (work->metadata.composer != composer_id ||
             std::ranges::count(composer->works, work_id) != 1)
@@ -1515,7 +1534,9 @@ Result<void> add_period_profile(CorpusDatabase& corpus,
         for (auto& [_, profile] : corpus.composers)
             for (auto& candidate_period : profile.period_profiles)
                 if (&candidate_period != &target) std::erase(candidate_period.works, work_id);
-        corpus.works.at(work_id.value).metadata.period = target.label;
+        corpus.works.at(work_id.value).revise([&](IngestedWork& next) {
+            next.metadata.period = target.label;
+        });
     }
     refresh_all_period_aggregates(corpus);
     return {};
@@ -1528,7 +1549,7 @@ Result<void> clear_work_period_assignment(CorpusDatabase& corpus, IngestedWorkId
     for (auto& [_, composer] : corpus.composers)
         for (auto& period : composer.period_profiles)
             std::erase(period.works, work_id);
-    work->metadata.period.reset();
+    work->revise([](IngestedWork& next) { next.metadata.period.reset(); });
     refresh_all_period_aggregates(corpus);
     return {};
 }
@@ -1555,13 +1576,15 @@ Result<void> analyze_work(CorpusDatabase& corpus, IngestedWorkId work_id, const 
     if (!work) return std::unexpected(not_found());
 
     const Score* effective_score = score;
-    if (!effective_score && work->score) effective_score = &*work->score;
+    if (!effective_score && (*work)->score) effective_score = &*(*work)->score;
     if (!effective_score) return std::unexpected(ErrorCode::InvalidMutation);
 
     auto analysis = analyze_score(*effective_score);
     if (!analysis) return std::unexpected(analysis.error());
-    work->analysis = std::move(*analysis);
-    work->analysis_complete = true;
+    work->revise([&](IngestedWork& next) {
+        next.analysis = std::move(*analysis);
+        next.analysis_complete = true;
+    });
     refresh_all_aggregates(corpus);
     return {};
 }
@@ -1577,7 +1600,7 @@ Result<void> rebuild_style_profile(CorpusDatabase& corpus, ComposerProfileId com
 void refresh_style_statistics(CorpusDatabase& corpus) {
     const auto refresh = [&](StyleProfile& profile, const std::vector<IngestedWorkId>& works) {
         auto patterns = std::move(profile.signature_patterns);
-        profile = build_style_profile(collect_analyses(corpus, works));
+        profile = build_style_profile(collect_analysed(corpus, works));
         profile.signature_patterns = std::move(patterns);
     };
     for (auto& [_, composer] : corpus.composers) {
@@ -1590,7 +1613,7 @@ void refresh_style_statistics(CorpusDatabase& corpus) {
 bool style_profile_is_fresh(const CorpusDatabase& corpus,
                             const std::vector<IngestedWorkId>& work_ids,
                             const StyleProfile& profile) {
-    auto expected = build_style_profile(collect_analyses(corpus, work_ids));
+    auto expected = build_style_profile(collect_analysed(corpus, work_ids));
     expected.signature_patterns = profile.signature_patterns;
     return expected == profile;
 }
@@ -1612,7 +1635,8 @@ Result<void> detect_signature_patterns(CorpusDatabase& corpus,
     Counts baseline;
     // Corpus map traversal visits each work once. Unassigned works are not a
     // comparative composer baseline, and the target is excluded from it.
-    for (const auto& [_, work] : corpus.works) {
+    for (const auto& [_, stored] : corpus.works) {
+        const IngestedWork& work = *stored;
         if (!work.analysis_complete || work.metadata.composer.value == 0) continue;
         const auto harmonic_evidence = work.analysis.evidence.find("harmonic");
         if (harmonic_evidence != work.analysis.evidence.end() &&

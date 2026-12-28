@@ -1,4 +1,6 @@
 /** Whole-workspace codec, atomic publication, and checked durable file replacement. */
+#include "workspace_records.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,6 +42,7 @@ namespace sunny::infrastructure {
 
 using json = nlohmann::json;
 using namespace sunny::core;
+namespace records = workspace_detail;
 
 /** A stable lock protects the name across atomic replacement of the main file.
  * The backup name is reserved too: opening it as another writable workspace
@@ -514,7 +517,8 @@ void validate(const WorkspaceView& state) {
         composer_max = std::max(composer_max, id);
     }
     for (const auto& [id, work] : state.corpus.corpus.works) {
-        if (id == 0 || id != work.id.value) deny("corpus.works: store key disagrees with identity");
+        if (id == 0 || id != work->id.value)
+            deny("corpus.works: store key disagrees with identity");
         work_max = std::max(work_max, id);
     }
     std::set<std::uint64_t> owned_profiles, owned_graphs;
@@ -604,14 +608,22 @@ json encode_history(const WorkspaceNamespaceHistory& history) {
     return encoded;
 }
 
-json encode(const WorkspaceView& state) {
-    json document = {{"format", "sunny-workspace"},
-                     {"version", WORKSPACE_SCHEMA_VERSION},
-                     {"scores", json::array()},
+json encode_composers(const CorpusDatabase& corpus) {
+    json composers = json::object();
+    for (const auto& [id, profile] : corpus.composers)
+        composers[std::to_string(id)] = composer_profile_to_json(profile);
+    return composers;
+}
+
+/** Every part of a workspace except the works of its corpus. */
+json encode_envelope(const WorkspaceView& state) {
+    json document = {{"scores", json::array()},
                      {"timbre_profiles", json::array()},
                      {"mix_graphs", json::array()},
                      {"preset_library", json::array()},
-                     {"corpus", corpus_to_json(state.corpus.corpus)},
+                     {"corpus",
+                      {{"schema_version", CORPUS_IR_SCHEMA_VERSION},
+                       {"composers", encode_composers(state.corpus.corpus)}}},
                      {"projects", json::array()},
                      {"namespace_history", encode_history(state.namespace_history)},
                      {"native_realization",
@@ -648,6 +660,15 @@ json encode(const WorkspaceView& state) {
                                         {"revision", project.revision},
                                         {"history_capacity", project.history_capacity},
                                         {"reserved_channel_ids", project.reserved_channel_ids}});
+    return document;
+}
+
+/** The single JSON document of a workspace. */
+json encode(const WorkspaceView& state) {
+    auto document = encode_envelope(state);
+    document["format"] = "sunny-workspace";
+    document["version"] = WORKSPACE_DOCUMENT_VERSION;
+    document["corpus"] = corpus_to_json(state.corpus.corpus);
     return document;
 }
 
@@ -731,23 +752,12 @@ WorkspaceNamespaceHistory decode_history(const json& encoded) {
     return history;
 }
 
-WorkspaceState decode(const json& document) {
-    const auto version = detail::checked_integer<int>(document.at("version"), "workspace version");
-    if (version != 1 && version != WORKSPACE_SCHEMA_VERSION)
-        deny("workspace: unsupported envelope version");
-    json migrated;
-    if (version == 1) {
-        if (document.contains("native_realization"))
-            deny("workspace version 1 cannot contain native realization metadata");
-        migrated = document;
-        migrated["native_realization"] = {{"workspace_namespace", new_workspace_namespace()},
-                                          {"history_base_directory", nullptr}};
-    }
-    const auto& canonical = version == 1 ? migrated : document;
+/** Read everything but the corpus, which `read_corpus` supplies. The caller
+ * validates the whole state afterwards. */
+WorkspaceState decode_envelope(const json& canonical,
+                               const std::function<CorpusDatabase(const json&)>& read_corpus) {
     exact_fields(canonical,
-                 {"format",
-                  "version",
-                  "scores",
+                 {"scores",
                   "timbre_profiles",
                   "mix_graphs",
                   "preset_library",
@@ -757,7 +767,7 @@ WorkspaceState decode(const json& document) {
                   "native_realization",
                   "counters"},
                  "workspace");
-    if (document.at("format") != "sunny-workspace") deny("workspace: unsupported format");
+    const auto& document = canonical;
     WorkspaceState state;
     const auto& native = canonical.at("native_realization");
     exact_fields(native, {"workspace_namespace", "history_base_directory"}, "native_realization");
@@ -766,7 +776,6 @@ WorkspaceState decode(const json& document) {
     if (!native.at("history_base_directory").is_null())
         state.native_realization.history_base_directory =
             native.at("history_base_directory").get<std::string>();
-    state.native_namespace_is_new = version == 1;
     state.namespace_history = decode_history(document.at("namespace_history"));
     const auto read_documents = [&](const char* key, auto& destination, auto reader) {
         const auto& records = document.at(key);
@@ -787,7 +796,7 @@ WorkspaceState decode(const json& document) {
     for (const auto& preset : document.at("preset_library"))
         state.timbre.preset_library.push_back(
             decoded(timbre_preset_from_json(preset), "preset_library"));
-    state.corpus.corpus = decoded(corpus_from_json(document.at("corpus")), "corpus");
+    state.corpus.corpus = read_corpus(document.at("corpus"));
     if (!document.at("projects").is_array()) deny("projects must be an array");
     for (const auto& record : document.at("projects")) {
         exact_fields(record,
@@ -875,7 +884,66 @@ WorkspaceState decode(const json& document) {
                     deny("projects: Channel reservations omit a represented identity");
         project.reserved_channel_ids.insert(channels->second.begin(), channels->second.end());
     }
+    return state;
+}
+
+WorkspaceState decode(const json& document) {
+    const auto version = detail::checked_integer<int>(document.at("version"), "workspace version");
+    if (version != 1 && version != WORKSPACE_DOCUMENT_VERSION)
+        deny("workspace: unsupported envelope version");
+    json canonical = document;
+    if (version == 1) {
+        if (canonical.contains("native_realization"))
+            deny("workspace version 1 cannot contain native realization metadata");
+        canonical["native_realization"] = {{"workspace_namespace", new_workspace_namespace()},
+                                           {"history_base_directory", nullptr}};
+    }
+    if (!canonical.contains("format") || canonical.at("format") != "sunny-workspace")
+        deny("workspace: unsupported format");
+    canonical.erase("format");
+    canonical.erase("version");
+    auto state = decode_envelope(canonical, [](const json& encoded) {
+        return decoded(corpus_from_json(encoded), "corpus");
+    });
+    state.native_namespace_is_new = version == 1;
     validate(view(state));
+    return state;
+}
+
+/** The composers of a version 3 envelope; its works are records of their own. */
+CorpusDatabase read_composers(const json& encoded) {
+    exact_fields(encoded, {"schema_version", "composers"}, "corpus");
+    // Version 3 files begin at corpus schema 7, so validate() is the whole
+    // admission rule: no statistics need deriving again.
+    const auto schema = detail::checked_integer<int>(encoded.at("schema_version"), "corpus schema");
+    if (schema < 7 || schema > CORPUS_IR_SCHEMA_VERSION) deny("corpus: unsupported schema version");
+    if (!encoded.at("composers").is_object()) deny("corpus.composers must be an object");
+    CorpusDatabase corpus;
+    for (const auto& [key, value] : encoded.at("composers").items()) {
+        const auto id =
+            detail::checked_decimal_integer<std::uint64_t>(key, "composer map key", value);
+        if (!corpus.composers
+                 .emplace(id, decoded(composer_profile_from_json(value), "corpus.composers"))
+                 .second)
+            deny("corpus.composers: duplicate store identity");
+    }
+    return corpus;
+}
+
+WorkspaceState decode_framed(records::Frame frame) {
+    auto state = decode_envelope(records::parse_unique(frame.envelope), read_composers);
+    std::vector<StoredWork> works(frame.records.size());
+    records::parallel_for(works.size(), [&](std::size_t index) {
+        auto& record = frame.records[index];
+        works[index] =
+            records::decode_record(std::move(record.text), std::move(record.sha256), record.id);
+    });
+    // read_frame admits only ascending identities, so each is new and last.
+    auto& stored = state.corpus.corpus.works;
+    for (std::size_t index = 0; index < works.size(); ++index)
+        stored.emplace_hint(stored.end(), frame.records[index].id, std::move(works[index]));
+    validate(view(state));
+    state.source_identity = std::move(frame.digest);
     return state;
 }
 
@@ -1044,46 +1112,6 @@ WorkspaceResult<std::string> read_bytes(const std::filesystem::path& path) {
     return bytes;
 }
 
-/// Refuses a repeated field, which json::parse would resolve to its last value.
-struct UniqueFields : json::json_sax_t {
-    std::vector<std::set<std::string>> objects;
-
-    bool start_object(std::size_t) override {
-        objects.emplace_back();
-        return true;
-    }
-    bool key(std::string& name) override {
-        const auto [field, inserted] = objects.back().insert(std::move(name));
-        if (!inserted) deny("Workspace JSON has duplicate field '" + *field + "'");
-        return true;
-    }
-    bool end_object() override {
-        objects.pop_back();
-        return true;
-    }
-    bool null() override { return true; }
-    bool boolean(bool) override { return true; }
-    bool number_integer(json::number_integer_t) override { return true; }
-    bool number_unsigned(json::number_unsigned_t) override { return true; }
-    bool number_float(json::number_float_t, const std::string&) override { return true; }
-    bool string(std::string&) override { return true; }
-    bool binary(json::binary_t&) override { return true; }
-    bool start_array(std::size_t) override { return true; }
-    bool end_array() override { return true; }
-    // json::parse reports the same syntax error with its position.
-    bool parse_error(std::size_t, const std::string&, const json::exception&) override {
-        return false;
-    }
-};
-
-json parse_bytes(const std::string& bytes) {
-    // A json::parse callback rescans every sibling when a value closes, which is
-    // quadratic in the number of composers or works. Check the fields first.
-    UniqueFields fields;
-    static_cast<void>(json::sax_parse(bytes, &fields));
-    return json::parse(bytes);
-}
-
 struct FileReplacement {
     bool committed = false;
     bool durable = false;
@@ -1121,24 +1149,57 @@ class TemporaryFile {
     }
 };
 
-std::optional<std::string>
-confirm_loaded_native_namespace(const std::filesystem::path& path,
-                                const NativeWorkspaceMetadata& expected) {
-    const auto matches = [&](const std::string& bytes) {
+/** Stream over a file that is already open. */
+class OpenFileBuffer : public std::streambuf {
+  public:
+    explicit OpenFileBuffer(const TemporaryFile& file) : file_(file) {}
+
+  private:
+    const TemporaryFile& file_;
+    std::array<char, 65536> block_{};
+
+    int_type underflow() override {
+        if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
+#ifdef _WIN32
+        DWORD count{};
+        if (!ReadFile(
+                file_.handle, block_.data(), static_cast<DWORD>(block_.size()), &count, nullptr))
+            throw std::runtime_error("Workspace file cannot be read");
+#else
+        ssize_t count;
+        do {
+            count = read(file_.descriptor, block_.data(), block_.size());
+        } while (count == -1 && errno == EINTR);
+        if (count < 0) throw std::runtime_error("Workspace file cannot be read");
+#endif
+        if (count == 0) return traits_type::eof();
+        setg(block_.data(), block_.data(), block_.data() + count);
+        return traits_type::to_int_type(*gptr());
+    }
+};
+
+/** The identity of a workspace file's bytes. For version 3 every record hash and
+ * the digest are checked, so equal identities mean equal bytes. */
+std::string file_identity(std::istream& file,
+                          const std::function<void(std::string_view)>& emit = {}) {
+    file.exceptions(std::ios::badbit);
+    if (records::is_framed(file)) return records::verify_frame(file, emit);
+    std::string bytes;
+    std::array<char, 16384> block;
+    while (file) {
+        file.read(block.data(), static_cast<std::streamsize>(block.size()));
+        bytes.append(block.data(), static_cast<std::size_t>(file.gcount()));
+    }
+    if (!file.eof()) deny("Failed reading workspace file");
+    if (emit) emit(bytes);
+    return records::sha256(bytes);
+}
+
+std::optional<std::string> confirm_loaded_native_namespace(const std::filesystem::path& path,
+                                                           const std::string& identity) {
+    const auto matches = [&](std::istream& stream) {
         try {
-            const auto document = parse_bytes(bytes);
-            if (document.at("format") != "sunny-workspace" ||
-                document.at("version") != WORKSPACE_SCHEMA_VERSION)
-                return false;
-            const auto& native = document.at("native_realization");
-            if (!native.is_object() || native.size() != 2 ||
-                native.at("workspace_namespace") != expected.workspace_namespace)
-                return false;
-            const auto& base = native.at("history_base_directory");
-            // A same-namespace older snapshot may omit the operational location;
-            // the already retained current location is preserved by publication.
-            return base.is_null() ||
-                   (expected.history_base_directory && base == *expected.history_base_directory);
+            return file_identity(stream) == identity;
         } catch (const std::exception&) {
             return false;
         }
@@ -1193,16 +1254,9 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
             (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
             !SetFilePointerEx(file.handle, {}, nullptr, FILE_BEGIN))
             return false;
-        std::string bytes;
-        std::array<char, 16384> block{};
-        DWORD read{};
-        do {
-            if (!ReadFile(
-                    file.handle, block.data(), static_cast<DWORD>(block.size()), &read, nullptr))
-                return false;
-            bytes.append(block.data(), read);
-        } while (read);
-        return matches(bytes);
+        OpenFileBuffer buffer{file};
+        std::istream stream{&buffer};
+        return matches(stream);
     };
     if (!namespace_matches()) return "Native workspace namespace changed after parsing";
     if (!FlushFileBuffers(file.handle) || !FlushFileBuffers(parents.back()->handle))
@@ -1222,16 +1276,9 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
         return system_failure("Cannot open native namespace workspace directory");
     const auto namespace_matches = [&]() {
         if (lseek(file.descriptor, 0, SEEK_SET) == -1) return false;
-        std::string bytes;
-        std::array<char, 16384> buffer{};
-        while (true) {
-            const auto count = read(file.descriptor, buffer.data(), buffer.size());
-            if (count == -1 && errno == EINTR) continue;
-            if (count < 0) return false;
-            if (count == 0) break;
-            bytes.append(buffer.data(), static_cast<std::size_t>(count));
-        }
-        return matches(bytes);
+        OpenFileBuffer buffer{file};
+        std::istream stream{&buffer};
+        return matches(stream);
     };
     if (!namespace_matches()) return "Native workspace namespace changed after parsing";
     const auto synchronize = [](int descriptor) {
@@ -1255,8 +1302,16 @@ confirm_loaded_native_namespace(const std::filesystem::path& path,
     return std::nullopt;
 }
 
+using ByteSink = std::function<bool(std::string_view)>;
+
+/** A file's content, produced in order. `produce` stops when the sink refuses. */
+struct FileContent {
+    std::uintmax_t size = 0;
+    std::function<bool(const ByteSink&)> produce;
+};
+
 FileReplacement replace_file(const std::filesystem::path& destination,
-                             const std::string& bytes,
+                             const FileContent& content,
                              WorkspaceFileRole role,
                              const WorkspaceIoFault& fault,
                              const std::function<std::optional<std::string>()>& writer_guard) {
@@ -1317,9 +1372,10 @@ FileReplacement replace_file(const std::filesystem::path& destination,
             result.error = "Exclusive workspace temporary-name retries exhausted";
             return result;
         }
-        const auto write_range = [&](std::size_t end, std::size_t& offset) {
-            while (offset < end) {
-                const auto count = std::min<std::size_t>(end - offset, 65536);
+        const auto write_all = [&](std::string_view bytes) {
+            std::size_t offset = 0;
+            while (offset < bytes.size()) {
+                const auto count = std::min<std::size_t>(bytes.size() - offset, 65536);
 #ifdef _WIN32
                 DWORD written = 0;
                 if (!WriteFile(temporary.handle,
@@ -1348,10 +1404,27 @@ FileReplacement replace_file(const std::filesystem::path& destination,
             }
             return true;
         };
-        std::size_t offset = 0;
-        if (!write_range((bytes.size() + 1) / 2, offset) ||
-            injected(WorkspaceIoPhase::AfterPartialWrite) || !write_range(bytes.size(), offset))
+        const auto half = (content.size + 1) / 2;
+        std::uintmax_t written_bytes = 0;
+        bool reached_half = false;
+        const ByteSink sink = [&](std::string_view bytes) {
+            if (!reached_half && written_bytes + bytes.size() >= half) {
+                const auto first = static_cast<std::size_t>(half - written_bytes);
+                if (!write_all(bytes.substr(0, first))) return false;
+                written_bytes += first;
+                bytes.remove_prefix(first);
+                reached_half = true;
+                if (injected(WorkspaceIoPhase::AfterPartialWrite)) return false;
+            }
+            if (!write_all(bytes)) return false;
+            written_bytes += bytes.size();
+            return true;
+        };
+        if (!content.produce(sink)) return result;
+        if (written_bytes != content.size) {
+            result.error = "Workspace content changed while being written";
             return result;
+        }
         if (injected(WorkspaceIoPhase::FileSync)) return result;
 #ifdef _WIN32
         if (!FlushFileBuffers(temporary.handle)) {
@@ -1473,7 +1546,7 @@ WorkspaceResult<json> workspace_to_json(const McpSession& session) {
         validate(prepared);
         auto document = encode(prepared);
         // Verify the real textual round trip; never silently publish codec loss.
-        auto restored = decode(parse_bytes(document.dump()));
+        auto restored = decode(records::parse_unique(document.dump()));
         if (encode(view(restored)) != document) deny("Workspace child codec is not lossless");
         return document;
     } catch (const std::exception& exception) {
@@ -1490,10 +1563,16 @@ WorkspaceResult<WorkspaceState> workspace_from_json(const json& document) {
 }
 
 WorkspaceResult<WorkspaceState> read_workspace(const std::filesystem::path& path) {
-    auto bytes = read_bytes(path);
-    if (!bytes) return std::unexpected(bytes.error());
     try {
-        return decode(parse_bytes(*bytes));
+        std::ifstream file(path, std::ios::binary);
+        if (file && records::is_framed(file)) return decode_framed(records::read_frame(file));
+        file.close();
+        auto bytes = read_bytes(path);
+        if (!bytes) return std::unexpected(bytes.error());
+        const auto document = records::parse_unique(*bytes);
+        auto state = decode(document);
+        if (!state.native_namespace_is_new) state.source_identity = records::sha256(*bytes);
+        return state;
     } catch (const std::exception& exception) {
         return std::unexpected(WorkspaceError{path.string() + ": " + exception.what()});
     }
@@ -1526,7 +1605,7 @@ WorkspaceResult<json> open_workspace(const McpSession& session, const std::files
         auto native_error =
             state->native_namespace_is_new
                 ? std::optional<std::string>{"Save the migrated native namespace first"}
-                : confirm_loaded_native_namespace(owned_path, state->native_realization);
+                : confirm_loaded_native_namespace(owned_path, state->source_identity);
         response["native_namespace_durability_confirmed"] = !native_error;
         if (native_error) response["native_history_error"] = *native_error;
         static_cast<void>(response.dump());
@@ -1534,6 +1613,7 @@ WorkspaceResult<json> open_workspace(const McpSession& session, const std::files
         const auto still_owned = acquire_workspace_writer(session, owned_path);
         if (!still_owned) return std::unexpected(still_owned.error());
         publish(session, *state);
+        session.realization->verified_workspace.swap(state->source_identity);
         session.realization->namespace_saved_durably = !native_error;
         if (native_error) session.realization->history_error.swap(native_error);
         session.realization->workspace_path.swap(source_path);
@@ -1641,7 +1721,7 @@ recover_workspace_backup(const McpSession& session, const std::filesystem::path&
             native_error =
                 state->native_namespace_is_new
                     ? std::optional<std::string>{"Save the migrated native namespace first"}
-                    : confirm_loaded_native_namespace(backup, state->native_realization);
+                    : confirm_loaded_native_namespace(backup, state->source_identity);
             response["native_namespace_durability_confirmed"] = !native_error;
             if (native_error) response["native_history_error"] = *native_error;
         }
@@ -1651,6 +1731,7 @@ recover_workspace_backup(const McpSession& session, const std::filesystem::path&
             const auto still_owned = acquire_workspace_writer(session, owned_path);
             if (!still_owned) return std::unexpected(still_owned.error());
             publish(session, *state);
+            session.realization->verified_workspace.swap(state->source_identity);
             session.realization->namespace_saved_durably = !native_error;
             if (native_error) session.realization->history_error.swap(native_error);
             session.realization->workspace_path.swap(source_path);
@@ -1660,6 +1741,128 @@ recover_workspace_backup(const McpSession& session, const std::filesystem::path&
         return std::unexpected(WorkspaceError{exception.what()});
     }
 }
+
+namespace {
+
+/** A workspace ready to be written: the version 3 pieces and their digest. */
+struct PreparedWorkspace {
+    std::string envelope;
+    std::vector<std::string> prefixes;
+    std::vector<std::shared_ptr<const WorkRecord>> works;
+    std::string digest;
+};
+
+/** Validate the live stores and encode them, decoding again every part that was
+ * not read from a record, so that codec loss is never published. */
+PreparedWorkspace prepare_workspace(const McpSession& session,
+                                    const NativeWorkspaceMetadata* publication) {
+    auto history = *session.namespace_history;
+    collect_active_history(history, view(session));
+    const auto live = view(session, history);
+    const WorkspaceView prepared{live.score,
+                                 live.timbre,
+                                 live.mix,
+                                 live.corpus,
+                                 live.project,
+                                 live.next_plan_id,
+                                 live.observed_plan_id,
+                                 live.namespace_history,
+                                 publication ? *publication : live.native_realization};
+    validate(prepared);
+
+    PreparedWorkspace result;
+    const auto envelope = encode_envelope(prepared);
+    result.envelope = envelope.dump();
+    if (result.envelope.size() > records::maximum_envelope_bytes)
+        deny("Workspace envelope exceeds its size limit");
+    const auto restored = decode_envelope(records::parse_unique(result.envelope), read_composers);
+    if (encode_envelope(view(restored)) != envelope) deny("Workspace child codec is not lossless");
+
+    std::vector<std::pair<std::uint64_t, const StoredWork*>> works;
+    works.reserve(prepared.corpus.corpus.works.size());
+    for (const auto& [id, work] : prepared.corpus.corpus.works)
+        works.emplace_back(id, &work);
+    result.works.resize(works.size());
+    records::parallel_for(works.size(), [&](std::size_t index) {
+        result.works[index] = works[index].second->record(records::encode_record);
+    });
+    std::vector<std::pair<std::uint64_t, std::string>> listing;
+    listing.reserve(works.size());
+    for (std::size_t index = 0; index < works.size(); ++index) {
+        listing.emplace_back(works[index].first, result.works[index]->sha256);
+        result.prefixes.push_back(
+            records::record_prefix(works[index].first, result.works[index]->sha256));
+    }
+    result.digest = records::frame_digest(result.envelope, listing);
+    return result;
+}
+
+/** The file of a prepared workspace, which must outlive the content. */
+FileContent framed_content(const PreparedWorkspace& workspace) {
+    const auto produce = [&workspace](const ByteSink& sink) {
+        const auto all = [&sink](std::initializer_list<std::string_view> pieces) {
+            for (const auto piece : pieces)
+                if (!sink(piece)) return false;
+            return true;
+        };
+        // The envelope's fields stand in the file's own object, without its braces.
+        const auto fields =
+            std::string_view{workspace.envelope}.substr(1, workspace.envelope.size() - 2);
+        if (!all({records::frame_header, fields, ",\n\"works\":[\n"})) return false;
+        for (std::size_t index = 0; index < workspace.works.size(); ++index)
+            if (!all({workspace.prefixes[index],
+                      workspace.works[index]->text,
+                      index + 1 < workspace.works.size() ? "],\n" : "]\n"}))
+                return false;
+        return all({"],\n\"digest\":\"", workspace.digest, "\"}\n"});
+    };
+    std::uintmax_t size = 0;
+    static_cast<void>(produce([&size](std::string_view bytes) {
+        size += bytes.size();
+        return true;
+    }));
+    return {size, produce};
+}
+
+FileContent text_content(const std::string& bytes) {
+    return {bytes.size(), [&bytes](const ByteSink& sink) { return sink(bytes); }};
+}
+
+struct BackupCopy {
+    FileReplacement replacement;
+    // The previous file does not have the expected identity; nothing was replaced.
+    bool mismatched = false;
+};
+
+/** Copy the previous file over the backup only if its bytes have `identity`,
+ * checking them while they are copied. */
+BackupCopy copy_verified(const std::filesystem::path& previous,
+                         const std::filesystem::path& backup,
+                         const std::string& identity,
+                         const WorkspaceIoFault& fault,
+                         const std::function<std::optional<std::string>()>& writer_guard) {
+    BackupCopy result;
+    struct Refused {};
+    const FileContent content{std::filesystem::file_size(previous), [&](const ByteSink& sink) {
+                                  std::ifstream file(previous, std::ios::binary);
+                                  try {
+                                      if (!file || file_identity(file, [&](std::string_view bytes) {
+                                                       if (!sink(bytes)) throw Refused{};
+                                                   }) != identity)
+                                          result.mismatched = true;
+                                  } catch (const Refused&) {
+                                      return false;
+                                  } catch (const std::exception&) {
+                                      result.mismatched = true;
+                                  }
+                                  return !result.mismatched;
+                              }};
+    result.replacement =
+        replace_file(backup, content, WorkspaceFileRole::Backup, fault, writer_guard);
+    return result;
+}
+
+} // anonymous namespace
 
 WorkspaceSaveResult save_workspace(const McpSession& session,
                                    const std::filesystem::path& path,
@@ -1678,20 +1881,7 @@ WorkspaceSaveResult save_workspace(const McpSession& session,
             if (!checked) return checked.error().message;
             return std::nullopt;
         };
-        auto encoded = workspace_to_json(session);
-        if (!encoded) {
-            result.error = encoded.error().message;
-            return result;
-        }
-        if (publication) {
-            (*encoded)["native_realization"] = {
-                {"workspace_namespace", publication->workspace_namespace},
-                {"history_base_directory",
-                 publication->history_base_directory ? json(*publication->history_base_directory)
-                                                     : json(nullptr)}};
-            static_cast<void>(decode(*encoded));
-        }
-        const auto bytes = encoded->dump(2) + "\n";
+        auto prepared = prepare_workspace(session, publication);
         std::error_code exists_error;
         const bool exists = std::filesystem::exists(owned_path, exists_error);
         if (exists_error) {
@@ -1700,49 +1890,62 @@ WorkspaceSaveResult save_workspace(const McpSession& session,
         }
         result.backup_status = "No previous main file; existing backup retained";
         if (exists) {
-            auto previous = read_bytes(owned_path);
-            if (!previous) {
-                result.error = previous.error().message;
-                return result;
-            }
-            bool valid_previous = false;
-            std::string backup_bytes = *previous;
-            try {
-                const auto previous_document = parse_bytes(*previous);
-                auto previous_state = decode(previous_document);
-                if (previous_document.at("version") == 1) {
-                    // Legacy backups cannot invent a fresh native namespace after
-                    // recovery once the migrated main has dispatched native work.
-                    auto migrated_backup = encode(view(previous_state));
-                    migrated_backup["native_realization"] = encoded->at("native_realization");
-                    static_cast<void>(decode(migrated_backup));
-                    backup_bytes = migrated_backup.dump(2) + "\n";
-                }
-                valid_previous = true;
-            } catch (const std::exception& exception) {
-                result.backup_status =
-                    std::string("Invalid previous main file; backup retained: ") + exception.what();
-            }
-            if (valid_previous) {
-                auto backup = owned_path;
-                backup += ".bak";
-                const auto saved = replace_file(
-                    backup, backup_bytes, WorkspaceFileRole::Backup, fault, writer_guard);
+            auto backup = owned_path;
+            backup += ".bak";
+            const auto report = [&](const FileReplacement& saved) {
                 result.backup_updated = saved.committed;
                 result.backup_status = saved.durable ? "Previous valid main file saved durably"
                                                      : "Backup durability unknown";
-                if (!saved.error.empty()) {
-                    result.error = "Backup update failed; main file retained: " + saved.error;
-                    return result;
+                if (saved.error.empty()) return true;
+                result.error = "Backup update failed; main file retained: " + saved.error;
+                return false;
+            };
+            const auto& known = session.realization->verified_workspace;
+            bool copied = false;
+            if (!known.empty()) {
+                const auto copy = copy_verified(owned_path, backup, known, fault, writer_guard);
+                copied = !copy.mismatched;
+                if (copied && !report(copy.replacement)) return result;
+            }
+            if (!copied) {
+                // The previous file is not one this session has seen: validate it whole.
+                auto previous = read_workspace(owned_path);
+                if (!previous) {
+                    result.backup_status =
+                        "Invalid previous main file; backup retained: " + previous.error().message;
+                } else if (previous->native_namespace_is_new) {
+                    // Legacy backups cannot invent a fresh native namespace after
+                    // recovery once the migrated main has dispatched native work.
+                    auto migrated = encode(view(*previous));
+                    migrated["native_realization"] =
+                        records::parse_unique(prepared.envelope).at("native_realization");
+                    static_cast<void>(decode(migrated));
+                    const auto bytes = migrated.dump(2) + "\n";
+                    if (!report(replace_file(backup,
+                                             text_content(bytes),
+                                             WorkspaceFileRole::Backup,
+                                             fault,
+                                             writer_guard)))
+                        return result;
+                } else {
+                    const auto copy = copy_verified(
+                        owned_path, backup, previous->source_identity, fault, writer_guard);
+                    if (copy.mismatched) {
+                        result.error = "Backup update failed; main file retained: previous "
+                                       "file changed while being copied";
+                        return result;
+                    }
+                    if (!report(copy.replacement)) return result;
                 }
             }
         }
-        const auto saved =
-            replace_file(owned_path, bytes, WorkspaceFileRole::Main, fault, writer_guard);
+        const auto saved = replace_file(
+            owned_path, framed_content(prepared), WorkspaceFileRole::Main, fault, writer_guard);
         result.committed = saved.committed;
         result.durability_confirmed = saved.durable;
         result.error = saved.error;
         result.success = saved.committed && saved.error.empty();
+        if (saved.committed) session.realization->verified_workspace.swap(prepared.digest);
         return result;
     } catch (const std::exception& exception) {
         result.error = exception.what();

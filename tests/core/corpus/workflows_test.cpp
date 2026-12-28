@@ -144,7 +144,7 @@ TEST_CASE("idempotent composer assignment preserves period membership", "[corpus
     REQUIRE(assign_work_to_composer(db, IngestedWorkId{1}, ComposerProfileId{1}).has_value());
 
     CHECK(db.composers[1].period_profiles[0].works == std::vector{IngestedWorkId{1}});
-    CHECK(db.works[1].metadata.period == "Early");
+    CHECK(db.works[1]->metadata.period == "Early");
 }
 
 TEST_CASE("assign_work_to_composer transfers exclusive ownership", "[corpus-ir][workflow]") {
@@ -160,7 +160,7 @@ TEST_CASE("assign_work_to_composer transfers exclusive ownership", "[corpus-ir][
 
     CHECK(db.composers[1].works.empty());
     CHECK(db.composers[2].works == std::vector{IngestedWorkId{1}});
-    CHECK(db.works[1].metadata.composer == ComposerProfileId{2});
+    CHECK(db.works[1]->metadata.composer == ComposerProfileId{2});
     CHECK(db.composers[1].style_profile.sample_size == 0);
     CHECK(db.composers[2].style_profile.sample_size == 0);
 }
@@ -184,7 +184,7 @@ TEST_CASE("appended works refresh only the evidence they change", "[corpus-ir][w
     for (auto& [_, composer] : db.composers)
         composer.style_profile.signature_patterns.push_back({});
     const auto works_for = [&](std::uint64_t id, std::uint64_t owner, bool analysed) {
-        auto work = db.works.at(1);
+        IngestedWork work = db.works.at(1);
         work.id = IngestedWorkId{id};
         work.metadata.composer = ComposerProfileId{owner};
         work.analysis_complete = analysed;
@@ -285,7 +285,7 @@ TEST_CASE("assign_work_to_period transfers exclusive membership", "[corpus-ir][w
 
     CHECK(db.composers[1].period_profiles[0].works.empty());
     CHECK(db.composers[1].period_profiles[1].works == std::vector{IngestedWorkId{1}});
-    CHECK(db.works[1].metadata.period == "Late");
+    CHECK(db.works[1]->metadata.period == "Late");
     CHECK(db.composers[1].period_profiles[0].profile.sample_size == 0);
     CHECK(db.composers[1].period_profiles[1].profile.sample_size == 0);
 }
@@ -302,12 +302,12 @@ TEST_CASE("period assignment and clearing synchronise metadata and analysed aggr
 
     REQUIRE(
         assign_work_to_period(db, IngestedWorkId{1}, ComposerProfileId{1}, "Early").has_value());
-    REQUIRE(db.works[1].metadata.period == "Early");
+    REQUIRE(db.works[1]->metadata.period == "Early");
     CHECK(db.composers[1].period_profiles[0].profile.sample_size == 1);
     CHECK(db.composers[1].style_profile.signature_patterns.size() == 1);
 
     REQUIRE(clear_work_period_assignment(db, IngestedWorkId{1}).has_value());
-    CHECK_FALSE(db.works[1].metadata.period.has_value());
+    CHECK_FALSE(db.works[1]->metadata.period.has_value());
     CHECK(db.composers[1].period_profiles[0].works.empty());
     CHECK(db.composers[1].period_profiles[0].profile.sample_size == 0);
     CHECK(db.composers[1].style_profile.signature_patterns.size() == 1);
@@ -393,7 +393,7 @@ TEST_CASE("analyze_work refuses a work without a Score", "[corpus-ir][workflow]"
     auto r = analyze_work(db, IngestedWorkId{1});
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error() == ErrorCode::InvalidMutation);
-    CHECK_FALSE(db.works[1].analysis_complete);
+    CHECK_FALSE(db.works[1]->analysis_complete);
 }
 
 TEST_CASE("analyze_work fails for missing work", "[corpus-ir][workflow]") {
@@ -437,11 +437,15 @@ TEST_CASE("signature detection compares actual harmonic bigram proportions",
         {"I", "V"}, 2, {{1, Beat::zero()}, {3, Beat::zero()}, {5, Beat::zero()}}, "C"};
     ProgressionPattern vi{
         {"V", "I"}, 2, {{2, Beat::zero()}, {4, Beat::zero()}, {6, Beat::zero()}}, "C"};
-    db.works[1].analysis.harmonic_analysis.progression_inventory = {iv, vi};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.progression_inventory = {iv, vi};
+    });
     auto baseline = vi;
     baseline.occurrences.insert(
         baseline.occurrences.end(), iv.occurrences.begin(), iv.occurrences.end());
-    db.works[6].analysis.harmonic_analysis.progression_inventory = {baseline};
+    db.works[6].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.progression_inventory = {baseline};
+    });
 
     SignatureDetectionEvidence evidence;
     REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
@@ -459,7 +463,9 @@ TEST_CASE("signature detection compares actual harmonic bigram proportions",
     CHECK(patterns[0].description.find("target 3/6, other composers 0/6") != std::string::npos);
 
     SECTION("identical comparison rates are not distinctive") {
-        db.works[6].analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        db.works[6].revise([&](IngestedWork& stored_work) {
+            stored_work.analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        });
         REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
         CHECK(evidence.available);
         CHECK(db.composers[1].style_profile.signature_patterns.empty());
@@ -470,14 +476,20 @@ TEST_CASE("signature detection compares actual harmonic bigram proportions",
         frequent.occurrences.push_back({7, Beat::zero()});
         auto rare = vi;
         rare.occurrences.pop_back();
-        db.works[1].analysis.harmonic_analysis.progression_inventory = {frequent, rare};
-        db.works[6].analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        db.works[1].revise([&](IngestedWork& stored_work) {
+            stored_work.analysis.harmonic_analysis.progression_inventory = {frequent, rare};
+        });
+        db.works[6].revise([&](IngestedWork& stored_work) {
+            stored_work.analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        });
         REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
         CHECK(evidence.available);
         CHECK(db.composers[1].style_profile.signature_patterns.empty());
     }
     SECTION("no comparative observations means unavailable") {
-        db.works[6].analysis.harmonic_analysis.progression_inventory.clear();
+        db.works[6].revise([&](IngestedWork& stored_work) {
+            stored_work.analysis.harmonic_analysis.progression_inventory.clear();
+        });
         REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
         CHECK_FALSE(evidence.available);
         CHECK(evidence.baseline_windows == 0);
@@ -488,7 +500,9 @@ TEST_CASE("signature detection compares actual harmonic bigram proportions",
         const auto vi_positions = vi.occurrences;
         iv.occurrences.insert(iv.occurrences.end(), iv_positions.begin(), iv_positions.end());
         vi.occurrences.insert(vi.occurrences.end(), vi_positions.begin(), vi_positions.end());
-        db.works[6].analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        db.works[6].revise([&](IngestedWork& stored_work) {
+            stored_work.analysis.harmonic_analysis.progression_inventory = {iv, vi};
+        });
         REQUIRE(detect_signature_patterns(db, ComposerProfileId{1}, &evidence));
         CHECK(evidence.target_windows == 6);
         CHECK(evidence.baseline_windows == 12);
@@ -528,7 +542,9 @@ TEST_CASE("find_examples by section label", "[corpus-ir][workflow]") {
     sec.start_bar = 50;
     sec.end_bar = 100;
     sec.length_bars = 50;
-    db.works[1].analysis.formal_analysis.section_plan.push_back(sec);
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.formal_analysis.section_plan.push_back(sec);
+    });
 
     auto results = find_examples(db, ComposerProfileId{1}, "Development");
     CHECK_FALSE(results.empty());
@@ -549,7 +565,9 @@ TEST_CASE("passage retrieval matches whole lexical tokens and exposes exact boun
     section.start_bar = 2;
     section.end_bar = 4;
     section.length_bars = 2;
-    db.works[1].analysis.formal_analysis.section_plan = {section};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.formal_analysis.section_plan = {section};
+    });
     const auto matched = find_examples(db, ComposerProfileId{1}, "in the DEVELOPMENT section");
     REQUIRE(matched.size() == 1);
     CHECK(matched[0].region_start == ScoreTime{2, Beat::zero()});
@@ -571,7 +589,9 @@ TEST_CASE("get_progression_examples", "[corpus-ir][workflow]") {
     prog.roman_numerals = {"I", "V"};
     prog.length = 2;
     prog.occurrences = {ScoreTime{10, Beat{0, 1}}};
-    db.works[1].analysis.harmonic_analysis.progression_inventory.push_back(prog);
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.progression_inventory.push_back(prog);
+    });
 
     auto results = get_progression_examples(db, ComposerProfileId{1}, {"I", "V"});
     REQUIRE(results.size() == 1);
@@ -626,9 +646,15 @@ TEST_CASE("context tendencies aggregate only complete matched passages",
     development.start_bar = 2;
     development.end_bar = 4;
     development.length_bars = 2;
-    db.works[1].analysis.formal_analysis.section_plan = {development, development};
-    db.works[1].analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {100, 2, 4, 100};
-    db.works[1].analysis.rhythmic_analysis.onset_density = {100, 1, 3, 100};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.formal_analysis.section_plan = {development, development};
+    });
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {100, 2, 4, 100};
+    });
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.rhythmic_analysis.onset_density = {100, 1, 3, 100};
+    });
     REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}));
     auto result = how_would_x_handle(db, ComposerProfileId{1}, "development section");
     REQUIRE(result);
@@ -641,17 +667,23 @@ TEST_CASE("context tendencies aggregate only complete matched passages",
           std::string::npos);
     CHECK(result->statistical_tendencies[0].supporting_examples_count == 2);
     // The identical annotated passages do not double the observed-bar denominator.
-    db.works[1].analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {100, 2};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {100, 2};
+    });
     result = how_would_x_handle(db, ComposerProfileId{1}, "development");
     REQUIRE(result);
     REQUIRE(result->statistical_tendencies.size() == 1);
     CHECK(result->statistical_tendencies[0].domain == "rhythmic");
-    db.works[1].analysis.rhythmic_analysis.onset_density = {100, -1, 3, 100};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.rhythmic_analysis.onset_density = {100, -1, 3, 100};
+    });
     result = how_would_x_handle(db, ComposerProfileId{1}, "development");
     REQUIRE(result);
     CHECK(result->statistical_tendencies.empty());
-    db.works[1].analysis.rhythmic_analysis.onset_density = {
-        100, std::numeric_limits<float>::infinity(), 3, 100};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.rhythmic_analysis.onset_density = {
+            100, std::numeric_limits<float>::infinity(), 3, 100};
+    });
     result = how_would_x_handle(db, ComposerProfileId{1}, "development");
     REQUIRE(result);
     CHECK(result->statistical_tendencies.empty());
@@ -665,7 +697,9 @@ TEST_CASE("a context query keeps only the signature examples inside its passages
     development.start_bar = 2;
     development.end_bar = 4;
     development.length_bars = 2;
-    db.works[1].analysis.formal_analysis.section_plan = {development};
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.formal_analysis.section_plan = {development};
+    });
     REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}));
     const auto pattern = [](std::uint64_t id, std::vector<std::uint32_t> bars) {
         SignaturePattern result;
@@ -888,10 +922,12 @@ TEST_CASE("analyze_evolution orders periods by year and finds every direction",
 TEST_CASE("get_formal_template follows the profile's proportion rules", "[corpus-ir][workflow]") {
     auto db = make_corpus();
     for (std::uint64_t id : {1, 2}) {
-        auto& formal = db.works[id].analysis.formal_analysis;
-        formal.form_type = FormClassification::Rondo;
-        formal.proportions = {{"Exposition", id == 1 ? 0.4f : 0.6f, 0.0f},
-                              {"Development", 0.2f, 0.0f}};
+        db.works[id].revise([&](IngestedWork& work) {
+            auto& formal = work.analysis.formal_analysis;
+            formal.form_type = FormClassification::Rondo;
+            formal.proportions = {{"Exposition", id == 1 ? 0.4f : 0.6f, 0.0f},
+                                  {"Development", 0.2f, 0.0f}};
+        });
     }
     auto r = get_formal_template(db, ComposerProfileId{1}, FormClassification::Rondo);
     REQUIRE(r.has_value());
@@ -906,7 +942,8 @@ TEST_CASE("get_formal_template follows the profile's proportion rules", "[corpus
     partial.method = "test";
     partial.observations = 1;
     partial.unavailable_fields = {"partial_bar_sections.proportions"};
-    db.works[2].analysis.evidence["formal"] = partial;
+    db.works[2].revise(
+        [&](IngestedWork& stored_work) { stored_work.analysis.evidence["formal"] = partial; });
     r = get_formal_template(db, ComposerProfileId{1}, FormClassification::Rondo);
     REQUIRE(r.has_value());
     CHECK(r->section_proportions.at("Exposition") == Catch::Approx(0.4f));
@@ -919,14 +956,46 @@ TEST_CASE("context query lists focused domains first", "[corpus-ir][workflow]") 
     coda.start_bar = 1;
     coda.end_bar = 3;
     coda.length_bars = 2;
-    auto& analysis = db.works[1].analysis;
-    analysis.formal_analysis.section_plan = {coda};
-    analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {1.0f, 2.0f};
-    analysis.rhythmic_analysis.onset_density = {4.0f, 6.0f};
+    db.works[1].revise([&](IngestedWork& work) {
+        work.analysis.formal_analysis.section_plan = {coda};
+        work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar = {1.0f, 2.0f};
+        work.analysis.rhythmic_analysis.onset_density = {4.0f, 6.0f};
+    });
     const auto plain = how_would_x_handle(db, ComposerProfileId{1}, "coda");
     REQUIRE(plain->statistical_tendencies.size() == 2);
     CHECK(plain->statistical_tendencies[0].domain == "harmonic");
     const auto focused = how_would_x_handle(db, ComposerProfileId{1}, "coda", {"rhythmic"});
     REQUIRE(focused->statistical_tendencies.size() == 2);
     CHECK(focused->statistical_tendencies[0].domain == "rhythmic");
+}
+
+TEST_CASE("sample size and confidence count distinct works", "[corpus-ir][workflow]") {
+    auto db = make_corpus();
+    const auto owned = db.composers[1].works.size();
+    REQUIRE(owned == 5);
+    const auto identify = [&](std::uint64_t id, const char* identifier) {
+        db.works[id].revise(
+            [&](IngestedWork& work) { work.metadata.work_identifier = identifier; });
+    };
+    REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}));
+    CHECK(db.composers[1].style_profile.sample_size == 5);
+    CHECK(db.composers[1].style_profile.confidence == Catch::Approx(0.5f));
+    const auto pooled = db.composers[1].style_profile.harmonic_profile;
+
+    // Three movements of one work given separately, and two works of their own.
+    for (std::uint64_t id : {1, 2, 3})
+        identify(id, "imslp:100");
+    REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}));
+    CHECK(db.composers[1].style_profile.sample_size == 3);
+    CHECK(db.composers[1].style_profile.confidence == Catch::Approx(1.0f - 1.0f / 1.6f));
+    // Every movement's analysis still enters the statistics.
+    CHECK(db.composers[1].style_profile.harmonic_profile == pooled);
+
+    PeriodProfile period;
+    period.label = "p";
+    period.works = {IngestedWorkId{1}, IngestedWorkId{2}, IngestedWorkId{4}};
+    REQUIRE(add_period_profile(db, ComposerProfileId{1}, period));
+    CHECK(db.composers[1].period_profiles[0].profile.sample_size == 2);
+    // The load check of freshness derives the same counts.
+    CHECK(style_profile_is_fresh(db, db.composers[1].works, db.composers[1].style_profile));
 }

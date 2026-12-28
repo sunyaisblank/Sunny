@@ -226,6 +226,11 @@ class ScoreExporter:
             identities = self._store(document, parts, changes)
             document["identity_reservations"] = identities
             workspace["namespace_history"]["scores"][0]["identities"] = identities
+            # Version 3 refuses an edited file; the same content is read as one document.
+            assert workspace.pop("works") == []
+            del workspace["digest"]
+            workspace["corpus"]["works"] = {}
+            workspace["version"] = 2
             self.process.main.write_text(json.dumps(workspace), encoding="utf-8")
             _call(client, "workspace_open", path=self.process.path)
             score = _call(client, "score_get_json", score_id=1)

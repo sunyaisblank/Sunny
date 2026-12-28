@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include <memory>
+#include <mutex>
 #include <sunny/core/corpus/types.hpp>
 #include <sunny/core/score/document.hpp>
 
@@ -45,6 +47,76 @@ struct IngestedWork {
     WorkAnalysis analysis;
     bool analysis_complete = false;
     std::optional<Score> score;
+};
+
+// =============================================================================
+// Stored work
+// =============================================================================
+
+/** The text a work value is stored as, and the SHA-256 of that text. */
+struct WorkRecord {
+    std::string text;
+    std::string sha256;
+};
+
+/**
+ * One ingested work of a corpus, held as an immutable shared value.
+ *
+ * Reading is by const access only. revise() copies the work, changes the copy
+ * and holds it as a new value, so a record kept beside a value cannot outlive a
+ * change to it. Copies of a StoredWork share one value; revising one leaves the
+ * others unchanged.
+ */
+class StoredWork {
+  public:
+    StoredWork() : StoredWork(IngestedWork{}) {}
+    StoredWork(IngestedWork work) : value_(std::make_shared<const Value>(std::move(work))) {}
+    // Moves copy, so that no StoredWork is ever without a value.
+    StoredWork(const StoredWork&) = default;
+    StoredWork& operator=(const StoredWork&) = default;
+
+    /** A value read from the record that stores it. The caller has decoded
+     * `work` from `record.text`. */
+    [[nodiscard]] static StoredWork decoded(IngestedWork work, WorkRecord record) {
+        StoredWork stored{std::move(work)};
+        stored.value_->record = std::make_shared<const WorkRecord>(std::move(record));
+        return stored;
+    }
+
+    [[nodiscard]] const IngestedWork& operator*() const noexcept { return value_->work; }
+    [[nodiscard]] const IngestedWork* operator->() const noexcept { return &value_->work; }
+    operator const IngestedWork&() const noexcept { return value_->work; }
+
+    template <class Change> void revise(Change&& change) {
+        IngestedWork next = value_->work;
+        std::forward<Change>(change)(next);
+        value_ = std::make_shared<const Value>(std::move(next));
+    }
+
+    /** The record of this value, made by `encode` the first time it is asked for.
+     * One encoding is kept per value: the workspace record. */
+    template <class Encode>
+    [[nodiscard]] std::shared_ptr<const WorkRecord> record(Encode&& encode) const {
+        if (auto kept = kept_record()) return kept;
+        auto made = std::make_shared<const WorkRecord>(std::forward<Encode>(encode)(value_->work));
+        const std::lock_guard lock(value_->mutex);
+        if (!value_->record) value_->record = std::move(made);
+        return value_->record;
+    }
+
+    [[nodiscard]] std::shared_ptr<const WorkRecord> kept_record() const {
+        const std::lock_guard lock(value_->mutex);
+        return value_->record;
+    }
+
+  private:
+    struct Value {
+        explicit Value(IngestedWork initial) : work(std::move(initial)) {}
+        const IngestedWork work;
+        mutable std::mutex mutex;
+        mutable std::shared_ptr<const WorkRecord> record;
+    };
+    std::shared_ptr<const Value> value_;
 };
 
 // =============================================================================
@@ -92,7 +164,7 @@ struct EvolutionaryAnalysis {
 
 struct CorpusDatabase {
     std::map<std::uint64_t, ComposerProfile> composers;
-    std::map<std::uint64_t, IngestedWork> works;
+    std::map<std::uint64_t, StoredWork> works;
 };
 
 } // namespace sunny::core

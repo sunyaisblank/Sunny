@@ -553,7 +553,7 @@ later changes in Live, so reconcile before writing again.
 | Stored contract | Current supported reader/publication |
 |---|---|
 | Production configuration | Schema 1; explicit legacy-environment migration into a new file |
-| Authored workspace | Reads versions 1/2; saves version 2 |
+| Authored workspace | Reads versions 1–3; saves version 3 |
 | Realization ledger | Reads schemas 1/2/3/4; publishes schema 4 |
 | Bridge / target snapshot | Protocol 47 / schema 36; paired build required |
 | Managed installer and Confirm report | Independent schema 1 contracts |

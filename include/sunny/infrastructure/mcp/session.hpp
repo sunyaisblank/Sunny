@@ -136,6 +136,10 @@ struct NativeRealizationSession {
     bool namespace_is_new = true;
     bool namespace_saved_durably = false;
     std::optional<std::string> workspace_path;
+    /** Identity of the last workspace bytes this session validated or wrote.
+     * A save keeps the previous file as the backup without decoding it again
+     * only when the file still has this identity. */
+    std::string verified_workspace;
     std::shared_ptr<RealizationStore> store;
     std::optional<std::string> history_error;
 };

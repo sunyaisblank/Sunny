@@ -516,9 +516,13 @@ TEST_CASE("C15 rejects stale composer and period aggregates but ignores explicit
     WorkMetadata metadata;
     metadata.source_format = "manual";
     db.works[1] = create_ingested_work(IngestedWorkId{1}, metadata);
-    db.works[1].analysis_complete = true;
-    db.works[1].analysis.harmonic_analysis.chord_vocabulary = {{"I", 4}};
-    db.works[1].analysis.harmonic_analysis.harmonic_rhythm.mean_rate = 2.0f;
+    db.works[1].revise([&](IngestedWork& stored_work) { stored_work.analysis_complete = true; });
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.chord_vocabulary = {{"I", 4}};
+    });
+    db.works[1].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.mean_rate = 2.0f;
+    });
     REQUIRE(assign_work_to_composer(db, IngestedWorkId{1}, ComposerProfileId{1}).has_value());
 
     SignaturePattern detected;
@@ -620,7 +624,8 @@ TEST_CASE("C14 rejects each period reference that disagrees on its own",
         stored.year_end = 1790;
     }
     SECTION("the work names another period") {
-        db.works[1].metadata.period = "Late";
+        db.works[1].revise(
+            [&](IngestedWork& stored_work) { stored_work.metadata.period = "Late"; });
     }
     SECTION("the period leaves out its work") {
         stored.works.clear();
