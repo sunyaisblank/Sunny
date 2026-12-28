@@ -569,6 +569,21 @@ def independent_notes(config, log, state, revised, retained_ids=None):
     return ids
 
 
+def require_retained_identity(config, log, state):
+    """Require the selected native objects to be those retained before the revision."""
+    proof = diagnostic(
+        config,
+        log,
+        {
+            "op": "compare_retained",
+            "key": "initial",
+            "track_names": list(state["track_tags"].values()),
+        },
+    )
+    if not proof["same_selected_count"] or not all(all(row.values()) for row in proof["proof"]):
+        raise AssertionError("Native object/parameter identity changed across ordinary revision")
+
+
 def independent_physical(config, log, state):
     """Compare actual native controls against the selected physical expectations."""
     capture = diagnostic(
@@ -1013,6 +1028,7 @@ def main():
                 )
                 actual_capture = independent_physical(config, log, state)
                 if state["revised"]:
+                    require_retained_identity(config, log, state)
                     state["final_native_ids"] = actual_ids
                     state["saved_native_capture"] = actual_capture
                 else:
@@ -1063,21 +1079,7 @@ def main():
                 state["final_native_ids"] = independent_notes(
                     config, log, state, True, state["initial_native_ids"]
                 )
-                proof = diagnostic(
-                    config,
-                    log,
-                    {
-                        "op": "compare_retained",
-                        "key": "initial",
-                        "track_names": list(state["track_tags"].values()),
-                    },
-                )
-                if not proof["same_selected_count"] or not all(
-                    all(row.values()) for row in proof["proof"]
-                ):
-                    raise AssertionError(
-                        "Native object/parameter identity changed across ordinary revision"
-                    )
+                require_retained_identity(config, log, state)
                 independent_physical(config, log, state)
                 state["saved_native_capture"] = diagnostic(
                     config,

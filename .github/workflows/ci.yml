@@ -239,6 +239,19 @@ jobs:
           SUNNY_RELEASE_VOLUME_TESTS: '1'
         run: python -m pytest tests/python/test_release_volume_lifecycle.py -v --tb=short
 
+      - name: Released container and bridge, and doctor cleanup against the real daemon
+        env:
+          SUNNY_RELEASE_PROTOCOL_TESTS: '1'
+          SUNNY_DOCTOR_DOCKER_TESTS: '1'
+          SUNNY_RELEASE_PROTOCOL_DIRECTORY: ${{ runner.temp }}/sunny-ci-release
+        run: |
+          docker pull busybox:1.36
+          SUNNY_RELEASE_PROTOCOL_IMAGE="$SUNNY_RELEASE_VOLUME_IMAGE" \
+          SUNNY_RELEASE_PROTOCOL_MANIFEST_SHA256="$SUNNY_CI_RELEASE_SHA256" \
+          PYTHONPATH=remote_script:python \
+          python -m pytest tests/python/test_release_protocol.py \
+            tests/python/test_doctor_cleanup.py -v --tb=short
+
       - name: Managed native authoring and recovery through the container
         run: |
           SUNNY_TEST_BRIDGE_BIND_HOST=0.0.0.0 \

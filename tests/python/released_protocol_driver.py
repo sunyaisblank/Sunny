@@ -77,12 +77,23 @@ def main():
             assert time.monotonic() < end, "Exported bridge startup timed out"
             time.sleep(0.01)
         assert surface._server.bound_port == port
+        # Docker Desktop routes host.docker.internal to the host's loopback. A
+        # native engine does not, so there the container shares the host network.
+        engine = subprocess.check_output(
+            ["docker", "info", "--format", "{{.OperatingSystem}}"], text=True, timeout=10
+        )
+        network = (
+            []
+            if "Docker Desktop" in engine
+            else ["--network", "host", "--add-host", "host.docker.internal:127.0.0.1"]
+        )
         command = [
             "docker",
             "run",
             "-i",
             "--rm",
             "--pull=never",
+            *network,
             "--name",
             args.container,
             "--label",
