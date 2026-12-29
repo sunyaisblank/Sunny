@@ -2099,9 +2099,10 @@ evaluate_project_ableton_postconditions(const ProjectView& project,
 
 AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploymentPlan& plan,
                                                            const ProjectView& project,
-                                                           LomTransport& transport) {
+                                                           LomTransport& transport,
+                                                           bool may_pause) {
     AbletonProjectDeploymentAttempt attempt;
-    if (plan.consumed) {
+    if (plan.consumed && !plan.in_progress) {
         attempt.status = AbletonProjectDeploymentStatus::PlanConsumed;
         attempt.error = ErrorCode::ProjectPlanConsumed;
         return attempt;
@@ -2116,6 +2117,7 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
         output_routing_binding_state != plan.output_routing_binding_state) {
         attempt.status = AbletonProjectDeploymentStatus::ProjectChanged;
         attempt.error = ErrorCode::ProjectPlanProjectChanged;
+        attempt.progress = transport.suspended_legacy_workflow();
         return attempt;
     }
 
@@ -2139,8 +2141,21 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
         attempt.error = ErrorCode::ProtocolError;
         return attempt;
     }
-    auto activation = transport.activate_legacy_workflow(recipe);
-    if (!activation) {
+    if (plan.in_progress) {
+        attempt.progress = transport.suspended_legacy_workflow();
+        if (const auto resumed = transport.resume_legacy_workflow(); !resumed) {
+            plan.in_progress = !resumed.error().ended;
+            attempt.refusal = resumed.error().message;
+            if (plan.in_progress)
+                attempt.status = AbletonProjectDeploymentStatus::InProgress;
+            else
+                attempt.error = ErrorCode::ProjectPlanTargetChanged;
+            return attempt;
+        }
+        plan.in_progress = false;
+    } else if (auto activation = transport.activate_legacy_workflow(recipe); activation) {
+        if (may_pause) transport.allow_legacy_pause();
+    } else {
         static_cast<void>(transport.finish_legacy_workflow(false));
         attempt.error = ErrorCode::ProtocolError;
         attempt.refusal = activation.error();
@@ -2215,6 +2230,18 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
     } else if (attempt.status == AbletonProjectDeploymentStatus::Completed) {
         attempt.status = AbletonProjectDeploymentStatus::PostSnapshotUnavailable;
         attempt.error = after.error();
+    }
+    if (transport.legacy_workflow_paused()) {
+        if (auto progress = transport.suspend_legacy_workflow()) {
+            finish.active = false;
+            plan.in_progress = true;
+            AbletonProjectDeploymentAttempt paused;
+            paused.status = AbletonProjectDeploymentStatus::InProgress;
+            paused.progress = std::move(*progress);
+            return paused;
+        }
+        attempt.status = AbletonProjectDeploymentStatus::ApplyFailed;
+        attempt.error = ErrorCode::ProtocolError;
     }
     finish.active = false;
     auto finalized = transport.finish_legacy_workflow(attempt.status ==

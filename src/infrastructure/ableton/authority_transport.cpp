@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <sunny/infrastructure/ableton/authority_transport.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
@@ -36,6 +37,25 @@ std::optional<std::uint32_t> count(const LomResponse& r) {
         return std::nullopt;
     return v.get<std::uint32_t>();
 }
+/// Bound of the replies that a pausable workflow keeps, as JSON text. A deployment of 40 Parts
+/// with 20,000 notes needs a third of it.
+constexpr std::size_t MAX_RETAINED_REPLY_BYTES = 64U * 1024U * 1024U;
+struct Answered {
+    std::string request; // digest
+    LomResponse response;
+};
+std::string request_digest(const LomRequest& request) {
+    auto digest = managed_detail::managed_digest(legacy_command(request));
+    if (!digest) throw std::runtime_error("Request exceeds the digest limit");
+    return *digest;
+}
+std::size_t reply_size(const LomResponse& r) {
+    std::size_t size = 0;
+    if (r.value)
+        size += std::visit([](const auto& value) { return json(value).dump().size(); }, *r.value);
+    if (r.legacy_receipt) size += legacy_receipt_to_json(*r.legacy_receipt).dump().size();
+    return size;
+}
 } // namespace
 struct AuthorityLomTransport::Impl {
     struct State {
@@ -45,18 +65,59 @@ struct AuthorityLomTransport::Impl {
         std::weak_ptr<RealizationStore> store;
         std::optional<std::string> workspace_namespace;
         std::string workflow;
+        // Acknowledgement of the last command, published with the next fence or the final state.
+        std::optional<LegacyOperationReceipt> evidence;
         std::size_t next = 0;
         bool poisoned = false;
+        // Of a workflow that may pause: every reply so far, and how many of them the caller has
+        // received in this MCP request.
+        bool pausable = false;
+        bool paused = false;
+        bool advanced = false; // sent a new request in this MCP request
+        std::vector<Answered> answered;
+        std::size_t delivered = 0;
+        std::size_t retained_bytes = 0;
     };
     LomTransport& physical;
     StoreProvider provider;
     NamespaceProvider ns;
     std::map<std::weak_ptr<RequestControl>, State, std::owner_less<std::weak_ptr<RequestControl>>>
         requests;
+    std::optional<State> suspended;
+    // The same MCP request without its cancellation. Cancelling a started exchange would drop the
+    // connection that Live's half of the workflow belongs to, and leave the step uncertain.
+    std::shared_ptr<RequestControl> uninterrupted;
+    std::shared_ptr<RequestControl> original;
+    /// Runs one exchange of a pausable workflow to its reply.
+    class Uninterrupted {
+      public:
+        Uninterrupted(Impl& impl, const State& state) : impl_(impl) {
+            const auto control = current_request_control();
+            if (!state.pausable || !control) return;
+            impl_.original = control;
+            impl_.uninterrupted = std::make_shared<RequestControl>(control->identity,
+                                                                   control->method,
+                                                                   control->deadline,
+                                                                   control->native_origin,
+                                                                   control->tool_name);
+            scope_.emplace(impl_.uninterrupted);
+        }
+        ~Uninterrupted() {
+            impl_.uninterrupted.reset();
+            impl_.original.reset();
+        }
+        Uninterrupted(const Uninterrupted&) = delete;
+        Uninterrupted& operator=(const Uninterrupted&) = delete;
+
+      private:
+        Impl& impl_;
+        std::optional<RequestControlScope> scope_;
+    };
     Impl(LomTransport& p, StoreProvider s, NamespaceProvider n)
         : physical(p), provider(std::move(s)), ns(std::move(n)) {}
     State& state() {
         auto control = current_request_control();
+        if (control && control == uninterrupted) control = original;
         if (!control)
             throw std::runtime_error("Native authority requires a current admitted MCP request");
         for (auto it = requests.begin(); it != requests.end();) {
@@ -95,9 +156,48 @@ struct AuthorityLomTransport::Impl {
                         s.epoch->document_token != context->document_token))
             throw std::runtime_error("Original native document epoch changed within the request");
         s.epoch = *context;
+        forget_other_epoch(*context);
         return *context;
     }
-    bool scope_ready(const json& reply, const LegacyPlanningAuthority& a) {
+    [[nodiscard]] const State* find_state() const {
+        const auto control = current_request_control();
+        const auto found = control ? requests.find(control) : requests.end();
+        return found == requests.end() ? nullptr : &found->second;
+    }
+    static LegacyWorkflowProgress progress(const State& s) {
+        return {s.workflow, s.next, s.recipe ? s.recipe->commands.size() : 0};
+    }
+    void release() {
+        if (!suspended) return;
+        const State ended = std::move(*suspended);
+        suspended.reset();
+        // Closes this process's copy; the durable record stays unresolved.
+        if (const auto store = ended.store.lock())
+            static_cast<void>(store->finalize_legacy_workflow(ended.workflow, false));
+        if (ended.authority && physical.is_connected())
+            static_cast<void>(physical.send(LomProtocol::call_method(
+                LomPaths::song(), "sunny_legacy_finish", {ended.authority->scope})));
+    }
+    /// Live was restarted or shows another Set, so the suspended workflow cannot continue.
+    void forget_other_epoch(const ManagedBridgeContext& context) {
+        if (suspended && suspended->epoch &&
+            (suspended->epoch->bridge_instance != context.bridge_instance ||
+             suspended->epoch->document_token != context.document_token))
+            release();
+    }
+    /// How many more operations Live retains before it restarts or opens another Set. Empty from
+    /// a Remote Script that does not say.
+    static std::optional<std::size_t> take_operations_left(json& reply) {
+        const auto found = reply.find("operations_left");
+        if (found == reply.end()) return std::nullopt;
+        if (!found->is_number_unsigned()) throw std::runtime_error("Malformed operation capacity");
+        const auto left = found->get<std::size_t>();
+        reply.erase(found);
+        return left;
+    }
+    static bool scope_ready(const json& reply,
+                            const LegacyPlanningAuthority& a,
+                            const json& workflow_id = nullptr) {
         if (!exact(reply,
                    {"schema_version",
                     "bridge_instance",
@@ -114,7 +214,7 @@ struct AuthorityLomTransport::Impl {
             return false;
         for (const auto& [key, value] : a.scope.items())
             if (reply.at(key) != value) return false;
-        return reply.at("workflow_id").is_null();
+        return reply.at("workflow_id") == workflow_id;
     }
 };
 AuthorityLomTransport::AuthorityLomTransport(LomTransport& p, StoreProvider s, NamespaceProvider n)
@@ -145,6 +245,7 @@ Result<std::optional<LegacyPlanningAuthority>> AuthorityLomTransport::capture_le
         auto reply = payload(impl_->physical.send(
             LomProtocol::call_method(LomPaths::song(), "sunny_legacy_scope", {request})));
         if (!reply) throw std::runtime_error("Original native graph capture unavailable");
+        static_cast<void>(Impl::take_operations_left(*reply));
         auto candidate = request;
         candidate["scope_id"] = reply->value("scope_id", json{});
         LegacyPlanningAuthority a{candidate, 0, impl_->ns()};
@@ -178,8 +279,14 @@ AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflowRecipe& reci
         if (const auto refusal = store->native_write_refusal()) throw std::runtime_error(*refusal);
         auto reply = payload(impl_->physical.send(LomProtocol::call_method(
             LomPaths::song(), "sunny_legacy_scope", {recipe.authority.scope})));
+        const auto left = reply ? Impl::take_operations_left(*reply) : std::nullopt;
         if (!reply || !impl_->scope_ready(*reply, recipe.authority))
             throw std::runtime_error("Original planning graph or before-state changed");
+        if (left && *left < recipe.commands.size())
+            throw std::runtime_error("This needs " + std::to_string(recipe.commands.size()) +
+                                     " writes, and Live has room for " + std::to_string(*left) +
+                                     " more until it restarts. Nothing was written. Save the Set, "
+                                     "restart Live, open the Set and try again");
         auto id = store->new_attempt_id();
         if (!id) throw std::runtime_error(id.error().message);
         const auto fence = store->fence_legacy_workflow(*id, recipe);
@@ -205,26 +312,135 @@ Result<void> AuthorityLomTransport::finish_legacy_workflow(bool completed) {
                 completed && !s.poisoned && s.recipe && s.next == s.recipe->commands.size();
             auto store = s.store.lock();
             if (!store) throw std::runtime_error("Original workflow store lifetime ended");
-            const auto finalized = store->finalize_legacy_workflow(s.workflow, all);
+            const auto finalized = store->finalize_legacy_workflow(s.workflow, all, {}, s.evidence);
             ok = finalized.has_value();
         }
         if (s.authority) {
+            const Impl::Uninterrupted exchange(*impl_, s);
             // A finite physical exchange only; failure never replays any effect.
             static_cast<void>(impl_->physical.send(LomProtocol::call_method(
                 LomPaths::song(), "sunny_legacy_finish", {s.authority->scope})));
         }
-        s.authority.reset();
-        s.recipe.reset();
-        s.store.reset();
-        s.workflow.clear();
-        s.next = 0;
-        s.poisoned = false;
+        Impl::State idle;
+        idle.epoch = s.epoch;
+        idle.workspace_namespace = s.workspace_namespace;
+        s = std::move(idle);
         return ok ? Result<void>{} : std::unexpected(ErrorCode::ProtocolError);
     } catch (...) {
         return std::unexpected(ErrorCode::ProtocolError);
     }
 }
+void AuthorityLomTransport::allow_legacy_pause() {
+    if (records_without_execution()) return;
+    auto& s = impl_->state();
+    s.pausable = !s.workflow.empty();
+}
+bool AuthorityLomTransport::legacy_workflow_paused() const {
+    const auto* s = impl_->find_state();
+    return s && s->paused;
+}
+Result<LegacyWorkflowProgress> AuthorityLomTransport::suspend_legacy_workflow() {
+    try {
+        auto& s = impl_->state();
+        const auto store = s.store.lock();
+        if (!s.paused || s.poisoned || !store || impl_->suspended)
+            return std::unexpected(ErrorCode::ProtocolError);
+        if (s.evidence) {
+            if (!store->append_legacy_evidence(s.workflow, *s.evidence))
+                return std::unexpected(ErrorCode::ProtocolError);
+            s.evidence.reset();
+        }
+        impl_->suspended = std::move(s);
+        s = {};
+        return Impl::progress(*impl_->suspended);
+    } catch (...) {
+        return std::unexpected(ErrorCode::ProtocolError);
+    }
+}
+std::expected<void, LegacyResumeRefusal> AuthorityLomTransport::resume_legacy_workflow() {
+    const auto ended = [&](const std::string& reason) {
+        impl_->release();
+        return std::unexpected(LegacyResumeRefusal{reason, true});
+    };
+    if (!impl_->suspended) return ended("The deployment is no longer retained");
+    try {
+        impl_->admission();
+        auto& held = *impl_->suspended;
+        const auto store = held.store.lock();
+        if (!store || impl_->ns() != held.workspace_namespace)
+            return ended("Another workspace was opened after the deployment paused");
+        const auto context = managed_bridge_context(impl_->physical);
+        if (!context) return std::unexpected(LegacyResumeRefusal{"Live did not answer"});
+        impl_->forget_other_epoch(*context);
+        if (!impl_->suspended)
+            return ended("Live was restarted or shows another Set than the deployment started in");
+        const auto response = impl_->physical.send(LomProtocol::call_method(
+            LomPaths::song(), "sunny_legacy_scope", {held.authority->scope}));
+        auto reply = payload(response);
+        if (!reply) return std::unexpected(LegacyResumeRefusal{"Live did not answer"});
+        static_cast<void>(Impl::take_operations_left(*reply));
+        if (!Impl::scope_ready(*reply, *held.authority, held.workflow)) {
+            const auto reason = reply->value("error", json{});
+            return ended("Live's Set is no longer as the deployment left it" +
+                         (reason.is_string() ? ": " + reason.get<std::string>() : std::string{}));
+        }
+        auto& s = impl_->state();
+        s = std::move(held);
+        impl_->suspended.reset();
+        s.paused = s.advanced = false;
+        s.delivered = 0;
+        return {};
+    } catch (const std::exception& e) {
+        return std::unexpected(LegacyResumeRefusal{e.what()});
+    }
+}
+std::optional<LegacyWorkflowProgress> AuthorityLomTransport::suspended_legacy_workflow() const {
+    if (!impl_->suspended) return std::nullopt;
+    return Impl::progress(*impl_->suspended);
+}
+void AuthorityLomTransport::release_legacy_workflow() {
+    impl_->release();
+}
 LomResponse AuthorityLomTransport::send(const LomRequest& request) {
+    const auto* found = impl_->find_state();
+    if (!found || !found->pausable) return perform(request);
+    try {
+        auto& s = impl_->state();
+        const auto digest = request_digest(request);
+        if (s.delivered < s.answered.size()) {
+            const auto& earlier = s.answered[s.delivered];
+            if (earlier.request != digest) {
+                s.poisoned = true;
+                return decline("The continued deployment differs from its earlier part");
+            }
+            ++s.delivered;
+            return earlier.response;
+        }
+        const auto control = current_request_control();
+        s.paused = s.paused || native_request_revoked() ||
+                   (s.advanced && control->deployment_slice_over());
+        if (s.paused) return decline("The deployment is paused");
+        if (s.retained_bytes > MAX_RETAINED_REPLY_BYTES) {
+            s.poisoned = true;
+            return decline("The replies of this deployment exceed their retained size limit");
+        }
+        s.advanced = true;
+        LomResponse response;
+        {
+            const Impl::Uninterrupted exchange(*impl_, s);
+            response = perform(request);
+        }
+        if (response.success) {
+            s.retained_bytes += reply_size(response);
+            s.answered.push_back({digest, response});
+            ++s.delivered;
+        }
+        return response;
+    } catch (const std::exception& e) {
+        return decline(e.what());
+    }
+}
+LomResponse AuthorityLomTransport::perform(const LomRequest& request) {
     if (records_without_execution()) return impl_->physical.send(request);
     if (!LomProtocol::validate_request(request))
         return decline("Request outside the closed Sunny command algebra");
@@ -261,6 +477,7 @@ LomResponse AuthorityLomTransport::send(const LomRequest& request) {
                                     s.epoch->document_token != candidate.document_token))
                         return decline("Original native epoch changed within request");
                     s.epoch = candidate;
+                    impl_->forget_other_epoch(candidate);
                 }
                 return response;
             }
@@ -328,11 +545,14 @@ LomResponse AuthorityLomTransport::send(const LomRequest& request) {
         auto prepared = prepare_legacy_operation(
             *s.authority, s.workflow, *id, static_cast<std::uint32_t>(s.next + 1), request);
         if (!prepared) return decline("Legacy immutable preparation failed");
-        auto fence = store->fence_legacy_child(s.workflow, *prepared);
+        auto fence = store->fence_legacy_child(s.workflow, *prepared, {}, s.evidence);
         if (!fence) {
             s.poisoned = true;
+            if (s.evidence && store->append_legacy_evidence(s.workflow, *s.evidence))
+                s.evidence.reset();
             return decline(fence.error().message);
         }
+        s.evidence.reset();
         auto permit = fence->take_prepared();
         if (!permit) {
             s.poisoned = true;
@@ -351,7 +571,11 @@ LomResponse AuthorityLomTransport::send(const LomRequest& request) {
             receipt.delivery = LomDeliveryState::SentWithoutValidResponse;
             receipt.error = e.what();
         }
-        const auto appended = store->append_legacy_evidence(s.workflow, receipt);
+        RealizationStoreResult<void> appended;
+        if (receipt.outcome == LegacyOperationOutcome::Acknowledged)
+            s.evidence = receipt;
+        else
+            appended = store->append_legacy_evidence(s.workflow, receipt);
         LomResponse response;
         response.delivery = receipt.delivery;
         response.error = receipt.error;

@@ -68,6 +68,9 @@ logger = logging.getLogger("sunny.remote_script")
 LOM_REQUEST_TIMEOUT_SECONDS = 10.0
 # After this long in one tick no further request starts on Live's main thread.
 TICK_SECONDS = 0.05
+# The same limit while a workflow is open. Its steps follow each other at once, and each
+# verifies the whole Set, which takes longer than TICK_SECONDS in a large one.
+WORKFLOW_TICK_SECONDS = 0.1
 
 
 def _server_configuration() -> tuple[str, int]:
@@ -295,13 +298,16 @@ class SunnyControlSurface(ControlSurface):
         server = getattr(self, "_server", None)
         if server is None:
             return
-        deadline = time.monotonic() + TICK_SECONDS
+        registry = getattr(self, "_managed_registry", None)
+        started = time.monotonic()
         served = False
         while self._end_continuation is None:
-            server.share_interpreter(lambda: bool(self._pending_requests), served)
+            workflow = served and registry is not None and registry.workflow_open
+            server.share_interpreter(lambda: bool(self._pending_requests), served, workflow)
             with self._request_lock:
                 run = next(iter(self._pending_requests.values()), None)
-            if run is None or time.monotonic() >= deadline:
+            limit = WORKFLOW_TICK_SECONDS if workflow else TICK_SECONDS
+            if run is None or time.monotonic() - started >= limit:
                 return
             run()
             served = True

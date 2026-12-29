@@ -98,9 +98,19 @@ struct StoredProjectDeploymentPlan {
     std::optional<formats::AbletonProjectDeploymentPlan> plan;
 };
 
+/** The one project deployment that only a repeat of its own tool call may continue. */
+struct RetainedProjectDeployment {
+    std::string tool;
+    nlohmann::json arguments;
+    formats::AbletonProjectDeploymentPlan plan;
+    /// The answer of a completed deployment whose request was cancelled before it could be sent.
+    std::optional<nlohmann::json> answer;
+};
+
 struct ProjectDeploymentSession {
     std::map<std::uint64_t, StoredProjectDeploymentPlan> plans;
     std::uint64_t next_plan_id = 1;
+    std::optional<RetainedProjectDeployment> retained;
 };
 
 /** Retired local identities and publication floors survive absence from active stores. */

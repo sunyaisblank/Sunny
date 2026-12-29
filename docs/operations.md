@@ -567,6 +567,46 @@ stop Sunny and copy the whole folder: the workspace, `.bak`, the hidden lock fil
 32-character namespace folder. Restore it to the same path. A restored older ledger does not undo
 later changes in Live, so reconcile before writing again.
 
+### Project deployments that take several calls
+
+Every deployed Part needs about 27 separate, verified writes in Live, so a large project does not
+fit in one MCP request. `project_compile_to_ableton` and `project_apply_ableton_plan` stop between
+two writes 45 seconds after their call was admitted and answer with `success: false`,
+`state: "in_progress"`, `continue_with_same_call: true` and the number of written steps. Make the
+same call with the same arguments again, until the answer has `success: true`. Only that answer
+means that everything is written and verified. A smaller project answers `success: true` at once.
+
+Cancelling the call has the same effect as the 45 seconds: the write under way ends, no other one
+starts, and the same call continues. If the answer of one call is lost, make the call again. If
+the client gave up on the very last answer without cancelling the call, look at the Set first:
+once a deployment is complete, the same call starts a new one.
+
+Do not edit the Set until the deployment is complete. Each call first compares the Set with what
+the previous one left. After an edit of a Track, Clip, note, route or value, or after a lost
+connection, a restart of Live or another Set, the deployment ends: nothing more is written, and the
+Set stays partly written. A changed project is different: Sunny waits, so undo that change in the
+project and make the call again.
+
+Only one deployment can be in progress. Until it is complete, other calls that write to Live are
+refused. To give it up, close its workflow with `legacy_ableton_dispose`.
+
+A deployment also ends when Sunny stops or crashes. It is never continued then, because a new
+process has no authority over the objects that the old one created. The Set is partly written. The
+next call that writes names the workflow and how many steps were sent. Then:
+
+1. If the last step has no result, query it with `legacy_ableton_reconcile`.
+2. Look at the Set in Live. Keep the Tracks that the deployment made, or delete them.
+3. Close the workflow with `legacy_ableton_dispose`.
+4. Deploy again if you want the whole project. This creates new Tracks and does not complete the
+   existing ones.
+
+Live keeps a record of every write until it restarts, and has room for 4,096. A deployment that
+does not fit in what is left is refused before its first write. Save the Set, restart Live and open
+the Set again.
+
+Sunny publishes one durable record before each write to Live. It holds the result of the write
+before and the announcement of the next one.
+
 ### Schema migration and rollback
 
 | Stored contract | Current supported reader/publication |

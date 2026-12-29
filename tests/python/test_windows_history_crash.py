@@ -16,7 +16,8 @@ if os.name != "nt":
     pytest.skip("Windows durable-call boundaries", allow_module_level=True)
 
 from ledger_records import read_ledger
-from test_live_end_to_end import _McpClient, _sunny_mcp_binary
+from test_deployment_slices import COMPILE, Project, Steps, client_port, ledger
+from test_live_end_to_end import _McpClient, _sunny_mcp_binary, bridge  # noqa: F401
 from test_mcp_realization_workflow import NativeWorkflow, _author, _ok, _realize, _revision
 from windows_boundaries import Boundaries, Substitutions
 
@@ -236,6 +237,79 @@ def test_process_death_while_reopening_and_reconciling_never_repeats_the_dispatc
     else:
         pytest.fail("The recovery sequence did not finish")
     assert ("rename", "ledger") in killed and ("flush", "workspace.json") in killed
+
+
+@pytest.mark.parametrize("index", range(3 * len(LEDGER_COMMIT) + 1))
+def test_process_death_at_each_boundary_of_a_deployment_keeps_every_sent_step(
+    bridge,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    index,
+):
+    """One durable write holds a step's evidence and the next fence; neither exists alone.
+
+    The first write fences the workflow, the second its first step, the third holds the
+    evidence of that step and the fence of the second one.
+    """
+    live, client = bridge
+    steps = Steps(monkeypatch, client)
+    project = Project(client, parts=1, bars=1)
+    workspace = str(tmp_path / "workspace.json")
+    _ok(client, "workspace_save", path=workspace)
+    boundaries = Boundaries(client._process.pid, tmp_path, lambda boundary: None, index)
+    with pytest.raises((AssertionError, OSError)):
+        client.call(COMPILE, **project.arguments)
+    with contextlib.suppress(OSError):
+        client._process.stdin.close()
+    boundaries.join()
+    assert boundaries.killed is not None
+    commit, call = divmod(index, len(LEDGER_COMMIT))
+    assert literal(boundaries.killed) == LEDGER_COMMIT[call]
+    sent = list(steps.operations)
+    assert len(sent) == max(0, commit - 1)
+
+    for orphan in tmp_path.glob("*/.ledger-tmp-*"):
+        orphan.unlink()  # The documented operator step.
+    workflows = ledger(tmp_path)["legacy_workflows"]
+    children = workflows[0]["children"] if workflows else []
+    fenced = [child["prepared"]["intent"]["operation_id"] for child in children]
+    assert fenced[: len(sent)] == sent, "A step was sent without its fence"
+    assert len(fenced) <= len(sent) + 1
+    for child, follower in zip(children, children[1:]):
+        assert child["evidence"][-1]["outcome"] == "acknowledged", follower
+
+    restarted = _McpClient(_sunny_mcp_binary(), client_port(steps))
+    try:
+        _ok(restarted, "workspace_open", path=workspace)
+        while restarted.call("doctor_ableton").get("read_only_ready") is not True:
+            pass
+        namespace = ledger(tmp_path)["workspace_namespace"]
+        for operation in fenced:
+            settled = _ok(
+                restarted,
+                "legacy_ableton_reconcile",
+                workspace_namespace=namespace,
+                workflow_id=workflows[0]["workflow_id"],
+                operation_id=operation,
+            )
+            expected = "acknowledged" if operation in sent else "unknown_operation"
+            assert settled["receipt"]["outcome"] == expected, settled
+            assert settled["history_saved"] is True, settled
+        assert steps.operations == sent, "Reconciliation sends nothing"
+        if workflows:
+            refused = restarted.call(COMPILE, **project.arguments)
+            assert refused["success"] is False and steps.operations == sent, refused
+            disposed = restarted.call(
+                "legacy_ableton_dispose",
+                workspace_namespace=namespace,
+                workflow_id=workflows[0]["workflow_id"],
+                retained_state="Inspected",
+            )
+            assert disposed["success"] is True, disposed
+        assert restarted.call(COMPILE, **project.arguments)["success"] is True
+        project.check(live.song.tracks[: len(project.names)])
+    finally:
+        restarted.close()
 
 
 def test_a_second_process_cannot_write_history_shared_by_a_copied_workspace(tmp_path, monkeypatch):

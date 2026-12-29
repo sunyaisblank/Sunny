@@ -56,6 +56,7 @@ constexpr unsigned item_depth = member_depth + 1;
 constexpr unsigned child_depth = item_depth;
 constexpr unsigned child_member_depth = child_depth + 1;
 constexpr unsigned child_item_depth = child_member_depth + 1;
+constexpr unsigned child_level = child_depth - record_depth;
 
 [[noreturn]] void deny(const std::string& message) {
     throw std::runtime_error(message);
@@ -236,10 +237,55 @@ bool child_no_effect(const LegacyStoredChild& c) {
     });
     return definite && !effect;
 }
-void validate_workflow(const LegacyStoredWorkflow& w, const std::string& ns) {
-    if (!hex(w.workflow_id, 32) || !legacy_recipe_from_json(legacy_recipe_to_json(w.recipe)) ||
-        w.recipe.authority.workspace_namespace != ns ||
-        w.children.size() > w.recipe.commands.size())
+std::atomic<std::size_t> legacy_checks{0};
+/// Check one child against the immutable recipe and the child before it, which is null for the
+/// first one.
+void validate_child(const std::string& workflow_id,
+                    const LegacyWorkflowRecipe& recipe,
+                    std::size_t index,
+                    const LegacyStoredChild* predecessor,
+                    const LegacyStoredChild& c) {
+    ++legacy_checks;
+    auto revision = recipe.authority.graph_revision;
+    if (predecessor) {
+        const auto acknowledged = std::ranges::find_if(predecessor->evidence, [](const auto& e) {
+            return e.outcome == LegacyOperationOutcome::Acknowledged;
+        });
+        if (acknowledged == predecessor->evidence.end())
+            deny("legacy continuation requires acknowledged predecessor");
+        revision = acknowledged->journal->at("result").at("graph_revision").get<std::uint32_t>();
+    }
+    const auto& r = c.prepared;
+    if (index >= recipe.commands.size() || !legacy_receipt_from_json(legacy_receipt_to_json(r)) ||
+        r.outcome != LegacyOperationOutcome::Prepared ||
+        r.intent.at("workflow_id") != workflow_id || r.intent.at("ordinal") != index + 1 ||
+        r.intent.at("graph_revision") != revision ||
+        managed_detail::managed_digest(r.intent.at("command")) !=
+            managed_detail::managed_digest(recipe.commands.at(index).at("command")))
+        deny("legacy child: original recipe/ordinal/revision mismatch");
+    for (const auto& [key, value] : recipe.authority.scope.items())
+        if (r.intent.at(key) != value) deny("legacy child: original planning scope changed");
+    if (c.evidence.size() > REALIZATION_STORE_MAX_EVIDENCE)
+        deny("legacy evidence capacity exhausted");
+    std::optional<json> terminal;
+    for (const auto& e : c.evidence) {
+        if (!legacy_receipt_from_json(legacy_receipt_to_json(e)) ||
+            managed_detail::managed_digest(e.intent) != managed_detail::managed_digest(r.intent) ||
+            e.outcome == LegacyOperationOutcome::Prepared)
+            deny("legacy evidence: immutable intent or closed codec mismatch");
+        if (e.journal && (e.outcome == LegacyOperationOutcome::Acknowledged ||
+                          e.outcome == LegacyOperationOutcome::Declined ||
+                          e.outcome == LegacyOperationOutcome::Partial)) {
+            if (terminal && *terminal != *e.journal)
+                deny("legacy evidence: conflicting terminal journal");
+            terminal = e.journal;
+        } else if (terminal && e.outcome == LegacyOperationOutcome::NativePrepared)
+            deny("legacy preparation after terminal journal");
+    }
+}
+/// Check everything of a workflow apart from its children one by one.
+void validate_workflow_state(const LegacyStoredWorkflow& w) {
+    if (w.children.size() > w.recipe.commands.size())
         deny("legacy workflow: immutable recipe/namespace mismatch");
     if (w.state != "unresolved" && w.state != "completed" && w.state != "not_applied" &&
         w.state != "disposed")
@@ -249,47 +295,38 @@ void validate_workflow(const LegacyStoredWorkflow& w, const std::string& ns) {
             deny("legacy workflow: explicit retained-state disposition required");
     } else if (w.disposition)
         deny("legacy workflow: unexpected disposition");
-    unsigned revision = w.recipe.authority.graph_revision;
-    for (std::size_t i = 0; i < w.children.size(); ++i) {
-        const auto& c = w.children[i];
-        const auto& r = c.prepared;
-        if (!legacy_receipt_from_json(legacy_receipt_to_json(r)) ||
-            r.outcome != LegacyOperationOutcome::Prepared ||
-            r.intent.at("workflow_id") != w.workflow_id || r.intent.at("ordinal") != i + 1 ||
-            r.intent.at("graph_revision") != revision ||
-            managed_detail::managed_digest(r.intent.at("command")) !=
-                managed_detail::managed_digest(w.recipe.commands.at(i).at("command")))
-            deny("legacy child: original recipe/ordinal/revision mismatch");
-        for (const auto& [key, value] : w.recipe.authority.scope.items())
-            if (r.intent.at(key) != value) deny("legacy child: original planning scope changed");
-        if (c.evidence.size() > REALIZATION_STORE_MAX_EVIDENCE)
-            deny("legacy evidence capacity exhausted");
-        std::optional<json> terminal;
-        for (const auto& e : c.evidence) {
-            if (!legacy_receipt_from_json(legacy_receipt_to_json(e)) ||
-                managed_detail::managed_digest(e.intent) !=
-                    managed_detail::managed_digest(r.intent) ||
-                e.outcome == LegacyOperationOutcome::Prepared)
-                deny("legacy evidence: immutable intent or closed codec mismatch");
-            if (e.journal && (e.outcome == LegacyOperationOutcome::Acknowledged ||
-                              e.outcome == LegacyOperationOutcome::Declined ||
-                              e.outcome == LegacyOperationOutcome::Partial)) {
-                if (terminal && *terminal != *e.journal)
-                    deny("legacy evidence: conflicting terminal journal");
-                terminal = e.journal;
-            } else if (terminal && e.outcome == LegacyOperationOutcome::NativePrepared)
-                deny("legacy preparation after terminal journal");
-        }
-        if (terminal && terminal->at("outcome") == "acknowledged")
-            revision = terminal->at("result").at("graph_revision").get<unsigned>();
-        else if (i + 1 < w.children.size())
-            deny("legacy continuation requires acknowledged predecessor");
-    }
     if (w.state == "completed" && (w.children.size() != w.recipe.commands.size() ||
                                    !std::ranges::all_of(w.children, child_acknowledged)))
         deny("legacy completion requires entire acknowledged recipe");
     if (w.state == "not_applied" && !std::ranges::all_of(w.children, child_no_effect))
         deny("legacy not_applied requires definitive zero native effects");
+}
+void validate_workflow(const LegacyStoredWorkflow& w, const std::string& ns) {
+    if (!hex(w.workflow_id, 32) || !legacy_recipe_from_json(legacy_recipe_to_json(w.recipe)) ||
+        w.recipe.authority.workspace_namespace != ns)
+        deny("legacy workflow: immutable recipe/namespace mismatch");
+    validate_workflow_state(w);
+    for (std::size_t i = 0; i < w.children.size(); ++i)
+        validate_child(w.workflow_id, w.recipe, i, i ? &w.children[i - 1] : nullptr, w.children[i]);
+}
+LegacyOperationReceipt decode_child_evidence(const json& value) {
+    ++legacy_checks;
+    auto receipt = legacy_receipt_from_json(value);
+    if (!receipt) deny("legacy evidence codec rejected value");
+    return std::move(*receipt);
+}
+LegacyStoredChild decode_child(const json& child) {
+    ++legacy_checks;
+    exact(child, {"prepared", "dispatch_state", "evidence"}, "legacy child");
+    auto prepared = legacy_receipt_from_json(child.at("prepared"));
+    if (!prepared || child.at("dispatch_state") != "may_have_sent" ||
+        !child.at("evidence").is_array() ||
+        child.at("evidence").size() > REALIZATION_STORE_MAX_EVIDENCE)
+        deny("legacy child: invalid fence");
+    LegacyStoredChild result{std::move(*prepared), {}};
+    for (const auto& evidence : child.at("evidence"))
+        result.evidence.push_back(decode_child_evidence(evidence));
+    return result;
 }
 LegacyStoredWorkflow decode_workflow(const json& v, const std::string& ns) {
     exact(v, {"workflow_id", "recipe", "state", "disposition", "children"}, "legacy workflow");
@@ -302,21 +339,8 @@ LegacyStoredWorkflow decode_workflow(const json& v, const std::string& ns) {
     if (!v.at("disposition").is_null()) w.disposition = v.at("disposition").get<std::string>();
     if (!v.at("children").is_array() || v.at("children").size() > 4096)
         deny("legacy child capacity exhausted");
-    for (const auto& child : v.at("children")) {
-        exact(child, {"prepared", "dispatch_state", "evidence"}, "legacy child");
-        auto prepared = legacy_receipt_from_json(child.at("prepared"));
-        if (!prepared || child.at("dispatch_state") != "may_have_sent" ||
-            !child.at("evidence").is_array() ||
-            child.at("evidence").size() > REALIZATION_STORE_MAX_EVIDENCE)
-            deny("legacy child: invalid fence");
-        LegacyStoredChild c{*prepared, {}};
-        for (const auto& evidence : child.at("evidence")) {
-            auto r = legacy_receipt_from_json(evidence);
-            if (!r) deny("legacy evidence codec rejected value");
-            c.evidence.push_back(*r);
-        }
-        w.children.push_back(std::move(c));
-    }
+    for (const auto& child : v.at("children"))
+        w.children.push_back(decode_child(child));
     validate_workflow(w, ns);
     return w;
 }
@@ -509,8 +533,11 @@ OrdinaryAttemptSummary summarize(const OrdinaryStoredAttempt& attempt) {
             attempt.evidence.empty() ? attempt.prepared.outcome : attempt.evidence.back().outcome};
 }
 LegacyWorkflowSummary summarize(const LegacyStoredWorkflow& workflow) {
-    LegacyWorkflowSummary result{
-        workflow.recipe.kind, workflow.recipe.intent_fingerprint, workflow.state, {}};
+    LegacyWorkflowSummary result{workflow.recipe.kind,
+                                 workflow.recipe.intent_fingerprint,
+                                 workflow.state,
+                                 {},
+                                 workflow.recipe.commands.size()};
     for (const auto& child : workflow.children)
         result.operation_ids.push_back(child.prepared.intent.at("operation_id").get<std::string>());
     return result;
@@ -852,7 +879,56 @@ struct RealizationStore::Impl {
     fs::path path;
     ledger_content::Table content;
     History history;
-    std::set<std::string> fresh_workflows;
+    /// One workflow, decoded, with the text of each child. An append checks and encodes only what
+    /// it adds, because everything before it is immutable and was checked when it was added.
+    struct OpenWorkflow {
+        LegacyStoredWorkflow workflow;
+        json frame; // the packed record with an empty list of children
+        std::vector<json> packed_children;
+        std::vector<Record> children;
+    };
+    /// Undoes changes of a workflow that were not published.
+    class Edit {
+      public:
+        explicit Edit(OpenWorkflow& held) : held_(held) {}
+        Edit(const Edit&) = delete;
+        Edit& operator=(const Edit&) = delete;
+        ~Edit() {
+            if (kept_) return;
+            held_.workflow.state = state_;
+            held_.workflow.disposition = disposition_;
+            held_.frame = frame_;
+            held_.workflow.children.resize(size_);
+            held_.packed_children.resize(size_);
+            held_.children.resize(size_);
+            if (!child_) return;
+            held_.workflow.children[*child_].evidence.resize(evidence_);
+            held_.packed_children[*child_] = packed_;
+            held_.children[*child_] = record_;
+        }
+        /// Remember one child that is about to change. An edit changes at most one.
+        void change(std::size_t index) {
+            evidence_ = held_.workflow.children.at(index).evidence.size();
+            packed_ = held_.packed_children.at(index);
+            record_ = held_.children.at(index);
+            child_ = index;
+        }
+        void keep() noexcept { kept_ = true; }
+
+      private:
+        OpenWorkflow& held_;
+        std::string state_ = held_.workflow.state;
+        std::optional<std::string> disposition_ = held_.workflow.disposition;
+        json frame_ = held_.frame;
+        std::size_t size_ = held_.children.size();
+        std::optional<std::size_t> child_;
+        std::size_t evidence_ = 0;
+        json packed_;
+        Record record_;
+        bool kept_ = false;
+    };
+    /// The workflow that this process fenced and may continue. A reopened store never fills it.
+    std::optional<OpenWorkflow> open_workflow;
     bool identity_exists(const std::string& id) const {
         return history.attempts.summaries.contains(id) || history.ordinary.summaries.contains(id) ||
                history.legacy.summaries.contains(id) ||
@@ -963,7 +1039,7 @@ struct RealizationStore::Impl {
     void put_ordinary(Candidate& next, const json& packed) const {
         put(next, next.history.ordinary, packed, record_layout, decode_ordinary);
     }
-    void put_workflow(Candidate& next, const json& packed) const {
+    void put_new_workflow(Candidate& next, const json& packed) const {
         put(next, next.history.legacy, packed, workflow_layout, decode_workflow);
     }
     template <class Family, class Layout, class Decode>
@@ -999,6 +1075,101 @@ struct RealizationStore::Impl {
                    ? std::shared_ptr<const Stored>{}
                    : std::make_shared<const Stored>(
                          decode_record(expanded_record(Content(content), found->second), ns));
+    }
+    [[nodiscard]] static Record child_record(const Content& stored, const json& packed) {
+        require_record_layout(packed);
+        const auto measure =
+            stored.measure(packed, [](const std::string&) {}, workflow_layout, child_level);
+        if (child_depth + measure.extent.height > ledger_content::MAXIMUM_DEPTH)
+            deny("Realization ledger exceeds depth 32");
+        return {packed.dump(), measure.extent};
+    }
+    [[nodiscard]] OpenWorkflow load_workflow(const std::string& id) const {
+        const auto found = stored(history.legacy, id, decode_workflow);
+        if (!found) deny("Original legacy workflow is absent");
+        OpenWorkflow held{*found, packed(history.legacy, id), {}, {}};
+        for (auto& child : held.frame.at("children")) {
+            held.children.push_back(child_record(Content(content), child));
+            held.packed_children.push_back(std::move(child));
+        }
+        held.frame["children"] = json::array();
+        return held;
+    }
+    [[nodiscard]] OpenWorkflow* find_open(const std::string& id) {
+        return open_workflow && open_workflow->workflow.workflow_id == id ? &*open_workflow
+                                                                          : nullptr;
+    }
+    /// The open workflow itself, or the restored one, which holder then owns.
+    [[nodiscard]] OpenWorkflow& workflow_to_edit(const std::string& id,
+                                                 std::optional<OpenWorkflow>& holder) {
+        if (auto* open = find_open(id)) return *open;
+        return holder.emplace(load_workflow(id));
+    }
+    static void check_child(const LegacyStoredWorkflow& workflow, std::size_t index) {
+        validate_child(workflow.workflow_id,
+                       workflow.recipe,
+                       index,
+                       index ? &workflow.children.at(index - 1) : nullptr,
+                       workflow.children.at(index));
+    }
+    /// Add evidence to one child. False when the last evidence already says the same.
+    [[nodiscard]] bool add_evidence(Candidate& next,
+                                    OpenWorkflow& held,
+                                    Edit& edit,
+                                    const LegacyOperationReceipt& receipt) {
+        const auto ordinal = receipt.intent.at("ordinal").get<std::size_t>();
+        auto& workflow = held.workflow;
+        if (!ordinal || ordinal > workflow.children.size()) deny("Original legacy child is absent");
+        const auto index = ordinal - 1;
+        const auto encoded = legacy_receipt_to_json(receipt);
+        auto& evidence = workflow.children.at(index).evidence;
+        if (!evidence.empty() && legacy_receipt_to_json(evidence.back()) == encoded) return false;
+        edit.change(index);
+        evidence.push_back(receipt);
+        check_child(workflow, index);
+        if (ordinal < workflow.children.size()) check_child(workflow, ordinal);
+        store_checked([&] {
+            auto packed_evidence = next.content.pack(encoded, child_item_depth);
+            // Checked in the form in which a later process reads it.
+            evidence.back() = decode_child_evidence(next.content.expand(packed_evidence));
+            check_child(workflow, index);
+            auto& packed_child = held.packed_children.at(index);
+            packed_child.at("evidence").push_back(std::move(packed_evidence));
+            held.children.at(index) = child_record(next.content, packed_child);
+        });
+        return true;
+    }
+    static void
+    add_child(Candidate& next, OpenWorkflow& held, const LegacyOperationReceipt& prepared) {
+        auto packed_child = pack_child(next.content, fenced_child_json(prepared));
+        held.workflow.children.push_back(decode_child(next.content.expand(packed_child)));
+        check_child(held.workflow, held.workflow.children.size() - 1);
+        held.children.push_back(child_record(next.content, packed_child));
+        held.packed_children.push_back(std::move(packed_child));
+    }
+    static void put_workflow(Candidate& next, const OpenWorkflow& held) {
+        validate_workflow_state(held.workflow);
+        auto record = measured_record(next.content, held.frame, workflow_layout);
+        // The keys of an object are sorted, so its children come first.
+        constexpr std::string_view opening = "{\"children\":[";
+        if (!record.text.starts_with(opening)) deny("legacy workflow: unexpected record layout");
+        std::string children;
+        for (const auto& child : held.children) {
+            if (!children.empty()) {
+                children += ',';
+                ++record.extent.bytes;
+            }
+            children += child.text;
+            record.extent.bytes += child.extent.bytes;
+            record.extent.values += child.extent.values;
+            record.extent.height =
+                std::max(record.extent.height, child.extent.height + child_level);
+        }
+        if (record.extent.bytes > ledger_content::MAXIMUM_RECORD_BYTES ||
+            record.extent.values > ledger_content::MAXIMUM_RECORD_VALUES)
+            deny("Realization ledger record exceeds its expanded size limit");
+        record.text.insert(opening.size(), children);
+        next.history.legacy.replace(held.workflow, std::move(record));
     }
     /// Refuse a fence, without any effect, unless the evidence of its operation will fit.
     void require_capacity(std::size_t operations) const {
@@ -1292,14 +1463,31 @@ bool RealizationStore::native_writes_available() const noexcept {
 const std::optional<std::string>& RealizationStore::blocked_reason() const noexcept {
     return impl_->blocked;
 }
+std::size_t legacy_checks_performed() noexcept {
+    return legacy_checks;
+}
 std::optional<std::string> RealizationStore::native_write_refusal() const {
     if (impl_->blocked) return impl_->blocked;
-    for (const auto& [id, workflow] : impl_->history.legacy.summaries)
-        if (workflow.state == "unresolved")
-            return "Unresolved native workflow " + id +
-                   " blocks fresh native writes. Inspect it with legacy_ableton_history, query an "
-                   "uncertain operation with legacy_ableton_reconcile, then close the workflow "
-                   "with legacy_ableton_dispose";
+    for (const auto& [id, workflow] : impl_->history.legacy.summaries) {
+        if (workflow.state != "unresolved") continue;
+        const auto sent = std::to_string(workflow.operation_ids.size()) + " of " +
+                          std::to_string(workflow.command_count) + " steps";
+        if (workflow.kind == "project_deployment" && impl_->find_open(id))
+            return "Project deployment " + id + " is in progress (" + sent +
+                   ") and blocks fresh native writes. Repeat the call that started it, with the "
+                   "same arguments, or give it up with legacy_ableton_dispose";
+        if (workflow.kind == "project_deployment" && !workflow.operation_ids.empty())
+            return "Project deployment " + id +
+                   " ended early and cannot be continued, so the Set is partly written: " + sent +
+                   " were sent. It blocks fresh native writes. Query a last step without a result "
+                   "with legacy_ableton_reconcile, look at the Set in Live, and keep or delete "
+                   "what the deployment made. Then close it with legacy_ableton_dispose. A new "
+                   "deployment creates new Tracks; it does not complete the existing ones";
+        return "Unresolved native workflow " + id +
+               " blocks fresh native writes. Inspect it with legacy_ableton_history, query an "
+               "uncertain operation with legacy_ableton_reconcile, then close the workflow "
+               "with legacy_ableton_dispose";
+    }
     return std::nullopt;
 }
 RealizationStoreResult<std::string> RealizationStore::new_attempt_id() const {
@@ -1509,41 +1697,40 @@ RealizationStore::fence_legacy_workflow(const std::string& id,
                  " workflows, the most it admits. " + capacity_advice);
         impl_->require_capacity(recipe.commands.size());
         auto candidate = impl_->candidate();
-        impl_->put_workflow(candidate,
-                            pack_workflow(candidate.content, fenced_workflow_json(id, recipe)));
+        impl_->put_new_workflow(candidate,
+                                pack_workflow(candidate.content, fenced_workflow_json(id, recipe)));
         // Every child still to come adds a fence and its evidence.
         impl_->require_capacity(candidate, 2 * recipe.commands.size());
-        // Allocate the in-process capability before durable publication. Reopens never fill it.
-        impl_->fresh_workflows.insert(id);
         const auto written = impl_->write(std::move(candidate), fault);
-        if (!written) {
-            impl_->fresh_workflows.erase(id);
-            return std::unexpected(written.error());
-        }
+        if (!written) return std::unexpected(written.error());
+        impl_->open_workflow = impl_->load_workflow(id);
         return {};
     } catch (const std::exception& e) {
         return std::unexpected(RealizationStoreError{e.what()});
     }
 }
-RealizationStoreResult<LegacyDispatchPermit> RealizationStore::fence_legacy_child(
-    const std::string& id, const LegacyOperationReceipt& r, const RealizationStoreIoFault& fault) {
+RealizationStoreResult<LegacyDispatchPermit>
+RealizationStore::fence_legacy_child(const std::string& id,
+                                     const LegacyOperationReceipt& r,
+                                     const RealizationStoreIoFault& fault,
+                                     const std::optional<LegacyOperationReceipt>& preceding) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        const auto found = find_legacy_workflow(id);
-        if (!impl_->fresh_workflows.contains(id) || !found)
-            deny("Restored workflows are query-only and cannot issue dispatch permits");
+        auto* held = impl_->find_open(id);
+        if (!held) deny("Restored workflows are query-only and cannot issue dispatch permits");
         if (impl_->identity_exists(r.intent.at("operation_id").get<std::string>()))
             deny("Legacy child identity unavailable");
         impl_->require_capacity(1);
-        if (found->state != "unresolved") deny("Finalized workflow cannot dispatch");
         auto candidate = impl_->candidate();
-        auto packed = impl_->packed(impl_->history.legacy, id);
-        packed.at("children").push_back(pack_child(candidate.content, fenced_child_json(r)));
-        impl_->put_workflow(candidate, packed);
+        Impl::Edit edit(*held);
+        if (preceding) static_cast<void>(impl_->add_evidence(candidate, *held, edit, *preceding));
+        Impl::add_child(candidate, *held, r);
+        Impl::put_workflow(candidate, *held);
         impl_->require_capacity(candidate);
         LegacyDispatchPermit permit(r);
         const auto written = impl_->write(std::move(candidate), fault);
         if (!written) return std::unexpected(written.error());
+        edit.keep();
         return permit;
     } catch (const std::exception& e) {
         return std::unexpected(RealizationStoreError{e.what()});
@@ -1553,50 +1740,46 @@ RealizationStoreResult<void> RealizationStore::append_legacy_evidence(
     const std::string& id, const LegacyOperationReceipt& r, const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        const auto found = find_legacy_workflow(id);
-        if (!found) deny("Original legacy workflow is absent");
-        const auto ordinal = r.intent.at("ordinal").get<unsigned>();
-        if (!ordinal || ordinal > found->children.size()) deny("Original legacy child is absent");
-        auto workflow = *found;
-        auto& evidence = workflow.children.at(ordinal - 1).evidence;
-        if (!evidence.empty() &&
-            legacy_receipt_to_json(evidence.back()) == legacy_receipt_to_json(r)) {
+        std::optional<Impl::OpenWorkflow> restored;
+        auto& held = impl_->workflow_to_edit(id, restored);
+        auto candidate = impl_->candidate();
+        Impl::Edit edit(held);
+        if (!impl_->add_evidence(candidate, held, edit, r)) {
             impl_->verify_unchanged();
             return {};
         }
-        evidence.push_back(r);
-        validate_workflow(workflow, impl_->ns);
-        auto candidate = impl_->candidate();
-        impl_->store_checked([&] {
-            auto packed = impl_->packed(impl_->history.legacy, id);
-            packed.at("children")
-                .at(ordinal - 1)
-                .at("evidence")
-                .push_back(candidate.content.pack(legacy_receipt_to_json(r), child_item_depth));
-            impl_->put_workflow(candidate, packed);
-        });
-        return impl_->write(std::move(candidate), fault);
+        impl_->store_checked([&] { Impl::put_workflow(candidate, held); });
+        auto result = impl_->write(std::move(candidate), fault);
+        if (result) edit.keep();
+        return result;
     } catch (const std::exception& e) {
         return std::unexpected(RealizationStoreError{e.what()});
     }
 }
-RealizationStoreResult<void> RealizationStore::finalize_legacy_workflow(
-    const std::string& id, bool completed, const RealizationStoreIoFault& fault) {
+RealizationStoreResult<void>
+RealizationStore::finalize_legacy_workflow(const std::string& id,
+                                           bool completed,
+                                           const RealizationStoreIoFault& fault,
+                                           const std::optional<LegacyOperationReceipt>& preceding) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        const auto found = find_legacy_workflow(id);
-        if (!found) deny("Original legacy workflow is absent");
-        if (found->state != "unresolved") deny("Workflow already finalized");
+        std::optional<Impl::OpenWorkflow> restored;
+        auto& held = impl_->workflow_to_edit(id, restored);
+        auto& workflow = held.workflow;
+        if (workflow.state != "unresolved") deny("Workflow already finalized");
         auto candidate = impl_->candidate();
-        auto packed = impl_->packed(impl_->history.legacy, id);
+        Impl::Edit edit(held);
+        if (preceding) static_cast<void>(impl_->add_evidence(candidate, held, edit, *preceding));
         if (completed)
-            packed["state"] = "completed";
-        else if (std::ranges::all_of(found->children, child_no_effect))
-            packed["state"] = "not_applied";
+            workflow.state = "completed";
+        else if (std::ranges::all_of(workflow.children, child_no_effect))
+            workflow.state = "not_applied";
         // Uncertain/known partial prefixes remain unresolved, even if all observed children acked.
-        impl_->put_workflow(candidate, packed);
+        held.frame["state"] = workflow.state;
+        Impl::put_workflow(candidate, held);
         auto result = impl_->write(std::move(candidate), fault);
-        impl_->fresh_workflows.erase(id);
+        edit.keep();
+        impl_->open_workflow.reset();
         return result;
     } catch (const std::exception& e) {
         return std::unexpected(RealizationStoreError{e.what()});
@@ -1606,23 +1789,23 @@ RealizationStoreResult<void> RealizationStore::dispose_legacy_workflow(
     const std::string& id, const std::string& retained, const RealizationStoreIoFault& fault) {
     try {
         if (impl_->blocked) deny(*impl_->blocked);
-        const auto found = find_legacy_workflow(id);
-        if (!found) deny("Original legacy workflow is absent");
-        if (found->state != "unresolved")
+        std::optional<Impl::OpenWorkflow> restored;
+        auto& held = impl_->workflow_to_edit(id, restored);
+        if (held.workflow.state != "unresolved")
             deny("Only unresolved original workflows accept explicit disposition");
-        auto workflow = *found;
-        workflow.state = "disposed";
-        workflow.disposition = retained;
-        validate_workflow(workflow, impl_->ns);
         auto candidate = impl_->candidate();
+        Impl::Edit edit(held);
+        held.workflow.state = "disposed";
+        held.workflow.disposition = retained;
+        validate_workflow_state(held.workflow);
         impl_->store_checked([&] {
-            auto packed = impl_->packed(impl_->history.legacy, id);
-            packed["state"] = workflow.state;
-            packed["disposition"] = candidate.content.pack(retained, member_depth);
-            impl_->put_workflow(candidate, packed);
+            held.frame["state"] = held.workflow.state;
+            held.frame["disposition"] = candidate.content.pack(retained, member_depth);
+            Impl::put_workflow(candidate, held);
         });
         auto result = impl_->write(std::move(candidate), fault);
-        impl_->fresh_workflows.erase(id);
+        edit.keep();
+        impl_->open_workflow.reset();
         return result;
     } catch (const std::exception& e) {
         return std::unexpected(RealizationStoreError{e.what()});

@@ -118,6 +118,10 @@ the clips in the first Scene, name it after the Score and turn off its tempo and
 they refuse a Set whose first Scene has another name or has either override on. Values
 Live cannot represent, such as a fader above +6 dB, are refused before anything is sent.
 
+A large project takes [several calls](operations.md#project-deployments-that-take-several-calls):
+repeat the same call while the answer has `continue_with_same_call: true`, and do not edit the Set
+in between.
+
 ## Managed notes and project plans
 
 After `workspace_save`, `project_realization_create` creates one selected Part's managed MIDI

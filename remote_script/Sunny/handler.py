@@ -1323,16 +1323,13 @@ class LomHandler:
     @classmethod
     def _output_routing_snapshot(cls, track: Any, *, advertised: bool = True) -> dict[str, Any]:
         """Read the selected route; Live retains one whose audio device is disconnected."""
-        selected_type = cls._routing_dictionary(track.output_routing_type, "output_routing_type")
-        selected_channel = cls._routing_dictionary(
-            track.output_routing_channel, "output_routing_channel"
+        snapshot = cls._describe_output_routing(
+            track.output_routing_type,
+            track.output_routing_channel,
+            track.available_output_routing_types,
+            track.available_output_routing_channels,
         )
-        available_types = cls._routing_collection(
-            track.available_output_routing_types, "available_output_routing_types"
-        )
-        available_channels = cls._routing_collection(
-            track.available_output_routing_channels, "available_output_routing_channels"
-        )
+        selected_type, selected_channel, available_types, available_channels = snapshot.values()
         if advertised and (selected_type not in available_types["available_output_routing_types"]):
             raise RuntimeError(
                 "Track selected output_routing_type is not in available_output_routing_types"
@@ -1343,11 +1340,24 @@ class LomHandler:
             raise RuntimeError(
                 "Track selected output_routing_channel is not in available_output_routing_channels"
             )
+        return snapshot
+
+    @classmethod
+    def _describe_output_routing(
+        cls, selected_type: Any, selected_channel: Any, types: Any, channels: Any
+    ) -> dict[str, Any]:
+        """Describe one reading of a Track's output on the wire."""
         return {
-            "output_routing_type": selected_type,
-            "output_routing_channel": selected_channel,
-            "available_output_routing_types": available_types,
-            "available_output_routing_channels": available_channels,
+            "output_routing_type": cls._routing_dictionary(selected_type, "output_routing_type"),
+            "output_routing_channel": cls._routing_dictionary(
+                selected_channel, "output_routing_channel"
+            ),
+            "available_output_routing_types": cls._routing_collection(
+                types, "available_output_routing_types"
+            ),
+            "available_output_routing_channels": cls._routing_collection(
+                channels, "available_output_routing_channels"
+            ),
         }
 
     @classmethod

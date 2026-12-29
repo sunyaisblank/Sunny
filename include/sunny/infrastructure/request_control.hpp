@@ -10,6 +10,10 @@
 namespace sunny::infrastructure {
 
 inline constexpr auto MCP_REQUEST_TIMEOUT = std::chrono::seconds(120);
+/// So long after its request was admitted, a project deployment pauses between two steps, and the
+/// same call continues it. Many MCP clients stop waiting after 60 s; the difference is left for
+/// the step under way and the reply.
+inline constexpr auto MCP_DEPLOYMENT_SLICE = std::chrono::seconds(45);
 
 /** An immutable native identity observed before this request was admitted. */
 struct NativeOrigin {
@@ -50,6 +54,10 @@ struct RequestControl {
     [[nodiscard]] bool expired() const { return std::chrono::steady_clock::now() >= deadline; }
     [[nodiscard]] bool stop_requested() const {
         return cancelled.load(std::memory_order_acquire) || expired();
+    }
+    [[nodiscard]] bool deployment_slice_over() const {
+        return std::chrono::steady_clock::now() >=
+               deadline - (MCP_REQUEST_TIMEOUT - MCP_DEPLOYMENT_SLICE);
     }
 };
 

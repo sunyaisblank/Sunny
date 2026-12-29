@@ -6,6 +6,7 @@
 #include "evidence_encoding.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -21,6 +22,7 @@
 #include <sunny/infrastructure/mcp/realization_tools.hpp>
 #include <sunny/infrastructure/mcp/session_ids.hpp>
 #include <sunny/infrastructure/mcp/workspace_tools.hpp>
+#include <utility>
 #include <vector>
 
 namespace sunny::infrastructure {
@@ -1218,6 +1220,7 @@ const char* deployment_status_name(formats::AbletonProjectDeploymentStatus statu
     if (status == Status::PlanDiverged) return "plan_diverged";
     if (status == Status::PlanConsumed) return "plan_consumed";
     if (status == Status::PostSnapshotUnavailable) return "post_snapshot_unavailable";
+    if (status == Status::InProgress) return "in_progress";
     return "apply_failed";
 }
 
@@ -1294,6 +1297,107 @@ json plan_j(std::uint64_t plan_id, const formats::AbletonProjectDeploymentPlan& 
              mcp_detail::encode_output_routing_bindings(plan.output_routing_bindings)},
             {"planned_mutations", planned_mutations_j(plan.mutations)},
             {"preview", std::move(preview)}};
+}
+
+json deployment_in_progress_j(const LegacyWorkflowProgress& progress,
+                              const std::string& tool,
+                              const std::optional<std::string>& reason) {
+    const auto steps = std::to_string(progress.completed_steps) + " of " +
+                       std::to_string(progress.total_steps) + " steps";
+    return {{"success", false},
+            {"state", "in_progress"},
+            {"continue_with_same_call", true},
+            {"workflow_id", progress.workflow_id},
+            {"completed_steps", progress.completed_steps},
+            {"total_steps", progress.total_steps},
+            {"message",
+             (reason ? *reason + ". " : std::string{}) +
+                 "The deployment is not complete: " + steps + " are written. Call " + tool +
+                 " again with the same arguments to continue it. Do not edit the Live Set until "
+                 "the answer has success true"}};
+}
+
+/// Keep a retained deployment from being replaced. Empty when this call may proceed, either to
+/// start a deployment or, with one retained, to continue that one.
+std::optional<json> retained_deployment_refusal(ProjectDeploymentSession& session,
+                                                const LomTransport* transport,
+                                                const std::string& tool,
+                                                const json& arguments) {
+    auto& retained = session.retained;
+    if (retained && !retained->answer && !retained->plan.in_progress) retained.reset();
+    if (!retained || (retained->tool == tool && retained->arguments == arguments))
+        return std::nullopt;
+    const auto progress = transport ? transport->suspended_legacy_workflow() : std::nullopt;
+    if (!progress) {
+        retained.reset();
+        return std::nullopt;
+    }
+    return json{{"success", false},
+                {"state", "other_deployment_in_progress"},
+                {"continue_with_same_call", false},
+                {"workflow_id", progress->workflow_id},
+                {"completed_steps", progress->completed_steps},
+                {"total_steps", progress->total_steps},
+                {"error",
+                 "Another project deployment is in progress. Call " + retained->tool +
+                     " again with its original arguments to continue it, or give it up with "
+                     "legacy_ableton_dispose for workflow " +
+                     progress->workflow_id}};
+}
+
+/// Apply the plan, or continue the retained one. A deployment that pauses stays retained.
+json deploy_project(
+    ProjectDeploymentSession& session,
+    const std::string& tool,
+    const json& arguments,
+    std::optional<formats::AbletonProjectDeploymentPlan> fresh,
+    const ProjectView& project,
+    LomTransport& transport,
+    const std::shared_ptr<RealizationStore>& history,
+    const std::function<void(json&, const formats::AbletonProjectDeploymentPlan&)>& describe,
+    const std::string& failure) {
+    if (fresh) session.retained = {tool, arguments, std::move(*fresh), std::nullopt};
+    auto& plan = session.retained->plan;
+    auto attempt = formats::apply_project_ableton_plan(plan, project, transport, true);
+    if (plan.in_progress && attempt.progress) {
+        auto output = deployment_in_progress_j(
+            *attempt.progress,
+            tool,
+            attempt.status == formats::AbletonProjectDeploymentStatus::ProjectChanged
+                ? std::optional<std::string>(
+                      "The project was changed after its deployment began. Undo that change, or "
+                      "give the deployment up with legacy_ableton_dispose")
+                : attempt.refusal);
+        output["connected"] = transport.is_connected();
+        return output;
+    }
+    json output = attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
+    const bool completed = attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
+    output["success"] = completed;
+    output["connected"] = transport.is_connected();
+    output["deployment"] = deployment_attempt_j(attempt);
+    describe(output, plan);
+    if (!completed) {
+        output["error"] = failure;
+        // Says how far the deployment came and what to do, when it left something behind.
+        if (history)
+            if (const auto refusal = history->native_write_refusal()) output["message"] = *refusal;
+    }
+    // Nobody receives this answer. Without it the repeated call would deploy a second time.
+    if (completed && request_stop_requested())
+        session.retained->answer = output;
+    else
+        session.retained.reset();
+    return output;
+}
+
+/// Hand over the answer that a cancelled request could not receive.
+std::optional<json> take_retained_answer(ProjectDeploymentSession& session) {
+    if (!session.retained || !session.retained->answer || request_stop_requested())
+        return std::nullopt;
+    auto answer = std::move(session.retained->answer);
+    session.retained.reset();
+    return answer;
 }
 
 std::optional<ResolvedProject> resolve_stored_project(const StoredProjectDeploymentPlan& stored,
@@ -1544,7 +1648,7 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
               {{"workspace_namespace", {{"type", "string"}}},
                {"workflow_id", {{"type", "string"}}},
                {"retained_state", {{"type", "string"}, {"minLength", 1}, {"maxLength", 4096}}}}}},
-        [legacy_history](const json& p) -> json {
+        [legacy_history, plans = session.deployment, transport](const json& p) -> json {
             if (!p.is_object() || p.size() != 3 || !p.contains("workspace_namespace") ||
                 !p.contains("workflow_id") || !p.contains("retained_state") ||
                 !current_request_control() || request_stop_requested())
@@ -1555,6 +1659,12 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 return error_response("Original current namespace required");
             auto result = store->dispose_legacy_workflow(p.at("workflow_id").get<std::string>(),
                                                          p.at("retained_state").get<std::string>());
+            const auto suspended =
+                transport ? transport->suspended_legacy_workflow() : std::nullopt;
+            if (result && suspended && p.at("workflow_id") == suspended->workflow_id) {
+                transport->release_legacy_workflow();
+                plans->retained.reset();
+            }
             return json{{"success", result.has_value()},
                         {"workspace_namespace", store->workspace_namespace()},
                         {"dispatch_permit", false},
@@ -1702,18 +1812,27 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
              {"required", json::array({"plan_id"})}};
     server.register_tool(
         "project_apply_ableton_plan",
-        "Apply an unconsumed project plan only if project and Ableton snapshots still match",
+        "Apply an unconsumed project plan only if project and Ableton snapshots still match. A "
+        "large one "
+        "takes several calls: repeat the same call while continue_with_same_call is true, and do "
+        "not edit the Set in between",
         apply_schema,
         [scores = session.score,
          timbres = session.timbre,
          mixes = session.mix,
          plans = session.deployment,
+         runtime = session.realization,
          transport](const json& params) {
             const auto plan_id =
                 detail::checked_integer<std::uint64_t>(params.at("plan_id"), "deployment plan id");
+            const std::string tool = "project_apply_ableton_plan";
+            if (auto refusal = retained_deployment_refusal(*plans, transport, tool, params))
+                return *refusal;
+            if (auto answer = take_retained_answer(*plans)) return *answer;
             const auto found = plans->plans.find(plan_id);
             if (found == plans->plans.end()) return error_response("Deployment plan not found");
-            if (found->second.consumed || !found->second.plan)
+            const bool continues = plans->retained.has_value();
+            if (!continues && (found->second.consumed || !found->second.plan))
                 return json{{"success", false},
                             {"connected", transport != nullptr && transport->is_connected()},
                             {"plan_id", plan_id},
@@ -1724,14 +1843,13 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 return json{{"success", false},
                             {"connected", false},
                             {"plan_id", plan_id},
-                            {"plan_consumed", false},
+                            {"plan_consumed", continues},
                             {"error", "Ableton transport unavailable"}};
 
             std::string error;
             auto project = resolve_stored_project(found->second, scores, timbres, mixes, error);
             found->second.consumed = true;
-            auto plan = std::move(*found->second.plan);
-            found->second.plan.reset();
+            auto plan = std::exchange(found->second.plan, std::nullopt);
             if (!project)
                 return json{{"success", false},
                             {"connected", transport->is_connected()},
@@ -1740,28 +1858,64 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                             {"error_code", static_cast<int>(ErrorCode::ProjectPlanProjectChanged)},
                             {"error", error}};
 
-            auto attempt = formats::apply_project_ableton_plan(plan, project->view(), *transport);
-            json output =
-                attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
-            output["success"] =
-                attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
-            output["connected"] = transport->is_connected();
-            output["plan_id"] = plan_id;
-            output["plan_consumed"] = true;
-            output["deployment"] = deployment_attempt_j(attempt);
-            if (!output["success"].get<bool>()) output["error"] = "Ableton plan apply failed";
-            return output;
+            return deploy_project(
+                *plans,
+                tool,
+                params,
+                std::move(plan),
+                project->view(),
+                *transport,
+                runtime->store,
+                [plan_id](json& output, const auto&) {
+                    output["plan_id"] = plan_id;
+                    output["plan_consumed"] = true;
+                },
+                "Ableton plan apply failed");
         });
 
     server.register_tool(
         "project_compile_to_ableton",
-        "Plan and immediately apply a guarded correspondent project deployment",
+        "Plan and immediately apply a guarded correspondent project deployment. A large one "
+        "takes several calls: repeat the same call while continue_with_same_call is true, and do "
+        "not edit the Set in between",
         schema,
-        [scores = session.score, timbres = session.timbre, mixes = session.mix, transport](
-            const json& params) {
+        [scores = session.score,
+         timbres = session.timbre,
+         mixes = session.mix,
+         plans = session.deployment,
+         runtime = session.realization,
+         transport](const json& params) {
+            const std::string tool = "project_compile_to_ableton";
+            if (auto refusal = retained_deployment_refusal(*plans, transport, tool, params))
+                return *refusal;
+            if (auto answer = take_retained_answer(*plans)) return *answer;
             std::string error;
             auto project = resolve_project(params, scores, timbres, mixes, error);
             if (!project) return error_response(error);
+
+            const auto describe = [](json& output, const auto& plan) {
+                output["plan"] = {
+                    {"target_snapshot", target_snapshot_to_json(plan.target_snapshot)},
+                    {"planned_mutations", planned_mutations_j(plan.mutations)}};
+            };
+            const std::string failure = "Ableton project compilation failed";
+            if (plans->retained && transport != nullptr && !transport->ensure_connected())
+                return json{{"success", false},
+                            {"connected", false},
+                            {"continue_with_same_call", true},
+                            {"error",
+                             "Ableton transport unavailable; the deployment is in progress and "
+                             "not complete"}};
+            if (plans->retained && transport != nullptr)
+                return deploy_project(*plans,
+                                      tool,
+                                      params,
+                                      std::nullopt,
+                                      project->view(),
+                                      *transport,
+                                      runtime->store,
+                                      describe,
+                                      failure);
 
             const auto diagnostics = validate_project(project->view());
             if (std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
@@ -1796,18 +1950,15 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                             {"error_code", static_cast<int>(plan.error())},
                             {"error", planning_failure(plan.error())}};
             }
-            auto attempt = formats::apply_project_ableton_plan(*plan, project->view(), *transport);
-            json output =
-                attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
-            output["success"] =
-                attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
-            output["connected"] = transport->is_connected();
-            output["plan"] = {{"target_snapshot", target_snapshot_to_json(plan->target_snapshot)},
-                              {"planned_mutations", planned_mutations_j(plan->mutations)}};
-            output["deployment"] = deployment_attempt_j(attempt);
-            if (!output["success"].get<bool>())
-                output["error"] = "Ableton project compilation failed";
-            return output;
+            return deploy_project(*plans,
+                                  tool,
+                                  params,
+                                  std::move(*plan),
+                                  project->view(),
+                                  *transport,
+                                  runtime->store,
+                                  describe,
+                                  failure);
         });
 }
 

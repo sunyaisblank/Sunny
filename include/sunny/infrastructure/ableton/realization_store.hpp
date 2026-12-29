@@ -158,7 +158,11 @@ struct LegacyWorkflowSummary {
     std::string intent_fingerprint;
     std::string state;
     std::vector<std::string> operation_ids; // one for each fenced child, in order
+    std::size_t command_count = 0;
 };
+/// How many workflow receipts this process has decoded and steps it has validated. Lets a test
+/// prove that the work of one step does not grow with the steps before it.
+[[nodiscard]] std::size_t legacy_checks_performed() noexcept;
 class LegacyDispatchPermit {
   public:
     LegacyDispatchPermit(LegacyDispatchPermit&& other) noexcept
@@ -232,16 +236,22 @@ class RealizationStore {
     [[nodiscard]] bool has_unresolved_legacy_workflow() const noexcept;
     [[nodiscard]] RealizationStoreResult<void> fence_legacy_workflow(
         const std::string&, const LegacyWorkflowRecipe&, const RealizationStoreIoFault& fault = {});
+    // Evidence of the preceding child can be published together with this fence, so that one
+    // durable write precedes each native one. A refusal publishes neither.
     [[nodiscard]] RealizationStoreResult<LegacyDispatchPermit>
     fence_legacy_child(const std::string&,
                        const LegacyOperationReceipt&,
-                       const RealizationStoreIoFault& fault = {});
+                       const RealizationStoreIoFault& fault = {},
+                       const std::optional<LegacyOperationReceipt>& preceding = std::nullopt);
     [[nodiscard]] RealizationStoreResult<void>
     append_legacy_evidence(const std::string&,
                            const LegacyOperationReceipt&,
                            const RealizationStoreIoFault& fault = {});
-    [[nodiscard]] RealizationStoreResult<void> finalize_legacy_workflow(
-        const std::string&, bool completed, const RealizationStoreIoFault& fault = {});
+    [[nodiscard]] RealizationStoreResult<void>
+    finalize_legacy_workflow(const std::string&,
+                             bool completed,
+                             const RealizationStoreIoFault& fault = {},
+                             const std::optional<LegacyOperationReceipt>& preceding = std::nullopt);
     // An explicit operator disposition acknowledges retained partial/unknown state.
     // It issues no dispatch permit and does not erase any original evidence.
     [[nodiscard]] RealizationStoreResult<void>

@@ -1708,3 +1708,107 @@ TEST_CASE("An unresolved workflow is named with the tools that close it",
     REQUIRE(restored);
     CHECK((*restored)->find_legacy_workflow(workflow_id)->disposition == std::string(3000, 'd'));
 }
+
+TEST_CASE("The work of one workflow step does not grow with the steps before it",
+          "[realization-store][legacy]") {
+    constexpr unsigned steps = 60;
+    Directory directory;
+    auto store = initialize(directory);
+    const auto recipe = ledger_fixture::workflow_recipe(ns, steps);
+    REQUIRE(store->fence_legacy_workflow(workflow_id, recipe));
+    std::optional<LegacyOperationReceipt> evidence;
+    std::vector<std::size_t> work;
+    for (unsigned ordinal = 1; ordinal <= steps; ++ordinal) {
+        const auto child = ledger_fixture::workflow_child(
+            recipe, workflow_id, ledger_fixture::identity('c', ordinal), ordinal);
+        const auto before = legacy_checks_performed();
+        REQUIRE(store->fence_legacy_child(workflow_id, child, {}, evidence));
+        work.push_back(legacy_checks_performed() - before);
+        evidence = ledger_fixture::workflow_acknowledgement(child, ordinal);
+    }
+    CHECK(work[1] > 0);
+    CHECK(work.back() == work[1]);
+    CHECK(std::ranges::max(work) <= 8);
+    REQUIRE(store->finalize_legacy_workflow(workflow_id, true, {}, evidence));
+    const auto written = *store->find_legacy_workflow(workflow_id);
+    store.reset();
+    // A process that did not write the history validates all of it.
+    const auto before = legacy_checks_performed();
+    const auto restored = reopen(directory);
+    REQUIRE(restored);
+    CHECK(legacy_checks_performed() - before >= 3 * steps);
+    const auto read_back = (*restored)->find_legacy_workflow(workflow_id);
+    REQUIRE(read_back->children.size() == steps);
+    CHECK(read_back->state == "completed");
+    for (std::size_t index = 0; index < steps; ++index)
+        CHECK(legacy_receipt_to_json(read_back->children[index].evidence.back()) ==
+              legacy_receipt_to_json(written.children[index].evidence.back()));
+}
+
+TEST_CASE("Evidence and the next fence reach the disk together or not at all",
+          "[realization-store][legacy][fault]") {
+    const auto recipe = ledger_fixture::workflow_recipe(ns, 2);
+    const auto first = ledger_fixture::workflow_child(recipe, workflow_id, child_id, 1);
+    const auto second =
+        ledger_fixture::workflow_child(recipe, workflow_id, std::string(32, '6'), 2);
+    const auto evidence = ledger_fixture::workflow_acknowledgement(first, 1);
+    const auto last = ledger_fixture::workflow_acknowledgement(second, 2);
+    for (const bool finalizing : {false, true})
+        for (const auto phase : {RealizationStoreIoPhase::CreateTemporary,
+                                 RealizationStoreIoPhase::AfterPartialWrite,
+                                 RealizationStoreIoPhase::FileSync,
+                                 RealizationStoreIoPhase::Replace,
+                                 RealizationStoreIoPhase::DirectorySync}) {
+            INFO(static_cast<int>(phase) << (finalizing ? " finalizing" : " fencing"));
+            Directory directory;
+            auto store = initialize(directory);
+            REQUIRE(store->fence_legacy_workflow(workflow_id, recipe));
+            REQUIRE(store->fence_legacy_child(workflow_id, first));
+            if (finalizing) REQUIRE(store->fence_legacy_child(workflow_id, second, {}, evidence));
+            const auto fault = [phase](auto observed) { return observed == phase; };
+            if (finalizing)
+                CHECK_FALSE(store->finalize_legacy_workflow(workflow_id, true, fault, last));
+            else
+                CHECK_FALSE(store->fence_legacy_child(workflow_id, second, fault, evidence));
+            store.reset();
+            auto restored = reopen(directory);
+            REQUIRE(restored);
+            const auto workflow = (*restored)->find_legacy_workflow(workflow_id);
+            const bool committed = phase == RealizationStoreIoPhase::DirectorySync;
+            if (finalizing) {
+                CHECK(workflow->state == (committed ? "completed" : "unresolved"));
+                CHECK(workflow->children.at(1).evidence.size() == (committed ? 1 : 0));
+                continue;
+            }
+            REQUIRE(workflow->children.size() == (committed ? 2 : 1));
+            CHECK(workflow->children[0].evidence.size() == (committed ? 1 : 0));
+            // The first step's evidence can still be added from Live's journal.
+            CHECK((*restored)->append_legacy_evidence(workflow_id, evidence));
+            CHECK_FALSE((*restored)->fence_legacy_child(workflow_id, second));
+        }
+}
+
+TEST_CASE("A refused fence publishes no evidence and leaves the workflow usable",
+          "[realization-store][legacy]") {
+    Directory directory;
+    auto store = initialize(directory);
+    const auto recipe = ledger_fixture::workflow_recipe(ns, 2);
+    const auto first = ledger_fixture::workflow_child(recipe, workflow_id, child_id, 1);
+    const auto second =
+        ledger_fixture::workflow_child(recipe, workflow_id, std::string(32, '6'), 2);
+    REQUIRE(store->fence_legacy_workflow(workflow_id, recipe));
+    REQUIRE(store->fence_legacy_child(workflow_id, first));
+    const auto path = store->directory() / "ledger.json";
+    const auto before = read(path);
+    CHECK_FALSE(store->fence_legacy_child(workflow_id, second));
+    // The second step does not follow a step that Live refused.
+    auto declined = first;
+    declined.outcome = LegacyOperationOutcome::NotSent;
+    declined.stage = LegacyOperationStage::Prepare;
+    CHECK_FALSE(store->fence_legacy_child(workflow_id, second, {}, declined));
+    CHECK(read(path) == before);
+    CHECK(store->find_legacy_workflow(workflow_id)->children.at(0).evidence.empty());
+    REQUIRE(store->fence_legacy_child(
+        workflow_id, second, {}, ledger_fixture::workflow_acknowledgement(first, 1)));
+    CHECK(store->find_legacy_workflow(workflow_id)->children.size() == 2);
+}

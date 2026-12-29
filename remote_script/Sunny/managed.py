@@ -653,6 +653,11 @@ class ManagedRegistry:
             self._reset_helpers()
         return song
 
+    @property
+    def workflow_open(self) -> bool:
+        """Whether a client is between two steps of a legacy workflow."""
+        return any(scope["workflow"] is not None for scope in self._legacy.scopes.values())
+
     def dispatch_ordinary(
         self, name: str, args: list[Any]
     ) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:

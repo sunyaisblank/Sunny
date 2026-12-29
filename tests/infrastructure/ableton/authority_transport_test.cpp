@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <fstream>
+#include <functional>
 #include <sunny/infrastructure/ableton/authority_transport.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/mcp/project_tools.hpp>
@@ -32,6 +33,8 @@ class GatewayPeer final : public LomTransport {
     std::shared_ptr<RealizationStore> store;
     bool lose_ack = false, replace = false, partial = false, lose_query = false,
          replace_bridge = false;
+    json active_workflow = nullptr;
+    std::function<void()> during_effect = [] {};
     unsigned effects = 0, scopes = 0, reads = 0, context_reads = 0, family_frames = 0;
     std::map<std::string, json> journals;
     json scoped_value = 120.0;
@@ -74,7 +77,8 @@ class GatewayPeer final : public LomTransport {
             result["scope_id"] = p.at("scope_id").is_null() ? json(scope_id) : p.at("scope_id");
             result["outcome"] = name == "sunny_legacy_finish" ? "closed" : "ready";
             result["graph_revision"] = name == "sunny_legacy_finish" ? json{} : json(0);
-            result["workflow_id"] = nullptr;
+            result["workflow_id"] = name == "sunny_legacy_finish" ? json{} : active_workflow;
+            if (name == "sunny_legacy_finish") active_workflow = nullptr;
             result["error"] = nullptr;
             return {true, result, std::nullopt};
         }
@@ -104,6 +108,7 @@ class GatewayPeer final : public LomTransport {
             j["diagnostic"] = nullptr;
             j["error"] = nullptr;
             journals[operation] = j;
+            active_workflow = p.at("workflow_id");
             return {true, j, std::nullopt};
         }
         if (name == "sunny_legacy_operation" && lose_query)
@@ -111,6 +116,7 @@ class GatewayPeer final : public LomTransport {
         if (name == "sunny_legacy_operation") return {true, journals.at(operation), std::nullopt};
         REQUIRE(name == "sunny_legacy_execute");
         ++effects;
+        during_effect();
         auto& j = journals.at(operation);
         j["outcome"] = partial ? "partial" : "acknowledged";
         j["native_mutation_started"] = true;
@@ -774,4 +780,155 @@ TEST_CASE("An unsent recovery query cannot prove the original mutation unsent",
     REQUIRE(peer.store->finalize_legacy_workflow(workflow, false));
     REQUIRE(peer.store->has_unresolved_legacy_workflow());
     REQUIRE(peer.effects == 1);
+}
+
+namespace {
+/// Three tempo changes as one deployment, sent again from the first one in every MCP request.
+struct Deployment {
+    Directory directory;
+    GatewayPeer peer;
+    std::string workspace = ns;
+    AuthorityLomTransport wrapper{
+        peer, [&](bool) { return peer.store; }, [&] { return workspace; }};
+    Deployment() {
+        peer.store = open(directory);
+        peer.effect_value = 1;
+    }
+    static std::shared_ptr<RequestControl> slice_over() {
+        return std::make_shared<RequestControl>("1",
+                                                "tools/call",
+                                                std::chrono::steady_clock::now() +
+                                                    (MCP_REQUEST_TIMEOUT - MCP_DEPLOYMENT_SLICE),
+                                                NativeOrigin{bridge, document});
+    }
+    void start() {
+        const auto authority = wrapper.capture_legacy_authority();
+        REQUIRE(authority);
+        LegacyWorkflowRecipe steps;
+        steps.kind = "project_deployment";
+        steps.authority = **authority;
+        for (const double tempo : {100.0, 110.0, 120.0})
+            steps.commands.push_back(
+                {{"command",
+                  legacy_command(LomProtocol::set_property(LomPaths::song(), "tempo", tempo))},
+                 {"phase", 0}});
+        steps.intent_fingerprint = *managed_detail::managed_digest(steps.commands);
+        REQUIRE(wrapper.activate_legacy_workflow(steps));
+        wrapper.allow_legacy_pause();
+    }
+    /// How many of the three commands succeeded before the first one that did not.
+    unsigned run(std::vector<double> tempos = {100.0, 110.0, 120.0}) {
+        unsigned done = 0;
+        for (const auto tempo : tempos) {
+            if (!wrapper.send(LomProtocol::set_property(LomPaths::song(), "tempo", tempo)).success)
+                break;
+            ++done;
+        }
+        return done;
+    }
+    const LegacyWorkflowSummary& summary() const {
+        return peer.store->legacy_workflows().begin()->second;
+    }
+};
+} // namespace
+TEST_CASE("A deployment whose time is over completes one step in every request",
+          "[authority_transport][slice]") {
+    Deployment d;
+    for (unsigned request = 1; request <= 3; ++request) {
+        RequestControlScope scope(Deployment::slice_over());
+        if (request == 1)
+            d.start();
+        else
+            REQUIRE(d.wrapper.resume_legacy_workflow());
+        CHECK(d.run() == request);
+        CHECK(d.peer.effects == request);
+        if (request == 3) {
+            CHECK_FALSE(d.wrapper.legacy_workflow_paused());
+            REQUIRE(d.wrapper.finish_legacy_workflow(true));
+            break;
+        }
+        REQUIRE(d.wrapper.legacy_workflow_paused());
+        const auto progress = d.wrapper.suspend_legacy_workflow();
+        REQUIRE(progress);
+        CHECK(progress->completed_steps == request);
+        CHECK(progress->total_steps == 3);
+        // The last evidence is durable while nothing runs.
+        const auto workflow = d.peer.store->find_legacy_workflow(progress->workflow_id);
+        REQUIRE(workflow->children.size() == request);
+        CHECK(workflow->children.back().evidence.size() == 1);
+    }
+    CHECK(d.summary().state == "completed");
+    CHECK_FALSE(d.wrapper.suspended_legacy_workflow());
+}
+TEST_CASE("Cancellation lets the step under way end and starts no other",
+          "[authority_transport][slice]") {
+    Deployment d;
+    const auto request = control();
+    RequestControlScope scope(request);
+    d.start();
+    SECTION("Cancelled by its client") {
+        d.peer.during_effect = [&] {
+            request->cancelled = true;
+            // The exchange with Live itself does not see the cancellation.
+            CHECK_FALSE(request_stop_requested());
+        };
+    }
+    SECTION("Input closed") {
+        d.peer.during_effect = [&] { request->input_closed = true; };
+    }
+    CHECK(d.run() == 1);
+    CHECK(d.run() == 0);
+    CHECK(d.peer.effects == 1);
+    CHECK(d.wrapper.legacy_workflow_paused());
+    REQUIRE(d.wrapper.suspend_legacy_workflow());
+    CHECK(d.summary().state == "unresolved");
+    const auto refused = d.wrapper.resume_legacy_workflow();
+    REQUIRE_FALSE(refused);
+    CHECK_FALSE(refused.error().ended);
+    CHECK(d.wrapper.suspended_legacy_workflow());
+}
+TEST_CASE("A suspended deployment continues only as the same one in the same place",
+          "[authority_transport][slice]") {
+    Deployment d;
+    {
+        RequestControlScope scope(Deployment::slice_over());
+        d.start();
+        CHECK(d.run() == 1);
+        REQUIRE(d.wrapper.suspend_legacy_workflow());
+    }
+    RequestControlScope scope(control());
+    SECTION("Different requests are not sent") {
+        REQUIRE(d.wrapper.resume_legacy_workflow());
+        CHECK(d.run({90.0}) == 0);
+        // The first step still has its earlier reply; no other step is sent.
+        CHECK(d.run() == 1);
+        CHECK(d.peer.effects == 1);
+        REQUIRE(d.wrapper.finish_legacy_workflow(false));
+    }
+    SECTION("Live lost its half") {
+        d.peer.active_workflow = nullptr;
+        const auto refused = d.wrapper.resume_legacy_workflow();
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().ended);
+    }
+    SECTION("Another workspace is open") {
+        d.workspace = std::string(32, '2');
+        const auto refused = d.wrapper.resume_legacy_workflow();
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().ended);
+    }
+    SECTION("Any request that sees another Set releases it") {
+        d.peer.replace = true;
+        const auto context = managed_bridge_context(d.wrapper);
+        CHECK(context);
+    }
+    SECTION("It is given up") {
+        d.wrapper.release_legacy_workflow();
+    }
+    CHECK_FALSE(d.wrapper.suspended_legacy_workflow());
+    CHECK(d.peer.effects == 1);
+    CHECK(d.summary().state == "unresolved");
+    const auto refusal = d.peer.store->native_write_refusal();
+    REQUIRE(refusal);
+    CHECK(refusal->find("partly written: 1 of 3 steps") != std::string::npos);
 }

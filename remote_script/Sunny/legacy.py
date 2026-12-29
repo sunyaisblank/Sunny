@@ -19,6 +19,7 @@ from .native_control import require_peer
 logger = logging.getLogger("sunny.remote_script.legacy")
 
 MAX_SCOPES = 256
+MAX_OPERATIONS = 4096
 MAX_NODES = 65536
 MAX_BYTES = 64 * 1024 * 1024
 MAX_FRAME = 16 * 1024 * 1024
@@ -245,6 +246,8 @@ class NativeGraph:
         self.reading_notes: set[str] = set()
         self.note_read_drift: set[str] = set()
         self.encoded_bytes = 0
+        # Encoded size of each node's before-state, by binding.
+        self.sizes: dict[str, int] = {}
         self.node_limit, self.byte_limit = node_limit, byte_limit
         self.claimed_nodes = 0
         self.owned_clip = owned_clip
@@ -284,7 +287,9 @@ class NativeGraph:
             self.aliases = lambda path: path
 
     def _charge(self, value: Any) -> None:
-        size = len(_bytes(value))
+        self._charge_size(len(_bytes(value)))
+
+    def _charge_size(self, size: int) -> None:
         self._require_bytes(size)
         self.encoded_bytes += size
 
@@ -311,6 +316,7 @@ class NativeGraph:
         # Unchanged creation aliases share their original immutable record;
         # a replacement graph does not duplicate retained baseline content.
         self._charge({"binding": binding, "path": path, "kind": kind})
+        start = self.encoded_bytes
         for name in _PROPERTIES.get(kind, ()):
             if old is not None:
                 continue
@@ -341,18 +347,18 @@ class NativeGraph:
                 self._charge({name: "opaque_native_handle"})
             before[name] = value
         if old is not None:
-            for name, value in before.items():
-                if name != "notes":
-                    try:
-                        self._charge({name: None if value is _UNAVAILABLE else value})
-                    except (TypeError, ValueError):
-                        self._charge({name: "opaque_native_handle"})
+            self._charge_size(self.previous.sizes[binding])
+            if kind == "clip" and "note_boundary" in old:
+                # Both are charged below, once they are observed again.
+                self.encoded_bytes -= len(_bytes(old["note_boundary"]))
+                self.encoded_bytes -= len(_bytes(before["notes"]))
         self.nodes[path] = old or {
             "object": obj,
             "binding": binding,
             "kind": kind,
             "before": before,
         }
+        self.sizes[binding] = self.encoded_bytes - start
         if parent is not None:
             if not _same(obj.canonical_parent, parent):
                 raise RuntimeError("Native target parent differs from the retained graph")
@@ -372,8 +378,10 @@ class NativeGraph:
             if obj.is_midi_clip is False:
                 # An unrelated audio Clip still belongs to the identity graph;
                 # MIDI note APIs and complete audio-content authority do not.
-                before["notes"] = _UNAVAILABLE
-                self._charge(None)
+                if old is None:
+                    before["notes"] = _UNAVAILABLE
+                    self._charge(None)
+                    self.sizes[binding] = self.encoded_bytes - start
                 return
 
             def changed() -> None:
@@ -416,6 +424,7 @@ class NativeGraph:
             self._charge(notes)
             if old is None:
                 before["notes"] = notes
+            self.sizes[binding] = self.encoded_bytes - start
 
     def note_values(self, population: Any) -> list[dict[str, Any]]:
         """Observe bounded native records without treating host vectors as lists."""
@@ -553,7 +562,9 @@ class NativeGraph:
             "selected_target": getattr(selected_type, "attached_object", None),
             "audio": track.has_audio_output,
             "midi": track.has_midi_output,
-            "snapshot": self.owner._handler._output_routing_snapshot(track, advertised=False),
+            "snapshot": self.owner._handler._describe_output_routing(
+                selected_type, selected_channel, types, channels
+            ),
         }
 
     @staticmethod
@@ -617,10 +628,13 @@ class NativeGraph:
         if self.dirty:
             raise RuntimeError("Native note population edited after scope observation")
         if values:
-            for node in self.nodes.values():
+            for path, node in self.nodes.items():
                 if admission:
                     require_peer()
-                self.check_before(node)
+                try:
+                    self.check_before(node)
+                except RuntimeError as error:
+                    raise RuntimeError(f"{error}: {path}") from error
 
     @staticmethod
     def check_before(node: Any, fields: Any = None) -> None:
@@ -633,6 +647,40 @@ class NativeGraph:
                 continue
             if getattr(node["object"], name) != expected:
                 raise RuntimeError("Writable native before-state changed after planning")
+
+    def coupled(self, path: str) -> list[dict[str, Any]]:
+        """Return the nodes whose values Live may change with a value at this path.
+
+        These are the object itself, and all parameters of a device or mixer with one of them.
+        """
+        head, separator, _ = path.partition("/devices/")
+        if separator:
+            parent = "/".join([head, "devices", path[len(head) + len(separator) :].split("/")[0]])
+        else:
+            head, separator, _ = path.partition("/mixer_device")
+            parent = head + separator if separator else path
+        if not separator:
+            return [self.node(path)]
+        prefix = parent + "/"
+        return [
+            node for name, node in self.nodes.items() if name == parent or name.startswith(prefix)
+        ]
+
+    @staticmethod
+    def readings(nodes: Any) -> list[tuple[dict[str, Any], str, Any]]:
+        """Read again every retained scalar of these nodes."""
+        result = []
+        for node in nodes:
+            for name, expected in node["before"].items():
+                if name == "notes":
+                    continue
+                try:
+                    value = getattr(node["object"], name)
+                except (AttributeError, RuntimeError):
+                    # Live raises for some values that it does not have at this time.
+                    value = _UNAVAILABLE
+                result.append((node, name, value))
+        return result
 
     def node(self, path: str) -> dict[str, Any]:
         try:
@@ -669,20 +717,28 @@ class NativeGraph:
         size += sum(len(_bytes(state["snapshot"])) for state in self.routing.values())
         for path, node in self.nodes.items():
             size += len(_bytes({"binding": node["binding"], "path": path, "kind": node["kind"]}))
-            if "note_boundary" in node:
-                size += len(_bytes(node["note_boundary"]))
-            for name, value in node["before"].items():
-                try:
-                    size += len(
-                        _bytes(
-                            (None if value is _UNAVAILABLE else value)
-                            if name == "notes"
-                            else {name: None if value is _UNAVAILABLE else value}
-                        )
-                    )
-                except (TypeError, ValueError):
-                    size += len(_bytes({name: "opaque_native_handle"}))
+            size += self._node_size(node)
         return size
+
+    @staticmethod
+    def _node_size(node: Any) -> int:
+        size = len(_bytes(node["note_boundary"])) if "note_boundary" in node else 0
+        for name, value in node["before"].items():
+            try:
+                size += len(
+                    _bytes(
+                        (None if value is _UNAVAILABLE else value)
+                        if name == "notes"
+                        else {name: None if value is _UNAVAILABLE else value}
+                    )
+                )
+            except (TypeError, ValueError):
+                size += len(_bytes({name: "opaque_native_handle"}))
+        return size
+
+    def resized(self, nodes: Any) -> dict[str, int]:
+        """Measure again the nodes whose before-state an operation replaced."""
+        return {node["binding"]: self._node_size(node) for node in nodes}
 
 
 class ScopeCapacityError(RuntimeError):
@@ -779,9 +835,9 @@ class LegacyAuthority:
         record["budget"] = actual
         self.reserved_nodes -= record.pop("node_budget", 0)
 
-    def _update_graph_bytes(self, record: Any, graph: NativeGraph) -> None:
-        actual = graph.encoded_size()
-        delta = actual - graph.encoded_bytes
+    def _update_graph_bytes(self, record: Any, graph: NativeGraph, changed: Any) -> None:
+        sizes = graph.resized(changed)
+        delta = sum(size - graph.sizes[binding] for binding, size in sizes.items())
         if delta > record["graph_budget"]:
             raise RuntimeError("Owned baseline exceeds its pre-entry retained byte allowance")
         if delta > 0:
@@ -789,7 +845,8 @@ class LegacyAuthority:
             record["budget"] -= delta
         else:
             self.used_bytes += delta
-        graph.encoded_bytes = actual
+        graph.encoded_bytes += delta
+        graph.sizes.update(sizes)
 
     def _update_owned_routing(self, record: Any, graph: NativeGraph) -> None:
         command = record["request"]["command"]
@@ -851,13 +908,14 @@ class LegacyAuthority:
                 retain(path, after)
 
     @staticmethod
-    def _update_send_names(record: Any, graph: NativeGraph) -> None:
+    def _update_send_names(record: Any, graph: NativeGraph) -> list[dict[str, Any]]:
         """Retain the names that Live gives the Sends of a Return that was just renamed."""
+        sends: list[dict[str, Any]] = []
         command, target = record["request"]["command"], record["target"]
         if (command["type"], command["name"]) != ("set", "name") or target[
             "kind"
         ] != "return_track":
-            return
+            return sends
         index, name = command["path"].rsplit("/", 1)[1], target["object"].name
         for path, node in graph.nodes.items():
             if not path.endswith(f"/mixer_device/sends/{index}"):
@@ -867,6 +925,8 @@ class LegacyAuthority:
                 if getattr(node["object"], field) != name:
                     raise RuntimeError("A Send does not have the name of its renamed Return")
                 node["before"][field] = name
+            sends.append(node)
+        return sends
 
     def _epoch(self, request: Any) -> bool:
         self.owner._ensure_document()
@@ -875,9 +935,8 @@ class LegacyAuthority:
             and request["document_token"] == self.owner._document_token
         )
 
-    @staticmethod
     def _scope_reply(
-        request: Any, outcome: str, scope: Any = None, error: Any = None
+        self, request: Any, outcome: str, scope: Any = None, error: Any = None
     ) -> dict[str, Any]:
         return {
             **{key: request[key] for key in SCOPE_KEYS},
@@ -885,6 +944,7 @@ class LegacyAuthority:
             "scope_id": scope["id"] if scope and outcome == "ready" else request["scope_id"],
             "graph_revision": scope["revision"] if scope and outcome == "ready" else None,
             "workflow_id": scope["workflow"] if scope and outcome == "ready" else None,
+            "operations_left": max(0, MAX_OPERATIONS - len(self.owner._operations)),
             "error": _error(error) if error is not None else None,
         }
 
@@ -909,12 +969,16 @@ class LegacyAuthority:
                     record.pop(key, None)
                 self._settle_record(record)
 
-    def _find_scope(self, request: Any) -> Any:
+    def _open_scope(self, request: Any) -> Any:
         scope = self.scopes.get(request["scope_id"])
         if scope is None or scope["closed"]:
             raise RuntimeError("Original native scope is unavailable or closed")
         if request.get("graph_revision", scope["revision"]) != scope["revision"]:
             raise RuntimeError("Original native graph revision differs")
+        return scope
+
+    def _find_scope(self, request: Any) -> Any:
+        scope = self._open_scope(request)
         scope["graph"].verify()
         return scope
 
@@ -979,7 +1043,7 @@ class LegacyAuthority:
             return copy.deepcopy(existing["journal"])
         if name != "sunny_legacy_prepare":
             return journal
-        if len(self.owner._operations) >= 4096:
+        if len(self.owner._operations) >= MAX_OPERATIONS:
             raise RuntimeError("Shared retained operation capacity exhausted")
         intent_size = len(_bytes(request))
         # Note-ID results scale with the known request; other closed helper
@@ -1045,6 +1109,8 @@ class LegacyAuthority:
             if scope["closed"] or scope["poisoned"]:
                 return self._scope_reply(request, "closed")
             try:
+                if scope["workflow"] is not None:
+                    require_peer(scope["peer"])
                 scope["graph"].verify(values=True)
                 return self._scope_reply(request, "ready", scope)
             except Exception as error:
@@ -1523,6 +1589,7 @@ class LegacyAuthority:
         """Run one operation; each ``yield`` leaves the rest to a later turn of Live."""
         journal, request, scope = record["journal"], record["request"], record["scope"]
         command = request["command"]
+        changed = [record["target"]]
 
         def phase(label: str, callback: Any, *args: Any) -> Any:
             require_peer(record["peer"])
@@ -1558,17 +1625,25 @@ class LegacyAuthority:
                 "graph_revision": scope["revision"],
                 "created": created,
             }
+            coupled = self._coupled_nodes(record)
+            readings = NativeGraph.readings(coupled)
             journal["native_mutation_started"] = True
             journal["started_calls"] += 1
             result = callback(*args)
             journal["returned_calls"] += 1
+            # Only this call can have changed a value within one turn of Live's main thread.
+            for (node, name, old), (_, _, new) in zip(readings, NativeGraph.readings(coupled)):
+                if new != old and old == node["before"][name]:
+                    node["before"][name] = new
+                    changed.append(node)
             if command["name"] == "sunny_set_cue":
                 self._cue_after_phase(record, label)
             return result
 
         try:
             require_peer(record["peer"])
-            self._find_scope(request)
+            # Each phase verifies the graph immediately before its native call.
+            self._open_scope(request)
             self._prepare(record)
             if command["name"] == "sunny_set_cue" and record["extra"]["cue"] is None:
                 value = yield from self._create_cue(record, phase)
@@ -1608,6 +1683,9 @@ class LegacyAuthority:
             elif command["name"] == "sunny_set_device_parameter":
                 node = graph.parameter(command["path"], command["args"][0])
                 self._retain_parameter_pair(node)
+                changed.append(node)
+            elif command["name"] == "sunny_set_cue":
+                changed.extend(node for node in graph.nodes.values() if node["kind"] == "cue")
             elif command["name"] == "add_new_notes":
                 node = graph.node(command["path"])
                 notes = graph.observe_notes(node)
@@ -1640,8 +1718,8 @@ class LegacyAuthority:
                     "object"
                 ].has_envelopes
             self._update_owned_routing(record, graph)
-            self._update_send_names(record, graph)
-            self._update_graph_bytes(record, graph)
+            changed.extend(self._update_send_names(record, graph))
+            self._update_graph_bytes(record, graph, changed)
             # A returned effect can still be observed after its peer leaves.
             # A later phase always performs a fresh admission check above.
             graph.verify(admission=False)
@@ -1667,6 +1745,22 @@ class LegacyAuthority:
             self._settle_record(record)
         return copy.deepcopy(journal)
 
+    @staticmethod
+    def _coupled_nodes(record: Any) -> list[dict[str, Any]]:
+        """Return the nodes with values that Live may change along with the written one.
+
+        A written parameter itself is not among them; _retain_parameter_pair checks it.
+        """
+        command = record["request"]["command"]
+        if command["type"] != "set" and command["name"] != "sunny_set_device_parameter":
+            return []
+        written = record.get("parameter") or record["target"]
+        return [
+            node
+            for node in record["scope"]["graph"].coupled(command["path"])
+            if node is not written or node["kind"] != "parameter"
+        ]
+
     def _settle(self, record: Any) -> Generator[None, None, None]:
         """Wait until Live has told its other objects and listeners of this effect."""
         command, scope = record["request"]["command"], record["scope"]
@@ -1690,12 +1784,48 @@ class LegacyAuthority:
         ):
             return
         for turn in range(CUE_TURNS if notes else SETTLE_TURNS):
-            if notes and turn and path in scope["graph"].dirty:
+            if turn and (path in scope["graph"].dirty if notes else self._track_is_listed(record)):
                 return
             yield
             # A returned effect can still be observed after its peer leaves.
             if not self._epoch(record["request"]) or scope["closed"]:
                 raise RuntimeError("Original native effect authority is revoked")
+
+    def _track_is_listed(self, record: Any) -> bool:
+        """Whether every other output that lists MIDI Tracks shows a created or renamed one.
+
+        False also where no output can show it; the wait then lasts its whole limit.
+        """
+        command, graph = record["request"]["command"], record["scope"]["graph"]
+        if command["name"] == "create_midi_track":
+            known = graph.cohorts["song/tracks"][2]
+            created = [
+                track
+                for track in _objects(graph.song.tracks)
+                if not any(_same(track, other) for other in known)
+            ]
+            if len(created) != 1:
+                return False
+            target = created[0]
+        elif command["name"] == "name" and record["target"]["kind"] == "track":
+            target = record["target"]["object"]
+            if target.is_foldable:
+                return False
+        else:
+            return False
+        lists = [
+            _objects(track.available_output_routing_types)
+            for track in _objects(graph.song.tracks)
+            if track.has_midi_output and not _same(track, target)
+        ]
+        return bool(lists) and all(
+            any(
+                _same(getattr(option, "attached_object", None), target)
+                and option.display_name == target.name
+                for option in options
+            )
+            for options in lists
+        )
 
     def _retain_parameter_pair(self, node: Any) -> None:
         """Retain only the exact written parameter's verified coupled readback."""

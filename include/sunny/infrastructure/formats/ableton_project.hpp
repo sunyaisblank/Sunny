@@ -633,6 +633,7 @@ struct AbletonProjectDeploymentPlan {
     AbletonProjectCompilationResult preview;
     std::vector<AbletonPlannedMutation> mutations;
     bool consumed = false;
+    bool in_progress = false; // paused; applying the plan again continues it
     std::optional<LegacyPlanningAuthority> planning_authority = std::nullopt;
 };
 
@@ -644,13 +645,15 @@ enum class AbletonProjectDeploymentStatus : std::uint8_t {
     PlanConsumed,
     ApplyFailed,
     PostSnapshotUnavailable,
+    InProgress,
 };
 
 /** Value result retained even when a non-atomic apply fails. */
 struct AbletonProjectDeploymentAttempt {
     AbletonProjectDeploymentStatus status = AbletonProjectDeploymentStatus::ApplyFailed;
     std::optional<sunny::core::ErrorCode> error;
-    std::optional<std::string> refusal; // why no durable workflow was opened
+    std::optional<std::string> refusal; // why no durable workflow was opened or continued
+    std::optional<LegacyWorkflowProgress> progress; // of a deployment that had paused
     std::optional<AbletonProjectCompilationResult> compilation;
     std::optional<AbletonTargetSnapshot> target_before;
     std::optional<AbletonTargetSnapshot> target_after;
@@ -677,11 +680,17 @@ evaluate_project_ableton_postconditions(
     const AbletonTargetSnapshot& snapshot,
     const AbletonProjectCompilationResult* compilation = nullptr);
 
-/** Apply a one-shot plan only while its project and target preconditions hold. */
+/**
+ * Apply a one-shot plan only while its project and target preconditions hold.
+ *
+ * With may_pause, the deployment may return InProgress between two steps; applying the same plan
+ * again in a later MCP request continues it.
+ */
 [[nodiscard]] AbletonProjectDeploymentAttempt
 apply_project_ableton_plan(AbletonProjectDeploymentPlan& plan,
                            const sunny::core::ProjectView& project,
-                           LomTransport& transport);
+                           LomTransport& transport,
+                           bool may_pause = false);
 
 /**
  * @brief Compile one fully-correspondent project into a single Live Set

@@ -388,3 +388,32 @@ def test_requests_finish_within_few_ticks_of_a_host_that_holds_the_interpreter()
         client.wait()
         surface._server.shutdown()
         server.join(5)
+
+
+@pytest.mark.parametrize(("workflow_open", "served"), [(False, 2), (True, 4)])
+def test_only_a_workflow_keeps_a_tick_open_for_a_slower_next_request(
+    monkeypatch, workflow_open, served
+):
+    """The client writes a durable record between two steps; other clients cost no such wait."""
+    surface = SunnyControlSurface.__new__(SunnyControlSurface)
+    surface._initialise_request_lifecycle()
+    surface._managed_registry = SimpleNamespace(workflow_open=workflow_open)
+    clock = [0.0]
+    monkeypatch.setattr(
+        surface_module, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    )
+    waits, runs = [], []
+
+    def run():
+        surface._pending_requests.clear()
+        runs.append(clock[0])
+        clock[0] += 0.03
+
+    def share(queued, follow_up=False, workflow=False):
+        waits.append((follow_up, workflow))
+        surface._pending_requests[run] = run
+
+    surface._server = SimpleNamespace(share_interpreter=share)
+    surface.update_display()
+    assert waits == [(False, False)] + [(True, workflow_open)] * served
+    assert len(runs) == served, "No request starts after the limit of the tick"

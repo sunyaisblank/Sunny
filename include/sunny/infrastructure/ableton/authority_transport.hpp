@@ -27,8 +27,15 @@ class AuthorityLomTransport final : public LomTransport {
     sunny::core::Result<std::optional<LegacyPlanningAuthority>> capture_legacy_authority() override;
     std::expected<void, std::string> activate_legacy_workflow(const LegacyWorkflowRecipe&) override;
     sunny::core::Result<void> finish_legacy_workflow(bool completed) override;
+    void allow_legacy_pause() override;
+    bool legacy_workflow_paused() const override;
+    sunny::core::Result<LegacyWorkflowProgress> suspend_legacy_workflow() override;
+    std::expected<void, LegacyResumeRefusal> resume_legacy_workflow() override;
+    std::optional<LegacyWorkflowProgress> suspended_legacy_workflow() const override;
+    void release_legacy_workflow() override;
 
   private:
+    LomResponse perform(const LomRequest&);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

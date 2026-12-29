@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from live_model import Clip, CuePoint, DeviceParameter, LiveSet, Track, inject
+from Sunny import legacy
 from Sunny.handler import BRIDGE_PROTOCOL_VERSION, LomHandler
 from Sunny.legacy import INTENT_KEYS, TOKEN_KEYS, valid_legacy_request
 from Sunny.managed import ManagedRegistry, _canonical_bytes, _digest
@@ -1809,3 +1810,104 @@ def test_a_changed_send_is_not_taken_for_the_rename_of_its_return(target, monkey
     command = {"type": "set", "path": "song/return_tracks/0", "name": "name", "args": ["Hall"]}
     result = execute(target, intent(target, command=command))
     assert result["outcome"] == "partial" and "before-state changed" in result["error"], result
+
+
+def _turns(target, number, command):
+    """Execute one command and count the turns of Live that it took."""
+    song = target.live.song
+    before = song.turns
+    assert execute(target, intent(target, number, command))["outcome"] == "acknowledged"
+    return song.turns - before
+
+
+def test_the_wait_for_live_ends_once_every_other_output_lists_the_track(target, monkeypatch):
+    """A visible change ends the wait; without one it lasts the whole limit."""
+    song = target.live.song
+    advance = type(song).advance_turn
+    song.turns = 0
+
+    def counted(self):
+        self.turns += 1
+        advance(self)
+
+    monkeypatch.setattr(type(song), "advance_turn", counted)
+    create, name, *_ = _author_part(2)
+    assert _turns(target, 1, create) == 1
+    assert _turns(target, 2, name) == 1
+    insert = {"type": "call", "path": "", "name": "insert_device", "args": ["Operator"]}
+    # Nothing shows that Live has finished with an instrument.
+    for number, index in ((3, 0), (4, 1), (5, 2)):
+        command = {**insert, "path": f"song/tracks/{index}"}
+        assert _turns(target, number, command) == legacy.SETTLE_TURNS
+    # No output lists MIDI Tracks any more, so none can show the new name.
+    assert _turns(target, 6, {**name, "args": ["Other"]}) == legacy.SETTLE_TURNS
+
+
+def test_a_track_that_is_never_listed_costs_only_the_whole_limit(target, monkeypatch):
+    """The early end is not a new condition for success."""
+    song = target.live.song
+    song.turns = 0
+    advance = type(song).advance_turn
+
+    def counted(self):
+        self.turns += 1
+        advance(self)
+
+    monkeypatch.setattr(type(song), "advance_turn", counted)
+    monkeypatch.setattr(legacy.LegacyAuthority, "_track_is_listed", lambda *arguments: False)
+    assert _turns(target, 1, _author_part(2)[0]) == legacy.SETTLE_TURNS
+
+
+def test_an_edit_between_prepare_and_execute_declines_before_the_native_call(target):
+    """The graph is verified immediately before the call, whatever prepare saw."""
+    song = target.live.song
+    request = intent(target)
+    assert call(target, "sunny_legacy_prepare", request)["outcome"] == "prepared"
+    song.create_midi_track(-1)
+    result = call(target, "sunny_legacy_execute", token(request))
+    assert result["outcome"] == "declined" and result["started_calls"] == 0, result
+    assert song.tempo == 120.0
+
+
+def test_a_value_that_live_changes_with_a_written_one_is_retained(target, monkeypatch):
+    """A later check of all values accepts the coupling, but no edit by somebody else."""
+    song = target.live.song
+    mixer = song.tracks[0].mixer_device
+    path = "song/tracks/0/mixer_device/volume"
+    parameter = type(mixer.volume)
+    follows = [0.75, 0.25]
+    written = parameter.display_value._setter
+
+    def write(self, value):
+        written(self, value)
+        if self is mixer.volume:
+            mixer.panning._value = follows.pop()
+
+    monkeypatch.setattr(parameter, "display_value", parameter.display_value.setter(write))
+    command = {"type": "set", "path": path, "name": "display_value", "args": [-6.0]}
+    assert execute(target, intent(target, 1, command))["outcome"] == "acknowledged"
+    assert mixer.panning.value == 0.25
+    graph = target.registry._legacy.scopes[target.scope["scope_id"]]["graph"]
+    graph.verify(values=True)
+    assert graph.encoded_bytes == graph.encoded_size()
+    mixer.panning._value = -0.5
+    command = {**command, "args": [-12.0]}
+    assert execute(target, intent(target, 2, command))["outcome"] == "acknowledged"
+    with pytest.raises(RuntimeError, match="mixer_device/panning"):
+        graph.verify(values=True)
+
+
+def test_a_scope_with_an_open_workflow_answers_only_its_own_peer(target):
+    """Another connection cannot continue a deployment, and finds that out before a write."""
+    assert execute(target, intent(target))["outcome"] == "acknowledged"
+    scope = {**target.scope}
+    kept = call(target, "sunny_legacy_scope", scope)
+    assert kept["outcome"] == "ready" and kept["workflow_id"] == "c" * 32
+    left, right = socket.socketpair()
+    other = PeerControl(left)
+    other.phase("native")
+    with peer_scope(other):
+        assert call(target, "sunny_legacy_scope", scope)["outcome"] == "declined"
+    other.close()
+    left.close()
+    right.close()

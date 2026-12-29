@@ -40,6 +40,18 @@ namespace sunny::infrastructure {
 /// Maximum UTF-8 JSON payload accepted in either bridge frame direction.
 inline constexpr std::size_t SUNNY_BRIDGE_MAX_WIRE_PAYLOAD = 16U * 1024U * 1024U;
 
+/// How much of a paused workflow Live has acknowledged.
+struct LegacyWorkflowProgress {
+    std::string workflow_id;
+    std::size_t completed_steps = 0;
+    std::size_t total_steps = 0;
+};
+/// Why a paused workflow did not continue. One that has ended cannot continue later either.
+struct LegacyResumeRefusal {
+    std::string message;
+    bool ended = false;
+};
+
 // =============================================================================
 // Abstract Transport
 // =============================================================================
@@ -66,6 +78,25 @@ class LomTransport {
         return std::unexpected("This transport holds no durable workflow history");
     }
     [[nodiscard]] virtual sunny::core::Result<void> finish_legacy_workflow(bool) { return {}; }
+
+    /// Let the active workflow pause between two requests when its MCP request has used its time
+    /// or was cancelled. Every later request of the same MCP request is then declined unsent.
+    virtual void allow_legacy_pause() {}
+    [[nodiscard]] virtual bool legacy_workflow_paused() const { return false; }
+    /// Keep the paused workflow, with all replies so far, for a later MCP request.
+    [[nodiscard]] virtual sunny::core::Result<LegacyWorkflowProgress> suspend_legacy_workflow() {
+        return std::unexpected(sunny::core::ErrorCode::ProtocolError);
+    }
+    /// Continue it. The caller sends its requests again from the first one; those that were
+    /// answered before get the same reply without reaching Live.
+    [[nodiscard]] virtual std::expected<void, LegacyResumeRefusal> resume_legacy_workflow() {
+        return std::unexpected(LegacyResumeRefusal{"No workflow is paused", true});
+    }
+    [[nodiscard]] virtual std::optional<LegacyWorkflowProgress> suspended_legacy_workflow() const {
+        return std::nullopt;
+    }
+    /// Give up the suspended workflow. Its durable record stays.
+    virtual void release_legacy_workflow() {}
 
     /// Send a request and wait for a response
     [[nodiscard]] virtual LomResponse send(const LomRequest& request) = 0;
