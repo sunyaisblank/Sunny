@@ -33,7 +33,13 @@ from .managed_capacity import (
     guard_note_response_capacity,
     guard_operation_reservation_capacity,
 )
-from .native_control import GrooveUnavailable, assign_property, check_native_peer, native_call
+from .native_control import (
+    GrooveUnavailable,
+    Refusal,
+    assign_property,
+    check_native_peer,
+    native_call,
+)
 
 MANAGED_SCHEMA_VERSION = 1
 MANAGED_CALLS = frozenset(
@@ -253,9 +259,7 @@ def _proposed_notes(
 ) -> dict[int, Any]:
     """Preflight the full proposed geometry before touching any native MidiNote."""
     if not identity["entire_clip_population_observed"]:
-        raise RuntimeError(
-            "NotePopulationUnavailable: note revisions require Live 11.1+ full readback"
-        )
+        raise Refusal("NotePopulationUnavailable: note revisions require Live 11.1+ full readback")
     before = {note["note_id"]: note for note in identity["notes"]}
     proposed = copy.deepcopy(before)
     geometry = set()
@@ -264,18 +268,16 @@ def _proposed_notes(
         if note_id not in before or _digest(_semantic_note(before[note_id])) != _digest(
             _semantic_note(change["expected"])
         ):
-            raise RuntimeError(
-                "Managed note identity/value drift: expected native note does not match"
-            )
+            raise Refusal("Managed note identity/value drift: expected native note does not match")
         for name, value in change["updates"].items():
             proposed[note_id][name] = value if name in ("pitch", "mute") else float(value)
         note = proposed[note_id]
         if not all(_valid_note_value(name, note[name]) for name in _NOTE_FIELDS):
-            raise RuntimeError("Managed proposed note is outside the finite native domain")
+            raise Refusal("Managed proposed note is outside the finite native domain")
         if not 0.0 <= note["start_time"] < clip_end or not _finite_number(
             note["start_time"] + note["duration"]
         ):
-            raise RuntimeError("Managed proposed note is outside the generated marker domain")
+            raise Refusal("Managed proposed note is outside the generated marker domain")
         if any(note[name] != before[note_id][name] for name in ("pitch", "start_time", "duration")):
             geometry.add(note_id)
     _geometry_admissible(before, proposed, geometry)
@@ -294,9 +296,7 @@ def _geometry_admissible(
         for population in (before, proposed)
         for note in population.values()
     ):
-        raise RuntimeError(
-            "NoteGeometryUnavailable: full-population interval endpoint is nonfinite"
-        )
+        raise Refusal("NoteGeometryUnavailable: full-population interval endpoint is nonfinite")
     by_pitch: dict[int, list[Any]] = {}
     for note in proposed.values():
         by_pitch.setdefault(note["pitch"], []).append(note)
@@ -310,7 +310,7 @@ def _geometry_admissible(
             start = note["start_time"]
             changed = note["note_id"] in geometry
             if (changed and furthest_end > start) or changed_end > start:
-                raise RuntimeError("Managed note collision: same-pitch half-open intervals overlap")
+                raise Refusal("Managed note collision: same-pitch half-open intervals overlap")
             end = start + note["duration"]
             furthest_end = max(furthest_end, end)
             if changed:
@@ -342,7 +342,7 @@ def _geometry_admissible(
                 and source["start_time"] + source["duration"] > target["start_time"]
                 for source in furthest
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "IntermediateCollisionUnavailable: destination covers another retained baseline note"
                 )
 
@@ -396,7 +396,7 @@ def _proposed_population(
     identity: dict[str, Any], request: dict[str, Any], clip_end: float
 ) -> dict[int, Any]:
     if not identity["entire_clip_population_observed"]:
-        raise RuntimeError(
+        raise Refusal(
             "NotePopulationUnavailable: population revisions require Live 11.1+ full readback"
         )
     before = {n["note_id"]: n for n in identity["notes"]}
@@ -406,10 +406,10 @@ def _proposed_population(
         if note_id not in retained or _digest(_semantic_note(retained[note_id])) != _digest(
             _semantic_note(deletion["expected"])
         ):
-            raise RuntimeError("Managed deletion identity/value drift")
+            raise Refusal("Managed deletion identity/value drift")
         del retained[note_id]
     if len(retained) + len(request["additions"]) > 65536:
-        raise RuntimeError("Managed final note population exceeds 65536")
+        raise Refusal("Managed final note population exceeds 65536")
     current = {"entire_clip_population_observed": True, "notes": list(retained.values())}
     proposed = (
         _proposed_notes(current, request["changes"], clip_end)
@@ -427,7 +427,7 @@ def _proposed_population(
         if not 0.0 <= note["start_time"] < clip_end or not _finite_number(
             note["start_time"] + note["duration"]
         ):
-            raise RuntimeError("Managed addition outside generated finite marker domain")
+            raise Refusal("Managed addition outside generated finite marker domain")
         final[synthetic] = {"note_id": synthetic, **note}
         geometry.add(synthetic)
         synthetic += 1
@@ -630,7 +630,7 @@ class ManagedRegistry:
         """Refuse work on a retained Part whose Track is gone, before touching its dead handles."""
         record = self._bindings.get((request.get("project_key"), request.get("binding_key")))
         if record is not None and not self._has_track(record):
-            raise RuntimeError(f"RecoveryUnavailable: {TRACK_DELETED}")
+            raise Refusal(f"RecoveryUnavailable: {TRACK_DELETED}")
 
     def _is_complete(self, record: dict[str, Any]) -> bool:
         """Whether the Part was created or adopted in full and its Track is still in the Set."""
@@ -638,7 +638,7 @@ class ManagedRegistry:
 
     def _ensure_document(self) -> Any:
         if threading.get_ident() != self._main_thread:
-            raise RuntimeError("Native document authority requires the Live main thread")
+            raise Refusal("Native document authority requires the Live main thread")
         song = self._surface.song()
         if self._song is None:
             self._song = song
@@ -682,17 +682,17 @@ class ManagedRegistry:
             or not self._same(record["clip"].canonical_parent, record["slot"])
             or not self._same(record["slot"].canonical_parent, record["track"])
         ):
-            raise RuntimeError("Managed native Track/Clip/ClipSlot parent identity changed")
+            raise Refusal("Managed native Track/Clip/ClipSlot parent identity changed")
         tracks = [i for i, track in enumerate(song.tracks) if self._same(track, record["track"])]
         if len(tracks) != 1:
-            raise RuntimeError("Managed Track identity is no longer uniquely in this Live Set")
+            raise Refusal("Managed Track identity is no longer uniquely in this Live Set")
         slots = [
             i
             for i, slot in enumerate(record["track"].clip_slots)
             if self._same(slot, record["slot"])
         ]
         if len(slots) != 1 or not self._same(record["slot"].clip, record["clip"]):
-            raise RuntimeError("Managed Clip/ClipSlot identity changed")
+            raise Refusal("Managed Clip/ClipSlot identity changed")
         return tracks[0], slots[0]
 
     def _capture(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -707,7 +707,7 @@ class ManagedRegistry:
             slot.has_clip for slot in track.clip_slots if not self._same(slot, record["slot"])
         ]
         if any(type(state) is not bool for state in slot_states):
-            raise RuntimeError("Managed ClipSlot returned invalid occupied state")
+            raise Refusal("Managed ClipSlot returned invalid occupied state")
         other_clips = any(slot_states)
         if other_clips:
             reasons.append("Other Session content on the managed Track is outside this binding")
@@ -740,10 +740,10 @@ class ManagedRegistry:
         ):
             clip_properties[name] = handler._serialise(getattr(clip, name))
         if type(clip_properties["name"]) is not str:
-            raise RuntimeError("Managed Clip returned an invalid name")
+            raise Refusal("Managed Clip returned an invalid name")
         for name in ("start_marker", "end_marker", "loop_start", "loop_end", "velocity_amount"):
             if not _finite_number(clip_properties[name]):
-                raise RuntimeError(f"Managed Clip returned invalid {name}")
+                raise Refusal(f"Managed Clip returned invalid {name}")
         for name in (
             "signature_numerator",
             "signature_denominator",
@@ -751,7 +751,7 @@ class ManagedRegistry:
             "launch_quantization",
         ):
             if type(clip_properties[name]) is not int:
-                raise RuntimeError(f"Managed Clip returned invalid {name}")
+                raise Refusal(f"Managed Clip returned invalid {name}")
         for name in set(clip_properties) - {
             "name",
             "start_marker",
@@ -765,7 +765,7 @@ class ManagedRegistry:
             "launch_quantization",
         }:
             if type(clip_properties[name]) is not bool:
-                raise RuntimeError(f"Managed Clip returned invalid Boolean {name}")
+                raise Refusal(f"Managed Clip returned invalid Boolean {name}")
         if not (
             clip_properties["is_session_clip"] is True
             and clip_properties["is_arrangement_clip"] is False
@@ -808,7 +808,7 @@ class ManagedRegistry:
                 for note in values
             )
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "Managed Clip returned invalid or duplicate native note identities/values"
             )
         # IDs locate current events, while semantic values survive a possible
@@ -838,11 +838,11 @@ class ManagedRegistry:
         ):
             track_properties[name] = handler._serialise(getattr(track, name))
         if type(track_properties["name"]) is not str:
-            raise RuntimeError("Managed Track returned an invalid name")
+            raise Refusal("Managed Track returned an invalid name")
         if any(
             type(value) is not bool for name, value in track_properties.items() if name != "name"
         ):
-            raise RuntimeError("Managed Track returned invalid Boolean state")
+            raise Refusal("Managed Track returned invalid Boolean state")
         if (
             track_properties["is_grouped"] is not False
             or track_properties["is_frozen"] is not False
@@ -853,7 +853,7 @@ class ManagedRegistry:
             try:
                 sequence = _lom_sequence(getattr(track, name))
                 if sequence is None:
-                    raise RuntimeError(f"Invalid {name} collection")
+                    raise Refusal(f"Invalid {name} collection")
                 content_counts[name] = len(sequence)
                 if sequence:
                     reasons.append(f"Nonempty {name} is outside this managed Session binding")
@@ -862,23 +862,23 @@ class ManagedRegistry:
                 reasons.append(f"{name} content was not observed")
         mixer = track.mixer_device
         if not self._same(mixer.canonical_parent, track):
-            raise RuntimeError("Managed mixer does not belong to the native Track")
+            raise Refusal("Managed mixer does not belong to the native Track")
         mixer_state = {
             "panning_mode": handler._serialise(mixer.panning_mode),
             "crossfade_assign": handler._serialise(mixer.crossfade_assign),
         }
         for name, allowed in (("panning_mode", (0, 1)), ("crossfade_assign", (0, 1, 2))):
             if type(mixer_state[name]) is not int or mixer_state[name] not in allowed:
-                raise RuntimeError(f"Managed mixer returned invalid {name}")
+                raise Refusal(f"Managed mixer returned invalid {name}")
         for name in ("volume", "panning", "track_activator"):
             parameter = getattr(mixer, name)
             if not self._same(parameter.canonical_parent, mixer):
-                raise RuntimeError("Managed parameter does not belong to the native mixer")
+                raise Refusal("Managed parameter does not belong to the native mixer")
             mixer_state[name] = self._parameter_manifest(parameter)
         mixer_state["sends"] = []
         for parameter in mixer.sends:
             if not self._same(parameter.canonical_parent, mixer):
-                raise RuntimeError("Managed send does not belong to the native mixer")
+                raise Refusal("Managed send does not belong to the native mixer")
             mixer_state["sends"].append(self._parameter_manifest(parameter))
         routing = {}
         for prefix in ("input", "output"):
@@ -946,15 +946,15 @@ class ManagedRegistry:
         """Grouped writes require a separate exact current hierarchy approval."""
         grouped = record["track"].is_grouped
         if type(grouped) is not bool:
-            raise RuntimeError("Managed Track returned invalid grouped state")
+            raise Refusal("Managed Track returned invalid grouped state")
         if grouped and not self._group_authority(record):
-            raise RuntimeError("Managed Track requires an exact current Group grant")
+            raise Refusal("Managed Track requires an exact current Group grant")
 
     def _parameter_manifest(self, parameter: Any) -> dict[str, Any]:
         import Live
 
         if not isinstance(parameter, Live.DeviceParameter.DeviceParameter):
-            raise RuntimeError("Managed mixer member is not a native DeviceParameter")
+            raise Refusal("Managed mixer member is not a native DeviceParameter")
         result = {}
         for name in (
             "name",
@@ -969,19 +969,19 @@ class ManagedRegistry:
         ):
             result[name] = self._handler._serialise(getattr(parameter, name))
         if type(result["name"]) is not str or type(result["original_name"]) is not str:
-            raise RuntimeError("Managed mixer parameter returned an invalid name")
+            raise Refusal("Managed mixer parameter returned an invalid name")
         for name in ("value", "min", "max"):
             if not _finite_number(result[name]):
-                raise RuntimeError("Managed mixer parameter has nonfinite internal domain")
+                raise Refusal("Managed mixer parameter has nonfinite internal domain")
         if not result["min"] <= result["value"] <= result["max"]:
-            raise RuntimeError("Managed mixer value is outside its domain")
+            raise Refusal("Managed mixer value is outside its domain")
         if type(result["is_quantized"]) is not bool or type(result["is_enabled"]) is not bool:
-            raise RuntimeError("Managed mixer parameter has invalid Boolean state")
+            raise Refusal("Managed mixer parameter has invalid Boolean state")
         if any(
             type(result[name]) is not int or result[name] not in (0, 1, 2)
             for name in ("state", "automation_state")
         ):
-            raise RuntimeError("Managed mixer parameter has invalid state")
+            raise Refusal("Managed mixer parameter has invalid state")
         return result
 
     def _require_guard(
@@ -993,19 +993,17 @@ class ManagedRegistry:
         observation = self._capture(record)
         boundary = "content_boundary_complete" if destructive else "structural_boundary_complete"
         if not observation[boundary]:
-            raise RuntimeError(
-                "RecoveryUnavailable: " + "; ".join(observation["unavailable_reasons"])
-            )
+            raise Refusal("RecoveryUnavailable: " + "; ".join(observation["unavailable_reasons"]))
         if (
             fingerprint != record.get("content_fingerprint")
             or fingerprint != observation["content_fingerprint"]
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "Managed content drift: preserve user edits and require a new reviewed plan"
             )
         self._handler._step_clip_interval(record["clip"], idle=True)
         if record["track"].arm is not False or record["track"].implicit_arm is not False:
-            raise RuntimeError("Managed Track must be unarmed")
+            raise Refusal("Managed Track must be unarmed")
         return observation
 
     def authorize_envelope(self, track: Any, clip: Any, parameter: Any) -> bool:
@@ -1078,15 +1076,15 @@ class ManagedRegistry:
             or fingerprint != observation["content_fingerprint"]
             or observation["note_identity_fingerprint"] != record.get("note_identity_fingerprint")
         ):
-            raise RuntimeError("Managed content/note identity drift: preserve user edits")
+            raise Refusal("Managed content/note identity drift: preserve user edits")
         if observation["note_identity"]["entire_clip_population_observed"] is not True:
-            raise RuntimeError("RecoveryUnavailable: entire Clip note population is unavailable")
+            raise Refusal("RecoveryUnavailable: entire Clip note population is unavailable")
         self._handler._step_clip_interval(record["clip"], idle=True)
         if any(
             getattr(record["track"], name) is not False
             for name in ("arm", "implicit_arm", "is_frozen")
         ):
-            raise RuntimeError("Managed Track must be unarmed and unfrozen")
+            raise Refusal("Managed Track must be unarmed and unfrozen")
         return observation
 
     def dispatch(self, name: str, args: list[Any]) -> dict[str, Any]:
@@ -1119,7 +1117,7 @@ class ManagedRegistry:
         if name in ("sunny_managed_preview_devices", "sunny_managed_inspect_devices"):
             record = self._bindings.get((request["project_key"], request["binding_key"]))
             if record is None:
-                raise RuntimeError("RecoveryUnavailable: managed native handles were not retained")
+                raise Refusal("RecoveryUnavailable: managed native handles were not retained")
             device_preview: dict[str, Any] = (
                 self._devices.inspect(record, request)
                 if name == "sunny_managed_inspect_devices"
@@ -1138,7 +1136,7 @@ class ManagedRegistry:
         if name == "sunny_managed_preview_envelope_replacement":
             record = self._bindings.get((request["project_key"], request["binding_key"]))
             if record is None:
-                raise RuntimeError("RecoveryUnavailable: managed native handles were not retained")
+                raise Refusal("RecoveryUnavailable: managed native handles were not retained")
             envelope_preview: dict[str, Any] = self._envelope_revision.preview(record, request)
             return envelope_preview
         if request["document_token"] != self._document_token:
@@ -1146,7 +1144,7 @@ class ManagedRegistry:
         if name == "sunny_managed_operation":
             existing = self._operations.get(request["operation_id"])
             if existing is not None and existing.get("ordinary") is True:
-                raise RuntimeError("Operation token belongs to the ordinary Clip journal family")
+                raise Refusal("Operation token belongs to the ordinary Clip journal family")
             return copy.deepcopy(
                 self._operations.get(
                     request["operation_id"],
@@ -1163,12 +1161,12 @@ class ManagedRegistry:
         previous = self._operations.get(operation_id)
         if previous is not None:
             if previous.get("ordinary") is True:
-                raise RuntimeError("Operation token belongs to another immutable journal family")
+                raise Refusal("Operation token belongs to another immutable journal family")
             if previous["request_fingerprint"] != fingerprint:
-                raise RuntimeError("Managed operation token was reused with different content")
+                raise Refusal("Managed operation token was reused with different content")
             return copy.deepcopy(previous)
         if len(self._operations) >= 4096:
-            raise RuntimeError(
+            raise Refusal(
                 "Managed journal is full; records are never evicted to permit duplicate execution"
             )
         # Reserve before ANY native mutation. Retain failures and partial objects;
@@ -1194,7 +1192,7 @@ class ManagedRegistry:
             elif name in ("sunny_managed_adopt_static_mixer", "sunny_managed_update_static_mixer"):
                 record = self._bindings.get(binding)
                 if record is None:
-                    raise RuntimeError("StaticMixerUnavailable: retained Part binding required")
+                    raise Refusal("StaticMixerUnavailable: retained Part binding required")
                 result = (
                     self._mixer.adopt(record, request, operation)
                     if name == "sunny_managed_adopt_static_mixer"
@@ -1205,16 +1203,12 @@ class ManagedRegistry:
             elif name == "sunny_managed_update_clip_geometry":
                 record = self._bindings.get(binding)
                 if record is None:
-                    raise RuntimeError(
-                        "RecoveryUnavailable: managed native handles were not retained"
-                    )
+                    raise Refusal("RecoveryUnavailable: managed native handles were not retained")
                 result = self._geometry.apply(record, request, operation)
             elif name == "sunny_managed_replace_envelope":
                 record = self._bindings.get(binding)
                 if record is None:
-                    raise RuntimeError(
-                        "RecoveryUnavailable: managed native handles were not retained"
-                    )
+                    raise Refusal("RecoveryUnavailable: managed native handles were not retained")
                 result = self._envelope_revision.apply(record, request, operation)
             elif name in (
                 "sunny_managed_insert_device",
@@ -1224,9 +1218,7 @@ class ManagedRegistry:
             ):
                 record = self._bindings.get(binding)
                 if record is None:
-                    raise RuntimeError(
-                        "RecoveryUnavailable: managed native handles were not retained"
-                    )
+                    raise Refusal("RecoveryUnavailable: managed native handles were not retained")
                 result = (
                     self._devices.adopt(record, request, operation)
                     if name == "sunny_managed_adopt_devices"
@@ -1237,9 +1229,7 @@ class ManagedRegistry:
             elif name == "sunny_managed_replace_clip":
                 record = self._bindings.get(binding)
                 if record is None:
-                    raise RuntimeError(
-                        "RecoveryUnavailable: managed native handles were not retained"
-                    )
+                    raise Refusal("RecoveryUnavailable: managed native handles were not retained")
                 self._require_guard(record, request["expected_content_fingerprint"])
                 guard_creation_response_capacity(operation)
                 check_native_peer()
@@ -1257,9 +1247,7 @@ class ManagedRegistry:
             else:
                 record = self._bindings.get(binding)
                 if record is None:
-                    raise RuntimeError(
-                        "RecoveryUnavailable: managed native handles were not retained"
-                    )
+                    raise Refusal("RecoveryUnavailable: managed native handles were not retained")
                 before = self._require_in_place_guard(
                     record, request["expected_content_fingerprint"]
                 )
@@ -1277,16 +1265,14 @@ class ManagedRegistry:
                         for point in lane["points"]
                     )
                 ):
-                    raise RuntimeError(
-                        "Managed lane differs from the actual marker/internal domain"
-                    )
+                    raise Refusal("Managed lane differs from the actual marker/internal domain")
                 if any(
                     not callable(getattr(record["clip"], method, None))
                     for method in ("automation_envelope", "create_automation_envelope")
                 ):
-                    raise RuntimeError("Native Python envelope authoring API is unavailable")
+                    raise Refusal("Native Python envelope authoring API is unavailable")
                 if record["clip"].automation_envelope(parameter) is not None:
-                    raise RuntimeError(
+                    raise Refusal(
                         "EnvelopeRevisionUnavailable: an existing target lane is preserved"
                     )
                 guard_envelope_author_response_capacity(operation, before, domain)
@@ -1303,7 +1289,7 @@ class ManagedRegistry:
                     path, record["clip"], request["lane"]
                 )
                 if not self.authorize_envelope(record["track"], record["clip"], parameter):
-                    raise RuntimeError("Managed lane final identity/content guard changed")
+                    raise Refusal("Managed lane final identity/content guard changed")
                 result = {"acknowledgement": acknowledgement, **self._seal(record)}
             guard_managed_response_capacity(operation, result)
             operation.update({"outcome": "acknowledged", "result": result})
@@ -1387,7 +1373,7 @@ class ManagedRegistry:
     ) -> dict[str, Any]:
         record = self._bindings.get(binding)
         if record is None:
-            raise RuntimeError("RecoveryUnavailable: managed native handles were not retained")
+            raise Refusal("RecoveryUnavailable: managed native handles were not retained")
         self._require_current_group(record)
         self._devices.verify_retained_chain(record)
         self._mixer.verify_retained_mixer(record)
@@ -1397,27 +1383,27 @@ class ManagedRegistry:
             or request["expected_content_fingerprint"] != before["content_fingerprint"]
             or before["note_identity_fingerprint"] != record.get("note_identity_fingerprint")
         ):
-            raise RuntimeError("Managed content/note identity drift: preserve user edits")
+            raise Refusal("Managed content/note identity drift: preserve user edits")
         self._handler._step_clip_interval(record["clip"], idle=True)
         if (
             record["track"].arm is not False
             or record["track"].implicit_arm is not False
             or record["track"].is_frozen is not False
         ):
-            raise RuntimeError("Managed Track must be unarmed and unfrozen")
+            raise Refusal("Managed Track must be unarmed and unfrozen")
         proposed = _proposed_notes(
             before["note_identity"], request["changes"], float(record["clip"].end_marker)
         )
         requested_ids = {change["note_id"] for change in request["changes"]}
         if not requested_ids <= record.get("owned_note_ids", set()):
-            raise RuntimeError("Managed note identities are not retained insertion identities")
+            raise Refusal("Managed note identities are not retained insertion identities")
         guard_note_response_capacity(operation, before, len(before["note_identity"]["notes"]))
         clip = record["clip"]
         if not all(
             callable(getattr(clip, name, None))
             for name in ("get_notes_by_id", "apply_note_modifications")
         ):
-            raise RuntimeError("Native Python note modification API is unavailable")
+            raise Refusal("Native Python note modification API is unavailable")
         # This vector contains actual existing MidiNote objects, not new-note
         # specifications. Native expression and other unexposed fields stay host-owned.
         native_notes = clip.get_notes_by_id(tuple(sorted(requested_ids)))
@@ -1426,7 +1412,7 @@ class ManagedRegistry:
             note for note in before["note_identity"]["notes"] if note["note_id"] in requested_ids
         ]
         if _digest(sorted(actual, key=lambda note: note["note_id"])) != _digest(expected):
-            raise RuntimeError("Managed native note selection changed before mutation")
+            raise Refusal("Managed native note selection changed before mutation")
         # Validate retained identities and idle state again immediately before
         # the first setter. Reservation is already durable in the bridge journal.
         final = self._capture(record)
@@ -1435,10 +1421,10 @@ class ManagedRegistry:
             or final["content_fingerprint"] != before["content_fingerprint"]
             or final["note_identity_fingerprint"] != before["note_identity_fingerprint"]
         ):
-            raise RuntimeError("Managed native context/population changed before mutation")
+            raise Refusal("Managed native context/population changed before mutation")
         self._handler._step_clip_interval(clip, idle=True)
         if record["track"].arm is not False or record["track"].implicit_arm is not False:
-            raise RuntimeError("Managed Track became armed before mutation")
+            raise Refusal("Managed Track became armed before mutation")
         check_native_peer()
         operation["native_mutation_started"] = True
         changes = {change["note_id"]: change for change in request["changes"]}
@@ -1472,13 +1458,13 @@ class ManagedRegistry:
     ) -> dict[str, Any]:
         record = self._bindings.get(binding)
         if record is None:
-            raise RuntimeError("RecoveryUnavailable: managed native handles were not retained")
+            raise Refusal("RecoveryUnavailable: managed native handles were not retained")
         if record.get(
             "authority_origin"
         ) == "explicit_adoption" and "note_population_updates" not in record.get(
             "allowed_domains", ()
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "PopulationAuthorityUnavailable: explicit adoption did not grant population revision"
             )
         before = self._require_in_place_guard(record, request["expected_content_fingerprint"])
@@ -1488,7 +1474,7 @@ class ManagedRegistry:
         changed = {c["note_id"]: c for c in request["changes"]}
         deleted = {d["note_id"] for d in request["deletions"]}
         if not (set(changed) | deleted) <= record.get("owned_note_ids", set()):
-            raise RuntimeError("Managed note identities are not retained insertion identities")
+            raise Refusal("Managed note identities are not retained insertion identities")
         clip = record["clip"]
         methods: list[str] = []
         if changed:
@@ -1506,7 +1492,7 @@ class ManagedRegistry:
         else:
             specifications = []
         if not all(callable(getattr(clip, name, None)) for name in methods):
-            raise RuntimeError("Native Python population revision API unavailable")
+            raise Refusal("Native Python population revision API unavailable")
         guard_note_response_capacity(
             operation, before, len(proposed) + len(specifications), population=True
         )
@@ -1516,13 +1502,13 @@ class ManagedRegistry:
         if _digest(sorted(selected_values, key=lambda n: n["note_id"])) != _digest(
             expected_selected
         ):
-            raise RuntimeError("Managed native selected-note identity changed")
+            raise Refusal("Managed native selected-note identity changed")
         final = self._require_in_place_guard(record, request["expected_content_fingerprint"])
         if (
             request["document_token"] != self._document_token
             or final["note_identity_fingerprint"] != before["note_identity_fingerprint"]
         ):
-            raise RuntimeError("Managed native context/population changed before mutation")
+            raise Refusal("Managed native context/population changed before mutation")
         progress: dict[str, Any] = {
             "started_calls": [],
             "returned_calls": [],
@@ -1549,7 +1535,7 @@ class ManagedRegistry:
                 or _digest([actual[i] for i in sorted(actual)])
                 != _digest([expected[i] for i in sorted(expected)])
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "Managed population intermediate readback mismatch; no further native writes"
                 )
 
@@ -1578,7 +1564,7 @@ class ManagedRegistry:
                 or any(type(i) is not int or not -(1 << 31) <= i < (1 << 31) for i in added_ids)
                 or set(added_ids) & set(previous)
             ):
-                raise RuntimeError("Native insertion IDs are invalid, incomplete or reused")
+                raise Refusal("Native insertion IDs are invalid, incomplete or reused")
             record.setdefault("possible_created_note_ids", set()).update(added_ids)
         result = self._capture(record)
         after = {n["note_id"]: n for n in result["note_identity"]["notes"]}
@@ -1644,20 +1630,18 @@ class ManagedRegistry:
         operation: dict[str, Any],
     ) -> dict[str, Any]:
         if binding in self._bindings:
-            raise RuntimeError(
-                "Managed binding already exists; observe/update rather than create again"
-            )
+            raise Refusal("Managed binding already exists; observe/update rather than create again")
         track_tag, clip_tag = self._tags(*binding)
         if any(
             track.name == track_tag
             or any(slot.has_clip and slot.clip.name == clip_tag for slot in track.clip_slots)
             for track in song.tracks
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "RecoveryUnavailable: persisted logical tags exist but native ownership handles are missing"
             )
         if not song.scenes:
-            raise RuntimeError(
+            raise Refusal(
                 "Managed creation requires existing Scene0; no global Scene content is changed"
             )
         guard_creation_response_capacity(operation)
@@ -1681,7 +1665,7 @@ class ManagedRegistry:
                 }
         record = self._bindings.get(binding)
         if record is None or len(song.tracks) != len(before) + 1:
-            raise RuntimeError("Native Track creation did not yield one unique new identity")
+            raise Refusal("Native Track creation did not yield one unique new identity")
         native_call(setattr, record["track"], "name", track_tag)
         native_call(setattr, record["track"], "arm", False)
         native_call(setattr, record["track"], "implicit_arm", False)
@@ -1717,7 +1701,7 @@ class ManagedRegistry:
         try:
             native_call(song.delete_track, index)
         except Exception as error:
-            raise RuntimeError(f"{cause}. The new Track could not be removed: {error}") from error
+            raise Refusal(f"{cause}. The new Track could not be removed: {error}") from error
         if self._same_tracks(tuple(song.tracks), before):
             del self._bindings[binding]
             operation["native_mutation_started"] = False
@@ -1735,7 +1719,7 @@ class ManagedRegistry:
                 record["clip"] = record["slot"].clip
         clip = record["clip"]
         if clip is None:
-            raise RuntimeError("Native Clip creation did not return an occupied slot")
+            raise Refusal("Native Clip creation did not return an occupied slot")
         native_call(assign_property, clip, "groove", None)
         native_call(setattr, clip, "name", record["clip_tag"])
         native_call(setattr, clip, "looping", False)
@@ -1794,16 +1778,16 @@ class ManagedRegistry:
         self, song: Any, binding: tuple[str, str], request: dict[str, Any]
     ) -> dict[str, Any]:
         if binding in self._bindings and self._has_track(self._bindings[binding]):
-            raise RuntimeError("Managed binding already retains native identities")
+            raise Refusal("Managed binding already retains native identities")
         track_tag, clip_tag = self._tags(*binding)
         tracks = [track for track in song.tracks if track.name == track_tag]
         if len(tracks) != 1:
-            raise RuntimeError("RecoveryUnavailable: persisted Track tag is absent or ambiguous")
+            raise Refusal("RecoveryUnavailable: persisted Track tag is absent or ambiguous")
         slots = [
             slot for slot in tracks[0].clip_slots if slot.has_clip and slot.clip.name == clip_tag
         ]
         if len(slots) != 1:
-            raise RuntimeError("RecoveryUnavailable: persisted Clip tag is absent or ambiguous")
+            raise Refusal("RecoveryUnavailable: persisted Clip tag is absent or ambiguous")
         record = {
             "track": tracks[0],
             "slot": slots[0],
@@ -1813,13 +1797,11 @@ class ManagedRegistry:
         }
         result = self._capture(record)
         if not result["content_boundary_complete"]:
-            raise RuntimeError("RecoveryUnavailable: " + "; ".join(result["unavailable_reasons"]))
+            raise Refusal("RecoveryUnavailable: " + "; ".join(result["unavailable_reasons"]))
         if _digest(result["manifest"]) != _digest(request["expected_manifest"]):
-            raise RuntimeError(
-                "RecoveryUnavailable: complete persisted content did not exactly match"
-            )
+            raise Refusal("RecoveryUnavailable: complete persisted content did not exactly match")
         self._handler._step_clip_interval(record["clip"], idle=True)
         if record["track"].arm is not False or record["track"].implicit_arm is not False:
-            raise RuntimeError("RecoveryUnavailable: recovered Track must be unarmed")
+            raise Refusal("RecoveryUnavailable: recovered Track must be unarmed")
         self._bindings[binding] = record
         return self._seal(record)

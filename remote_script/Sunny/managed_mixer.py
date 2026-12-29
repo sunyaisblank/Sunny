@@ -14,7 +14,7 @@ from .managed_capacity import (
     make_room,
     require_response_capacity,
 )
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 from .native_mixer_units import _MixerObservation, resolve_native_mixer_display_value
 from .native_units import _parse
 
@@ -174,9 +174,7 @@ class ManagedMixer:
                 self.registry._same(a, b) for i, a in enumerate(controls) for b in controls[i + 1 :]
             )
         ):
-            raise RuntimeError(
-                "StaticMixerAuthorityUnavailable: actual native control parents/types"
-            )
+            raise Refusal("StaticMixerAuthorityUnavailable: actual native control parents/types")
         return (track, record["clip"], mixer, *controls)
 
     def _control_state(self, record: Any, domains: list[str]) -> dict[str, Any]:
@@ -218,13 +216,13 @@ class ManagedMixer:
             or result["content_fingerprint"] != context["after"]["content_fingerprint"]
             or result["note_identity_fingerprint"] != context["after"]["note_identity_fingerprint"]
         ):
-            raise RuntimeError("StaticMixerAuthorityUnavailable: no exact pending seal authority")
+            raise Refusal("StaticMixerAuthorityUnavailable: no exact pending seal authority")
         grant["guard"] = self._control_state(record, grant["domains"])
 
     def retain_created_track_authority(self, record: dict[str, Any]) -> None:
         """Only called by original native Track creation, never by ordinary seal/capture."""
         if record.get("authority_origin") == "explicit_adoption" or record.get("_managed_mixer"):
-            raise RuntimeError("StaticMixerAuthorityUnavailable: no original creation grant")
+            raise Refusal("StaticMixerAuthorityUnavailable: no original creation grant")
         record["_managed_mixer"] = {
             "handles": self._role_handles(record),
             "domains": list(DOMAINS),
@@ -243,7 +241,7 @@ class ManagedMixer:
                 and grant["guard"] != self._control_state(record, grant["domains"])
             )
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "StaticMixerAuthorityUnavailable: retained Mixer handles or guarded controls changed"
             )
 
@@ -268,7 +266,7 @@ class ManagedMixer:
     def _current(self, request: Any) -> tuple[Any, list[int]]:
         song = self.registry._ensure_document()
         if request["document_token"] != self.registry._document_token:
-            raise RuntimeError("StaticMixerUnavailable: current document epoch differs")
+            raise Refusal("StaticMixerUnavailable: current document epoch differs")
         app = self.registry._handler._get_application()
         version = [
             getattr(app, n)()
@@ -279,13 +277,13 @@ class ManagedMixer:
             or version[0] != 12
             or version[1] not in (3, 4)
         ):
-            raise RuntimeError("StaticMixerUnavailable: candidate coverage is Live12.4.x/12.3.x")
+            raise Refusal("StaticMixerUnavailable: candidate coverage is Live12.4.x/12.3.x")
         return song, version
 
     def _record(self, request: Any) -> Any:
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
         if record is None:
-            raise RuntimeError("StaticMixerUnavailable: current retained Part binding is required")
+            raise Refusal("StaticMixerUnavailable: current retained Part binding is required")
         return record
 
     def _snapshot(self, record: Any, request: Any) -> tuple[dict[str, Any], tuple[Any, ...]]:
@@ -295,22 +293,22 @@ class ManagedMixer:
         self.registry._indices(record)
         observation = self.registry._capture(record)
         if observation["note_identity"]["entire_clip_population_observed"] is not True:
-            raise RuntimeError("StaticMixerUnavailable: entire native note population required")
+            raise Refusal("StaticMixerUnavailable: entire native note population required")
         self.registry._handler._step_clip_interval(record["clip"], idle=True)
         if any(
             getattr(record["track"], n) is not False for n in ("arm", "implicit_arm", "is_frozen")
         ):
-            raise RuntimeError("StaticMixerUnavailable: armed/frozen context")
+            raise Refusal("StaticMixerUnavailable: armed/frozen context")
         grouped = record["track"].is_grouped
         if type(grouped) is not bool:
-            raise RuntimeError("StaticMixerUnavailable: actual grouped state required")
+            raise Refusal("StaticMixerUnavailable: actual grouped state required")
         if grouped:
             routing = getattr(self.registry, "_routing", None)
             if routing is None or routing.verify_retained_group(record) is not True:
-                raise RuntimeError("StaticMixerUnavailable: exact current Group grant required")
+                raise Refusal("StaticMixerUnavailable: exact current Group grant required")
         flags = {n: getattr(song, n) for n in SONG_FLAGS}
         if any(type(v) is not bool or v for v in flags.values()):
-            raise RuntimeError("StaticMixerUnavailable: actual Song must be idle and not recording")
+            raise Refusal("StaticMixerUnavailable: actual Song must be idle and not recording")
         mixer = record["track"].mixer_device
         native = _MixerObservation(record["track"], mixer, eligible_volume=False).initial
         cohort = (
@@ -326,24 +324,22 @@ class ManagedMixer:
         # Solo's audible coupling has a finite Set-wide observation; no foreign setters.
         for kind, raw in (("track", song.tracks), ("return", song.return_tracks)):
             if isinstance(raw, (str, bytes, dict)):
-                raise RuntimeError("StaticMixerUnavailable: invalid native Track collection")
+                raise Refusal("StaticMixerUnavailable: invalid native Track collection")
             for index, track in enumerate(raw):
                 if (
                     len(solo_cohort) >= MAX_TRACKS
                     or not isinstance(track, Live.Track.Track)
                     or not self.registry._same(track.canonical_parent, song)
                 ):
-                    raise RuntimeError("StaticMixerUnavailable: actual ordered Track/Return cohort")
+                    raise Refusal("StaticMixerUnavailable: actual ordered Track/Return cohort")
                 cohort += (track,)
                 entry = {"kind": kind, "index": index, "name": track.name}
                 if type(entry["name"]) is not str or len(entry["name"].encode("utf-8")) > 1024:
-                    raise RuntimeError("StaticMixerUnavailable: invalid Track name")
+                    raise Refusal("StaticMixerUnavailable: invalid Track name")
                 for name in ("mute", "solo", "muted_via_solo"):
                     value = getattr(track, name)
                     if type(value) is not bool:
-                        raise RuntimeError(
-                            "StaticMixerUnavailable: actual Track gate must be Boolean"
-                        )
+                        raise Refusal("StaticMixerUnavailable: actual Track gate must be Boolean")
                     entry[name] = value
                 solo_cohort.append(entry)
         envelopes = {}
@@ -355,7 +351,7 @@ class ManagedMixer:
             if role in request["desired"]:
                 lookup = getattr(record["clip"], "automation_envelope", None)
                 if not callable(lookup):
-                    raise RuntimeError("StaticMixerUnavailable: selected envelope API unavailable")
+                    raise Refusal("StaticMixerUnavailable: selected envelope API unavailable")
                 envelopes[role] = lookup(getattr(mixer, attribute)) is not None
         return {
             "selected_envelopes": envelopes,
@@ -372,7 +368,7 @@ class ManagedMixer:
             record, request["expected_content_fingerprint"]
         )
         if observed["note_identity_fingerprint"] != request["expected_note_identity_fingerprint"]:
-            raise RuntimeError("StaticMixerUnavailable: expected native note identities differ")
+            raise Refusal("StaticMixerUnavailable: expected native note identities differ")
 
     def _admit(self, record: Any, desired: Any) -> None:
         from .native_units import _descriptor
@@ -382,7 +378,7 @@ class ManagedMixer:
             record["track"].has_audio_output is not True
             or record["track"].has_midi_output is not False
         ):
-            raise RuntimeError("StaticMixerUnavailable: audio-output source role required")
+            raise Refusal("StaticMixerUnavailable: audio-output source role required")
         for name, attribute in (
             ("volume", "volume"),
             ("pan", "panning"),
@@ -394,29 +390,25 @@ class ManagedMixer:
             quantized = name == "mute"
             descriptor = _descriptor(parameter, quantized=quantized, eligible=True)
             if parameter.is_quantized is not quantized:
-                raise RuntimeError("StaticMixerUnavailable: selected control quantization differs")
+                raise Refusal("StaticMixerUnavailable: selected control quantization differs")
             if name == "pan" and (
                 mixer.panning_mode != 0
                 or descriptor["minimum"] != -1.0
                 or descriptor["maximum"] != 1.0
             ):
-                raise RuntimeError(
-                    "StaticMixerUnavailable: only actual Stereo [-1,+1] pan coordinate"
-                )
+                raise Refusal("StaticMixerUnavailable: only actual Stereo [-1,+1] pan coordinate")
             if name == "mute" and (
                 descriptor["minimum"] != 0.0
                 or descriptor["maximum"] != 1.0
                 or descriptor["value"] != (0.0 if record["track"].mute else 1.0)
             ):
-                raise RuntimeError(
-                    "StaticMixerUnavailable: actual Track Activator does not mirror mute"
-                )
+                raise Refusal("StaticMixerUnavailable: actual Track Activator does not mirror mute")
             if not callable(getattr(record["clip"], "automation_envelope", None)):
-                raise RuntimeError(
+                raise Refusal(
                     "StaticMixerUnavailable: selected native envelope admission unavailable"
                 )
             if record["clip"].automation_envelope(parameter) is not None:
-                raise RuntimeError("StaticMixerUnavailable: existing selected envelope preserved")
+                raise Refusal("StaticMixerUnavailable: existing selected envelope preserved")
 
     def _readonly_capture(
         self, request: dict[str, Any], *, inspection: bool
@@ -424,7 +416,7 @@ class ManagedMixer:
         """Observe eligible selected current controls; do not allocate authority."""
         method = INSPECTION_METHOD if inspection else PREVIEW_METHOD
         if not valid_request(method, request):
-            raise RuntimeError("StaticMixerUnavailable: invalid closed read-only request")
+            raise Refusal("StaticMixerUnavailable: invalid closed read-only request")
         record = self._record(request)
         self._guard(record, request)
         self._admit(record, request["desired"])
@@ -435,9 +427,7 @@ class ManagedMixer:
         def check() -> None:
             current, handles = self._snapshot(record, request)
             if current != before or not self._same_cohort(cohort, handles):
-                raise RuntimeError(
-                    "StaticMixerUnavailable: actual context changed during formatter"
-                )
+                raise Refusal("StaticMixerUnavailable: actual context changed during formatter")
 
         candidates = {}
         if "volume" in request["desired"]:
@@ -501,7 +491,7 @@ class ManagedMixer:
                 token = candidate_token
                 break
         if not token:
-            raise RuntimeError("StaticMixerUnavailable: preview token collision bound exhausted")
+            raise Refusal("StaticMixerUnavailable: preview token collision bound exhausted")
         preview["preview_token"] = token
         result = {
             "schema_version": 1,
@@ -524,7 +514,7 @@ class ManagedMixer:
         self.verify_retained_mixer(record)
         grant = record.get("_managed_mixer")
         if grant is None or not set(domains) <= set(grant["domains"]):
-            raise RuntimeError(
+            raise Refusal(
                 "StaticMixerAuthorityUnavailable: explicit current selected-domain adoption required"
             )
 
@@ -537,10 +527,10 @@ class ManagedMixer:
             or operation.get("request_fingerprint") != _digest({"name": method, "request": request})
             or operation.get("native_mutation_started") is not False
         ):
-            raise RuntimeError("StaticMixerUnavailable: exact sole pending operation required")
+            raise Refusal("StaticMixerUnavailable: exact sole pending operation required")
         retained = self._previews.get(request["preview_token"])
         if retained is None or retained["used"] or retained["record"] is not record:
-            raise RuntimeError("StaticMixerUnavailable: exact retained preview absent/consumed")
+            raise Refusal("StaticMixerUnavailable: exact retained preview absent/consumed")
         retained["used"] = True
         approved = retained["preview"]
         if (
@@ -548,16 +538,12 @@ class ManagedMixer:
             or request["preview_fingerprint"] != _digest(approved)
             or any(request[n] != retained["request"][n] for n in retained["request"])
         ):
-            raise RuntimeError(
-                "StaticMixerUnavailable: approval differs from actual retained preview"
-            )
+            raise Refusal("StaticMixerUnavailable: approval differs from actual retained preview")
         self._guard(record, request)
         self._admit(record, request["desired"])
         before, cohort = self._snapshot(record, request)
         if before != approved["before"] or not self._same_cohort(cohort, retained["cohort"]):
-            raise RuntimeError(
-                "StaticMixerUnavailable: current objects/state changed after preview"
-            )
+            raise Refusal("StaticMixerUnavailable: current objects/state changed after preview")
         candidate = approved["candidates"].get("volume")
         if candidate is not None:
             parameter = record["track"].mixer_device.volume
@@ -566,14 +552,10 @@ class ManagedMixer:
                 or parameter.str_for_value(parameter.value)
                 != candidate["current_display"]["display"]
             ):
-                raise RuntimeError(
-                    "StaticMixerUnavailable: native candidate/current formatter drifted"
-                )
+                raise Refusal("StaticMixerUnavailable: native candidate/current formatter drifted")
             final, handles = self._snapshot(record, request)
             if final != before or not self._same_cohort(handles, retained["cohort"]):
-                raise RuntimeError(
-                    "StaticMixerUnavailable: formatter changed actual current context"
-                )
+                raise Refusal("StaticMixerUnavailable: formatter changed actual current context")
         return retained
 
     def adopt(self, record: Any, request: Any, operation: Any) -> dict[str, Any]:
@@ -614,7 +596,7 @@ class ManagedMixer:
                 result["content_fingerprint"] != observed["content_fingerprint"]
                 or result["note_identity_fingerprint"] != observed["note_identity_fingerprint"]
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "StaticMixerUnavailable: authority publication changed native content"
                 )
         except Exception:
@@ -716,7 +698,7 @@ class ManagedMixer:
         candidate = approved["candidates"].get("volume")
         initial, handles = self._snapshot(record, request)
         if initial != before or not self._same_cohort(handles, retained["cohort"]):
-            raise RuntimeError("StaticMixerUnavailable: candidate repeat changed current context")
+            raise Refusal("StaticMixerUnavailable: candidate repeat changed current context")
         actual_values = {
             "volume": record["track"].mixer_device.volume.value,
             "pan": record["track"].mixer_device.panning.value,
@@ -792,7 +774,7 @@ class ManagedMixer:
                 if not self._same_cohort(handles, retained["cohort"]) or not self._untouched(
                     before, current, progress["returned_fields"]
                 ):
-                    raise RuntimeError(
+                    raise Refusal(
                         "StaticMixerUnavailable: current handles/untouched state changed before setter"
                     )
                 self._admit(record, desired)
@@ -816,20 +798,14 @@ class ManagedMixer:
                 if not self._same_cohort(handles, retained["cohort"]) or not self._untouched(
                     before, after, progress["returned_fields"]
                 ):
-                    raise RuntimeError(
-                        "StaticMixerUnavailable: native setter changed untouched state"
-                    )
+                    raise Refusal("StaticMixerUnavailable: native setter changed untouched state")
                 for returned in progress["returned_fields"]:
                     selected = self._readback(record, {returned: desired[returned]}, candidate)
                     if not selected[returned]["matches"]:
-                        raise RuntimeError(
-                            "StaticMixerUnavailable: actual native readback mismatch"
-                        )
+                        raise Refusal("StaticMixerUnavailable: actual native readback mismatch")
                 final_phase, handles = self._snapshot(record, request)
                 if final_phase != after or not self._same_cohort(handles, retained["cohort"]):
-                    raise RuntimeError(
-                        "StaticMixerUnavailable: formatter changed actual native state"
-                    )
+                    raise Refusal("StaticMixerUnavailable: formatter changed actual native state")
             readback = self._readback(record, desired, candidate)
             after, handles = self._snapshot(record, request)
             if (
@@ -837,7 +813,7 @@ class ManagedMixer:
                 or not self._untouched(before, after, progress["returned_fields"])
                 or not all(item["matches"] for item in readback.values())
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "StaticMixerUnavailable: final actual native readback/untouched mismatch"
                 )
             supplement = {
@@ -874,7 +850,7 @@ class ManagedMixer:
                 or result["note_identity_fingerprint"]
                 != before["binding_observation"]["note_identity_fingerprint"]
             ):
-                raise RuntimeError("StaticMixerUnavailable: final binding publication mismatch")
+                raise Refusal("StaticMixerUnavailable: final binding publication mismatch")
             result["mixer_update"] = supplement
             return result
         except Exception:

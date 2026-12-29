@@ -22,7 +22,7 @@ from collections.abc import Generator
 from typing import Any
 
 from .build_identity import BRIDGE_SOURCE_SHA256
-from .native_control import assign_property, native_call
+from .native_control import Refusal, assign_property, native_call
 
 logger = logging.getLogger("sunny.remote_script.handler")
 
@@ -926,7 +926,10 @@ class LomHandler:
         except IndexError as e:
             return {"success": False, "error": f"Index error: {e}"}
         except Exception as e:
-            logger.error("Handler error: %s", e, exc_info=True)
+            # The surface logs one line with the reason for every request that fails, which
+            # is enough for a refusal that no other error caused.
+            if not isinstance(e, Refusal) or e.__cause__ is not None:
+                logger.error("Handler error: %s", e, exc_info=True)
             return {"success": False, "error": str(e)}
 
     @staticmethod

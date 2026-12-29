@@ -100,7 +100,11 @@ def check_native_peer() -> None:
         raise RuntimeError("Native peer generation was revoked before effect entry")
 
 
-class GrooveUnavailable(RuntimeError):
+class Refusal(RuntimeError):
+    """Sunny declines a request on purpose; the message is the whole explanation."""
+
+
+class GrooveUnavailable(Refusal):
     """Live gave a Clip a groove that no script can remove."""
 
 

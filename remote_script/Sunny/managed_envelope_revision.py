@@ -17,7 +17,7 @@ from .managed_capacity import (
     note_array_bound,
     require_response_capacity,
 )
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 
 PREVIEW_METHOD = "sunny_managed_preview_envelope_replacement"
 REPLACE_METHOD = "sunny_managed_replace_envelope"
@@ -88,9 +88,7 @@ def lane_steps(lane: dict[str, Any]) -> list[tuple[float, float, float, float]]:
         if not all(_finite_number(x) for x in (start, end, duration, interior)) or not (
             start < interior < end and duration > 0.0 and start + duration == end
         ):
-            raise RuntimeError(
-                "EnvelopeReplacementUnavailable: interval has no exact finite interior"
-            )
+            raise Refusal("EnvelopeReplacementUnavailable: interval has no exact finite interior")
         result.append((start, duration, float(point["value"]), interior))
     return result
 
@@ -194,16 +192,12 @@ class ManagedEnvelopeRevision:
                 for p in lane["points"]
             )
         ):
-            raise RuntimeError(
-                "EnvelopeReplacementUnavailable: current Pan domain or marker differs"
-            )
+            raise Refusal("EnvelopeReplacementUnavailable: current Pan domain or marker differs")
         if any(
             not callable(getattr(record["clip"], name, None))
             for name in ("clear_envelope", "automation_envelope", "create_automation_envelope")
         ):
-            raise RuntimeError(
-                "EnvelopeReplacementUnavailable: parameter-scoped Python API is absent"
-            )
+            raise Refusal("EnvelopeReplacementUnavailable: parameter-scoped Python API is absent")
         return parameter, domain, lane_steps(lane)
 
     def _samples(
@@ -214,15 +208,13 @@ class ManagedEnvelopeRevision:
         samples = []
         if present:
             if not callable(getattr(envelope, "value_at_time", None)):
-                raise RuntimeError(
-                    "EnvelopeReplacementUnavailable: native envelope sampling is absent"
-                )
+                raise Refusal("EnvelopeReplacementUnavailable: native envelope sampling is absent")
             for _, _, _, time in steps:
                 value = registry._handler._lom_float(
                     envelope.value_at_time(time), "replacement sampled value"
                 )
                 if not domain["minimum"] <= value <= domain["maximum"]:
-                    raise RuntimeError(
+                    raise Refusal(
                         "EnvelopeReplacementUnavailable: native sample exceeds Pan domain"
                     )
                 samples.append({"time": time, "value": value})
@@ -233,7 +225,7 @@ class ManagedEnvelopeRevision:
 
         registry = self._registry
         if request["document_token"] != registry._document_token:
-            raise RuntimeError("EnvelopeReplacementUnavailable: current document epoch differs")
+            raise Refusal("EnvelopeReplacementUnavailable: current document epoch differs")
         before = registry._require_in_place_guard(record, request["expected_content_fingerprint"])
         parameter, domain, steps = self._target(record, request["lane"])
         envelope = record["clip"].automation_envelope(parameter)
@@ -279,9 +271,7 @@ class ManagedEnvelopeRevision:
         # Capture again before retaining the private preview; sampling is not a guard refresh.
         final = registry._require_in_place_guard(record, request["expected_content_fingerprint"])
         if final != before:
-            raise RuntimeError(
-                "EnvelopeReplacementUnavailable: native state changed during preview"
-            )
+            raise Refusal("EnvelopeReplacementUnavailable: native state changed during preview")
         self._previews[token] = {
             "preview": copy.deepcopy(preview),
             "record": record,
@@ -301,9 +291,7 @@ class ManagedEnvelopeRevision:
         registry = self._registry
         retained = self._previews.get(request["preview_token"])
         if retained is None or retained["record"] is not record:
-            raise RuntimeError(
-                "EnvelopeReplacementUnavailable: exact current preview is not retained"
-            )
+            raise Refusal("EnvelopeReplacementUnavailable: exact current preview is not retained")
         preview = retained["preview"]
         if (
             preview["preview_fingerprint"] != request["preview_fingerprint"]
@@ -314,7 +302,7 @@ class ManagedEnvelopeRevision:
             }
             or any(preview[k] != request[k] for k in ("project_key", "binding_key"))
         ):
-            raise RuntimeError("EnvelopeReplacementUnavailable: approved preview context differs")
+            raise Refusal("EnvelopeReplacementUnavailable: approved preview context differs")
         current = registry._require_in_place_guard(
             record, preview["observation"]["content_fingerprint"]
         )
@@ -327,7 +315,7 @@ class ManagedEnvelopeRevision:
         if any(
             not registry._same(record[name], retained[name]) for name in ("track", "slot", "clip")
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "EnvelopeReplacementUnavailable: retained native Track/Slot/Clip identities differ"
             )
         parameter, domain, steps = self._target(record, preview["lane"])
@@ -338,9 +326,7 @@ class ManagedEnvelopeRevision:
             or normalized_current != before
             or self._samples(parameter, envelope, domain, steps) != preview["selected_envelope"]
         ):
-            raise RuntimeError(
-                "EnvelopeReplacementUnavailable: native handles or sampled state drifted"
-            )
+            raise Refusal("EnvelopeReplacementUnavailable: native handles or sampled state drifted")
         guard_revision_capacity(operation, preview)
         del self._previews[request["preview_token"]]
         progress: dict[str, Any] = {"started_calls": [], "returned_calls": []}
@@ -349,14 +335,12 @@ class ManagedEnvelopeRevision:
         def verify() -> dict[str, Any]:
             parameter_now, _, _ = self._target(record, preview["lane"])
             if not registry._same(parameter_now, parameter):
-                raise RuntimeError("EnvelopeReplacementPhaseMismatch: actual Pan identity changed")
+                raise Refusal("EnvelopeReplacementPhaseMismatch: actual Pan identity changed")
             actual: dict[str, Any] = registry._capture(record)
             progress["last_observation"] = actual
             registry._devices.verify_retained_chain(record)
             if not all(revision_flags(before, actual).values()):
-                raise RuntimeError(
-                    "EnvelopeReplacementPhaseMismatch: protected native state changed"
-                )
+                raise Refusal("EnvelopeReplacementPhaseMismatch: protected native state changed")
             return actual
 
         def native(name: str, function: Any, *args: Any) -> Any:
@@ -378,9 +362,7 @@ class ManagedEnvelopeRevision:
         if registry._handler._envelope_valid(envelope):
             native("clear_envelope", record["clip"].clear_envelope, parameter)
             if registry._handler._envelope_valid(record["clip"].automation_envelope(parameter)):
-                raise RuntimeError(
-                    "EnvelopeReplacementPhaseMismatch: selected envelope was not cleared"
-                )
+                raise Refusal("EnvelopeReplacementPhaseMismatch: selected envelope was not cleared")
         envelope = native(
             "create_automation_envelope", record["clip"].create_automation_envelope, parameter
         )
@@ -389,10 +371,10 @@ class ManagedEnvelopeRevision:
             or not registry._same(envelope, record["clip"].automation_envelope(parameter))
             or not callable(getattr(envelope, "insert_step", None))
         ):
-            raise RuntimeError("EnvelopeReplacementPhaseMismatch: actual envelope creation differs")
+            raise Refusal("EnvelopeReplacementPhaseMismatch: actual envelope creation differs")
         for start, duration, value, time in steps:
             if not registry._same(envelope, record["clip"].automation_envelope(parameter)):
-                raise RuntimeError(
+                raise Refusal(
                     "EnvelopeReplacementPhaseMismatch: selected envelope identity changed"
                 )
             native("insert_step", envelope.insert_step, start, duration, value)
@@ -402,9 +384,7 @@ class ManagedEnvelopeRevision:
                 )
                 != value
             ):
-                raise RuntimeError(
-                    "EnvelopeReplacementPhaseMismatch: independent step sample differs"
-                )
+                raise Refusal("EnvelopeReplacementPhaseMismatch: independent step sample differs")
         result: dict[str, Any] = registry._seal(record)
         actual_samples = self._samples(parameter, envelope, domain, steps)["samples"]
         result["envelope_replacement"] = {
@@ -428,5 +408,5 @@ class ManagedEnvelopeRevision:
             _digest({**result["envelope_replacement"]["preview_metadata"], "observation": before})
             != request["preview_fingerprint"]
         ):
-            raise RuntimeError("EnvelopeReplacementPhaseMismatch: preview closure differs")
+            raise Refusal("EnvelopeReplacementPhaseMismatch: preview closure differs")
         return result

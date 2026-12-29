@@ -13,6 +13,8 @@ import json
 import math
 from typing import Any
 
+from .native_control import Refusal
+
 MAX_MANAGED_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
@@ -57,7 +59,7 @@ def require_response_capacity(value: Any, array_bounds: dict[int, int] | None = 
     """Value is the complete framed object, including success/value envelope."""
     size = json_wire_bound(value, array_bounds)
     if size > MAX_MANAGED_RESPONSE_BYTES:
-        raise RuntimeError("ReplyCapacityUnavailable: complete managed response exceeds 16 MiB")
+        raise Refusal("ReplyCapacityUnavailable: complete managed response exceeds 16 MiB")
     return size
 
 
@@ -73,7 +75,7 @@ def guard_envelope_author_response_capacity(
     from .managed_envelope_revision import MAX_STEP_POINTS
 
     if len(operation["request"]["lane"]["points"]) > MAX_STEP_POINTS:
-        raise RuntimeError("EnvelopeAuthoringUnavailable: lane exceeds 64 native Step-call budget")
+        raise Refusal("EnvelopeAuthoringUnavailable: lane exceeds 64 native Step-call budget")
     after = {
         key: copy.deepcopy(value)
         for key, value in before.items()

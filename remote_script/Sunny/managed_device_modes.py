@@ -6,14 +6,14 @@ import copy
 from typing import Any
 
 from .managed_capacity import guard_managed_response_capacity
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 from .native_units import registered_native_mode_context
 
 
 def _admit(helper: Any, device: Any, intent: dict[str, Any]) -> dict[str, Any]:
     device_class, name, count = registered_native_mode_context(intent["capability_id"])
     if device.class_name != device_class:
-        raise RuntimeError("Mode capability differs from retained native class")
+        raise Refusal("Mode capability differs from retained native class")
     parameters = tuple(device.parameters)
     matches = [
         (index, parameter)
@@ -21,7 +21,7 @@ def _admit(helper: Any, device: Any, intent: dict[str, Any]) -> dict[str, Any]:
         if parameter.name == name or parameter.original_name == name
     ]
     if len(matches) != 1 or matches[0][1].original_name != name:
-        raise RuntimeError("Native mode requires one exact actual original-name identity")
+        raise Refusal("Native mode requires one exact actual original-name identity")
     index, parameter = matches[0]
     # The full owned capture has already checked actual type/parent/identity.
     from .managed_devices import _descriptor
@@ -40,9 +40,9 @@ def _admit(helper: Any, device: Any, intent: dict[str, Any]) -> dict[str, Any]:
         or descriptor["state"] not in (0, 1)
         or descriptor["automation_state"] != 0
     ):
-        raise RuntimeError("Native mode label/domain/availability/automation admission failed")
+        raise Refusal("Native mode label/domain/availability/automation admission failed")
     if count == 2 and set(labels) != {"Off", "On"}:
-        raise RuntimeError("Native activator must advertise exact Off/On labels")
+        raise Refusal("Native activator must advertise exact Off/On labels")
     return {
         "intent": copy.deepcopy(intent),
         "parameter_index": index,
@@ -73,14 +73,14 @@ def _check_change(
     if active is not None:
         member["is_active"] = active
     if len(member["parameters"]) != len(observed["parameters"]):
-        raise RuntimeError("Native mode changed the retained parameter population")
+        raise Refusal("Native mode changed the retained parameter population")
     for before, after in zip(member["parameters"], observed["parameters"]):
         # Values, ranges, identities, kinds, labels and automation remain exact.
         # Only availability on this selected Device may follow its mode change.
         for field in ("is_enabled", "state"):
             before["descriptor"][field] = after["descriptor"][field]
     if candidate != actual:
-        raise RuntimeError("Native mode changed untouched values/cohorts/descriptors/properties")
+        raise Refusal("Native mode changed untouched values/cohorts/descriptors/properties")
 
 
 def apply_device_modes(
@@ -104,7 +104,7 @@ def apply_device_modes(
         or helper.registry._bindings.get((request.get("project_key"), request.get("binding_key")))
         is not record
     ):
-        raise RuntimeError("Invalid or already-attempted owned mode operation")
+        raise Refusal("Invalid or already-attempted owned mode operation")
     version = helper._version()
     helper._context(request, version)
     before = helper.registry._require_in_place_guard(
@@ -116,31 +116,29 @@ def apply_device_modes(
         not initial
         or initial["device_identity_fingerprint"] != request["expected_device_identity_fingerprint"]
     ):
-        raise RuntimeError("Mode phase needs current owned Device evidence")
+        raise Refusal("Mode phase needs current owned Device evidence")
     state = record["_managed_devices"]
     entry = next(
         (item for item in state["entries"] if item["device_key"] == request["device_key"]), None
     )
     if entry is None or entry["device"] != request["device"] or entry["device"]["role"] != "effect":
-        raise RuntimeError("Mode phase does not match retained native effect authority")
+        raise Refusal("Mode phase does not match retained native effect authority")
     index, device = state["entries"].index(entry), entry["handle"]
     member = initial["device_identity"]["cohort"][index]
     properties = []
     if device.class_name == "Eq8":
         if set(member["modes"]) != {"global_mode", "edit_mode", "oversample"}:
-            raise RuntimeError(
-                "ObservationUnavailable: mode phase requires actual EQ native properties"
-            )
+            raise Refusal("ObservationUnavailable: mode phase requires actual EQ native properties")
     for intent in request["property_intents"]:
         properties.append(
             {"intent": copy.deepcopy(intent), "before": member["modes"]["global_mode"], "target": 0}
         )
     admitted = [_admit(helper, device, intent) for intent in request["enum_intents"]]
     if helper.capture(record) != initial:
-        raise RuntimeError("Native mode cohort changed during preflight")
+        raise Refusal("Native mode cohort changed during preflight")
     helper._context(request, version)
     if helper.registry._capture(record)["content_fingerprint"] != before["content_fingerprint"]:
-        raise RuntimeError("Native Clip/Track changed during mode preflight")
+        raise Refusal("Native Clip/Track changed during mode preflight")
     serializable = [
         {key: value for key, value in item.items() if key != "parameter"} for item in admitted
     ]
@@ -184,7 +182,7 @@ def apply_device_modes(
             or helper.registry._capture(record)["content_fingerprint"]
             != before["content_fingerprint"]
         ):
-            raise RuntimeError("Native mode/Clip guard changed before setter")
+            raise Refusal("Native mode/Clip guard changed before setter")
 
     for item in properties:
         guard()
@@ -204,7 +202,7 @@ def apply_device_modes(
         # exact handle/label immediately before its own setter.
         current = _admit(helper, device, item["intent"])
         if current["parameter"] is not parameter and current["parameter"] != parameter:
-            raise RuntimeError("Retained native mode parameter identity changed")
+            raise Refusal("Retained native mode parameter identity changed")
         check_native_peer()
         operation["native_mutation_started"] = True
         native_call(setattr, parameter, "value", item["target_internal"])
@@ -224,7 +222,7 @@ def apply_device_modes(
         )
         baseline = actual
         if parameter.value != item["target_internal"]:
-            raise RuntimeError("Native mode readback did not match the admitted actual label")
+            raise Refusal("Native mode readback did not match the admitted actual label")
         update["readbacks"].append(
             {
                 "capability_id": item["intent"]["capability_id"],
@@ -236,7 +234,7 @@ def apply_device_modes(
     after = helper.registry._capture(record)
     helper._validate_binding_changes(before, after, False)
     if after["note_identity_fingerprint"] != before["note_identity_fingerprint"]:
-        raise RuntimeError("Native mode phase changed retained note identity")
+        raise Refusal("Native mode phase changed retained note identity")
     prospective = {**after, "device_mode_update": update}
     guard_managed_response_capacity(operation, prospective)
     helper._seal_context = {

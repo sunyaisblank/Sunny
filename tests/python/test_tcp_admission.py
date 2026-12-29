@@ -415,3 +415,25 @@ def test_idle_wake_timeout_is_distinct_from_kernel_dead_peer_timeout(kernel_fail
     client = SocketBoundary()
     assert server._await_frame_start(client) == (None if kernel_failure else b"x")
     assert client.calls == (1 if kernel_failure else 2)
+
+
+def test_a_client_that_ends_during_its_request_leaves_one_warning(caplog):
+    """A killed client is a normal event; the journal keeps the outcome of its request."""
+
+    def leave(request):
+        linger = struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        client.close()
+        return {"success": True, "value": "x" * 4_000_000}
+
+    with running(leave) as server:
+        client = socket.create_connection(server._server_socket.getsockname())
+        with caplog.at_level(logging.WARNING, logger="sunny.remote_script.server"):
+            send(client, {"value": 1})
+            deadline = time.monotonic() + 2
+            while not caplog.records and time.monotonic() < deadline:
+                time.sleep(0.005)
+            released(server)
+    (record,) = caplog.records
+    assert record.levelno == logging.WARNING and record.exc_info is None
+    assert "Client connection lost" in record.getMessage()

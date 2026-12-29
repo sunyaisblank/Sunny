@@ -14,7 +14,7 @@ import copy
 from typing import Any
 
 from .managed_capacity import note_array_bound, require_response_capacity
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 
 GEOMETRY_METHOD = "sunny_managed_update_clip_geometry"
 GEOMETRY_PROPERTIES = ("end_marker", "signature_numerator", "signature_denominator")
@@ -71,7 +71,7 @@ def geometry_note_admission(identity: dict[str, Any], geometry: dict[str, Any]) 
     from .managed import _finite_number
 
     if identity["entire_clip_population_observed"] is not True:
-        raise RuntimeError("ClipGeometryUnavailable: complete native note population is required")
+        raise Refusal("ClipGeometryUnavailable: complete native note population is required")
     end = float(geometry["end_marker"])
     for note in identity["notes"]:
         start, duration = note["start_time"], note["duration"]
@@ -83,9 +83,7 @@ def geometry_note_admission(identity: dict[str, Any], geometry: dict[str, Any]) 
             or not _finite_number(start + duration)
             or start + duration > end
         ):
-            raise RuntimeError(
-                "ClipGeometryUnavailable: a native note endpoint exceeds desired end"
-            )
+            raise Refusal("ClipGeometryUnavailable: a native note endpoint exceeds desired end")
 
 
 def geometry_flags(
@@ -195,16 +193,14 @@ class ManagedGeometry:
         ) == "explicit_adoption" and "clip_geometry_updates" not in record.get(
             "allowed_domains", ()
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "ClipGeometryAuthorityUnavailable: explicit Clip geometry approval is required"
             )
         before = registry._require_in_place_guard(record, request["expected_content_fingerprint"])
         if not {n["note_id"] for n in before["note_identity"]["notes"]} <= record.get(
             "owned_note_ids", set()
         ):
-            raise RuntimeError(
-                "ClipGeometryAuthorityUnavailable: native note IDs are not all owned"
-            )
+            raise Refusal("ClipGeometryAuthorityUnavailable: native note IDs are not all owned")
         geometry = request["geometry"]
         geometry_note_admission(before["note_identity"], geometry)
         requested = written_geometry(geometry)
@@ -212,9 +208,7 @@ class ManagedGeometry:
             k for k in WRITTEN_PROPERTIES if before["manifest"]["clip"][k] != requested[k]
         ]
         if not properties:
-            raise RuntimeError(
-                "GeometryAlreadyMatches: fresh read-only observation already matches"
-            )
+            raise Refusal("GeometryAlreadyMatches: fresh read-only observation already matches")
         guard_geometry_response_capacity(operation, before)
         progress: dict[str, Any] = {"started_properties": [], "returned_properties": []}
         operation["progress"] = progress
@@ -240,12 +234,12 @@ class ManagedGeometry:
             progress["last_observation"] = actual
             registry._devices.verify_retained_chain(record)
             if not all(geometry_flags(before, actual, expected).values()):
-                raise RuntimeError("ClipGeometryPhaseMismatch: stopped later native setters")
+                raise Refusal("ClipGeometryPhaseMismatch: stopped later native setters")
         if (
             registry._handler._lom_float(record["clip"].end_time, "Clip end_time")
             != (requested["loop_end"])
         ):
-            raise RuntimeError("ClipGeometryPhaseMismatch: the Clip does not play to the new end")
+            raise Refusal("ClipGeometryPhaseMismatch: the Clip does not play to the new end")
         del progress["last_observation"]
         result: dict[str, Any] = registry._seal(record)
         flags = geometry_flags(before, result, requested)

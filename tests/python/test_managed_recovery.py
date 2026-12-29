@@ -24,7 +24,7 @@ from live_model import (
     Track,
     inject,
 )
-from Sunny.handler import LomHandler
+from Sunny.handler import BRIDGE_PROTOCOL_VERSION, LomHandler
 from Sunny.managed import ManagedRegistry, _digest, valid_managed_request
 from Sunny.managed_capacity import MAX_MANAGED_RESPONSE_BYTES, json_wire_bound
 from Sunny.managed_recovery import (
@@ -901,3 +901,26 @@ def test_a_part_is_adopted_again_after_the_deletion_of_its_track_is_undone(curre
     record = current.registry._bindings[("project_a", "part_a")]
     assert record["track"] is restored and record["clip"] is slot.clip
     assert current.registry.dispatch("sunny_managed_observe", [observe])["outcome"] == "observed"
+
+
+def test_only_an_unexpected_failure_leaves_a_traceback_in_lives_log(
+    current: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A refusal explains itself in its answer; a native error is logged in full."""
+    command = {
+        "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
+        "type": "call",
+        "path": "song",
+        "name": "sunny_managed_preview_adoption",
+        "args": [request({"track_index": 9, "slot_index": 0})],
+    }
+    answer = current.handler.handle(command)
+    assert answer["success"] is False and "selected Track does not exist" in answer["error"]
+    assert not caplog.records
+
+    def broken(*_: Any) -> Any:
+        raise RuntimeError("native getter failed")
+
+    monkeypatch.setattr(current.registry._recovery, "_select", broken)
+    assert current.handler.handle(command)["error"] == "native getter failed"
+    assert [bool(record.exc_info) for record in caplog.records] == [True]

@@ -15,7 +15,7 @@ from typing import Any
 
 from .managed import _digest, _fingerprint, _key
 from .managed_capacity import guard_managed_response_capacity, make_room
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 from .native_units import (
     NativeUnitError,
     _parse,
@@ -265,7 +265,7 @@ def _descriptor(parameter: Any) -> dict[str, Any]:
     """Capture raw observed unselected domains without inventing enum semantics."""
     quantized = parameter.is_quantized
     if type(quantized) is not bool:
-        raise RuntimeError("Native quantization state must be observed as Boolean")
+        raise Refusal("Native quantization state must be observed as Boolean")
     value = {
         "minimum": parameter.min,
         "maximum": parameter.max,
@@ -288,7 +288,7 @@ def _descriptor(parameter: Any) -> dict[str, Any]:
         )
         or not value["minimum"] <= value["value"] <= value["maximum"]
     ):
-        raise RuntimeError("Native device parameter needs a finite observed internal domain")
+        raise Refusal("Native device parameter needs a finite observed internal domain")
     if (
         value["minimum"] > value["maximum"]
         or any(type(value[key]) is not bool for key in ("is_quantized", "is_enabled"))
@@ -299,15 +299,15 @@ def _descriptor(parameter: Any) -> dict[str, Any]:
             for key in ("state", "automation_state")
         )
     ):
-        raise RuntimeError("Native device parameter returned invalid descriptor state")
+        raise Refusal("Native device parameter returned invalid descriptor state")
     value["state"], value["automation_state"] = int(value["state"]), int(value["automation_state"])
     if value["is_quantized"]:
         raw = parameter.value_items
         if isinstance(raw, (str, bytes, dict)):
-            raise RuntimeError("Native enum labels require an actual collection")
+            raise Refusal("Native enum labels require an actual collection")
         for item in raw:
             if len(value["value_items"]) >= MAX_PARAMETERS or not _text(item):
-                raise RuntimeError("Native enum label population exceeds its finite domain")
+                raise Refusal("Native enum label population exceeds its finite domain")
             value["value_items"].append(item)
     return value
 
@@ -316,11 +316,11 @@ def _voice(device: Any, name: str) -> dict[str, Any]:
     index = getattr(device, name + "_index")
     raw = getattr(device, name + "_list")
     if isinstance(raw, (str, bytes, dict)):
-        raise RuntimeError("Native voice property needs an actual label collection")
+        raise Refusal("Native voice property needs an actual label collection")
     items: list[str] = []
     for item in raw:
         if len(items) >= 64 or not _text(item):
-            raise RuntimeError("Native voice property exceeds its finite label domain")
+            raise Refusal("Native voice property exceeds its finite label domain")
         items.append(item)
     if (
         isinstance(index, bool)
@@ -328,7 +328,7 @@ def _voice(device: Any, name: str) -> dict[str, Any]:
         or not 0 <= index < len(items)
         or len(set(items)) != len(items)
     ):
-        raise RuntimeError("Native voice index/list is invalid or ambiguous")
+        raise Refusal("Native voice index/list is invalid or ambiguous")
     return {"index": int(index), "value_items": items, "label": items[index]}
 
 
@@ -344,7 +344,7 @@ class ManagedDevices:
     def _chain(self, record: dict[str, Any]) -> tuple[Any, ...]:
         raw = self.registry._handler._device_chain(record["track"])
         if len(raw) > MAX_DEVICES:
-            raise RuntimeError("Native chain exceeds the finite16-device domain")
+            raise Refusal("Native chain exceeds the finite16-device domain")
         return tuple(raw)
 
     def _version(self) -> tuple[int, int, int]:
@@ -356,7 +356,7 @@ class ManagedDevices:
             for method in ("get_major_version", "get_minor_version", "get_bugfix_version")
         )
         if min(version) < 0 or version[0] != 12 or version[1] not in (3, 4):
-            raise RuntimeError("UnknownRegistryCoverage: native devices cover Live12.3.x/12.4.x")
+            raise Refusal("UnknownRegistryCoverage: native devices cover Live12.3.x/12.4.x")
         return version
 
     def _context(self, request: dict[str, Any], version: tuple[int, int, int]) -> None:
@@ -365,7 +365,7 @@ class ManagedDevices:
             self._previews.clear()
             self._preview_document = self.registry._document_token
         if request["document_token"] != self.registry._document_token or self._version() != version:
-            raise RuntimeError("Managed native device document/version context changed")
+            raise Refusal("Managed native device document/version context changed")
 
     def _handles(self, record: dict[str, Any]) -> tuple[Any, ...]:
         chain = self._chain(record)
@@ -374,9 +374,7 @@ class ManagedDevices:
             state["handles"] if state is not None else record.get("adopted_device_cohort", ())
         )
         if len(chain) != len(retained) or any(not _same(a, b) for a, b in zip(chain, retained)):
-            raise RuntimeError(
-                "Managed native device cohort/order changed; preserve external edits"
-            )
+            raise Refusal("Managed native device cohort/order changed; preserve external edits")
         return chain
 
     def _capture_owned(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -398,7 +396,7 @@ class ManagedDevices:
                 or device == None  # noqa: E711
                 or not _same(device.canonical_parent, record["track"])
             ):
-                raise RuntimeError("Retained device native type/parent identity changed")
+                raise Refusal("Retained device native type/parent identity changed")
             declared = entry["device"]
             if (
                 device.class_name != declared["class_name"]
@@ -409,10 +407,10 @@ class ManagedDevices:
                 or type(device.is_active) is not bool
                 or (declared["role"] == "source" and device.is_active is not True)
             ):
-                raise RuntimeError("Retained device class/role/active/flat state changed")
+                raise Refusal("Retained device class/role/active/flat state changed")
             raw = device.parameters
             if isinstance(raw, (str, bytes, dict)):
-                raise RuntimeError("Native parameters need an actual object collection")
+                raise Refusal("Native parameters need an actual object collection")
             parameters: list[dict[str, Any]] = []
             handles: list[Any] = []
             for parameter in raw:
@@ -422,9 +420,9 @@ class ManagedDevices:
                     or parameter == None  # noqa: E711
                     or not _same(parameter.canonical_parent, device)
                 ):
-                    raise RuntimeError("Native parameter population/type/parent is unavailable")
+                    raise Refusal("Native parameter population/type/parent is unavailable")
                 if not _text(parameter.name) or not _text(parameter.original_name):
-                    raise RuntimeError("Native parameter names exceed finite observed text bounds")
+                    raise Refusal("Native parameter names exceed finite observed text bounds")
                 handles.append(parameter)
                 parameters.append(
                     {
@@ -437,13 +435,13 @@ class ManagedDevices:
             if old is not None and (
                 len(handles) != len(old) or any(not _same(a, b) for a, b in zip(handles, old))
             ):
-                raise RuntimeError("Retained native parameter identity/order changed")
+                raise Refusal("Retained native parameter identity/order changed")
             # Establish actual parameter identities immediately after insertion;
             # never replace this private cohort after an external replacement.
             if old is None:
                 entry["parameter_handles"] = tuple(handles)
             if not parameters or not _text(device.name) or not _text(device.class_display_name):
-                raise RuntimeError("Native device names/population are unavailable")
+                raise Refusal("Native device names/population are unavailable")
             if not device.is_active:
                 on = [
                     item
@@ -451,7 +449,7 @@ class ManagedDevices:
                     if item["name"] == "Device On" or item["original_name"] == "Device On"
                 ]
                 if len(on) != 1 or on[0]["original_name"] != "Device On":
-                    raise RuntimeError("Inactive effect needs unique actual Device On Off evidence")
+                    raise Refusal("Inactive effect needs unique actual Device On Off evidence")
                 descriptor = on[0]["descriptor"]
                 items = descriptor["value_items"]
                 if (
@@ -463,16 +461,14 @@ class ManagedDevices:
                     or descriptor["value"] not in (0.0, 1.0)
                     or items[int(descriptor["value"])] != "Off"
                 ):
-                    raise RuntimeError(
-                        "Inactive effect is not proven bypassed by actual Device On Off"
-                    )
+                    raise Refusal("Inactive effect is not proven bypassed by actual Device On Off")
             modes: dict[str, Any] = {}
             if device.class_name == "Drift":
                 modes = {name: _voice(device, name) for name in ("voice_mode", "voice_count")}
             elif device.class_name == "Eq8":
                 mode = device.global_mode
                 if isinstance(mode, bool) or not isinstance(mode, int) or mode not in (0, 1, 2):
-                    raise RuntimeError("Native EQ Eight global mode is unavailable")
+                    raise Refusal("Native EQ Eight global mode is unavailable")
                 modes = {"global_mode": int(mode)}
                 try:
                     edit, oversample = device.edit_mode, device.oversample
@@ -480,7 +476,7 @@ class ManagedDevices:
                     pass  # Exact historical shape: these properties remain unknown.
                 else:
                     if type(edit) is not bool or type(oversample) is not bool:
-                        raise RuntimeError(
+                        raise Refusal(
                             "Native EQ edit_mode/oversample must be observed Boolean properties"
                         )
                     modes.update(edit_mode=edit, oversample=oversample)
@@ -514,7 +510,7 @@ class ManagedDevices:
             or not any(member is record for member in self.registry._bindings.values())
             or self._chain(record)
         ):
-            raise RuntimeError("No original empty managed Track creation authority")
+            raise Refusal("No original empty managed Track creation authority")
         current = self.capture(record)
         state = record.get("_managed_devices")
         if state is None:
@@ -536,7 +532,7 @@ class ManagedDevices:
         current = self.capture(record)
         state = record.get("_managed_devices")
         if state is not None and current["device_identity_fingerprint"] != state["baseline"]:
-            raise RuntimeError("Managed native device state drift; preserve external edits")
+            raise Refusal("Managed native device state drift; preserve external edits")
 
     def private_cohort(self, record: dict[str, Any]) -> tuple[Any, ...]:
         """Return guarded actual Device/known parameter handles without refreshing authority.
@@ -554,7 +550,7 @@ class ManagedDevices:
         for entry in state["entries"]:
             handles = entry.get("parameter_handles")
             if type(handles) is not tuple:
-                raise RuntimeError("Owned native parameter cohort has not been retained")
+                raise Refusal("Owned native parameter cohort has not been retained")
             parameters.extend(handles)
         return chain + tuple(parameters)
 
@@ -566,7 +562,7 @@ class ManagedDevices:
         if not current:
             return
         if any(result.get(key) != value for key, value in current.items()):
-            raise RuntimeError("Device observation differs from the actual retained cohort")
+            raise Refusal("Device observation differs from the actual retained cohort")
         state = record.get("_managed_devices")
         if authorized_device_change:
             context = self._seal_context
@@ -576,9 +572,9 @@ class ManagedDevices:
                 or context["after"] != current["device_identity_fingerprint"]
                 or context["operation"].get("outcome") != "pending"
             ):
-                raise RuntimeError("No exact pending managed-device seal authority")
+                raise Refusal("No exact pending managed-device seal authority")
         elif state is not None and state["baseline"] != current["device_identity_fingerprint"]:
-            raise RuntimeError("A Clip/mixer ACK cannot accept external native device state drift")
+            raise Refusal("A Clip/mixer ACK cannot accept external native device state drift")
         if state is None:
             state = {
                 "handles": (),
@@ -591,7 +587,7 @@ class ManagedDevices:
     def _readback(self, parameter: Any, candidate: dict[str, Any]) -> dict[str, Any]:
         value = parameter.value
         if type(value) is not float or not _number(value):
-            raise RuntimeError("Actual native parameter readback is not finite")
+            raise Refusal("Actual native parameter readback is not finite")
         display = parameter.str_for_value(value)
         # The receipt consumer reconstructs this explicitly fixed Decimal domain.
         with localcontext() as decimal_context:
@@ -609,7 +605,7 @@ class ManagedDevices:
                 or (unit in ("Percent", "Milliseconds") and physical < 0)
                 or (unit == "StereoBalance" and not -1 <= physical <= 1)
             ):
-                raise RuntimeError("Native readback is outside its physical unit domain")
+                raise Refusal("Native readback is outside its physical unit domain")
             target, tolerance = (
                 Decimal(str(candidate["target"])),
                 Decimal(str(candidate["display_tolerance"])),
@@ -681,7 +677,7 @@ class ManagedDevices:
             or operation.get("outcome") != "pending"
             or operation.get("native_mutation_started") is not False
         ):
-            raise RuntimeError("Invalid or already-attempted managed device operation")
+            raise Refusal("Invalid or already-attempted managed device operation")
         version = self._version()
         self._context(request, version)
         before = self.registry._require_in_place_guard(
@@ -694,7 +690,7 @@ class ManagedDevices:
             or request["expected_device_identity_fingerprint"]
             != initial["device_identity_fingerprint"]
         ):
-            raise RuntimeError("Managed device guard is absent/stale or preserve-only")
+            raise Refusal("Managed device guard is absent/stale or preserve-only")
         state = record["_managed_devices"]
         declared = request["device"]
         entries = state["entries"]
@@ -707,19 +703,19 @@ class ManagedDevices:
                 "managed_track_creation",
                 "explicit_current_device_adoption",
             ) or not _same(state.get("authority_track"), record["track"]):
-                raise RuntimeError(
+                raise Refusal(
                     "DeviceAuthorityUnavailable: capture/Clip adoption grants no insertion authority"
                 )
             if entry is not None or len(entries) >= MAX_DEVICES:
-                raise RuntimeError("Device key already retained or finite chain limit reached")
+                raise Refusal("Device key already retained or finite chain limit reached")
             if (declared["role"] == "source" and entries) or (
                 declared["role"] == "effect"
                 and (not entries or entries[0]["device"]["class_name"] != "Drift")
             ):
-                raise RuntimeError("Append policy requires Drift source first, then owned effects")
+                raise Refusal("Append policy requires Drift source first, then owned effects")
             method = getattr(record["track"], "insert_device", None)
             if not callable(method):
-                raise RuntimeError("Native Python Track.insert_device API is unavailable")
+                raise Refusal("Native Python Track.insert_device API is unavailable")
             self._capacity(operation, before, before, initial, [], True)
             old = state["handles"]
             check_native_peer()
@@ -741,9 +737,9 @@ class ManagedDevices:
                     entries.append(entry)
                     state["handles"] = old + (created[0],)
             if entry is None:
-                raise RuntimeError("Native insertion did not produce one retained new Device")
+                raise Refusal("Native insertion did not produce one retained new Device")
         elif entry is None or entry["device"] != declared:
-            raise RuntimeError("Device key/declaration differs from retained insertion identity")
+            raise Refusal("Device key/declaration differs from retained insertion identity")
         device = entry["handle"]
         after_insert = self.capture(record)
         baseline = copy.deepcopy(after_insert["device_identity"])
@@ -757,7 +753,7 @@ class ManagedDevices:
         # Every candidate resolves first. Re-read all cohorts/modes/descriptors
         # after the last formatter and before the first setter.
         if self.capture(record) != after_insert:
-            raise RuntimeError("Native device state changed during batch candidate preflight")
+            raise Refusal("Native device state changed during batch candidate preflight")
         self._context(request, version)
         preflight = self.registry._capture(record)
         if (
@@ -765,7 +761,7 @@ class ManagedDevices:
             or preflight["manifest"]["clip"] != before["manifest"]["clip"]
             or preflight["manifest"]["notes"] != before["manifest"]["notes"]
         ):
-            raise RuntimeError("Native insertion changed the preserved Clip/note population")
+            raise Refusal("Native insertion changed the preserved Clip/note population")
         self._validate_binding_changes(before, preflight, inserted and declared["role"] == "source")
         serializable = [
             {"intent": item["intent"], "candidate": item["candidate"]} for item in candidates
@@ -776,12 +772,12 @@ class ManagedDevices:
         for item in candidates:
             current = self.capture(record)
             if current["device_identity"] != baseline:
-                raise RuntimeError("Native modes/cohorts changed before a parameter setter")
+                raise Refusal("Native modes/cohorts changed before a parameter setter")
             if (
                 self.registry._capture(record)["content_fingerprint"]
                 != preflight["content_fingerprint"]
             ):
-                raise RuntimeError("Native Clip/Track state changed before a parameter setter")
+                raise Refusal("Native Clip/Track state changed before a parameter setter")
             self._context(request, version)
             check_native_peer()
             operation["native_mutation_started"] = True
@@ -791,19 +787,19 @@ class ManagedDevices:
             readback = self._readback(item["parameter"], item["candidate"])
             readbacks.append({"capability_id": item["intent"]["capability_id"], **readback})
             if not readback["matches_intent"]:
-                raise RuntimeError("Native formatted readback differs from the physical intent")
+                raise Refusal("Native formatted readback differs from the physical intent")
             parameter_index = item["candidate"]["parameter_index"]
             baseline["cohort"][cohort_index]["parameters"][parameter_index]["descriptor"][
                 "value"
             ] = readback["internal_value"]
             if self.capture(record)["device_identity"] != baseline:
-                raise RuntimeError(
+                raise Refusal(
                     "Native setter changed unselected descriptors, modes or parameter values"
                 )
         after = self.registry._capture(record)
         self._validate_binding_changes(preflight, after, False)
         if after["note_identity_fingerprint"] != before["note_identity_fingerprint"]:
-            raise RuntimeError("Native device operation changed retained note identities")
+            raise Refusal("Native device operation changed retained note identities")
         update = {
             "before_observation": before,
             "before_device_identity": initial["device_identity"],
@@ -845,7 +841,7 @@ class ManagedDevices:
         """Capture complete current handles/formatter state; grant nothing."""
         method = DEVICE_INSPECTION_METHOD if inspection else DEVICE_PREVIEW_METHOD
         if not valid_managed_device_request(method, [request]):
-            raise RuntimeError("Invalid closed current-device read-only request")
+            raise Refusal("Invalid closed current-device read-only request")
         version = self._version()
         self._context(request, version)
         if not inspection:
@@ -854,7 +850,7 @@ class ManagedDevices:
             self.registry._require_in_place_guard(record, request["expected_content_fingerprint"])
         chain = self._chain(record)
         if len(chain) != len(request["devices"]):
-            raise RuntimeError(
+            raise Refusal(
                 "UnsupportedDeviceCohort: every current finite native member needs a declaration"
             )
         entries = [
@@ -872,15 +868,13 @@ class ManagedDevices:
         if observed["content_fingerprint"] != request["expected_content_fingerprint"] or observed[
             "note_identity_fingerprint"
         ] != record.get("note_identity_fingerprint"):
-            raise RuntimeError(
-                "Current-device preview requires the current retained Clip/note baseline"
-            )
+            raise Refusal("Current-device preview requires the current retained Clip/note baseline")
         self.registry._handler._step_clip_interval(record["clip"], idle=True)
         if any(
             getattr(record["track"], name) is not False
             for name in ("arm", "implicit_arm", "is_frozen")
         ):
-            raise RuntimeError("Current-device adoption requires idle unarmed native context")
+            raise Refusal("Current-device adoption requires idle unarmed native context")
         resolutions = []
         for index, selection in enumerate(request["devices"]):
             native = chain[index]
@@ -890,16 +884,16 @@ class ManagedDevices:
                 for intent in selection["enum_intents"]:
                     admitted = _admit(self, native, intent)
                     if admitted["descriptor"]["value"] != admitted["target_internal"]:
-                        raise RuntimeError(
+                        raise Refusal(
                             "AuthoredNativeMismatch: current native mode differs from selected label"
                         )
                 for intent in selection["property_intents"]:
                     if native.global_mode != 0:
-                        raise RuntimeError(
+                        raise Refusal(
                             "AuthoredNativeMismatch: current native EQ property differs from Stereo"
                         )
                 if selection["authored_bypass"] != (native.is_active is False):
-                    raise RuntimeError(
+                    raise Refusal(
                         "AuthoredNativeMismatch: actual effect bypass differs from authored bypass"
                     )
             for intent in selection["physical_intents"]:
@@ -907,7 +901,7 @@ class ManagedDevices:
                 parameter = tuple(native.parameters)[evidence["parameter_index"]]
                 readback = self._readback(parameter, evidence)
                 if not readback["matches_intent"]:
-                    raise RuntimeError(
+                    raise Refusal(
                         "AuthoredNativeMismatch: current formatted value differs from selected physical intent"
                     )
                 resolutions.append(
@@ -920,7 +914,7 @@ class ManagedDevices:
                 )
         current = self.registry._capture(candidate)
         if current != observed:
-            raise RuntimeError("Current native objects/modes/values changed during device preview")
+            raise Refusal("Current native objects/modes/values changed during device preview")
         self._context(request, version)
         value = {
             "schema_version": 1,
@@ -987,7 +981,7 @@ class ManagedDevices:
             or operation.get("outcome") != "pending"
             or operation.get("native_mutation_started") is not False
         ):
-            raise RuntimeError("Invalid managed current-device adoption")
+            raise Refusal("Invalid managed current-device adoption")
         retained = self._previews.get(request["preview_token"])
         if (
             retained is None
@@ -998,19 +992,19 @@ class ManagedDevices:
                 for name in ("document_token", "project_key", "binding_key")
             )
         ):
-            raise RuntimeError("Explicit device approval differs from the retained current preview")
+            raise Refusal("Explicit device approval differs from the retained current preview")
         self._context(request, retained["version"])
         candidate = {**record, "_managed_devices": retained["state"]}
         self.registry._require_current_group(candidate)
         observed = self.registry._capture(candidate)
         if observed != retained["value"]["binding_observation"]:
-            raise RuntimeError("Current device/Clip identities or state changed after approval")
+            raise Refusal("Current device/Clip identities or state changed after approval")
         self.registry._handler._step_clip_interval(record["clip"], idle=True)
         if any(
             getattr(record["track"], name) is not False
             for name in ("arm", "implicit_arm", "is_frozen")
         ):
-            raise RuntimeError("Current-device context became armed or frozen")
+            raise Refusal("Current-device context became armed or frozen")
         # Repeat actual formatter evidence at approval time. A mode/formatter
         # drift with unchanged internal values cannot inherit the old preview.
         for item in retained["value"]["resolutions"]:
@@ -1021,10 +1015,10 @@ class ManagedDevices:
             )
             parameter = selected["parameter_handles"][item["candidate"]["parameter_index"]]
             if self._readback(parameter, item["candidate"]) != item["current_readback"]:
-                raise RuntimeError("Current formatted device value changed after explicit approval")
+                raise Refusal("Current formatted device value changed after explicit approval")
         final = self.registry._capture(candidate)
         if final != observed:
-            raise RuntimeError("Current native cohort changed before device authority publication")
+            raise Refusal("Current native cohort changed before device authority publication")
         self._context(request, retained["version"])
         supplement = {
             "preview_token": request["preview_token"],
@@ -1093,7 +1087,7 @@ class ManagedDevices:
                 or second["track"]["has_audio_output"] is not True
                 or second["track"]["has_midi_output"] is not False
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "Drift insertion did not yield the declared MIDI-to-audio output role"
                 )
             for field in ("has_audio_output", "has_midi_output"):
@@ -1106,4 +1100,4 @@ class ManagedDevices:
             second["mixer"] = first["mixer"]
         second["devices_empty"] = first["devices_empty"]
         if second != first:
-            raise RuntimeError("Device operation changed unselected Track/Clip/mixer/routing state")
+            raise Refusal("Device operation changed unselected Track/Clip/mixer/routing state")

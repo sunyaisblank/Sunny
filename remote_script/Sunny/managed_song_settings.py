@@ -17,7 +17,7 @@ from .managed_capacity import (
     make_room,
     require_response_capacity,
 )
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 
 INSPECTION_METHOD = "sunny_managed_inspect_song_settings"
 PREVIEW_METHOD = "sunny_managed_preview_song_settings"
@@ -152,29 +152,27 @@ class ManagedSongSettings:
         try:
             result: Any = getattr(owner, name)
         except AttributeError as error:
-            raise RuntimeError(
-                f"SongSettingsUnavailable: actual {name} access is missing"
-            ) from error
+            raise Refusal(f"SongSettingsUnavailable: actual {name} access is missing") from error
         if type(result) is not kind:
-            raise RuntimeError(f"SongSettingsUnavailable: invalid actual {name}")
+            raise Refusal(f"SongSettingsUnavailable: invalid actual {name}")
         if kind is float and (not isinstance(result, float) or not math.isfinite(result)):
-            raise RuntimeError(f"SongSettingsUnavailable: invalid actual {name}")
+            raise Refusal(f"SongSettingsUnavailable: invalid actual {name}")
         if isinstance(result, str):
             try:
                 valid = len(result.encode("utf-8")) <= 1024
             except UnicodeEncodeError:
                 valid = False
             if not valid:
-                raise RuntimeError(f"SongSettingsUnavailable: invalid actual {name}")
+                raise Refusal(f"SongSettingsUnavailable: invalid actual {name}")
         return result
 
     @staticmethod
     def _objects(value: Any) -> tuple[Any, ...]:
         if isinstance(value, (str, bytes, dict)):
-            raise RuntimeError("SongSettingsUnavailable: invalid native object collection")
+            raise Refusal("SongSettingsUnavailable: invalid native object collection")
         result = tuple(value)
         if len(result) > MAX_COHORT:
-            raise RuntimeError("SongSettingsUnavailable: native cohort exceeds4096")
+            raise Refusal("SongSettingsUnavailable: native cohort exceeds4096")
         return result
 
     def _same_many(self, left: Any, right: Any) -> bool:
@@ -189,7 +187,7 @@ class ManagedSongSettings:
             self._previews.clear()
             self._epoch = epoch
         if request["document_token"] != epoch[1]:
-            raise RuntimeError("SongSettingsUnavailable: current document epoch differs")
+            raise Refusal("SongSettingsUnavailable: current document epoch differs")
         application = self.registry._handler._get_application()
         version = tuple(
             getattr(application, name)()
@@ -200,9 +198,7 @@ class ManagedSongSettings:
             or version[0] != 12
             or version[1] not in (3, 4)
         ):
-            raise RuntimeError(
-                "SongSettingsUnavailable: candidate coverage is Live12.4.x and12.3.x"
-            )
+            raise Refusal("SongSettingsUnavailable: candidate coverage is Live12.4.x and12.3.x")
         return song
 
     def _capture(self, song: Any) -> tuple[dict[str, Any], tuple[Any, ...]]:
@@ -212,7 +208,7 @@ class ManagedSongSettings:
             name: self._value(song, name, float if name == "tempo" else int) for name in FIELDS
         }
         if not _settings(settings):
-            raise RuntimeError("SongSettingsUnavailable: invalid actual tempo/meter domains")
+            raise Refusal("SongSettingsUnavailable: invalid actual tempo/meter domains")
         flags = {name: self._value(song, name, bool) for name in FLAGS}
         tracks = self._objects(song.tracks)
         returns = self._objects(song.return_tracks)
@@ -224,7 +220,7 @@ class ManagedSongSettings:
         track_values = []
         for index, track in enumerate(tracks):
             if not self.registry._same(track.canonical_parent, song):
-                raise RuntimeError("SongSettingsUnavailable: actual Track parent differs")
+                raise Refusal("SongSettingsUnavailable: actual Track parent differs")
             slots = self._objects(track.clip_slots)
             cohort.extend(slots)
             clips = []
@@ -250,7 +246,7 @@ class ManagedSongSettings:
             )
         mixer = master.mixer_device
         if not self.registry._same(mixer.canonical_parent, master):
-            raise RuntimeError("SongSettingsUnavailable: actual Main mixer parent differs")
+            raise Refusal("SongSettingsUnavailable: actual Main mixer parent differs")
         try:
             tempo_parameter = mixer.song_tempo
         except AttributeError:
@@ -260,7 +256,7 @@ class ManagedSongSettings:
             if not isinstance(
                 tempo_parameter, Live.DeviceParameter.DeviceParameter
             ) or not self.registry._same(tempo_parameter.canonical_parent, mixer):
-                raise RuntimeError(
+                raise Refusal(
                     "TempoParameterUnavailable: actual Main song_tempo type/parent differs"
                 )
             try:
@@ -269,7 +265,7 @@ class ManagedSongSettings:
                     for name in ("is_enabled", "state", "automation_state")
                 }
             except (AttributeError, RuntimeError) as error:
-                raise RuntimeError(
+                raise Refusal(
                     "TempoParameterUnavailable: actual Main song_tempo state access is unavailable"
                 ) from error
             if type(native["is_enabled"]) is not bool or any(
@@ -278,9 +274,7 @@ class ManagedSongSettings:
                 or int(native[name]) not in (0, 1, 2)
                 for name in ("state", "automation_state")
             ):
-                raise RuntimeError(
-                    "TempoParameterUnavailable: invalid actual Main song_tempo state"
-                )
+                raise Refusal("TempoParameterUnavailable: invalid actual Main song_tempo state")
             parameter = {
                 "is_enabled": native["is_enabled"],
                 "state": int(native["state"]),
@@ -312,7 +306,7 @@ class ManagedSongSettings:
             or snapshot["loop_start"] < 0
             or snapshot["loop_length"] <= 0
         ):
-            raise RuntimeError("SongSettingsUnavailable: invalid actual transport interval")
+            raise Refusal("SongSettingsUnavailable: invalid actual transport interval")
         return snapshot, tuple(cohort)
 
     @staticmethod
@@ -322,7 +316,7 @@ class ManagedSongSettings:
         if snapshot["current_song_time"] != 0.0:
             active.append("current_song_time")
         if active:
-            raise RuntimeError(
+            raise Refusal(
                 "SongSettingsUnavailable: initial settings require stopped origin/"
                 "no recording/Link/Follower/nudge; turn off or reset: " + ", ".join(active)
             )
@@ -331,11 +325,11 @@ class ManagedSongSettings:
             for track in snapshot["tracks"]
             for slot in track["clip_slots"]
         ):
-            raise RuntimeError("SongSettingsUnavailable: a Clip or Scene is active/pending")
+            raise Refusal("SongSettingsUnavailable: a Clip or Scene is active/pending")
         if snapshot["settings"]["tempo"] != desired["tempo"]:
             parameter = snapshot["tempo_parameter"]
             if parameter is None:
-                raise RuntimeError(
+                raise Refusal(
                     "TempoParameterUnavailable: actual Main mixer song_tempo access is missing"
                 )
             if (
@@ -343,7 +337,7 @@ class ManagedSongSettings:
                 or parameter["state"] != 0
                 or parameter["automation_state"] != 0
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "TempoParameterUnavailable: actual Main song_tempo must be "
                     "active/enabled/unautomated"
                 )
@@ -351,7 +345,7 @@ class ManagedSongSettings:
     def _binding(self, request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
         if record is None:
-            raise RuntimeError("SongSettingsUnavailable: current Part handles were not retained")
+            raise Refusal("SongSettingsUnavailable: current Part handles were not retained")
         observation = self.registry._require_in_place_guard(
             record, request["expected_content_fingerprint"]
         )
@@ -359,7 +353,7 @@ class ManagedSongSettings:
             observation["note_identity_fingerprint"]
             != request["expected_note_identity_fingerprint"]
         ):
-            raise RuntimeError("SongSettingsUnavailable: approved native note IDs differ")
+            raise Refusal("SongSettingsUnavailable: approved native note IDs differ")
         return record, observation
 
     def inspect(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -373,7 +367,7 @@ class ManagedSongSettings:
     def _readonly_capture(self, request: dict[str, Any], *, inspection: bool) -> dict[str, Any]:
         method = INSPECTION_METHOD if inspection else PREVIEW_METHOD
         if not valid_request(method, request):
-            raise RuntimeError("SongSettingsUnavailable: malformed preview request")
+            raise Refusal("SongSettingsUnavailable: malformed preview request")
         song = self._current(request)
         if not inspection:
             make_room(self._previews, MAX_PREVIEWS)
@@ -410,7 +404,7 @@ class ManagedSongSettings:
                 or not self._same_many(device_cohort, self.registry._devices.private_cohort(record))
                 or not self.registry._same(song, self._current(request))
             ):
-                raise RuntimeError("SongSettingsUnavailable: inspection native state changed")
+                raise Refusal("SongSettingsUnavailable: inspection native state changed")
             approved.update(authority_origin="none", native_mutation_started=False)
             result = {
                 "schema_version": 1,
@@ -427,7 +421,7 @@ class ManagedSongSettings:
                 token = candidate
                 break
         if not token:
-            raise RuntimeError("SongSettingsUnavailable: preview token collision bound exhausted")
+            raise Refusal("SongSettingsUnavailable: preview token collision bound exhausted")
         approved["preview_token"] = token
         result = {
             "schema_version": 1,
@@ -483,11 +477,11 @@ class ManagedSongSettings:
             request["project_key"],
             request["binding_key"],
         ):
-            raise RuntimeError("SongSettingsUnavailable: malformed explicit approval")
+            raise Refusal("SongSettingsUnavailable: malformed explicit approval")
         song = self._current(request)
         preview = self._previews.get(request["preview_token"])
         if preview is None or preview["used"]:
-            raise RuntimeError("SongSettingsUnavailable: preview is absent or consumed")
+            raise Refusal("SongSettingsUnavailable: preview is absent or consumed")
         preview["used"] = True
         approved = preview["result"]["preview"]
         if (
@@ -501,15 +495,13 @@ class ManagedSongSettings:
             or request["expected_note_identity_fingerprint"]
             != approved["binding_guard"]["note_identity_fingerprint"]
         ):
-            raise RuntimeError("SongSettingsUnavailable: logical approval differs from preview")
+            raise Refusal("SongSettingsUnavailable: logical approval differs from preview")
         if (
             _digest(request["approved_preview"]) != preview["result"]["preview_fingerprint"]
             or request["preview_fingerprint"] != preview["result"]["preview_fingerprint"]
             or _digest(request["desired"]) != _digest(approved["desired"])
         ):
-            raise RuntimeError(
-                "SongSettingsUnavailable: explicit approval differs from current preview"
-            )
+            raise Refusal("SongSettingsUnavailable: explicit approval differs from current preview")
         record, before_binding = self._binding(request)
         device_cohort = self.registry._devices.private_cohort(record)
         if (
@@ -521,7 +513,7 @@ class ManagedSongSettings:
                 for a, b in zip(device_cohort, preview["device_cohort"])
             )
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "SongSettingsUnavailable: approved device/parameter objects or state changed"
             )
         before, cohort = self._capture(song)
@@ -532,7 +524,7 @@ class ManagedSongSettings:
             or any(not self.registry._same(a, b) for a, b in zip(cohort, preview["cohort"]))
             or _digest(before) != _digest(approved["before"])
         ):
-            raise RuntimeError(
+            raise Refusal(
                 "SongSettingsUnavailable: current objects or finite settings changed after preview"
             )
         self._idle(before, request["desired"])
@@ -574,11 +566,11 @@ class ManagedSongSettings:
             if len(current_cohort) != len(cohort) or any(
                 not self.registry._same(a, b) for a, b in zip(current_cohort, cohort)
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "SongSettingsUnavailable: native object cohort changed during setters"
                 )
             if not untouched(before, current):
-                raise RuntimeError(
+                raise Refusal(
                     "SongSettingsUnavailable: untouched finite Song state changed during setters"
                 )
             current_record, observed = self._binding(request)
@@ -593,7 +585,7 @@ class ManagedSongSettings:
                     for a, b in zip(current_device_cohort, device_cohort)
                 )
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "SongSettingsUnavailable: retained Part/device state changed during setters"
                 )
             return current, observed
@@ -616,7 +608,7 @@ class ManagedSongSettings:
                 if any(
                     after["settings"][field] != before["settings"][field] for field in unwritten
                 ):
-                    raise RuntimeError(
+                    raise Refusal(
                         "SongSettingsUnavailable: unwritten scalar changed during setters"
                     )
                 required_written = returned if index + 1 < len(changed) else returned[:-1]
@@ -624,7 +616,7 @@ class ManagedSongSettings:
                     after["settings"][field] != request["desired"][field]
                     for field in required_written
                 ):
-                    raise RuntimeError(
+                    raise Refusal(
                         "SongSettingsUnavailable: completed scalar differs before the next setter"
                     )
             if not changed:

@@ -17,6 +17,7 @@ from .managed_capacity import (
     make_room,
     require_response_capacity,
 )
+from .native_control import Refusal
 
 ADOPTION_SCHEMA_VERSION = 1
 MAX_ADOPTION_PREVIEWS = 256
@@ -104,7 +105,7 @@ class ManagedRecovery:
             self._previews.clear()
             self._epoch = epoch
         if request["document_token"] != epoch[1]:
-            raise RuntimeError("AdoptionUnavailable: current document epoch differs")
+            raise Refusal("AdoptionUnavailable: current document epoch differs")
         return song
 
     @staticmethod
@@ -116,7 +117,7 @@ class ManagedRecovery:
             except AttributeError:
                 value = None
             if value is not None and not _text(value, limit, empty=True):
-                raise RuntimeError(f"AdoptionUnavailable: invalid observed Set {name}")
+                raise Refusal(f"AdoptionUnavailable: invalid observed Set {name}")
             result[name] = value
         return result
 
@@ -126,16 +127,16 @@ class ManagedRecovery:
         if "track_index" in selector:
             track_index = selector["track_index"]
             if track_index >= len(tracks):
-                raise RuntimeError("AdoptionUnavailable: selected Track does not exist")
+                raise Refusal("AdoptionUnavailable: selected Track does not exist")
             track = tracks[track_index]
             slots = tuple(track.clip_slots)
             if selector["slot_index"] >= len(slots):
-                raise RuntimeError("AdoptionUnavailable: selected ClipSlot does not exist")
+                raise Refusal("AdoptionUnavailable: selected ClipSlot does not exist")
             slot = slots[selector["slot_index"]]
         else:
             selected = [track for track in tracks if track.name == selector["track_tag"]]
             if len(selected) != 1:
-                raise RuntimeError("AdoptionUnavailable: Track locator is absent or ambiguous")
+                raise Refusal("AdoptionUnavailable: Track locator is absent or ambiguous")
             track = selected[0]
             selected = [
                 slot
@@ -143,15 +144,15 @@ class ManagedRecovery:
                 if slot.has_clip is True and slot.clip.name == selector["clip_tag"]
             ]
             if len(selected) != 1:
-                raise RuntimeError("AdoptionUnavailable: Clip locator is absent or ambiguous")
+                raise Refusal("AdoptionUnavailable: Clip locator is absent or ambiguous")
             slot = selected[0]
         if slot.has_clip is not True or slot.clip is None:
-            raise RuntimeError("AdoptionUnavailable: selected ClipSlot is empty")
+            raise Refusal("AdoptionUnavailable: selected ClipSlot is empty")
         track_tag, clip_tag = self._registry._tags(request["project_key"], request["binding_key"])
         # Discovery labels remain actual observed labels in this initial subset.
         # Identical tags on a replacement object still require a fresh adoption.
         if track.name != track_tag or slot.clip.name != clip_tag:
-            raise RuntimeError(
+            raise Refusal(
                 "AdoptionUnavailable: selected current objects lack the Sunny names of this "
                 f"workspace; expected Track '{track_tag}' and Clip '{clip_tag}'"
             )
@@ -168,22 +169,20 @@ class ManagedRecovery:
         registry = self._registry
         registry._require_current_group(record)
         if not registry._same(record["track"].canonical_parent, song):
-            raise RuntimeError("AdoptionUnavailable: current Track parent differs")
+            raise Refusal("AdoptionUnavailable: current Track parent differs")
         observed: dict[str, Any] = registry._capture(record)
         if observed["note_identity"]["entire_clip_population_observed"] is not True:
-            raise RuntimeError(
-                "AdoptionUnavailable: entire current Clip note population is unavailable"
-            )
+            raise Refusal("AdoptionUnavailable: entire current Clip note population is unavailable")
         if len(observed["note_identity"]["notes"]) > 65536:
-            raise RuntimeError("AdoptionUnavailable: current Clip note population exceeds 65536")
+            raise Refusal("AdoptionUnavailable: current Clip note population exceeds 65536")
         registry._handler._step_clip_interval(record["clip"], idle=True)
         if any(
             getattr(record["track"], name) is not False
             for name in ("arm", "implicit_arm", "is_frozen")
         ):
-            raise RuntimeError("AdoptionUnavailable: Track must be unarmed and unfrozen")
+            raise Refusal("AdoptionUnavailable: Track must be unarmed and unfrozen")
         if record["track"].name != record["track_tag"] or record["clip"].name != record["clip_tag"]:
-            raise RuntimeError("AdoptionUnavailable: selected current names changed")
+            raise Refusal("AdoptionUnavailable: selected current names changed")
         return observed
 
     def _same_devices(self, record: dict[str, Any], devices: tuple[Any, ...]) -> bool:
@@ -201,9 +200,7 @@ class ManagedRecovery:
             not self._registry._same(previous.get(name), record[name])
             for name in ("track", "slot", "clip")
         ):
-            raise RuntimeError(
-                "AdoptionUnavailable: existing binding retains different native objects"
-            )
+            raise Refusal("AdoptionUnavailable: existing binding retains different native objects")
         return previous
 
     def _device_authority(self, previous: Any) -> bool:
@@ -261,7 +258,7 @@ class ManagedRecovery:
         """Retain current objects/settings for explicit review; execute no setters."""
         """Read and retain concrete current objects; publish no native binding or journal."""
         if not valid_preview_request(request):
-            raise RuntimeError("AdoptionUnavailable: malformed preview request")
+            raise Refusal("AdoptionUnavailable: malformed preview request")
         song = self._current(request)
         make_room(self._previews, MAX_ADOPTION_PREVIEWS)
         record = self._select(song, request)
@@ -274,7 +271,7 @@ class ManagedRecovery:
         )
         observation = self._capture(song, record)
         if not self._same_devices(record, devices):
-            raise RuntimeError("AdoptionUnavailable: device cohort changed during capture")
+            raise Refusal("AdoptionUnavailable: device cohort changed during capture")
         token = ""
         for _ in range(64):
             candidate = uuid.uuid4().hex
@@ -282,7 +279,7 @@ class ManagedRecovery:
                 token = candidate
                 break
         if not token:
-            raise RuntimeError("AdoptionUnavailable: preview token collision bound exhausted")
+            raise Refusal("AdoptionUnavailable: preview token collision bound exhausted")
         result = {
             "schema_version": ADOPTION_SCHEMA_VERSION,
             "outcome": "previewed",
@@ -325,37 +322,31 @@ class ManagedRecovery:
             request["project_key"],
             request["binding_key"],
         ):
-            raise RuntimeError("AdoptionUnavailable: malformed explicit adoption request")
+            raise Refusal("AdoptionUnavailable: malformed explicit adoption request")
         song = self._current(request)
         preview = self._previews.get(request["preview_token"])
         if preview is None or preview["used"]:
-            raise RuntimeError("AdoptionUnavailable: preview token is absent or already consumed")
+            raise Refusal("AdoptionUnavailable: preview token is absent or already consumed")
         preview["used"] = True
         result = preview["result"]
         if request["preview_fingerprint"] != result["preview_fingerprint"] or binding != (
             result["project_key"],
             result["binding_key"],
         ):
-            raise RuntimeError("AdoptionUnavailable: preview approval differs")
+            raise Refusal("AdoptionUnavailable: preview approval differs")
         registry = self._registry
         if not registry._same(song, preview["song"]):
-            raise RuntimeError("AdoptionUnavailable: actual document changed")
+            raise Refusal("AdoptionUnavailable: actual document changed")
         record = preview["record"]
         previous = self._previous(request, record)
         if previous is not preview["previous"]:
-            raise RuntimeError(
-                "AdoptionUnavailable: logical binding authority changed after preview"
-            )
+            raise Refusal("AdoptionUnavailable: logical binding authority changed after preview")
         device_authority = self._device_authority(previous)
         if device_authority != preview["device_authority"]:
-            raise RuntimeError(
-                "AdoptionUnavailable: device authority disposition changed after preview"
-            )
+            raise Refusal("AdoptionUnavailable: device authority disposition changed after preview")
         mixer_authority = self._mixer_authority(previous, record)
         if self._mixer_disposition(mixer_authority) != preview["mixer_disposition"]:
-            raise RuntimeError(
-                "AdoptionUnavailable: Mixer authority disposition changed after preview"
-            )
+            raise Refusal("AdoptionUnavailable: Mixer authority disposition changed after preview")
         record = self._candidate_record(
             record, preview["devices"], previous, device_authority, mixer_authority
         )
@@ -365,7 +356,7 @@ class ManagedRecovery:
             if registry._same(retained["track"], record["track"]) or registry._same(
                 retained.get("clip"), record["clip"]
             ):
-                raise RuntimeError(
+                raise Refusal(
                     "AdoptionUnavailable: current objects belong to another binding until Live "
                     "restarts; save the Set, restart Live and preview again"
                 )
@@ -375,9 +366,7 @@ class ManagedRecovery:
             or self._set_info(song) != result["set_info"]
             or _digest(current) != _digest(result["observation"])
         ):
-            raise RuntimeError(
-                "AdoptionUnavailable: approved current objects or finite content changed"
-            )
+            raise Refusal("AdoptionUnavailable: approved current objects or finite content changed")
         ids = sorted(note["note_id"] for note in current["note_identity"]["notes"])
         candidate = dict(record)
         candidate.update(

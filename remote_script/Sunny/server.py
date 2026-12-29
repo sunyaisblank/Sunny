@@ -277,6 +277,9 @@ class TcpServer:
             peer = PeerControl(client)
             with peer_scope(peer):
                 self._handle_client(client)
+        except ConnectionError as error:
+            # The client ended, even if a request still ran; its journal keeps the outcome.
+            logger.warning("Client connection lost: %s", error)
         except Exception:
             if not self._stop_requested.is_set():
                 logger.exception("Client request failed")

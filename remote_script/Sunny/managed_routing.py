@@ -16,7 +16,7 @@ from typing import Any
 from .managed import _digest, _fingerprint, _key
 from .managed_capacity import guard_managed_response_capacity, make_room
 from .managed_song_settings import ManagedSongSettings
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 
 SEND_INSPECTION_METHOD = "sunny_managed_inspect_send"
 CANDIDATES_METHOD = "sunny_managed_routing_candidates"
@@ -248,19 +248,17 @@ class ManagedRouting:
             self._returns.clear()
             self._groups.clear()
         if request["document_token"] != epoch[1]:
-            raise RuntimeError("RoutingUnavailable: current native document changed")
+            raise Refusal("RoutingUnavailable: current native document changed")
         application = self.registry._handler._get_application()
         version = (application.get_major_version(), application.get_minor_version())
         if any(type(v) is not int for v in version) or version[0] != 12 or version[1] not in (3, 4):
-            raise RuntimeError(
-                "RoutingUnavailable: finite source candidates cover Live12.4.x/12.3.x"
-            )
+            raise Refusal("RoutingUnavailable: finite source candidates cover Live12.4.x/12.3.x")
         return song
 
     def _objects(self, value: Any) -> tuple[Any, ...]:
         result = self.song_capture._objects(value)
         if len(result) > MAX_TRACKS:
-            raise RuntimeError("RoutingUnavailable: native cohort exceeds256")
+            raise Refusal("RoutingUnavailable: native cohort exceeds256")
         return result
 
     def _track(self, song: Any, track: Any) -> None:
@@ -269,7 +267,7 @@ class ManagedRouting:
         if not isinstance(track, Live.Track.Track) or not self.registry._same(
             track.canonical_parent, song
         ):
-            raise RuntimeError("RoutingUnavailable: actual native Track/type/parent differs")
+            raise Refusal("RoutingUnavailable: actual native Track/type/parent differs")
 
     def _destinations(self, song: Any) -> dict[Any, list[tuple[Any, dict[str, Any]]]]:
         """Index every Track that a route can name by its Live pointer, for many routes."""
@@ -317,7 +315,7 @@ class ManagedRouting:
             or type(wire["identifier"]) is not str
             or len(wire["identifier"].encode("utf-8")) > 2048
         ):
-            raise RuntimeError("RoutingUnavailable: actual native route descriptor is invalid")
+            raise Refusal("RoutingUnavailable: actual native route descriptor is invalid")
         target = None
         if not channel:
             attached = route_target(value, group)
@@ -335,7 +333,7 @@ class ManagedRouting:
                             attached, destinations or self._destinations(song)
                         )
                         if len(matches) != 1:
-                            raise RuntimeError(
+                            raise Refusal(
                                 "RoutingUnavailable: attached native Track is absent/ambiguous"
                             )
                         target = dict(matches[0])
@@ -356,7 +354,7 @@ class ManagedRouting:
         if not any(
             self.registry._same(track.output_routing_type, item) for item in types
         ) or not any(self.registry._same(track.output_routing_channel, item) for item in channels):
-            raise RuntimeError("RoutingUnavailable: actual selected route is not advertised")
+            raise Refusal("RoutingUnavailable: actual selected route is not advertised")
         value = {
             "output_type": route(track.output_routing_type, False),
             "output_channel": route(track.output_routing_channel, True),
@@ -366,7 +364,7 @@ class ManagedRouting:
         if len({item["identifier"] for item in value["available_types"]}) != len(types) or len(
             {item["identifier"] for item in value["available_channels"]}
         ) != len(channels):
-            raise RuntimeError("RoutingUnavailable: native route hash collision")
+            raise Refusal("RoutingUnavailable: native route hash collision")
         return value, (track.output_routing_type, track.output_routing_channel, *types, *channels)
 
     def _parameter(self, parameter: Any) -> dict[str, Any]:
@@ -375,7 +373,7 @@ class ManagedRouting:
             type(value[name]) is not float or not math.isfinite(value[name])
             for name in ("value", "min", "max")
         ):
-            raise RuntimeError("RoutingUnavailable: native parameter text/float domain differs")
+            raise Refusal("RoutingUnavailable: native parameter text/float domain differs")
         return value
 
     def _frame(self, song: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -389,16 +387,16 @@ class ManagedRouting:
                 self._track(song, track)
                 mixer = track.mixer_device
                 if not self.registry._same(mixer.canonical_parent, track):
-                    raise RuntimeError("RoutingUnavailable: native Mixer parent differs")
+                    raise Refusal("RoutingUnavailable: native Mixer parent differs")
                 sends = self._objects(mixer.sends)
                 if len(sends) != len(returns):
-                    raise RuntimeError("RoutingUnavailable: one concrete send per Return required")
+                    raise Refusal("RoutingUnavailable: one concrete send per Return required")
                 parameters = (mixer.volume, mixer.panning, mixer.track_activator, *sends)
                 if any(
                     not self.registry._same(parameter.canonical_parent, mixer)
                     for parameter in parameters
                 ):
-                    raise RuntimeError("RoutingUnavailable: native parameter parent differs")
+                    raise Refusal("RoutingUnavailable: native parameter parent differs")
                 routing, route_objects = self._routes(track, song, destinations)
                 row = {
                     "kind": kind,
@@ -427,7 +425,7 @@ class ManagedRouting:
                     or not isinstance(row["mixer"]["crossfade_assign"], int)
                     or row["mixer"]["crossfade_assign"] not in (0, 1, 2)
                 ):
-                    raise RuntimeError("RoutingUnavailable: native Track scalar domain differs")
+                    raise Refusal("RoutingUnavailable: native Track scalar domain differs")
                 row["mixer"]["panning_mode"] = int(row["mixer"]["panning_mode"])
                 row["mixer"]["crossfade_assign"] = int(row["mixer"]["crossfade_assign"])
                 rows.append(row)
@@ -469,7 +467,7 @@ class ManagedRouting:
         preserve, so it does not stop another Part.
         """
         if not self.registry._is_complete(owner):
-            raise RuntimeError(
+            raise Refusal(
                 "RoutingUnavailable: this Part's Track is no longer in the Live Set, or its "
                 "creation did not finish. If the Track was deleted, undo the deletion in Live, "
                 "then preview and adopt the Part again"
@@ -504,7 +502,7 @@ class ManagedRouting:
             return song.master_track
         retained = self._groups.get((request["project_key"], intent["group_key"]))
         if retained is None:
-            raise RuntimeError("RoutingUnavailable: current Group was not explicitly adopted")
+            raise Refusal("RoutingUnavailable: current Group was not explicitly adopted")
         self._verify_group(retained, song)
         return retained["track"]
 
@@ -513,31 +511,27 @@ class ManagedRouting:
         for member in retained["members"]:
             self._track(song, member)
             if member.is_foldable is not False:
-                raise RuntimeError("RoutingUnavailable: flat current Group topology changed")
+                raise Refusal("RoutingUnavailable: flat current Group topology changed")
         if (
             not any(self.registry._same(retained["track"], item) for item in song.tracks)
             or retained["track"].is_foldable is not True
             or retained["track"].is_grouped is not False
             or retained["track"].group_track is not None
         ):
-            raise RuntimeError("RoutingUnavailable: retained current Group was replaced")
+            raise Refusal("RoutingUnavailable: retained current Group was replaced")
         current = tuple(
             item for item in song.tracks if self.registry._same(item.group_track, retained["track"])
         )
         if not self._same_many(current, retained["members"]):
-            raise RuntimeError("RoutingUnavailable: current Group membership changed")
+            raise Refusal("RoutingUnavailable: current Group membership changed")
 
     def _select(self, request: Any, song: Any, record: Any) -> tuple[dict[str, Any], Any]:
         intent, kind = request["intent"], request["intent"]["kind"]
         if kind == "create_return":
             if len(self._objects(song.return_tracks)) >= MAX_TRACKS:
-                raise RuntimeError(
-                    "RoutingUnavailable: native Return collection capacity exhausted"
-                )
+                raise Refusal("RoutingUnavailable: native Return collection capacity exhausted")
             if (request["project_key"], intent["aux_key"]) in self._returns:
-                raise RuntimeError(
-                    "RoutingUnavailable: Aux already retains a current native Return"
-                )
+                raise Refusal("RoutingUnavailable: Aux already retains a current native Return")
             name = f"Sunny|{request['project_key']}|{intent['aux_key']}|return"
             if (
                 not _text(name)
@@ -547,23 +541,23 @@ class ManagedRouting:
                     for index, track in enumerate(song.return_tracks)
                 )
             ):
-                raise RuntimeError("RoutingUnavailable: new Return tag conflicts")
+                raise Refusal("RoutingUnavailable: new Return tag conflicts")
             return {"return_tag": name}, None
         if kind == "adopt_return":
             returns = self._objects(song.return_tracks)
             if intent["return_index"] >= len(returns):
-                raise RuntimeError("RoutingUnavailable: selected Return is absent")
+                raise Refusal("RoutingUnavailable: selected Return is absent")
             selected = returns[intent["return_index"]]
             previous = self._returns.get((request["project_key"], intent["aux_key"]))
             if previous is not None and not self.registry._same(previous, selected):
-                raise RuntimeError("RoutingUnavailable: same-epoch Return replacement is denied")
+                raise Refusal("RoutingUnavailable: same-epoch Return replacement is denied")
             return {"return_tag": selected.name}, selected
         track = record["track"]
         if kind in ("output_type", "output_channel"):
             destination = self._destination(request, song)
             self._track(song, destination)
             if track.has_audio_output is not True:
-                raise RuntimeError("RoutingUnavailable: source has no actual audio output")
+                raise Refusal("RoutingUnavailable: source has no actual audio output")
             types = self._objects(track.available_output_routing_types)
             if kind == "output_type":
                 candidates = [
@@ -572,7 +566,7 @@ class ManagedRouting:
                 if len(candidates) != 1 or not self.registry._same(
                     self._output_target(track, candidates[0], song), destination
                 ):
-                    raise RuntimeError(
+                    raise Refusal(
                         "TargetAssociationUnavailable: actual advertised route "
                         "does not name retained destination"
                     )
@@ -581,7 +575,7 @@ class ManagedRouting:
                 if not self.registry._same(
                     self._output_target(track, track.output_routing_type, song), destination
                 ):
-                    raise RuntimeError(
+                    raise Refusal(
                         "TargetAssociationUnavailable: current actual output destination differs"
                     )
                 candidates = [
@@ -590,7 +584,7 @@ class ManagedRouting:
                     if str(hash(item)) == intent["route_identifier"]
                 ]
                 if len(candidates) != 1:
-                    raise RuntimeError("RoutingUnavailable: current channel absent/ambiguous")
+                    raise Refusal("RoutingUnavailable: current channel absent/ambiguous")
                 selected = candidates[0]
             route = self._route(
                 selected, channel=kind == "output_channel", song=song, group=destination
@@ -603,10 +597,10 @@ class ManagedRouting:
             if self.registry._same(item, selected)
         ]
         if len(matches) != 1:
-            raise RuntimeError("RoutingUnavailable: current Aux Return absent/replaced")
+            raise Refusal("RoutingUnavailable: current Aux Return absent/replaced")
         parameter = track.mixer_device.sends[matches[0]]
         if record["clip"].automation_envelope(parameter) is not None:
-            raise RuntimeError("RoutingUnavailable: preserve existing selected send envelope")
+            raise Refusal("RoutingUnavailable: preserve existing selected send envelope")
         candidate = self._send_candidate(record, parameter, request, song)
         return {
             "return_index": matches[0],
@@ -643,7 +637,7 @@ class ManagedRouting:
                     not any(helper.registry._same(send, parameter) for send in sends)
                     or self.descriptor() != self.initial["descriptor"]
                 ):
-                    raise RuntimeError(drift)
+                    raise Refusal(drift)
 
         candidate = _search_parameter_display(
             parameter,
@@ -655,24 +649,24 @@ class ManagedRouting:
         )
         current, handles = self._frame(song)
         if current != baseline or not self._witness_equal(witness, handles):
-            raise RuntimeError(drift)
+            raise Refusal(drift)
         return candidate
 
     def candidates(self, request: dict[str, Any]) -> dict[str, Any]:
         """Inspect native in-epoch selection IDs without previews, writes or grants."""
         if not valid_request(CANDIDATES_METHOD, request):
-            raise RuntimeError("RoutingUnavailable: malformed candidate inspection")
+            raise Refusal("RoutingUnavailable: malformed candidate inspection")
         song = self._current(request)
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
         if record is None:
-            raise RuntimeError("RoutingUnavailable: owning Part current handles unavailable")
+            raise Refusal("RoutingUnavailable: owning Part current handles unavailable")
         expected = request["expected_content_fingerprint"]
         observation = self.registry._require_in_place_guard(record, expected)
         if (
             observation["note_identity_fingerprint"]
             != request["expected_note_identity_fingerprint"]
         ):
-            raise RuntimeError("RoutingUnavailable: candidate inspection note guard differs")
+            raise Refusal("RoutingUnavailable: candidate inspection note guard differs")
         device_handles = self.registry._devices.private_cohort(record)
         frame, witness = self._frame(song)
         confirmed = self.registry._require_in_place_guard(record, expected)
@@ -684,7 +678,7 @@ class ManagedRouting:
             or not self._same_many(device_handles, self.registry._devices.private_cohort(record))
             or not self.registry._same(song, self._current(request))
         ):
-            raise RuntimeError("RoutingUnavailable: candidate inspection native state changed")
+            raise Refusal("RoutingUnavailable: candidate inspection native state changed")
         observation["track_tag"] = record["track_tag"]
         observation["clip_tag"] = record["clip_tag"]
         result = {
@@ -710,15 +704,15 @@ class ManagedRouting:
     def _readonly_capture(self, request: dict[str, Any], *, inspection: bool) -> dict[str, Any]:
         method = SEND_INSPECTION_METHOD if inspection else PREVIEW_METHOD
         if not valid_request(method, request):
-            raise RuntimeError("RoutingUnavailable: malformed preview request")
+            raise Refusal("RoutingUnavailable: malformed preview request")
         if request["intent"]["kind"] == "adopt_group":
-            raise RuntimeError("RoutingUnavailable: use separate current Group bootstrap preview")
+            raise Refusal("RoutingUnavailable: use separate current Group bootstrap preview")
         song = self._current(request)
         if not inspection:
             make_room(self._previews, MAX_PREVIEWS)
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
         if record is None:
-            raise RuntimeError("RoutingUnavailable: owning Part current handles unavailable")
+            raise Refusal("RoutingUnavailable: owning Part current handles unavailable")
         bindings, private = self._bindings(record)
         observation = next(item[2] for item in private if item[0] is record)
         if (
@@ -726,13 +720,13 @@ class ManagedRouting:
             or guard(observation)["note_identity_fingerprint"]
             != request["expected_note_identity_fingerprint"]
         ):
-            raise RuntimeError("RoutingUnavailable: owning Part preview guard differs")
+            raise Refusal("RoutingUnavailable: owning Part preview guard differs")
         device_cohort = self.registry._devices.private_cohort(record)
         before, witness = self._frame(song)
         selected, objects = self._select(request, song, record)
         after, actual = self._frame(song)
         if before != after or not self._witness_equal(witness, actual):
-            raise RuntimeError("RoutingUnavailable: native preview capture drift")
+            raise Refusal("RoutingUnavailable: native preview capture drift")
         body = {
             "schema_version": 1,
             "context": {"bridge_instance": self._epoch[0], "document_token": self._epoch[1]},
@@ -769,7 +763,7 @@ class ManagedRouting:
                 or not self._same_many(device_cohort, self.registry._devices.private_cohort(record))
                 or not self.registry._same(song, self._current(request))
             ):
-                raise RuntimeError("RoutingUnavailable: Send inspection native state changed")
+                raise Refusal("RoutingUnavailable: Send inspection native state changed")
             body.update(
                 authority_origin="none", native_mutation_started=False, send_readback=readback
             )
@@ -778,7 +772,7 @@ class ManagedRouting:
             return result
         token = uuid.uuid4().hex
         if token in self._previews:
-            raise RuntimeError("RoutingUnavailable: preview token collision")
+            raise Refusal("RoutingUnavailable: preview token collision")
         body["preview_token"] = token
         result = {
             "preview_token": token,
@@ -846,9 +840,7 @@ class ManagedRouting:
                     index for index, item in enumerate(tracks) if self.registry._same(actual, item)
                 ]
                 if len(found) != 1:
-                    raise RuntimeError(
-                        "RoutingUnavailable: current Group/member position is ambiguous"
-                    )
+                    raise Refusal("RoutingUnavailable: current Group/member position is ambiguous")
                 return found[0]
 
             authority = {
@@ -871,30 +863,28 @@ class ManagedRouting:
     def _group_objects(self, request: Any, song: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         intent, tracks = request["intent"], self._objects(song.tracks)
         if intent["track_index"] >= len(tracks):
-            raise RuntimeError("RoutingUnavailable: current Group index is absent")
+            raise Refusal("RoutingUnavailable: current Group index is absent")
         selected = tracks[intent["track_index"]]
         if (
             selected.is_foldable is not True
             or selected.is_grouped is not False
             or selected.group_track is not None
         ):
-            raise RuntimeError("RoutingUnavailable: selected current object is not a native Group")
+            raise Refusal("RoutingUnavailable: selected current object is not a native Group")
         self._track(song, selected)
         members = tuple(item for item in tracks if self.registry._same(item.group_track, selected))
         keys = intent["member_binding_keys"]
         if len(members) != len(keys) or not members:
-            raise RuntimeError("RoutingUnavailable: exact complete current Group members required")
+            raise Refusal("RoutingUnavailable: exact complete current Group members required")
         for track, key in zip(members, keys):
             if (
                 track.is_foldable is not False
                 or track.name != f"Sunny|{request['project_key']}|{key}|track"
             ):
-                raise RuntimeError(
-                    "RoutingUnavailable: flat named current member selection differs"
-                )
+                raise Refusal("RoutingUnavailable: flat named current member selection differs")
         previous = self._groups.get((request["project_key"], intent["group_key"]))
         if previous is not None and not self.registry._same(previous["track"], selected):
-            raise RuntimeError("RoutingUnavailable: same-epoch Group replacement is denied")
+            raise Refusal("RoutingUnavailable: same-epoch Group replacement is denied")
         retained = {"track": selected, "members": members, "binding_keys": tuple(keys)}
         description = {
             "group_name": selected.name,
@@ -917,29 +907,29 @@ class ManagedRouting:
     def preview_group(self, request: dict[str, Any]) -> dict[str, Any]:
         """Bootstrap a current Group before separate explicit grouped Clip adoption."""
         if not valid_request(GROUP_PREVIEW_METHOD, request):
-            raise RuntimeError("RoutingUnavailable: malformed current Group preview")
+            raise Refusal("RoutingUnavailable: malformed current Group preview")
         song = self._current(request)
         make_room(self._previews, MAX_PREVIEWS)
         selected, objects = self._group_objects(request, song)
         selector = request["selector"]
         tracks = self._objects(song.tracks)
         if selector["track_index"] >= len(tracks):
-            raise RuntimeError("RoutingUnavailable: current anchor Track absent")
+            raise Refusal("RoutingUnavailable: current anchor Track absent")
         track = tracks[selector["track_index"]]
         position = objects["binding_keys"].index(request["binding_key"])
         if not self.registry._same(track, objects["members"][position]):
-            raise RuntimeError("RoutingUnavailable: current anchor is not the declared member")
+            raise Refusal("RoutingUnavailable: current anchor is not the declared member")
         slots = self._objects(track.clip_slots)
         if (
             selector["slot_index"] >= len(slots)
             or slots[selector["slot_index"]].has_clip is not True
         ):
-            raise RuntimeError("RoutingUnavailable: current anchor Clip absent")
+            raise Refusal("RoutingUnavailable: current anchor Clip absent")
         slot = slots[selector["slot_index"]]
         clip = slot.clip
         tag, clip_tag = self.registry._tags(request["project_key"], request["binding_key"])
         if track.name != tag or clip.name != clip_tag:
-            raise RuntimeError("RoutingUnavailable: current anchor Sunny locators differ")
+            raise Refusal("RoutingUnavailable: current anchor Sunny locators differ")
         self.registry._handler._step_clip_interval(clip, idle=True)
         record = {
             "track": track,
@@ -954,7 +944,7 @@ class ManagedRouting:
         before, witness = self._frame(song)
         token = uuid.uuid4().hex
         if token in self._previews:
-            raise RuntimeError("RoutingUnavailable: preview token collision")
+            raise Refusal("RoutingUnavailable: preview token collision")
         body = {
             "schema_version": 1,
             "preview_token": token,
@@ -1009,7 +999,7 @@ class ManagedRouting:
             != body["binding_guard"]["note_identity_fingerprint"]
             or binding != (body["project_key"], body["binding_key"])
         ):
-            raise RuntimeError("RoutingUnavailable: exact current Group approval differs")
+            raise Refusal("RoutingUnavailable: exact current Group approval differs")
         retained["used"] = True
         before, witness = self._frame(song)
         selected, objects = self._group_objects(request, song)
@@ -1026,7 +1016,7 @@ class ManagedRouting:
             or not self._same_many(objects["members"], retained["objects"]["members"])
             or observation != retained["observation"]
         ):
-            raise RuntimeError("RoutingUnavailable: approved current Group/anchor objects changed")
+            raise Refusal("RoutingUnavailable: approved current Group/anchor objects changed")
         progress = {"started": [], "returned": []}
         result = {
             "group_adoption": {
@@ -1074,11 +1064,11 @@ class ManagedRouting:
             request["project_key"],
             request["binding_key"],
         ):
-            raise RuntimeError("RoutingUnavailable: malformed explicit current approval")
+            raise Refusal("RoutingUnavailable: malformed explicit current approval")
         song = self._current(request)
         retained = self._previews.get(request["preview_token"])
         if retained is None or retained["used"]:
-            raise RuntimeError("RoutingUnavailable: actual preview was not retained")
+            raise Refusal("RoutingUnavailable: actual preview was not retained")
         if retained.get("group_only"):
             return self._apply_group(binding, request, operation, retained, song)
         body = retained["body"]
@@ -1093,7 +1083,7 @@ class ManagedRouting:
             or request["expected_note_identity_fingerprint"]
             != body["binding_guard"]["note_identity_fingerprint"]
         ):
-            raise RuntimeError("RoutingUnavailable: immutable approval differs from actual preview")
+            raise Refusal("RoutingUnavailable: immutable approval differs from actual preview")
         retained["used"] = True
         current_bindings, private = self._bindings(retained["record"])
         before, witness = self._frame(song)
@@ -1107,20 +1097,18 @@ class ManagedRouting:
                 for a, b in zip(private, retained["private"])
             )
         ):
-            raise RuntimeError(
-                "RoutingUnavailable: concrete native objects/finite baseline changed"
-            )
+            raise Refusal("RoutingUnavailable: concrete native objects/finite baseline changed")
         selected, objects = self._select(request, song, retained["record"])
         if selected != body["selected"]:
-            raise RuntimeError("RoutingUnavailable: selected native intent changed")
+            raise Refusal("RoutingUnavailable: selected native intent changed")
         # Actual target objects are checked separately from equal JSON/hash descriptions.
         kind = body["intent"]["kind"]
         if kind in ("output_type", "output_channel", "send_level") and not self._same_many(
             objects, retained["objects"]
         ):
-            raise RuntimeError("RoutingUnavailable: selected actual native handles changed")
+            raise Refusal("RoutingUnavailable: selected actual native handles changed")
         if kind == "adopt_return" and not self.registry._same(objects, retained["objects"]):
-            raise RuntimeError("RoutingUnavailable: selected actual Return changed")
+            raise Refusal("RoutingUnavailable: selected actual Return changed")
         progress = {"started": [], "returned": []}
         operation["routing_progress"] = progress
         # Exact current evidence is budgeted before publication; native creation
@@ -1138,12 +1126,12 @@ class ManagedRouting:
                 if len(returns) != len(old_returns) + 1 or not self._same_many(
                     returns[:-1], old_returns
                 ):
-                    raise RuntimeError("RoutingUnavailable: native Return append was not exact")
+                    raise Refusal("RoutingUnavailable: native Return append was not exact")
                 created = returns[-1]
                 operation["partial_return_index"] = len(returns) - 1
                 after_create, created_witness = self._frame(song)
                 if not self._append_preserved(before, after_create, witness, created_witness):
-                    raise RuntimeError(
+                    raise Refusal(
                         "RoutingUnavailable: native Return append changed untouched state"
                     )
                 check_native_peer()
@@ -1181,9 +1169,9 @@ class ManagedRouting:
             )
             after_format, formatted_handles = self._frame(song)
             if after_format != after or not self._witness_equal(actual, formatted_handles):
-                raise RuntimeError("RoutingUnavailable: native state changed during final readback")
+                raise Refusal("RoutingUnavailable: native state changed during final readback")
             if not preserved:
-                raise RuntimeError(
+                raise Refusal(
                     "RoutingUnavailable: selected operation changed untouched native state"
                 )
             if kind == "create_return":
@@ -1199,17 +1187,15 @@ class ManagedRouting:
                 ) or observed.get("group_authority_fingerprint") != original.get(
                     "group_authority_fingerprint"
                 ):
-                    raise RuntimeError("RoutingUnavailable: current Group authority changed")
+                    raise Refusal("RoutingUnavailable: current Group authority changed")
                 if observed["note_identity_fingerprint"] != original[
                     "note_identity_fingerprint"
                 ] or not self._same_many(
                     self.registry._devices.private_cohort(record), device_handles
                 ):
-                    raise RuntimeError(
-                        "RoutingUnavailable: native Part notes/device cohort changed"
-                    )
+                    raise Refusal("RoutingUnavailable: native Part notes/device cohort changed")
                 if not self._part_preserved(body, original, observed, record is retained["record"]):
-                    raise RuntimeError("RoutingUnavailable: untouched native Part content changed")
+                    raise Refusal("RoutingUnavailable: untouched native Part content changed")
                 # Authorized routing/send-population delta only; no new grant.
                 observed["track_tag"] = record["track_tag"]
                 observed["clip_tag"] = record["clip_tag"]
@@ -1262,9 +1248,7 @@ class ManagedRouting:
                     sealed.pop("observed_notes_match_request", None)
                     sealed.pop("observed_clip_properties_match_request", None)
                     if sealed != affected[index]["observation"]:
-                        raise RuntimeError(
-                            "RoutingUnavailable: native Part changed during final seal"
-                        )
+                        raise Refusal("RoutingUnavailable: native Part changed during final seal")
             except Exception:
                 for record, snapshot in snapshots:
                     record.clear()
@@ -1573,7 +1557,7 @@ class ManagedRouting:
 
         value = parameter.value
         if type(value) is not float or not math.isfinite(value):
-            raise RuntimeError("RoutingUnavailable: invalid actual send value")
+            raise Refusal("RoutingUnavailable: invalid actual send value")
         display = parameter.str_for_value(value)
         amount, _ = _parse(display, "Decibels", gain_infinity=True)
         with localcontext() as context:
