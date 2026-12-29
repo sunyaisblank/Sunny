@@ -426,14 +426,17 @@ def test_a_client_that_ends_during_its_request_leaves_one_warning(caplog):
         client.close()
         return {"success": True, "value": "x" * 4_000_000}
 
+    def warnings():
+        return [entry for entry in caplog.records if entry.levelno >= logging.WARNING]
+
     with running(leave) as server:
         client = socket.create_connection(server._server_socket.getsockname())
         with caplog.at_level(logging.WARNING, logger="sunny.remote_script.server"):
             send(client, {"value": 1})
             deadline = time.monotonic() + 2
-            while not caplog.records and time.monotonic() < deadline:
+            while not warnings() and time.monotonic() < deadline:
                 time.sleep(0.005)
             released(server)
-    (record,) = caplog.records
+    (record,) = warnings()
     assert record.levelno == logging.WARNING and record.exc_info is None
     assert "Client connection lost" in record.getMessage()
