@@ -1372,9 +1372,11 @@ class Track:
         self._arm = False
         self._implicit_arm = False
         self._devices: list[Device] = []
+        # A Return also has a Send for every Return, itself included.
         self._mixer = MixerDevice(
-            (f"Send {chr(ord('A') + i)}" for i in range(len(song._return_tracks)))
-            if self._is_regular
+            [returned.name for returned in song._return_tracks]
+            + ([name] if kind == "return" else [])
+            if kind != "master"
             else (),
             crossfade_assignable=kind != "master",
         )
@@ -1410,6 +1412,8 @@ class Track:
     @name.setter
     def name(self, value: Any) -> None:
         self._name = _string(value)
+        if self._kind == "return":
+            self._song.name_sends(self)
 
     @live_property
     def mute(self) -> bool:
@@ -1988,6 +1992,15 @@ class Song:
         """Model-only helper: hold back what Live does after the current call has returned."""
         self._next_turn.append(callback)
 
+    def name_sends(self, returned: Track) -> None:
+        """Model-only helper: a Return's Sends have its name, letter included."""
+        if returned not in self._return_tracks:
+            return
+        index = self._return_tracks.index(returned)
+        for track in (*self._tracks, *self._return_tracks):
+            for send in track._mixer._sends[index : index + 1]:
+                send._name = send._original_name = returned.name
+
     def list_tracks(self) -> None:
         """Model-only helper: show the present Tracks and names in every list of outputs."""
         self.listed_tracks = tuple(
@@ -2136,12 +2149,12 @@ class Song:
         del self._tracks[index]
 
     def create_return_track(self) -> Track:
-        # Live appends Return Tracks and gives every track a send to the new return.
-        letter = chr(ord("A") + len(self._return_tracks))
+        # Live appends Return Tracks and gives every Track and Return a Send to the new one.
         track = Track(self, "Return", "return")
+        for existing in (*self._tracks, *self._return_tracks):
+            existing._mixer._add_send("")
         self._return_tracks.append(track)
-        for existing in self._tracks:
-            existing._mixer._add_send(f"Send {letter}")
+        self.name_sends(track)
         return track
 
     def create_scene(self, index: Any = -1) -> Scene:

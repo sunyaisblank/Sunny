@@ -1770,3 +1770,42 @@ def test_an_effect_is_recorded_although_its_peer_leaves_while_live_settles(
     assert target.peer.check() is False
     assert result["outcome"] == "acknowledged", result
     assert call(target, "sunny_legacy_operation", token(request)) == result
+
+
+def test_a_second_return_is_created_named_and_fed(target):
+    """Live adds a Send to the earlier Return too, and Sends follow their Return's name."""
+    song = target.live.song
+    earlier = song.return_tracks[0].mixer_device.sends[0]
+    send = "song/tracks/0/mixer_device/sends/1"
+    commands = [
+        {"type": "call", "path": "song", "name": "create_return_track", "args": []},
+        {"type": "set", "path": "song/return_tracks/1", "name": "name", "args": ["Room"]},
+        {"type": "set", "path": send, "name": "display_value", "args": [-6.0]},
+        {"type": "set", "path": "song/return_tracks/0", "name": "name", "args": ["Hall"]},
+        {"type": "set", "path": send.replace("/1", "/0"), "name": "display_value", "args": [-12.0]},
+    ]
+    for number, command in enumerate(commands, 1):
+        result = execute(target, intent(target, number, command))
+        assert result["outcome"] == "acknowledged", (command, result)
+    for track in (*song.tracks, *song.return_tracks):
+        assert [item.name for item in track.mixer_device.sends] == ["A-Hall", "B-Room"]
+    assert song.return_tracks[0].mixer_device.sends[0] is earlier
+    assert [round(item.display_value, 6) for item in song.tracks[0].mixer_device.sends] == [
+        -12.0,
+        -6.0,
+    ]
+
+
+def test_a_changed_send_is_not_taken_for_the_rename_of_its_return(target, monkeypatch):
+    """Only the two names follow a Return; a level that moved meanwhile stops the workflow."""
+    song = target.live.song
+    name_sends = type(song).name_sends
+
+    def with_edit(self, returned):
+        name_sends(self, returned)
+        self.tracks[1].mixer_device.sends[0]._value = 0.75
+
+    monkeypatch.setattr(type(song), "name_sends", with_edit)
+    command = {"type": "set", "path": "song/return_tracks/0", "name": "name", "args": ["Hall"]}
+    result = execute(target, intent(target, command=command))
+    assert result["outcome"] == "partial" and "before-state changed" in result["error"], result

@@ -71,6 +71,8 @@ def test_actual_acknowledgement_has_literal_typed_fingerprints(target: Any) -> N
     target.context["document_token"] = "document_a"
     request = intent(target, "operation_a")
     request["notes"] = request["notes"][:1]
+    # The C++ tests share these digests, which cover the name of the Return's Send.
+    inject(target.live.song.return_tracks[0], "name", "Send A")
     acknowledged = call(target, "sunny_managed_create_clip", request)
     assert acknowledged["outcome"] == "acknowledged"
     assert (

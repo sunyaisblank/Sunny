@@ -42,6 +42,9 @@ def current(monkeypatch: pytest.MonkeyPatch) -> Any:
     track = song.tracks[0]
     track.canonical_parent = song  # Explicit Track parent fixture; no persistent identity API.
     track.name = "Sunny|project_a|part_a|track"
+    # The C++ tests share the literal fingerprints, which cover the name of this Send.
+    send = track.mixer_device.sends[0]
+    send._name = send._original_name = "Send A"
     slot = track.clip_slots[0]
     slot.create_clip(4.0)
     clip = slot.clip

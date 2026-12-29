@@ -719,7 +719,7 @@ class LegacyAuthority:
         return {
             "create_scene": 1 + tracks,
             "create_midi_track": 1029 + scenes + returns + routing,
-            "create_return_track": 1029 + tracks + routing,
+            "create_return_track": 1029 + tracks + returns + routing,
             "create_clip": 1,
             "sunny_set_cue": 1,
             "insert_device": 1537 + tracks + returns,
@@ -751,13 +751,16 @@ class LegacyAuthority:
                 "song/tracks" if name != "create_midi_track" else "song/scenes"
             ][2]
             structural += len(population) * 4096
+            if name == "create_return_track":
+                structural += len(graph.cohorts["song/return_tracks"][2]) * 4096
         argument_size = len(_bytes(command["args"]))
         if command["type"] == "set" or name == "sunny_set_device_parameter":
             # A validated native float readback can have more encoded digits
             # than its requested display value, including the coupled field.
             structural += 512
         if graph is not None and command["type"] == "set" and name == "name":
-            structural += len(graph.routing) * argument_size * 4
+            # Outputs list a Track's name, and Sends repeat the name of their Return.
+            structural += len(graph.routing) * (argument_size * 6 + 64)
         return structural + argument_size * 2
 
     def _settle_record(self, record: Any) -> None:
@@ -846,6 +849,24 @@ class LegacyAuthority:
                 if not graph.routing_equal(compared, after):
                     raise RuntimeError("Unrelated native routing changed during owned rename")
                 retain(path, after)
+
+    @staticmethod
+    def _update_send_names(record: Any, graph: NativeGraph) -> None:
+        """Retain the names that Live gives the Sends of a Return that was just renamed."""
+        command, target = record["request"]["command"], record["target"]
+        if (command["type"], command["name"]) != ("set", "name") or target[
+            "kind"
+        ] != "return_track":
+            return
+        index, name = command["path"].rsplit("/", 1)[1], target["object"].name
+        for path, node in graph.nodes.items():
+            if not path.endswith(f"/mixer_device/sends/{index}"):
+                continue
+            graph.check_before(node, set(node["before"]) - {"name", "original_name"})
+            for field in ("name", "original_name"):
+                if getattr(node["object"], field) != name:
+                    raise RuntimeError("A Send does not have the name of its renamed Return")
+                node["before"][field] = name
 
     def _epoch(self, request: Any) -> bool:
         self.owner._ensure_document()
@@ -1259,7 +1280,8 @@ class LegacyAuthority:
                         allowed[key] = (index, 1)
             if name == "create_return_track":
                 for key, (_, _, values) in old.cohorts.items():
-                    if key.startswith("song/tracks/") and key.endswith("/sends"):
+                    # Live gives every Track and every earlier Return a Send to the new one.
+                    if key.endswith("/sends") and key != "song/master_track/sends":
                         allowed[key] = (len(values), 1)
         elif name == "insert_device":
             raw = old.cohorts[path + "/devices"][2]
@@ -1618,6 +1640,7 @@ class LegacyAuthority:
                     "object"
                 ].has_envelopes
             self._update_owned_routing(record, graph)
+            self._update_send_names(record, graph)
             self._update_graph_bytes(record, graph)
             # A returned effect can still be observed after its peer leaves.
             # A later phase always performs a fresh admission check above.

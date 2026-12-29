@@ -23,11 +23,6 @@ def state(monkeypatch: pytest.MonkeyPatch) -> Any:
     song.loop_start, song.loop_length = 0.0, 8.0
     for track in (*song.tracks, *song.return_tracks, song.master_track):
         track.canonical_parent = song
-    # The model's Return construction only updates player sends. Official Mixer
-    # contract says one send per Return; native fixture fills existing Returns.
-    for track in song.return_tracks:
-        while len(track.mixer_device.sends) < len(song.return_tracks):
-            track._mixer._add_send("Existing return send")
     current.track._devices.append(
         Device("Opaque user synth", "PluginInstrument", DeviceType.instrument)
     )
@@ -40,9 +35,6 @@ def state(monkeypatch: pytest.MonkeyPatch) -> Any:
         current.calls.append("create_return_track")
         created = original(song)
         created.canonical_parent = song
-        for track in song.return_tracks:
-            while len(track.mixer_device.sends) < len(song.return_tracks):
-                track._mixer._add_send("New return send")
         return created
 
     monkeypatch.setattr(Song, "create_return_track", native_create)
@@ -147,8 +139,8 @@ def test_current_return_adoption_is_zero_setters_and_same_name_replacement_is_de
     _, operation = apply(state, preview)
     assert state.calls == [] and operation["native_mutation_started"] is False
     replacement = Track(state.song, selected.name, "return")
+    replacement._mixer._sends = replacement._mixer._sends[:1]
     replacement.canonical_parent = state.song
-    replacement._mixer._add_send("Existing return send")
     state.song._return_tracks[0] = replacement
     state.song.advance_turn()
     with pytest.raises(RuntimeError, match="replacement|replaced|drift"):
