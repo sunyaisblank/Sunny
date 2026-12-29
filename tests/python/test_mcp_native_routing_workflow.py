@@ -463,6 +463,7 @@ def test_identical_main_name_with_foreign_attached_target_confers_no_authority(r
         track, _ = _create_source(client, workflow)
         foreign = workflow.live.song.return_tracks[0]
         inject(foreign, "name", "Master")
+        workflow.live.song.advance_turn()
         # This is a current unrelated user edit. Explicit current Clip refresh
         # preserves it; it still cannot turn the selected Return into Main.
         _refresh_clip(client)
