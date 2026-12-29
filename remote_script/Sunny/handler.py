@@ -799,10 +799,10 @@ class LomHandler:
             if req_type == "call" and name.startswith("sunny_ordinary_"):
                 if self._managed_registry is None:
                     return {"success": False, "error": "Native ownership registry is unavailable"}
-                return {
-                    "success": True,
-                    "value": self._managed_registry.dispatch_ordinary(name, args),
-                }
+                value = self._managed_registry.dispatch_ordinary(name, args)
+                if isinstance(value, dict):
+                    return {"success": True, "value": value}
+                return self._later_turns(value)
 
             if req_type == "call" and name.startswith("sunny_legacy_"):
                 if self._managed_registry is None:

@@ -11,7 +11,7 @@ from typing import Any
 from .managed import _digest, _fingerprint, _key
 from .managed_capacity import (
     guard_managed_response_capacity,
-    release_consumed,
+    make_room,
     require_response_capacity,
 )
 from .native_control import check_native_peer, native_call
@@ -487,9 +487,7 @@ class ManagedMixer:
 
     def preview(self, request: dict[str, Any]) -> dict[str, Any]:
         """Read selected controls for separate approval, without any native setter."""
-        release_consumed(self._previews)
-        if len(self._previews) >= MAX_PREVIEWS:
-            raise RuntimeError("StaticMixerUnavailable: preview capacity256")
+        make_room(self._previews, MAX_PREVIEWS)
         preview, record, cohort = self._readonly_capture(request, inspection=False)
         token = ""
         for _ in range(16):

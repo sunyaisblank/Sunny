@@ -13,6 +13,7 @@ from typing import Any
 
 from .managed_capacity import (
     guard_managed_response_capacity,
+    make_room,
     note_array_bound,
     require_response_capacity,
 )
@@ -236,8 +237,7 @@ class ManagedEnvelopeRevision:
         before = registry._require_in_place_guard(record, request["expected_content_fingerprint"])
         parameter, domain, steps = self._target(record, request["lane"])
         envelope = record["clip"].automation_envelope(parameter)
-        if len(self._previews) >= MAX_PREVIEWS:
-            raise RuntimeError("EnvelopeReplacementUnavailable: preview registry is full")
+        make_room(self._previews, MAX_PREVIEWS)
         token = uuid.uuid4().hex
         preview = {
             "schema_version": 1,

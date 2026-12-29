@@ -268,7 +268,12 @@ def guard_creation_response_capacity(
     return require_response_capacity({"success": True, "value": future}, overrides)
 
 
-def release_consumed(previews: dict[str, Any]) -> None:
-    """Drop used previews: their tokens are refused with or without a record."""
-    for token in [token for token, retained in previews.items() if retained["used"]]:
+def make_room(previews: dict[str, Any], limit: int) -> None:
+    """Let one more preview fit: drop the used ones, then the oldest that were never used.
+
+    Applying a dropped preview is refused like any unknown token, and it can be made again.
+    """
+    for token in [token for token, retained in previews.items() if retained.get("used")]:
         del previews[token]
+    while len(previews) >= limit:
+        del previews[next(iter(previews))]

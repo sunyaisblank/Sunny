@@ -11,10 +11,10 @@ import copy
 import uuid
 from typing import Any
 
-from .managed import TRACK_DELETED, _digest, _fingerprint, _key
+from .managed import _digest, _fingerprint, _key
 from .managed_capacity import (
     guard_managed_response_capacity,
-    release_consumed,
+    make_room,
     require_response_capacity,
 )
 
@@ -194,12 +194,13 @@ class ManagedRecovery:
 
     def _previous(self, request: dict[str, Any], record: dict[str, Any]) -> Any:
         previous = self._registry._bindings.get((request["project_key"], request["binding_key"]))
+        if previous is not None and not self._registry._has_track(previous):
+            # Live gives a Track new objects when its deletion is undone; the old ones stay dead.
+            return None
         if previous is not None and any(
             not self._registry._same(previous.get(name), record[name])
             for name in ("track", "slot", "clip")
         ):
-            if not self._registry._has_track(previous):
-                raise RuntimeError(f"AdoptionUnavailable: {TRACK_DELETED}")
             raise RuntimeError(
                 "AdoptionUnavailable: existing binding retains different native objects"
             )
@@ -262,9 +263,7 @@ class ManagedRecovery:
         if not valid_preview_request(request):
             raise RuntimeError("AdoptionUnavailable: malformed preview request")
         song = self._current(request)
-        release_consumed(self._previews)
-        if len(self._previews) >= MAX_ADOPTION_PREVIEWS:
-            raise RuntimeError("AdoptionUnavailable: preview capacity exhausted")
+        make_room(self._previews, MAX_ADOPTION_PREVIEWS)
         record = self._select(song, request)
         devices = tuple(self._registry._handler._device_chain(record["track"]))
         previous = self._previous(request, record)

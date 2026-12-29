@@ -150,6 +150,7 @@ def test_current_return_adoption_is_zero_setters_and_same_name_replacement_is_de
     replacement.canonical_parent = state.song
     replacement._mixer._add_send("Existing return send")
     state.song._return_tracks[0] = replacement
+    state.song.advance_turn()
     with pytest.raises(RuntimeError, match="replacement|replaced|drift"):
         state.helper.preview(preview_request(state, intent))
     assert state.calls == []
@@ -1021,7 +1022,7 @@ def test_a_part_without_its_track_or_clip_does_not_stop_another(state: Any, lost
         bindings[("project_a", "part_b")] = other
         song.delete_track(len(song.tracks) - 1)
         with pytest.raises(RuntimeError, match="Undo the deletion in Live"):
-            state.registry._create(song, ("project_a", "part_b"), {}, {})
+            state.registry._require_track({"project_key": "project_a", "binding_key": "part_b"})
     else:
         del other["content_fingerprint"]
         bindings[("project_a", "part_b")] = other

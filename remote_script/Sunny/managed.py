@@ -93,6 +93,17 @@ MANAGED_READS = frozenset(
         "sunny_managed_preview_envelope_replacement",
     }
 )
+# Reads of a Part's retained objects. Adoption previews and Group previews find objects anew.
+_PART_READS = MANAGED_READS - {
+    "sunny_managed_context",
+    "sunny_managed_operation",
+    "sunny_managed_preview_adoption",
+    "sunny_managed_preview_group",
+}
+# Operations that do not start from a Part's retained objects, or that check them themselves.
+_SELF_CHECKED = frozenset(
+    {"sunny_managed_adopt_clip", "sunny_managed_rebind", "sunny_managed_apply_routing"}
+)
 
 
 def _key(value: Any) -> bool:
@@ -563,8 +574,8 @@ def valid_managed_request(name: str, args: list[Any]) -> bool:
 
 
 TRACK_DELETED = (
-    "this Part's Track was deleted from the Live Set. Undo the deletion in Live. To adopt "
-    "another Track for the Part instead, save the Set and restart Live first"
+    "this Part's Track was deleted from the Live Set. Undo the deletion in Live, then preview "
+    "and adopt the Part again"
 )
 
 
@@ -615,6 +626,12 @@ class ManagedRegistry:
     def _has_track(self, record: dict[str, Any]) -> bool:
         return any(self._same(track, record["track"]) for track in self._ensure_document().tracks)
 
+    def _require_track(self, request: dict[str, Any]) -> None:
+        """Refuse work on a retained Part whose Track is gone, before touching its dead handles."""
+        record = self._bindings.get((request.get("project_key"), request.get("binding_key")))
+        if record is not None and not self._has_track(record):
+            raise RuntimeError(f"RecoveryUnavailable: {TRACK_DELETED}")
+
     def _is_complete(self, record: dict[str, Any]) -> bool:
         """Whether the Part was created or adopted in full and its Track is still in the Set."""
         return "content_fingerprint" in record and self._has_track(record)
@@ -636,7 +653,9 @@ class ManagedRegistry:
             self._reset_helpers()
         return song
 
-    def dispatch_ordinary(self, name: str, args: list[Any]) -> dict[str, Any]:
+    def dispatch_ordinary(
+        self, name: str, args: list[Any]
+    ) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:
         """Select the helper only after refreshing the shared document epoch."""
         self._ensure_document()
         return self._ordinary.dispatch(name, args[0])
@@ -1080,6 +1099,8 @@ class ManagedRegistry:
                 "document_token": self._document_token,
             }
         request = args[0]
+        if name in _PART_READS:
+            self._require_track(request)
         if name == "sunny_managed_routing_candidates":
             return self._routing.candidates(request)
         if name == "sunny_managed_inspect_send":
@@ -1164,6 +1185,8 @@ class ManagedRegistry:
         guard_operation_reservation_capacity(operation)
         self._operations[operation_id] = operation
         try:
+            if name not in _SELF_CHECKED:
+                self._require_track(request)
             if name == "sunny_managed_adopt_clip":
                 result = self._recovery.adopt(binding, request, operation)
             elif name == "sunny_managed_apply_routing":
@@ -1621,8 +1644,6 @@ class ManagedRegistry:
         operation: dict[str, Any],
     ) -> dict[str, Any]:
         if binding in self._bindings:
-            if not self._has_track(self._bindings[binding]):
-                raise RuntimeError(f"RecoveryUnavailable: {TRACK_DELETED}")
             raise RuntimeError(
                 "Managed binding already exists; observe/update rather than create again"
             )
@@ -1772,7 +1793,7 @@ class ManagedRegistry:
     def _rebind(
         self, song: Any, binding: tuple[str, str], request: dict[str, Any]
     ) -> dict[str, Any]:
-        if binding in self._bindings:
+        if binding in self._bindings and self._has_track(self._bindings[binding]):
             raise RuntimeError("Managed binding already retains native identities")
         track_tag, clip_tag = self._tags(*binding)
         tracks = [track for track in song.tracks if track.name == track_tag]

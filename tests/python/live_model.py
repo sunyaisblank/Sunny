@@ -851,6 +851,14 @@ class Clip:
         for callback in tuple(self._note_listeners):
             callback()
 
+    def _notes_were_changed(self) -> None:
+        """Call each listener once per change, after the call that made it has returned."""
+        slot = self._canonical_parent
+        if isinstance(slot, ClipSlot):
+            slot._track._song.in_next_turn(self._notify_notes_changed)
+        else:
+            self._notify_notes_changed()
+
     def __getattribute__(self, name: str) -> Any:
         version = object.__getattribute__(self, "_live_version")
         if name in {"add_new_notes", "get_notes_by_id", "get_notes_extended", "remove_notes_by_id"}:
@@ -880,7 +888,7 @@ class Clip:
             self._notes[note_id] = MidiNote(note_id, specification)
             note_ids.append(note_id)
         if note_ids:
-            self._notify_notes_changed()
+            self._notes_were_changed()
         # Whether Live 11.0 returns IDs is unsettled (#22); later versions do.
         return IntVector(note_ids)
 
@@ -924,7 +932,7 @@ class Clip:
         for note_id in list(note_ids):
             self._notes.pop(note_id, None)
         if len(self._notes) != previous:
-            self._notify_notes_changed()
+            self._notes_were_changed()
 
     # --- identity and structure ---------------------------------------------
 
@@ -1595,8 +1603,13 @@ class Track:
     def _output_types(self) -> list[tuple[tuple[Any, ...], str, RoutingTypeCategory, Any]]:
         if self._kind == "master":
             return [(("external",), "Ext. Out", RoutingTypeCategory.external, None)]
+        listed = self._song.listed_tracks
         if not self.has_audio_output:
-            return [(("none",), "No Output", RoutingTypeCategory.none, None)]
+            return [
+                (("track", id(track)), name, RoutingTypeCategory.track, track)
+                for track, name in listed
+                if track is not self and track._is_midi
+            ] + [(("none",), "No Output", RoutingTypeCategory.none, None)]
         options = [
             (("master",), "Master", RoutingTypeCategory.master, self._song._master),
             (("external",), "Ext. Out", RoutingTypeCategory.external, None),
@@ -1606,9 +1619,9 @@ class Track:
             group = self._group
             row = (("group", id(group)), group.name, RoutingTypeCategory.parent_group_track, None)
             options.insert(1, row)
-        for track in self._song._return_tracks:
-            if track is not self:
-                options.append((("track", id(track)), track.name, RoutingTypeCategory.track, track))
+        for track, name in listed:
+            if track is not self and track._kind == "return":
+                options.append((("track", id(track)), name, RoutingTypeCategory.track, track))
         return options
 
     def _output_channels(self, type_key: tuple[Any, ...]) -> list[tuple[tuple[Any, ...], str]]:
@@ -1626,7 +1639,8 @@ class Track:
         type_keys = [option[0] for option in self._output_types()]
         if self._output_type not in type_keys:
             group = ("group", id(self._group))
-            self._output_type = group if group in type_keys else type_keys[0]
+            default = type_keys[0] if self.has_audio_output else ("none",)
+            self._output_type = group if group in type_keys else default
             self._output_channel = None
         channel_keys = [option[0] for option in self._output_channels(self._output_type)]
         if self._output_channel not in channel_keys:
@@ -1918,6 +1932,9 @@ class Song:
         self._return_tracks: list[Track] = []
         self._tracks: list[Track] = []
         self._master = Track(self, "Main", "master")
+        # What the output lists of Tracks show, which follows a change one turn later.
+        self.listed_tracks: tuple[tuple[Track, str], ...] = ()
+        self._next_turn: list[Any] = []
         self._cue_points: list[CuePoint] = []
         self._tuning_system = TuningSystem()
         self._root_note = 0
@@ -1967,8 +1984,22 @@ class Song:
         # The getter returns the new position from the second following turn on.
         self._playhead_move = (max(0.0, _float(value)), 2)
 
+    def in_next_turn(self, callback: Any) -> None:
+        """Model-only helper: hold back what Live does after the current call has returned."""
+        self._next_turn.append(callback)
+
+    def list_tracks(self) -> None:
+        """Model-only helper: show the present Tracks and names in every list of outputs."""
+        self.listed_tracks = tuple(
+            (track, track.name) for track in (*self._tracks, *self._return_tracks)
+        )
+
     def advance_turn(self) -> None:
         """Model-only helper: pass one ``schedule_message(1)`` step of Live's main thread."""
+        self.list_tracks()
+        due, self._next_turn = self._next_turn, []
+        for callback in due:
+            callback()
         if self._flags["is_playing"]:
             self._current_song_time += self.beats_per_turn
         if self._playhead_move is not None:
@@ -2205,6 +2236,7 @@ class LiveSet:
             self.song.create_return_track()
         for _ in range(midi_tracks):
             self.song.create_midi_track(-1)
+        self.song.list_tracks()
         self.module = self._build_module()
 
     def _build_module(self) -> types.ModuleType:

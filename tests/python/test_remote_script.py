@@ -1641,6 +1641,7 @@ def test_output_routing_is_selected_from_advertised_objects_in_two_stages(live):
     song.create_return_track()
     track = song.create_midi_track(-1)
     track.insert_device("Operator")
+    song.advance_turn()
     handler = LomHandler(live.surface)
     master = _type_route("Master", RoutingTypeCategory.master)
     external = _type_route("Ext. Out", RoutingTypeCategory.external)
@@ -1813,6 +1814,7 @@ def _snapshot_fixture(live, instrument="Operator"):
 def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_native_module):
     """The snapshot reads Live's Python types and satisfies the native snapshot validator."""
     track, clip = _snapshot_fixture(live)
+    live.song.advance_turn()
     handler = LomHandler(live.surface)
     request = _versioned(
         {"type": "call", "path": "song", "name": "sunny_get_target_snapshot", "args": []}

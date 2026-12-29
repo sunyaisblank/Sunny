@@ -3314,7 +3314,9 @@ void register_project_realization_tools(McpServer& server,
                                           ? "existing_attempt"
                                           : "update_required";
                     output["message"] = "Creation is already fenced; inspect or reconcile it, then "
-                                        "revise the retained binding";
+                                        "revise the retained binding. If the Part's Track "
+                                        "was deleted in Live, undo the deletion, then preview "
+                                        "and adopt the Part again";
                     return output;
                 }
                 store = history(session, true);

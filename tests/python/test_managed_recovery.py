@@ -350,17 +350,17 @@ def test_selector_rejects_invalid_domains(selector: Any) -> None:
     assert valid_preview_request(request(selector)) is False
 
 
-def test_exhausted_preview_capacity_preserves_existing_tokens(current: Any) -> None:
-    """A bounded no-eviction preview registry cannot silently transfer stale handles."""
+def test_a_full_preview_store_drops_the_oldest_unused_preview(current: Any) -> None:
+    """Previews that are never used do not stop later ones; a dropped one is refused."""
     preview = current.recovery.preview(request())
     current.recovery._previews.update({f"{i:032x}": {"used": False} for i in range(255)})
-    with pytest.raises(RuntimeError, match="capacity exhausted"):
-        current.recovery.preview(request())
-    assert current.recovery._previews["a" * 32]["used"] is False
-    assert adopt(current, preview)["adoption"]["approved_note_ids"] == [41, 99]
-    # The adopted preview no longer counts towards the capacity.
     current.recovery.preview(request())
     assert len(current.recovery._previews) == 256
+    # The fixture gives both previews the same token, so look at which record is the oldest.
+    assert next(iter(current.recovery._previews)) == f"{0:032x}"
+    current.recovery._previews.clear()
+    with pytest.raises(RuntimeError, match="absent or already consumed"):
+        adopt(current, preview)
 
 
 def test_random_preview_token_collision_never_overwrites_prior_selection(current: Any) -> None:
@@ -872,3 +872,29 @@ def test_new_helper_never_upgrades_a_retained_historical_preview(
     retained = current.registry._bindings[("project_a", "part_a")]
     assert retained["allowed_domains"] == domains
     assert "clip_geometry_updates" not in retained["allowed_domains"]
+
+
+def test_a_part_is_adopted_again_after_the_deletion_of_its_track_is_undone(current: Any) -> None:
+    """Live returns new objects after Undo, and every use of the old ones raises."""
+    adopt(current, current.recovery.preview(request()))
+    old, song = current.track, current.song
+    song.create_midi_track(-1)
+    song.delete_track(0)
+    observe = {key: value for key, value in request().items() if key != "selector"}
+    with pytest.raises(RuntimeError, match="Undo the deletion in Live, then preview and adopt"):
+        current.registry.dispatch("sunny_managed_observe", [observe])
+    with pytest.raises(RuntimeError, match="selected ClipSlot is empty"):
+        current.recovery.preview(request())
+
+    restored = Track(song, old.name, "midi")
+    restored.canonical_parent = song
+    slot = restored.clip_slots[0]
+    slot.create_clip(4.0)
+    slot.clip.name, slot.clip.looping = current.clip.name, False
+    slot.clip._notes = dict(current.clip._notes)
+    song._tracks.insert(0, restored)
+    acknowledgement = adopt(current, current.recovery.preview(request()))
+    assert acknowledgement["adoption"]["approved_note_ids"] == [41, 99]
+    record = current.registry._bindings[("project_a", "part_a")]
+    assert record["track"] is restored and record["clip"] is slot.clip
+    assert current.registry.dispatch("sunny_managed_observe", [observe])["outcome"] == "observed"

@@ -25,6 +25,9 @@ MAX_FRAME = 16 * 1024 * 1024
 MIN_JOURNAL_BYTES = 8192
 # Live 12.4.5 reports a moved playhead two turns later, about half a second.
 CUE_TURNS = 8
+# Live tells other Tracks of a new or renamed Track, and note listeners of a change, after
+# the call that made it has returned. Measured in Live 12.4.5: one turn later.
+SETTLE_TURNS = 2
 SCOPE_KEYS = frozenset({"schema_version", "bridge_instance", "document_token", "scope_id"})
 INTENT_KEYS = SCOPE_KEYS | {"workflow_id", "operation_id", "ordinal", "graph_revision", "command"}
 TOKEN_KEYS = (INTENT_KEYS - {"command"}) | {"fingerprint"}
@@ -227,8 +230,11 @@ class NativeGraph:
         node_limit: int = MAX_NODES,
         byte_limit: int = MAX_BYTES,
         owned_clip: str | None = None,
+        admission: bool = True,
     ) -> None:
         self.owner = owner
+        # Without admission, the graph only records an effect that already happened.
+        self.admission = admission
         self.nodes: dict[str, dict[str, Any]] = {}
         self.cohorts: dict[str, tuple[Any, str, tuple[Any, ...]]] = {}
         self.clips: dict[str, Any] = {}
@@ -267,7 +273,7 @@ class NativeGraph:
                     self.song.current_song_time, "retained Song playhead"
                 )
             self._charge({"song_time": self.song_time})
-            self.verify()
+            self.verify(admission=admission)
         except BaseException:
             self.close()
             raise
@@ -292,7 +298,8 @@ class NativeGraph:
         self.claimed_nodes += count
 
     def _add(self, path: str, obj: Any, kind: str, parent: Any = None) -> None:
-        require_peer()
+        if self.admission:
+            require_peer()
         self._claim_nodes(1)
         if obj == None:  # noqa: E711
             raise RuntimeError("Native graph capacity exhausted or object invalid")
@@ -456,7 +463,8 @@ class NativeGraph:
         seen: dict[int, list[Any]] = {}
         unhashable = []
         for obj in values:
-            require_peer()
+            if self.admission:
+                require_peer()
             try:
                 bucket = seen.setdefault(hash(obj), [])
             except TypeError:
@@ -1420,6 +1428,7 @@ class LegacyAuthority:
             node_limit=old.identity_count + record.get("node_budget", 0),
             byte_limit=old.encoded_bytes + record["graph_budget"],
             owned_clip=path + "/clip" if name == "create_clip" else None,
+            admission=False,
         )
         try:
             if old.dirty - permitted_dirty:
@@ -1531,15 +1540,6 @@ class LegacyAuthority:
             journal["started_calls"] += 1
             result = callback(*args)
             journal["returned_calls"] += 1
-            if command["name"] in {
-                "create_scene",
-                "create_midi_track",
-                "create_return_track",
-                "insert_device",
-                "create_clip",
-                "delete_clip",
-            }:
-                self._transition(record)
             if command["name"] == "sunny_set_cue":
                 self._cue_after_phase(record, label)
             return result
@@ -1554,6 +1554,16 @@ class LegacyAuthority:
                 value = self.owner._handler.handle_retained(
                     command, scope["graph"], phase=phase, prepared=record
                 )
+                yield from self._settle(record)
+            if command["name"] in {
+                "create_scene",
+                "create_midi_track",
+                "create_return_track",
+                "insert_device",
+                "create_clip",
+                "delete_clip",
+            }:
+                self._transition(record)
             if (
                 len(_bytes(value)) > record["result_budget"]
                 or len(_bytes(journal)) + len(_bytes(value)) + 1024 > MAX_FRAME
@@ -1633,6 +1643,36 @@ class LegacyAuthority:
                 record.pop(key, None)
             self._settle_record(record)
         return copy.deepcopy(journal)
+
+    def _settle(self, record: Any) -> Generator[None, None, None]:
+        """Wait until Live has told its other objects and listeners of this effect."""
+        command, scope = record["request"]["command"], record["scope"]
+        name, path = command["name"], command["path"]
+        notes = name == "add_new_notes" and bool(command["args"][0]["notes"])
+        if not (
+            notes
+            or name
+            in {
+                "create_midi_track",
+                "create_return_track",
+                "insert_device",
+                "sunny_set_output_routing_type",
+                "sunny_set_output_routing_channel",
+            }
+            or (
+                command["type"] == "set"
+                and name == "name"
+                and record["target"]["kind"] in {"track", "return_track"}
+            )
+        ):
+            return
+        for turn in range(CUE_TURNS if notes else SETTLE_TURNS):
+            if notes and turn and path in scope["graph"].dirty:
+                return
+            yield
+            # A returned effect can still be observed after its peer leaves.
+            if not self._epoch(record["request"]) or scope["closed"]:
+                raise RuntimeError("Original native effect authority is revoked")
 
     def _retain_parameter_pair(self, node: Any) -> None:
         """Retain only the exact written parameter's verified coupled readback."""

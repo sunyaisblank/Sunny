@@ -14,7 +14,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any
 
 from .managed import _digest, _fingerprint, _key
-from .managed_capacity import guard_managed_response_capacity
+from .managed_capacity import guard_managed_response_capacity, make_room
 from .native_control import check_native_peer, native_call
 from .native_units import (
     NativeUnitError,
@@ -848,8 +848,8 @@ class ManagedDevices:
             raise RuntimeError("Invalid closed current-device read-only request")
         version = self._version()
         self._context(request, version)
-        if not inspection and len(self._previews) >= MAX_PREVIEWS:
-            raise RuntimeError("Current-device preview journal is full; no records are evicted")
+        if not inspection:
+            make_room(self._previews, MAX_PREVIEWS)
         if inspection:
             self.registry._require_in_place_guard(record, request["expected_content_fingerprint"])
         chain = self._chain(record)

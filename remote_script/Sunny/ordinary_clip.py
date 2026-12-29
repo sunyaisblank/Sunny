@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import uuid
+from collections.abc import Generator
 from typing import Any
 
 from .handler import _finite_number, _valid_note_dictionary
@@ -16,6 +17,8 @@ from .managed import _digest, _semantic_note
 from .native_control import check_native_peer, native_call
 
 CALLS = frozenset({"sunny_ordinary_prepare", "sunny_ordinary_execute", "sunny_ordinary_operation"})
+# Live 12.4.5 calls a note listener one turn after the change; this is the longest wait.
+NOTE_TURNS = 8
 _CONTEXT = {"schema_version", "bridge_instance", "document_token", "operation_id"}
 _BOOLS = frozenset(
     {
@@ -241,7 +244,10 @@ class OrdinaryClips:
                 raise RuntimeError("Ordinary native generation capacity exhausted")
             self._membership(binding, False)
 
-    def dispatch(self, name: str, request: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(
+        self, name: str, request: dict[str, Any]
+    ) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:
+        """Answer one request, or return the started steps that later turns must resume."""
         action = request.get("action", "unknown")
         fingerprint = (
             _digest(request) if name == "sunny_ordinary_prepare" else request["fingerprint"]
@@ -267,8 +273,12 @@ class OrdinaryClips:
             journal = existing["journal"]
             if journal["outcome"] != "prepared":
                 return copy.deepcopy(journal)
-            self._execute(existing)
-            return copy.deepcopy(journal)
+            steps = self._execute(existing)
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+            return steps
         if existing is not None:
             return copy.deepcopy(existing["journal"])
         if len(self.owner._operations) >= 4096:
@@ -315,7 +325,8 @@ class OrdinaryClips:
             journal["outcome"], journal["error"] = "declined", str(error)
         return copy.deepcopy(journal)
 
-    def _execute(self, record: dict[str, Any]) -> None:
+    def _execute(self, record: dict[str, Any]) -> Generator[None, None, dict[str, Any]]:
+        """Run one operation; each ``yield`` leaves the rest to a later turn of Live."""
         journal, binding, action = record["journal"], record["binding"], record["request"]["action"]
 
         def call(callback: Any, *args: Any) -> Any:
@@ -341,10 +352,6 @@ class OrdinaryClips:
                 binding["state"] = "clip"
                 self.bindings[binding["token"]] = binding
                 self._membership(binding, True)
-                if payload["notes"]:
-                    call(self.owner._handler._add_new_notes, binding["clip"], payload["notes"])
-                binding["generation"] += 1
-                binding["dirty"] = False
 
                 def changed() -> None:
                     binding["dirty"] = True
@@ -353,6 +360,19 @@ class OrdinaryClips:
                 binding["clip"].add_notes_listener(changed)
                 if not binding["clip"].notes_has_listener(changed):
                     raise RuntimeError("Ordinary native note-change listener registration failed")
+                binding["generation"] += 1
+                binding["dirty"] = False
+                if payload["notes"]:
+                    call(self.owner._handler._add_new_notes, binding["clip"], payload["notes"])
+                    # Live calls the listener for these notes after the call has returned.
+                    for _ in range(NOTE_TURNS):
+                        yield
+                        if binding["listener"] is None:
+                            raise RuntimeError("The Live Set was closed during this operation")
+                        if binding["dirty"]:
+                            break
+                    # An edit made meanwhile shows in the content that is read back now.
+                    binding["dirty"] = False
                 captured = self._capture(binding)
                 actual = [
                     {key: value for key, value in note.items() if key != "note_id"}
@@ -373,3 +393,8 @@ class OrdinaryClips:
         except Exception as error:
             journal["outcome"] = "partial" if journal["native_mutation_started"] else "declined"
             journal["error"] = str(error)
+        except GeneratorExit:
+            journal["outcome"] = "partial"
+            journal["error"] = "Sunny closed before this operation ended"
+            raise
+        return copy.deepcopy(journal)

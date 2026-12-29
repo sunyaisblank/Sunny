@@ -14,7 +14,7 @@ from typing import Any
 from .managed import _digest, _fingerprint, _key
 from .managed_capacity import (
     guard_managed_response_capacity,
-    release_consumed,
+    make_room,
     require_response_capacity,
 )
 from .native_control import check_native_peer, native_call
@@ -376,9 +376,7 @@ class ManagedSongSettings:
             raise RuntimeError("SongSettingsUnavailable: malformed preview request")
         song = self._current(request)
         if not inspection:
-            release_consumed(self._previews)
-        if not inspection and len(self._previews) >= MAX_PREVIEWS:
-            raise RuntimeError("SongSettingsUnavailable: preview capacity exhausted")
+            make_room(self._previews, MAX_PREVIEWS)
         record, observation = self._binding(request)
         device_cohort = self.registry._devices.private_cohort(record)
         before, cohort = self._capture(song)

@@ -1377,6 +1377,7 @@ def _original_clip(target):
             for note in (_note(0), _note(127, 3.75), _note(62, 4.0), _note(64, 8.0))
         )
     )
+    target.live.song.advance_turn()
     return clip
 
 
@@ -1677,3 +1678,95 @@ def test_insert_readback_listener_drift_cannot_be_erased_as_the_owned_event(
     assert call(target, "sunny_legacy_execute", token(request)) == result
     assert original_by_id((1,))[0].velocity == 100.0
     assert tuple(note.note_id for note in original_by_id((1, 2, 3, 4, 5))) == (1, 2, 3, 4, 5)
+
+
+def _author_part(index, name="Part"):
+    """A Track, its name, a Clip and notes, then one more write in the same workflow."""
+    slot = f"song/tracks/{index}/clip_slots/0"
+    return [
+        {"type": "call", "path": "song", "name": "create_midi_track", "args": [index]},
+        {"type": "set", "path": f"song/tracks/{index}", "name": "name", "args": [name]},
+        {"type": "call", "path": slot, "name": "create_clip", "args": [4.0]},
+        {
+            "type": "call",
+            "path": slot + "/clip",
+            "name": "add_new_notes",
+            "args": [{"notes": [_note(60)]}],
+        },
+        {"type": "set", "path": slot + "/clip", "name": "name", "args": ["Melody"]},
+    ]
+
+
+def _run_part(target, index):
+    for number, command in enumerate(_author_part(index), 1):
+        result = execute(target, intent(target, number, command))
+        assert result["outcome"] == "acknowledged", (command, result)
+
+
+def test_a_part_is_written_beside_midi_tracks_whose_outputs_list_it_later(target):
+    """Live lists the new Track, its name and its note event one turn after each call."""
+    song = target.live.song
+    _run_part(target, 2)
+    assert [item.display_name for item in song.tracks[0].available_output_routing_types] == [
+        song.tracks[1].name,
+        "Part",
+        "No Output",
+    ]
+    clip = song.tracks[2].clip_slots[0].clip
+    assert clip.name == "Melody" and len(clip.get_all_notes_extended()) == 1
+
+
+@pytest.mark.parametrize("edit", ["route", "note"])
+def test_an_edit_while_live_settles_is_not_taken_as_sunnys_own(target, monkeypatch, edit):
+    """Another change in the turns after a call leaves the operation partial."""
+    song = target.live.song
+    for number, command in enumerate(_author_part(2)[:3], 1):
+        assert execute(target, intent(target, number, command))["outcome"] == "acknowledged"
+    advance = type(song).advance_turn
+    edits = []
+
+    def advance_with_edit(self):
+        advance(self)
+        if edits:
+            return
+        edits.append(edit)
+        if edit == "route":
+            track = song.tracks[0]
+            track.output_routing_type = track.available_output_routing_types[0]
+        else:
+            song.tracks[2].clip_slots[0].clip.add_new_notes(
+                (target.live.module.Clip.MidiNoteSpecification(**_note(72)),)
+            )
+
+    monkeypatch.setattr(type(song), "advance_turn", advance_with_edit)
+    command = _author_part(2)[3]
+    if edit == "route":
+        command = {"type": "set", "path": "song/tracks/2", "name": "name", "args": ["Other"]}
+    result = execute(target, intent(target, 4, command))
+    assert result["outcome"] == "partial", result
+    assert result["started_calls"] == result["returned_calls"] == 1
+
+
+@pytest.mark.parametrize("step", [0, 1, 3])
+def test_an_effect_is_recorded_although_its_peer_leaves_while_live_settles(
+    target, monkeypatch, step
+):
+    """A lost reply is answered from the journal; nothing more is written without a peer."""
+    commands = _author_part(2)
+    for number, command in enumerate(commands[:step], 1):
+        assert execute(target, intent(target, number, command))["outcome"] == "acknowledged"
+    song = target.live.song
+    advance = type(song).advance_turn
+
+    def leave(self):
+        target.remote.close()
+        target.peer.check()
+        advance(self)
+
+    request = intent(target, step + 1, commands[step])
+    assert call(target, "sunny_legacy_prepare", request)["outcome"] == "prepared"
+    monkeypatch.setattr(type(song), "advance_turn", leave)
+    result = call(target, "sunny_legacy_execute", token(request))
+    assert target.peer.check() is False
+    assert result["outcome"] == "acknowledged", result
+    assert call(target, "sunny_legacy_operation", token(request)) == result

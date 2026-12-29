@@ -21,18 +21,6 @@ def target(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Attach the actual registry to explicit modeled note-event callbacks."""
     live = LiveSet(midi_tracks=2, return_tracks=1).install(monkeypatch)
 
-    def add_listener(self, callback):
-        self.__dict__.setdefault("_ordinary_listeners", []).append(callback)
-
-    def has_listener(self, callback):
-        return callback in self.__dict__.get("_ordinary_listeners", [])
-
-    def remove_listener(self, callback):
-        self.__dict__["_ordinary_listeners"].remove(callback)
-
-    monkeypatch.setattr(Clip, "add_notes_listener", add_listener, raising=False)
-    monkeypatch.setattr(Clip, "notes_has_listener", has_listener, raising=False)
-    monkeypatch.setattr(Clip, "remove_notes_listener", remove_listener, raising=False)
     surface = live.surface
     registry = ManagedRegistry(surface)
     handler = LomHandler(surface, managed_registry=registry)
@@ -44,14 +32,16 @@ def target(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 def call(target, name, payload=None):
     """Require a valid outer envelope from the actual closed handler."""
-    response = target.handler.handle(
-        {
-            "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
-            "type": "call",
-            "path": "song",
-            "name": name,
-            "args": [] if payload is None else [payload],
-        }
+    response = target.live.song.finish(
+        target.handler.handle(
+            {
+                "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
+                "type": "call",
+                "path": "song",
+                "name": name,
+                "args": [] if payload is None else [payload],
+            }
+        )
     )
     assert response["success"], response
     return response["value"]
@@ -107,6 +97,8 @@ def test_create_undo_redo_retains_identity_and_looping(target):
     assert created["outcome"] == "acknowledged"
     slot = target.live.song.tracks[0].clip_slots[0]
     assert slot.clip.looping
+    # Live's own event for the inserted notes must not count as an edit by the user.
+    target.live.song.advance_turn()
     undo = intent(
         target, 2, "undo", {key: created["result"][key] for key in ("binding_token", "generation")}
     )
@@ -173,13 +165,13 @@ def test_undo_preserves_substitution_and_user_content(target, change):
     elif change == "control":
         clip.name = "User title"
     elif change == "listener":
-        clip._ordinary_listeners.clear()
+        clip._note_listeners.clear()
     elif change == "outside_notes":
         note = copy.deepcopy(intent(target)["payload"]["notes"][0])
         note["start_time"] = 32.0
         target.handler._add_new_notes(clip, [note])
     else:
-        for callback in clip._ordinary_listeners:
+        for callback in clip._note_listeners:
             callback()
     current = slot.clip
     undo = intent(

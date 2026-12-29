@@ -14,7 +14,7 @@ import uuid
 from typing import Any
 
 from .managed import _digest, _fingerprint, _key
-from .managed_capacity import guard_managed_response_capacity, release_consumed
+from .managed_capacity import guard_managed_response_capacity, make_room
 from .managed_song_settings import ManagedSongSettings
 from .native_control import check_native_peer, native_call
 
@@ -471,7 +471,8 @@ class ManagedRouting:
         if not self.registry._is_complete(owner):
             raise RuntimeError(
                 "RoutingUnavailable: this Part's Track is no longer in the Live Set, or its "
-                "creation did not finish"
+                "creation did not finish. If the Track was deleted, undo the deletion in Live, "
+                "then preview and adopt the Part again"
             )
         values, private = [], []
         for (project, key), record in self.registry._bindings.items():
@@ -714,9 +715,7 @@ class ManagedRouting:
             raise RuntimeError("RoutingUnavailable: use separate current Group bootstrap preview")
         song = self._current(request)
         if not inspection:
-            release_consumed(self._previews)
-        if not inspection and len(self._previews) >= MAX_PREVIEWS:
-            raise RuntimeError("RoutingUnavailable: preview capacity exhausted")
+            make_room(self._previews, MAX_PREVIEWS)
         record = self.registry._bindings.get((request["project_key"], request["binding_key"]))
         if record is None:
             raise RuntimeError("RoutingUnavailable: owning Part current handles unavailable")
@@ -920,9 +919,7 @@ class ManagedRouting:
         if not valid_request(GROUP_PREVIEW_METHOD, request):
             raise RuntimeError("RoutingUnavailable: malformed current Group preview")
         song = self._current(request)
-        release_consumed(self._previews)
-        if len(self._previews) >= MAX_PREVIEWS:
-            raise RuntimeError("RoutingUnavailable: preview capacity exhausted")
+        make_room(self._previews, MAX_PREVIEWS)
         selected, objects = self._group_objects(request, song)
         selector = request["selector"]
         tracks = self._objects(song.tracks)
