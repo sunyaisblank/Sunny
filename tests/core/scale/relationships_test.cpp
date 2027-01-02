@@ -4,7 +4,10 @@
  *
  */
 
+#include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <set>
 #include <sunny/core/pitch/pitch_class.hpp>
 #include <sunny/core/scale/definitions.hpp>
 #include <sunny/core/scale/relationships.hpp>
@@ -152,7 +155,7 @@ TEST_CASE("generator 7, cardinality 5 = pentatonic", "[scale][core]") {
     auto result = generate_scale_from_generator(0, 7, 5);
     REQUIRE(result.has_value());
     REQUIRE(result->pitch_classes.size() == 5);
-    REQUIRE(result->has_deep_scale_property);
+    REQUIRE_FALSE(result->has_deep_scale_property); // ICV <0,3,2,1,4,0> repeats 0
 }
 
 TEST_CASE("generator 2, cardinality 6 = whole tone", "[scale][core]") {
@@ -167,6 +170,26 @@ TEST_CASE("generator 2, cardinality 6 = whole tone", "[scale][core]") {
 TEST_CASE("deep scale property g=7 true, g=2 false", "[scale][core]") {
     REQUIRE(has_deep_scale_property(7, 7));
     REQUIRE_FALSE(has_deep_scale_property(2, 6));
+}
+
+TEST_CASE("deep scale property equals six distinct interval-class counts", "[scale][core]") {
+    for (int generator = -12; generator <= 12; ++generator) {
+        for (int cardinality = 1; cardinality <= 12; ++cardinality) {
+            auto scale = generate_scale_from_generator(0, generator, cardinality);
+            if (!scale) continue;
+            std::array<int, 6> counts{};
+            for (std::size_t i = 0; i < scale->pitch_classes.size(); ++i) {
+                for (std::size_t j = i + 1; j < scale->pitch_classes.size(); ++j) {
+                    const int distance = static_cast<int>(scale->pitch_classes[j]) -
+                                         static_cast<int>(scale->pitch_classes[i]);
+                    ++counts[static_cast<std::size_t>(std::min(distance, 12 - distance) - 1)];
+                }
+            }
+            const std::set<int> distinct(counts.begin(), counts.end());
+            INFO("generator " << generator << ", cardinality " << cardinality);
+            CHECK(scale->has_deep_scale_property == (distinct.size() == 6));
+        }
+    }
 }
 
 TEST_CASE("invalid generated scale g=6 k=3", "[scale][core]") {

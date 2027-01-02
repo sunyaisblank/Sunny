@@ -74,53 +74,66 @@ MetreType classify_metre(const TimeSignature& ts) noexcept {
     return MetreType::Complex;
 }
 
-int metrical_weight(const TimeSignature& ts, int pulse_position) noexcept {
-    int num = ts.numerator();
-    if (num <= 0) return 0;
+namespace {
 
-    // Wrap position into measure
-    int pos = ((pulse_position % num) + num) % num;
+struct LevelDepth {
+    int levels; ///< Subdivision levels below the span
+    int depth;  ///< Level at which the offset first falls on a boundary; 0 for the span start
+};
 
-    // Downbeat is strongest
-    if (pos == 0) return 4;
-
-    // Check if position is at a group boundary
-    int boundary = 0;
-    for (int g : ts.groups()) {
-        if (pos == boundary && boundary > 0) return 3;
-        boundary += g;
-    }
-
-    // Check if position is at a group boundary
-    boundary = 0;
-    for (int g : ts.groups()) {
-        boundary += g;
-        if (pos == boundary) return 3;
-    }
-
-    // For compound groups of 3, the middle subdivision is weaker than the start
-    // Check if position falls on a subdivision boundary within a group
-    boundary = 0;
-    for (int g : ts.groups()) {
-        int offset = pos - boundary;
-        if (offset >= 0 && offset < g) {
-            if (offset == 0) return 3; // Group start (already caught above for non-downbeat)
-            // Mid-group subdivisions
-            if (g >= 2 && offset == g / 2) return 1;
-            return 0;
+// Subdivide a span of equal units by the prime factors of its unit count, twos first.
+LevelDepth subdivide(int units, int offset) noexcept {
+    LevelDepth result{0, offset == 0 ? 0 : -1};
+    int span = units;
+    for (int factor = 2; span > 1;) {
+        if (span % factor != 0) {
+            ++factor;
+            continue;
         }
-        boundary += g;
+        span /= factor;
+        ++result.levels;
+        if (result.depth < 0 && offset % span == 0) result.depth = result.levels;
     }
+    return result;
+}
 
-    return 0;
+} // namespace
+
+int metrical_weight(const TimeSignature& ts, int pulse_position) noexcept {
+    const int num = ts.numerator();
+    const int pos = ((pulse_position % num) + num) % num;
+    const auto& groups = ts.groups();
+    const bool equal =
+        std::all_of(groups.begin(), groups.end(), [&](int group) { return group == groups[0]; });
+
+    // The measure divides into its groups, by prime factors if they are equal and at once if not;
+    // each group then divides into its pulses.
+    const int count = static_cast<int>(groups.size());
+    const int group_levels = equal ? subdivide(count, 0).levels : 1;
+    int levels = 0;
+    int depth = 0;
+    int start = 0;
+    for (int index = 0; index < count; ++index) {
+        const int group = groups[static_cast<std::size_t>(index)];
+        const bool inside = pos >= start && pos < start + group;
+        const auto within = subdivide(group, inside ? pos - start : 0);
+        levels = std::max(levels, group_levels + within.levels);
+        if (inside) {
+            if (pos != start) {
+                depth = group_levels + within.depth;
+            } else if (index != 0) {
+                depth = equal ? subdivide(count, index).depth : 1;
+            }
+        }
+        start += group;
+    }
+    return levels - depth;
 }
 
 bool is_syncopated(const TimeSignature& ts, int onset_pos, int duration_pulses) noexcept {
     if (duration_pulses <= 0) return false;
 
     int num = ts.numerator();
-    if (num <= 0) return false;
-
     int onset_weight = metrical_weight(ts, onset_pos);
 
     // Check all positions the note sustains through

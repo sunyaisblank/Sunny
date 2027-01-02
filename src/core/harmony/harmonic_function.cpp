@@ -40,7 +40,8 @@ constexpr std::array<HarmonicFunction, 7> MINOR_FUNCTIONS = {
 
 // Determine chord quality from intervals
 std::string determine_quality(const std::vector<int>& intervals) {
-    if (intervals.size() < 2) return "power";
+    if (intervals.size() < 2) return "unknown";
+    if (intervals == std::vector<int>{0, 7}) return "power";
 
     bool has_m3 = std::find(intervals.begin(), intervals.end(), 3) != intervals.end();
     bool has_M3 = std::find(intervals.begin(), intervals.end(), 4) != intervals.end();
@@ -72,6 +73,20 @@ std::string determine_quality(const std::vector<int>& intervals) {
 
 } // namespace
 
+HarmonicFunction
+harmonic_function_of_root(PitchClass chord_root, PitchClass key_root, bool is_minor) {
+    const std::span<const Interval> scale =
+        is_minor ? std::span<const Interval>(SCALE_MINOR) : std::span<const Interval>(SCALE_MAJOR);
+    const auto spelled =
+        spell_scale_degree(chord_root - key_root, scale, is_minor).value_or(SpelledDegree{0, 0});
+    // A lowered degree in major is borrowed from the parallel minor and takes
+    // its function there (bVI is predominant, bIII tonic); other degrees take
+    // the function of their own mode.
+    const auto& functions =
+        (is_minor || spelled.accidental < 0) ? MINOR_FUNCTIONS : MAJOR_FUNCTIONS;
+    return functions[static_cast<std::size_t>(spelled.degree)];
+}
+
 ChordAnalysis
 analyze_chord_function(const PitchClassSet& chord_pcs, PitchClass key_root, bool is_minor) {
     ChordAnalysis result{};
@@ -85,29 +100,31 @@ analyze_chord_function(const PitchClassSet& chord_pcs, PitchClass key_root, bool
         return result;
     }
 
-    // Find chord root by detecting tertian structure (stacked thirds)
-    // Try each pitch class as potential root and score by how tertian the result is
-    PitchClass chord_root = *chord_pcs.begin();
-    int best_score = -1;
-
-    for (PitchClass candidate : chord_pcs) {
-        int score = 0;
-        for (PitchClass pc : chord_pcs) {
-            int interval = (pc - candidate + 12) % 12;
-            // Tertian intervals: minor 3rd (3), major 3rd (4), perfect 5th (7),
-            // minor 7th (10), major 7th (11), root (0)
-            if (interval == 0 || interval == 3 || interval == 4 || interval == 7 ||
-                interval == 10 || interval == 11) {
-                score += 2;
+    // A registered chord has the root it is known by. Otherwise try each pitch
+    // class, from the lowest, and take the one with the best stack of thirds.
+    PitchClass chord_root = 0;
+    const auto recognised = recognize_chord(chord_pcs);
+    if (recognised) {
+        chord_root = chord_root_in_key(recognised->first, recognised->second, key_root, is_minor);
+    } else {
+        int best_score = -1;
+        for (int value = 0; value < 12; ++value) {
+            const PitchClass candidate = PitchClass::wrapped(value);
+            if (!chord_pcs.contains(candidate)) continue;
+            int score = 0;
+            for (PitchClass pc : chord_pcs) {
+                const int interval = (pc - candidate + 12) % 12;
+                // Root, minor and major 3rd, perfect 5th, minor and major 7th
+                if (interval == 0 || interval == 3 || interval == 4 || interval == 7 ||
+                    interval == 10 || interval == 11)
+                    score += 2;
+                // Diminished and augmented 5th
+                if (interval == 6 || interval == 8) score += 1;
             }
-            // Diminished 5th (6) and augmented 5th (8) also tertian
-            if (interval == 6 || interval == 8) {
-                score += 1;
+            if (score > best_score) {
+                best_score = score;
+                chord_root = candidate;
             }
-        }
-        if (score > best_score) {
-            best_score = score;
-            chord_root = candidate;
         }
     }
     result.root = chord_root;
@@ -133,28 +150,21 @@ analyze_chord_function(const PitchClassSet& chord_pcs, PitchClass key_root, bool
     const int accidental = spelled ? spelled->accidental : 0;
     result.degree = degree + 1; // 1-indexed
     result.accidental = accidental;
+    result.function = harmonic_function_of_root(chord_root, key_root, is_minor);
 
-    // A lowered degree in major is borrowed from the parallel minor and takes
-    // its function there (bVI is predominant, bIII tonic); other degrees take
-    // the function of their own mode.
-    const auto& functions = (is_minor || accidental < 0) ? MINOR_FUNCTIONS : MAJOR_FUNCTIONS;
-    result.function = functions[degree];
-
-    // Generate Roman numeral
-    bool is_major_chord = (result.quality == "major" || result.quality == "major7" ||
-                           result.quality == "dominant7" || result.quality == "augmented");
+    // The canonical numeral (§6.2). A chord outside the registry has no suffix,
+    // only its degree in the case of its third.
+    if (recognised) {
+        const auto numeral =
+            chord_to_numeral(chord_root, recognised->second, key_root, scale, is_minor);
+        result.numeral = numeral ? *numeral : "?";
+        return result;
+    }
+    const auto has = [&](int interval) {
+        return std::ranges::find(intervals, interval) != intervals.end();
+    };
     result.numeral = accidental < 0 ? "b" : (accidental > 0 ? "#" : "");
-    result.numeral += degree_to_numeral(degree, is_major_chord);
-
-    // Add quality modifiers
-    if (result.quality == "diminished")
-        result.numeral += "°";
-    else if (result.quality == "augmented")
-        result.numeral += "+";
-    else if (result.quality == "half-diminished")
-        result.numeral += "ø";
-    else if (result.quality.find('7') != std::string::npos)
-        result.numeral += "7";
+    result.numeral += degree_to_numeral(degree, has(4) || !has(3));
 
     return result;
 }

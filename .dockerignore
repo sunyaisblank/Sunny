@@ -20,9 +20,11 @@ ENV/
 # Git
 .git/
 .gitignore
+.gitattributes
 
-# Documentation
-docs/
+# Ship the operator guides; formal source specifications stay in the checkout.
+docs/*
+!docs/*.md
 
 # Tests (keeping for CI in image)
 # tests/

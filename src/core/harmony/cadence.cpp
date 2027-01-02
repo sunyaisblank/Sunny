@@ -52,9 +52,10 @@ CadenceAnalysis detect_cadence(const ChordVoicing& penultimate,
     // Soprano on tonic check
     result.soprano_on_tonic = (final_chord.soprano() % 12) == key_root;
 
-    // V→I: Authentic cadence
+    // V→I: Authentic cadence, perfect only if both chords are in root position
     if (pen_deg == 4 && fin_deg == 0) {
-        if (result.is_root_position && result.soprano_on_tonic) {
+        const bool dominant_in_root_position = penultimate.bass() % 12 == penultimate.root;
+        if (dominant_in_root_position && result.is_root_position && result.soprano_on_tonic) {
             result.type = CadenceType::PAC;
         } else {
             result.type = CadenceType::IAC;
@@ -74,13 +75,12 @@ CadenceAnalysis detect_cadence(const ChordVoicing& penultimate,
         return result;
     }
 
-    // iv6→V in minor: Phrygian half cadence
-    if (is_minor && pen_deg == 3 && fin_deg == 4) {
-        // Check if penultimate is in first inversion
-        if (penultimate.inversion == 1 || (penultimate.bass() % 12) != penultimate.root) {
-            result.type = CadenceType::PhrygianHalf;
-            return result;
-        }
+    // iv6→V in minor: Phrygian half cadence, whose bass falls a semitone from the sixth degree
+    if (is_minor && pen_deg == 3 && fin_deg == 4 &&
+        penultimate.bass() % 12 == PitchClass::wrapped(key_root + 8) &&
+        final_chord.bass() % 12 == final_chord.root) {
+        result.type = CadenceType::PhrygianHalf;
+        return result;
     }
 
     // *→V: Half cadence

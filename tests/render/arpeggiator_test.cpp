@@ -15,7 +15,7 @@ using Catch::Matchers::Equals;
 
 TEST_CASE("Arpeggiator direction Up", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
     arp.set_notes({60, 64, 67}); // C, E, G
 
     SECTION("Pattern is sorted ascending") {
@@ -29,7 +29,7 @@ TEST_CASE("Arpeggiator direction Up", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator direction Down", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Down);
+    REQUIRE(arp.set_direction(ArpDirection::Down).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("Pattern is sorted descending") {
@@ -43,7 +43,7 @@ TEST_CASE("Arpeggiator direction Down", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator direction UpDown", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::UpDown);
+    REQUIRE(arp.set_direction(ArpDirection::UpDown).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("Pattern goes up then down (exclusive)") {
@@ -59,8 +59,8 @@ TEST_CASE("Arpeggiator direction UpDown", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator octave range", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
-    arp.set_octave_range(2);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
+    REQUIRE(arp.set_octave_range(2).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("Pattern spans multiple octaves") {
@@ -81,7 +81,7 @@ TEST_CASE("Arpeggiator octave range", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator step sequencing", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
     arp.set_notes({60, 64, 67});
 
     SECTION("next() cycles through pattern") {
@@ -106,7 +106,7 @@ TEST_CASE("Arpeggiator step sequencing", "[arpeggio][render]") {
 
 TEST_CASE("Arpeggiator with ChordVoicing", "[arpeggio][render]") {
     Arpeggiator arp;
-    arp.set_direction(ArpDirection::Up);
+    REQUIRE(arp.set_direction(ArpDirection::Up).has_value());
 
     ChordVoicing voicing;
     voicing.notes = {60, 64, 67, 71}; // Cmaj7
@@ -173,7 +173,7 @@ TEST_CASE("Arpeggiator edge cases", "[arpeggio][render]") {
     }
 
     SECTION("Direction Order preserves input order") {
-        arp.set_direction(ArpDirection::Order);
+        REQUIRE(arp.set_direction(ArpDirection::Order).has_value());
         arp.set_notes({67, 60, 64}); // G, C, E (out of order)
 
         auto pattern = arp.generate_pattern();
@@ -238,4 +238,41 @@ TEST_CASE("Arpeggio event timing is exact or declined", "[arpeggio][render]") {
 
     REQUIRE_FALSE(generate_arpeggio(voicing, ArpDirection::Up, Beat{0, 1}, 0.5, 1));
     REQUIRE_FALSE(generate_arpeggio({}, ArpDirection::Up, Beat{1, 4}, 0.5, 1));
+}
+
+TEST_CASE("Arpeggio gate below the rational approximation is declined", "[arpeggio][render]") {
+    // The nearest fraction to 1/100000 with a denominator up to 10000 is zero.
+    ChordVoicing voicing;
+    voicing.notes = {60};
+    const auto silent = generate_arpeggio(voicing, ArpDirection::Up, Beat{1, 4}, 1.0e-5, 1);
+    REQUIRE_FALSE(silent);
+    CHECK(silent.error() == ErrorCode::RenderUnrepresentableTiming);
+    const auto shortest = generate_arpeggio(voicing, ArpDirection::Up, Beat{1, 4}, 1.0e-4, 1);
+    REQUIRE(shortest);
+    CHECK((*shortest)[0].duration == Beat{1, 40000});
+}
+
+TEST_CASE("Arpeggiator accepts its whole parameter domain and nothing beyond it",
+          "[arpeggio][render]") {
+    Arpeggiator arpeggiator;
+    CHECK(arpeggiator.set_octave_range(1));
+    CHECK(arpeggiator.set_octave_range(11));
+    CHECK_FALSE(arpeggiator.set_octave_range(0));
+    CHECK_FALSE(arpeggiator.set_octave_range(12));
+    CHECK(arpeggiator.octave_range() == 11);
+    CHECK(arpeggiator.set_gate(1.0));
+    CHECK_FALSE(arpeggiator.set_gate(1.0001));
+    CHECK_FALSE(arpeggiator.set_gate(0.0));
+    CHECK(arpeggiator.gate() == 1.0);
+
+    sunny::core::ChordVoicing voicing;
+    voicing.notes = {60, 64};
+    const auto events =
+        generate_arpeggio(voicing, ArpDirection::Up, sunny::core::Beat{1, 8}, 1.0, 1);
+    REQUIRE(events.has_value());
+    REQUIRE(events->size() == 2);
+    for (const auto& event : *events) {
+        CHECK(event.velocity == 100);
+        CHECK(event.duration == sunny::core::Beat{1, 8});
+    }
 }

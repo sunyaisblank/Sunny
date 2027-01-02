@@ -294,6 +294,8 @@ sunny::core::Result<AbcParseResult> parse_abc(std::string_view text) {
     bool found_title = false;
     bool found_key = false;
     bool in_body = false;
+    bool tune_ended = false;
+    bool bare_tempo = false;
     sunny::core::Beat current_time = sunny::core::Beat::zero();
     std::array<int, 12> key_acc{};
     std::array<int, 12> bar_acc{};
@@ -354,12 +356,18 @@ sunny::core::Result<AbcParseResult> parse_abc(std::string_view text) {
                     result.header.metre_den = 2;
                     result.header.free_metre = false;
                 } else {
-                    const auto metre = parse_positive_rational(value);
-                    if (!metre || metre->numerator() > std::numeric_limits<int>::max() ||
-                        metre->denominator() > std::numeric_limits<int>::max())
+                    // A metre is a written pair, not a ratio: 6/8 is not 3/4.
+                    const auto slash = value.find('/');
+                    const auto numerator = parse_positive_integer(value.substr(0, slash));
+                    const auto denominator = slash == std::string_view::npos
+                                                 ? std::optional<std::int64_t>{1}
+                                                 : parse_positive_integer(value.substr(slash + 1));
+                    if (!numerator || !denominator ||
+                        *numerator > std::numeric_limits<int>::max() ||
+                        *denominator > std::numeric_limits<int>::max())
                         return std::unexpected(sunny::core::ErrorCode::InvalidAbcFile);
-                    result.header.metre_num = static_cast<int>(metre->numerator());
-                    result.header.metre_den = static_cast<int>(metre->denominator());
+                    result.header.metre_num = static_cast<int>(*numerator);
+                    result.header.metre_den = static_cast<int>(*denominator);
                     result.header.free_metre = false;
                 }
                 derive_default_length(result.header);
@@ -381,7 +389,7 @@ sunny::core::Result<AbcParseResult> parse_abc(std::string_view text) {
                 std::optional<std::int64_t> bpm;
                 if (equals == std::string_view::npos) {
                     bpm = parse_positive_integer(value);
-                    result.header.tempo_unit = result.header.default_length;
+                    bare_tempo = true;
                 } else {
                     if (value.find('=', equals + 1) != std::string_view::npos)
                         return std::unexpected(sunny::core::ErrorCode::InvalidAbcFile);
@@ -406,6 +414,7 @@ sunny::core::Result<AbcParseResult> parse_abc(std::string_view text) {
                 result.is_minor = key->mode == "minor" || key->mode == "aeolian";
                 key_acc = key_accidentals(result.key_fifths);
                 derive_default_length(result.header);
+                if (bare_tempo) result.header.tempo_unit = result.header.default_length;
                 found_key = true;
                 in_body = true;
                 break;
@@ -429,6 +438,11 @@ sunny::core::Result<AbcParseResult> parse_abc(std::string_view text) {
                 return std::unexpected(sunny::core::ErrorCode::InvalidAbcFile);
             }
         } else {
+            // An empty line ends the tune; later text belongs to another one.
+            const auto trimmed = trim_horizontal(line);
+            if (trimmed.empty()) tune_ended = true;
+            if (tune_ended && !trimmed.empty() && !trimmed.starts_with('%'))
+                return std::unexpected(sunny::core::ErrorCode::InvalidAbcFile);
             if (line.size() >= 2 && line[1] == ':')
                 return std::unexpected(sunny::core::ErrorCode::InvalidAbcFile);
 

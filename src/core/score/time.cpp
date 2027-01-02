@@ -4,6 +4,7 @@
  *
  */
 
+#include <algorithm>
 #include <cmath>
 #include <sunny/core/score/time.hpp>
 
@@ -76,6 +77,32 @@ Result<Beat> exact_effective_quarter_rate(const TempoEvent& event) {
 } // anonymous namespace
 
 // =============================================================================
+// Bar length
+// =============================================================================
+
+const BarEntry* find_bar_entry(const TimeSignatureMap& time_map, std::uint32_t bar) noexcept {
+    const auto found = std::ranges::lower_bound(time_map.bars, bar, {}, &BarEntry::bar);
+    return found != time_map.bars.end() && found->bar == bar ? &*found : nullptr;
+}
+
+Result<Beat> bar_duration(const TimeSignatureMap& time_map, std::uint32_t bar) {
+    const auto* entry = find_bar_entry(time_map, bar);
+    if (entry && entry->duration) {
+        if (*entry->duration <= Beat::zero())
+            return std::unexpected(ErrorCode::InvalidTimeSignature);
+        return *entry->duration;
+    }
+    const auto* signature = find_time_signature(time_map, bar);
+    if (!signature) return std::unexpected(ErrorCode::InvalidTimeSignature);
+    return checked_measure_duration(signature->time_signature);
+}
+
+Result<Beat> measure_duration(const TimeSignatureMap& time_map, const Measure& measure) {
+    if (measure.local_time) return checked_measure_duration(*measure.local_time);
+    return bar_duration(time_map, measure.bar_number);
+}
+
+// =============================================================================
 // AbsoluteBeat (SS-IR §5.2)
 // =============================================================================
 
@@ -87,9 +114,7 @@ Result<Beat> score_time_to_absolute_beat(ScoreTime time, const TimeSignatureMap&
         return std::unexpected(ErrorCode::InvalidTimeSignature);
     }
 
-    const TimeSignatureEntry* target_signature = find_time_signature(time_map, time.bar);
-    if (!target_signature) return std::unexpected(ErrorCode::InvalidTimeSignature);
-    auto target_duration = checked_measure_duration(target_signature->time_signature);
+    auto target_duration = bar_duration(time_map, time.bar);
     if (!target_duration || time.beat >= *target_duration)
         return std::unexpected(ErrorCode::InvalidTimeSignature);
 
@@ -97,13 +122,9 @@ Result<Beat> score_time_to_absolute_beat(ScoreTime time, const TimeSignatureMap&
 
     // Sum measure durations from bar 1 to bar (time.bar - 1)
     for (std::uint32_t bar = 1; bar < time.bar; ++bar) {
-        const TimeSignatureEntry* entry = find_time_signature(time_map, bar);
-        if (!entry) {
-            return std::unexpected(ErrorCode::InvalidTimeSignature);
-        }
-        auto measure_duration = checked_measure_duration(entry->time_signature);
-        if (!measure_duration) return std::unexpected(measure_duration.error());
-        auto sum = checked_add(cumulative, *measure_duration);
+        auto length = bar_duration(time_map, bar);
+        if (!length) return std::unexpected(length.error());
+        auto sum = checked_add(cumulative, *length);
         if (!sum) return std::unexpected(sum.error());
         cumulative = *sum;
     }
@@ -128,13 +149,9 @@ Result<ScoreTime> absolute_beat_to_score_time(Beat absolute,
     Beat remaining = absolute;
 
     for (std::uint32_t bar = 1; bar <= total_bars; ++bar) {
-        const TimeSignatureEntry* entry = find_time_signature(time_map, bar);
-        if (!entry) {
-            return std::unexpected(ErrorCode::InvalidTimeSignature);
-        }
-        auto measure_duration = checked_measure_duration(entry->time_signature);
-        if (!measure_duration) return std::unexpected(measure_duration.error());
-        Beat measure_dur = *measure_duration;
+        auto length = bar_duration(time_map, bar);
+        if (!length) return std::unexpected(length.error());
+        const Beat measure_dur = *length;
 
         if (remaining < measure_dur) {
             return ScoreTime{bar, remaining};
@@ -149,6 +166,30 @@ Result<ScoreTime> absolute_beat_to_score_time(Beat absolute,
         return ScoreTime{total_bars + 1, Beat::zero()};
     }
     return std::unexpected(ErrorCode::InvalidTimeSignature);
+}
+
+// =============================================================================
+// Event placement (SS-IR §4.3)
+// =============================================================================
+
+bool admits_event_offset(const Event& event, Beat measure_duration, bool last_bar) noexcept {
+    if (event.offset < Beat::zero()) return false;
+    if (event.offset < measure_duration) return true;
+    const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+    return last_bar && event.offset == measure_duration && direction &&
+           is_closing_direction(direction->type);
+}
+
+ScoreTime event_position(const Score& score, const Measure& measure, const Event& event) {
+    const ScoreTime position{measure.bar_number, event.offset};
+    const auto* direction = std::get_if<ScoreDirection>(&event.payload);
+    if (!direction || !is_closing_direction(direction->type) ||
+        measure.bar_number != score.metadata.total_bars ||
+        measure.bar_number == std::numeric_limits<std::uint32_t>::max())
+        return position;
+    const auto duration = measure_duration(score.time_map, measure);
+    if (!duration || event.offset != *duration) return position;
+    return ScoreTime{measure.bar_number + 1, Beat::zero()};
 }
 
 // =============================================================================

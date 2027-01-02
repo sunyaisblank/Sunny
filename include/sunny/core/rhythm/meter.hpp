@@ -138,12 +138,15 @@ class TimeSignature {
 /**
  * @brief Compute metrical weight at a pulse position
  *
- * Higher values indicate stronger metric positions.
- * Beat 0 (downbeat) has the highest weight.
+ * The measure is divided into its groups and each group into its pulses,
+ * equal parts by prime factors with twos first. A position weighs the number
+ * of levels below the one at which it first becomes a boundary: 4/4 gives
+ * 2 0 1 0, 6/8 gives 2 0 0 1 0 0 and (3+2)/8 gives 2 0 0 1 0. Weights are
+ * comparable within one time signature only.
  *
  * @param ts Time signature
  * @param pulse_position Position in pulses from start of measure (0-based)
- * @return Metrical weight (higher = stronger)
+ * @return Metrical weight, 0 for the finest pulse, greatest on the downbeat
  */
 [[nodiscard]] int metrical_weight(const TimeSignature& ts, int pulse_position) noexcept;
 

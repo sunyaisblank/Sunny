@@ -5,6 +5,7 @@
  * Validates: Formal Spec §7.6 (Species 1–5)
  */
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <sunny/core/voice_leading/counterpoint.hpp>
 
@@ -628,4 +629,67 @@ TEST_CASE("Second species admits passing dissonances only", "[counterpoint][core
         auto result = check_second_species(cantus, counterpoint);
         CHECK_FALSE(result.valid);
     }
+}
+
+TEST_CASE("Third and fifth species leave no dissonance unresolved at the end",
+          "[counterpoint][core]") {
+    // Cantus D C; the last weak note D against C is a dissonant step with nothing to follow it.
+    const std::vector<MidiNote> cantus = {62, 60};
+    CHECK(check_third_species(cantus, std::vector<MidiNote>{69, 71, 69, 71, 72, 76, 79, 76}).valid);
+    CHECK_FALSE(
+        check_third_species(cantus, std::vector<MidiNote>{69, 71, 69, 71, 72, 76, 72, 74}).valid);
+    const std::vector<int> rhythm = {1, 2};
+    CHECK(check_fifth_species(cantus, std::vector<MidiNote>{69, 72, 76}, rhythm).valid);
+    CHECK_FALSE(check_fifth_species(cantus, std::vector<MidiNote>{69, 72, 74}, rhythm).valid);
+}
+
+TEST_CASE("Fifth species admits a prepared suspension that resolves down by step",
+          "[counterpoint][core]") {
+    const std::vector<MidiNote> cantus = {62, 64, 62};
+    const std::vector<int> rhythm = {2, 2, 1};
+    // A–D' over D (P5, P8); D' over E is a seventh, resolving to C' (m6); then D' (P8).
+    CHECK(check_fifth_species(cantus, std::vector<MidiNote>{69, 74, 74, 72, 74}, rhythm).valid);
+    // The same seventh struck afresh is not a suspension.
+    CHECK_FALSE(
+        check_fifth_species(cantus, std::vector<MidiNote>{69, 71, 74, 72, 74}, rhythm).valid);
+    // Held, but resolved upwards.
+    CHECK_FALSE(
+        check_fifth_species(cantus, std::vector<MidiNote>{69, 74, 74, 76, 74}, rhythm).valid);
+}
+
+TEST_CASE("Fifth species rejects parallels between downbeats", "[counterpoint][core]") {
+    // Fifths over C and D on successive downbeats, both parts rising.
+    const auto result = check_fifth_species(std::vector<MidiNote>{60, 62, 60},
+                                            std::vector<MidiNote>{67, 69, 69, 71, 72},
+                                            std::vector<int>{2, 2, 1});
+    CHECK(std::any_of(result.violations.begin(),
+                      result.violations.end(),
+                      [](const auto& violation) { return violation.rule == "parallel_perfect"; }));
+}
+
+TEST_CASE("Species rules on hidden fifths and on dissonances reached or left by leap",
+          "[counterpoint][core]") {
+    const auto count = [](const SpeciesCheckResult& result, std::string_view rule) {
+        return std::ranges::count_if(result.violations,
+                                     [&](const auto& v) { return v.rule == rule; });
+    };
+    // C4 to D4 under G4 to D5: both rise, and the counterpoint leaps into an octave.
+    CHECK(count(check_first_species(std::vector<MidiNote>{60, 62}, std::vector<MidiNote>{67, 74}),
+                "direct_perfect") == 1);
+    // A3 to C4 under F4 to G4: both rise into a fifth, but the counterpoint moves by step.
+    CHECK(count(check_first_species(std::vector<MidiNote>{57, 60}, std::vector<MidiNote>{65, 67}),
+                "direct_perfect") == 0);
+
+    // Over a held C4, the D4 is reached by leap from G4 and left by step.
+    const auto second =
+        check_second_species(std::vector<MidiNote>{60, 60}, std::vector<MidiNote>{67, 62, 60, 64});
+    REQUIRE(count(second, "passing_tone") == 1);
+    CHECK(second.violations[0].measure == 0);
+    CHECK(second.violations[0].beat == 1);
+
+    // The F4 is reached by step from G4 and left by a leap to C4.
+    const auto third = check_third_species(std::vector<MidiNote>{60, 60},
+                                           std::vector<MidiNote>{67, 65, 60, 64, 67, 72, 67, 64});
+    REQUIRE(count(third, "weak_step") == 1);
+    CHECK(third.violations[0].beat == 1);
 }

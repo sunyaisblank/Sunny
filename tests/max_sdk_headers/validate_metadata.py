@@ -20,7 +20,23 @@ OBJECTS = {
     "sunny.events": "sunny.events",
 }
 SDK_TO_REFERENCE_TYPE = {"A_FLOAT": "float", "A_LONG": "int", "A_SYM": "symbol"}
+SDK_TO_HANDLER_TYPE = {"A_FLOAT": "double", "A_LONG": "t_atom_long", "A_SYM": "t_symbol*"}
 HOST_SELECTORS = {"assist", "dsp64"}
+# The ordered sunny.events to xnoteout example, as (source, outlet, destination, inlet). Triggers
+# fire from right to left, so the release velocity arrives first and the pitch last.
+XNOTEOUT_EXAMPLE = {
+    ("sunny.events 480", 0, "t l l l", 0),
+    ("t l l l", 2, "zl nth 3", 0),
+    ("zl nth 3", 0, "if $i1 > 0 then $i1 else $i2", 1),
+    ("t l l l", 1, "zl nth 2", 0),
+    ("zl nth 2", 0, "t i i", 0),
+    ("t i i", 1, "> 0", 0),
+    ("> 0", 0, "xnoteout 1", 2),
+    ("t i i", 0, "if $i1 > 0 then $i1 else $i2", 0),
+    ("if $i1 > 0 then $i1 else $i2", 0, "xnoteout 1", 1),
+    ("t l l l", 0, "zl nth 1", 0),
+    ("zl nth 1", 0, "xnoteout 1", 0),
+}
 
 
 def _message_selector(text: str) -> str:
@@ -42,7 +58,7 @@ def _registered_schemas(
         flags=re.DOTALL,
     )
     schemas: dict[str, tuple[str, ...]] = {}
-    for _, selector, sdk_arguments in registrations:
+    for handler, selector, sdk_arguments in registrations:
         if selector in HOST_SELECTORS:
             continue
         tokens = []
@@ -59,14 +75,35 @@ def _registered_schemas(
         unknown = [token for token in tokens if token not in SDK_TO_REFERENCE_TYPE]
         if unknown:
             raise ValueError(f"{object_name} {selector} uses unsupported SDK types {unknown}")
+        definition = re.search(rf"void {handler}\(\w+\* \w+((?:, [^,)]+)*)\)", source)
+        parameters = [
+            re.sub(r"\s*\w+$", "", parameter).strip()
+            for parameter in (definition.group(1).split(",")[1:] if definition else [])
+        ]
+        if definition is None or parameters != [SDK_TO_HANDLER_TYPE[token] for token in tokens]:
+            raise ValueError(
+                f"{object_name} {selector} handler takes {parameters}, registered as {tokens}"
+            )
         schemas[selector] = tuple(SDK_TO_REFERENCE_TYPE[token] for token in tokens)
     return schemas
 
 
-def main() -> None:
+def _validate_xnoteout_example(patcher: dict) -> None:
+    texts = {box["box"]["id"]: box["box"].get("text", "") for box in patcher["boxes"]}
+    connections = {
+        (texts[line["source"][0]], line["source"][1])
+        + (texts[line["destination"][0]], line["destination"][1])
+        for line in (entry["patchline"] for entry in patcher["lines"])
+        if line["destination"][0] != "events"
+    }
+    if connections != XNOTEOUT_EXAMPLE:
+        raise ValueError(
+            f"sunny.events xnoteout example differs at {sorted(connections ^ XNOTEOUT_EXAMPLE)}"
+        )
+
+
+def validate_metadata(package: Path) -> None:
     """Reject divergence between package metadata and registered wrapper methods."""
-    repository = Path(__file__).resolve().parents[2]
-    package = repository / "max-package"
     manifest = json.loads((package / "package-info.json").read_text(encoding="utf-8"))
     if manifest["name"] != "Sunny" or manifest["version"] != "0.4.0":
         raise ValueError("Max manifest identity/version diverges from Sunny 0.4.0")
@@ -86,12 +123,12 @@ def main() -> None:
             for method in root.findall("./methodlist/method")
         }
 
-        help_boxes = [
-            box["box"]
-            for box in json.loads(
-                (package / "help" / f"{object_name}.maxhelp").read_text(encoding="utf-8")
-            )["patcher"]["boxes"]
-        ]
+        patcher = json.loads(
+            (package / "help" / f"{object_name}.maxhelp").read_text(encoding="utf-8")
+        )["patcher"]
+        help_boxes = [box["box"] for box in patcher["boxes"]]
+        if object_name == "sunny.events":
+            _validate_xnoteout_example(patcher)
         instantiated = {
             box["text"].split()[0]
             for box in help_boxes
@@ -119,6 +156,11 @@ def main() -> None:
                 f"{object_name} method metadata mismatch: documented={documented}, "
                 f"registered={registered}"
             )
+
+
+def main() -> None:
+    """Validate the authored package of this checkout."""
+    validate_metadata(Path(__file__).resolve().parents[2] / "max-package")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,21 @@ compile_to_lilypond(const sunny::core::Score& score) {
     return sunny::infrastructure::formats::compile_score_to_lilypond(score);
 }
 
+namespace {
+Result<IngestedWorkId> publish_ingestion(CorpusDatabase& corpus,
+                                         ComposerProfileId composer_id,
+                                         Result<IngestedWork> result) {
+    if (!result) return std::unexpected(result.error());
+    const auto id = result->id;
+    result->metadata.composer = composer_id;
+    std::map<std::uint64_t, IngestedWork> additions;
+    additions.emplace(id.value, std::move(*result));
+    auto appended = append_ingested_works(corpus, std::move(additions));
+    if (!appended) return std::unexpected(appended.error());
+    return id;
+}
+} // namespace
+
 Result<IngestedWorkId> ingest_midi(CorpusDatabase& corpus,
                                    std::span<const std::uint8_t> data,
                                    IngestedWorkId id,
@@ -30,18 +45,8 @@ Result<IngestedWorkId> ingest_midi(CorpusDatabase& corpus,
         return std::unexpected(ErrorCode::CorpusNotFound);
     if (corpus.works.contains(id.value)) return std::unexpected(ErrorCode::CorpusDuplicateId);
 
-    auto result = sunny::infrastructure::corpus::ingest_midi(data, id, options);
-    if (!result) return std::unexpected(result.error());
-
-    corpus.works.emplace(id.value, std::move(*result));
-
-    auto assign = assign_work_to_composer(corpus, id, composer_id);
-    if (!assign) {
-        corpus.works.erase(id.value);
-        return std::unexpected(assign.error());
-    }
-
-    return id;
+    return publish_ingestion(
+        corpus, composer_id, sunny::infrastructure::corpus::ingest_midi(data, id, options));
 }
 
 Result<IngestedWorkId>
@@ -54,18 +59,8 @@ ingest_musicxml(CorpusDatabase& corpus,
         return std::unexpected(ErrorCode::CorpusNotFound);
     if (corpus.works.contains(id.value)) return std::unexpected(ErrorCode::CorpusDuplicateId);
 
-    auto result = sunny::infrastructure::corpus::ingest_musicxml(xml, id, options);
-    if (!result) return std::unexpected(result.error());
-
-    corpus.works.emplace(id.value, std::move(*result));
-
-    auto assign = assign_work_to_composer(corpus, id, composer_id);
-    if (!assign) {
-        corpus.works.erase(id.value);
-        return std::unexpected(assign.error());
-    }
-
-    return id;
+    return publish_ingestion(
+        corpus, composer_id, sunny::infrastructure::corpus::ingest_musicxml(xml, id, options));
 }
 
 } // namespace sunny::infrastructure

@@ -44,23 +44,9 @@ bool is_live_time_signature(const TimeSignature& signature) {
 
 /// Compute the total score length in ticks for clip duration
 std::int64_t score_length_ticks(const Score& score, int ppq) {
-    // Sum measure durations
-    Beat total = Beat::zero();
-    for (const auto& ts_entry : score.time_map) {
-        // Each time signature entry governs from its bar until the next entry
-        Beat measure_dur = ts_entry.time_signature.measure_duration();
-        std::uint32_t next_bar = score.metadata.total_bars + 1;
-        for (const auto& other : score.time_map) {
-            if (other.bar > ts_entry.bar && other.bar < next_bar) {
-                next_bar = other.bar;
-            }
-        }
-        std::uint32_t bar_count = next_bar - ts_entry.bar;
-        // multiply measure_dur by bar_count
-        total = total + Beat{measure_dur.numerator() * static_cast<int64_t>(bar_count),
-                             measure_dur.denominator()};
-    }
-    return absolute_beat_to_tick(total, ppq);
+    const auto total = score_time_to_absolute_beat(
+        ScoreTime{score.metadata.total_bars + 1, Beat::zero()}, score.time_map);
+    return absolute_beat_to_tick(total.value_or(Beat::zero()), ppq);
 }
 
 /// Convert tick to Ableton beat position (Ableton uses quarter notes)
@@ -340,6 +326,30 @@ parse_ableton_note_readback(const LomResponse& response) {
     return parse_note_readback_impl(response);
 }
 
+LomRequest ableton_note_population_request(const LomPath& clip_path,
+                                           const AbletonTargetProfile& profile,
+                                           double clip_end) {
+    nlohmann::json query = {{"return",
+                             {"note_id",
+                              "pitch",
+                              "start_time",
+                              "duration",
+                              "velocity",
+                              "mute",
+                              "probability",
+                              "velocity_deviation",
+                              "release_velocity"}}};
+    // Current LOM (Live 12.4.5) dates full-population access to 11.1, and
+    // ranged access to 11.0. Neither fact alone verifies the Python runtime.
+    if (profile.live_version.at_least(11, 1))
+        return LomProtocol::call_method(clip_path, "get_all_notes_extended", {query});
+    query["from_pitch"] = 0;
+    query["pitch_span"] = 128;
+    query["from_time"] = 0.0;
+    query["time_span"] = clip_end;
+    return LomProtocol::call_method(clip_path, "get_notes_extended", {query});
+}
+
 Result<AbletonCompilationResult>
 compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
     AbletonCompilationResult result;
@@ -404,6 +414,13 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
             }
         }
     }
+    if (const auto irregular = std::ranges::count_if(
+            score.time_map.bars, [](const BarEntry& entry) { return entry.duration.has_value(); });
+        irregular != 0)
+        result.warnings.push_back(
+            std::to_string(irregular) +
+            " bar(s) differ in length from their time signature: note times are exact, but Live's "
+            "bar lines do not follow these bars");
     if (local_time_signatures != 0)
         result.warnings.push_back(
             std::to_string(local_time_signatures) +
@@ -441,11 +458,18 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
     std::vector<std::pair<double, std::string>> cues;
     cues.reserve(score.section_map.size());
     std::vector<const ScoreSection*> pending_sections;
+    std::uint64_t sections_off_bar_lines = 0;
     for (const auto& section : score.section_map) {
         auto tick = score_time_to_tick(section.start, score.time_map, ppq);
         if (!tick) return std::unexpected(tick.error());
-        cues.emplace_back(tick_to_ableton_beats(*tick, ppq), section.label);
         pending_sections.push_back(&section);
+        // While stopped, Live puts a new cue on a bar line of the Song signature,
+        // which is the initial signature of the score.
+        const auto& signature = score.time_map.front().time_signature;
+        if (*tick * signature.denominator() % (std::int64_t{4} * ppq * signature.numerator()) != 0)
+            sections_off_bar_lines++;
+        else
+            cues.emplace_back(tick_to_ableton_beats(*tick, ppq), section.label);
     }
     while (!pending_sections.empty()) {
         const auto* section = pending_sections.back();
@@ -456,9 +480,14 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
     }
     result.section_nodes_projected = static_cast<std::uint64_t>(cues.size());
     result.section_nodes_unprojected = result.section_nodes_total - result.section_nodes_projected;
-    if (result.section_nodes_unprojected != 0)
+    if (sections_off_bar_lines != 0)
         result.warnings.push_back(
-            std::to_string(result.section_nodes_unprojected) +
+            std::to_string(sections_off_bar_lines) +
+            " section marker(s) were preserved but not written: Live creates a cue only on a bar "
+            "line of its one Song signature, and these sections start between such bar lines");
+    if (const auto nested = result.section_nodes_unprojected - sections_off_bar_lines; nested != 0)
+        result.warnings.push_back(
+            std::to_string(nested) +
             " nested section node(s) were preserved but not projected: Live CuePoints are a flat "
             "time-keyed structure and cannot retain SectionMap hierarchy or coincident labels");
 
@@ -472,8 +501,8 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
         result.warnings.push_back(
             std::to_string(result.notes_requested) +
             " note index/indices will be written, but audible pitch is unverified: Live 12 can "
-            "reinterpret existing MIDI note indices through the Set's active tuning; project "
-            "snapshot schema 29 retains version-available scale and exact opaque TuningSystem "
+            "reinterpret existing MIDI note indices through the Set's active tuning; the "
+            "project snapshot retains version-available scale and exact opaque TuningSystem "
             "state but cannot map its dictionary semantics, per-track bypass, or device/MPE "
             "support");
 
@@ -801,18 +830,27 @@ compile_to_ableton(const Score& score, LomTransport& transport, int ppq) {
                 if (!id_verified_notes) return std::unexpected(id_verified_notes.error());
                 const auto id_observed_states = observed_note_states(*deployment);
 
-                const nlohmann::json all_query = {{"return", query.at("return")}};
-                resp = transport.send(LomProtocol::call_method(
-                    LomPaths::clip(ti.track_index, 0), "get_all_notes_extended", {all_query}));
+                resp = transport.send(ableton_note_population_request(
+                    LomPaths::clip(ti.track_index, 0), result.target_profile, clip_length_beats));
                 if (!resp.success) return std::unexpected(ErrorCode::SendFailed);
                 const auto verified_notes = apply_note_readback(*deployment, resp);
                 if (!verified_notes) return std::unexpected(verified_notes.error());
                 if (observed_note_states(*deployment) != id_observed_states)
                     return std::unexpected(ErrorCode::ProtocolError);
+                deployment->entire_clip_population_observed =
+                    result.target_profile.live_version.at_least(11, 1);
+                if (!deployment->entire_clip_population_observed) {
+                    deployment->observed_time_span = clip_length_beats;
+                    result.warnings.push_back(
+                        "Live 11.0 note readback covers all pitches within [0, " +
+                        std::to_string(clip_length_beats) +
+                        ") quarter-note beats; notes outside this interval remain unobserved");
+                }
                 result.notes_verified += *verified_notes;
-                if (deployment->properties_verified) {
+                if (deployment->properties_verified &&
+                    deployment->entire_clip_population_observed) {
                     result.note_batches_verified++;
-                } else {
+                } else if (!deployment->properties_verified) {
                     result.warnings.push_back(
                         "Live note readback for track '" + ti.name +
                         "' differed from the requested deterministic nine-field note state");

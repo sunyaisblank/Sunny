@@ -132,13 +132,48 @@ TEST_CASE("Vallotti: F-C-G-D-A-E-B narrowed by PC/6, the rest pure",
     check_fifths(TUNING_VALLOTTI, expected);
 }
 
+TEST_CASE("Third-comma meantone: eleven fifths of P - SC/3 and pure minor thirds",
+          "[tuning][temperament][core]") {
+    const double fifth = pure_fifth() - syntonic_comma() / 3.0;
+    auto expected = fifths_all(fifth);
+    expected[Gs] = 8400.0 - 11.0 * fifth;
+    check_fifths(TUNING_THIRD_COMMA_MEANTONE, expected);
+
+    const double pure_minor_third = 1200.0 * std::log2(6.0 / 5.0);
+    const double a_to_c = 300.0 + TUNING_THIRD_COMMA_MEANTONE[C] - TUNING_THIRD_COMMA_MEANTONE[A];
+    CHECK_THAT(a_to_c, WithinAbs(pure_minor_third, 1e-9));
+}
+
+TEST_CASE("Kirnberger III: C-G-D-A-E narrowed by SC/4 and F#-C# by the schisma",
+          "[tuning][temperament][core]") {
+    auto expected = fifths_all(pure_fifth());
+    for (int pc : {C, G, D, A}) {
+        expected[static_cast<std::size_t>(pc)] = pure_fifth() - syntonic_comma() / 4.0;
+    }
+    expected[6] = pure_fifth() - (pythagorean_comma() - syntonic_comma());
+    check_fifths(TUNING_KIRNBERGER_III, expected);
+    CHECK_THAT(400.0 + TUNING_KIRNBERGER_III[E], WithinAbs(1200.0 * std::log2(5.0 / 4.0), 1e-9));
+}
+
+TEST_CASE("Young II: C-G-D-A-E-B-F# narrowed by PC/6, the rest pure",
+          "[tuning][temperament][core]") {
+    auto expected = fifths_all(pure_fifth());
+    for (int pc : {C, G, D, A, E, B}) {
+        expected[static_cast<std::size_t>(pc)] = pure_fifth() - pythagorean_comma() / 6.0;
+    }
+    check_fifths(TUNING_YOUNG_II, expected);
+}
+
 TEST_CASE("Every table is anchored at C and closes the circle of fifths",
           "[tuning][temperament][core]") {
     for (const auto& table : {TUNING_EQUAL,
                               TUNING_PYTHAGOREAN,
                               TUNING_QUARTER_COMMA_MEANTONE,
                               TUNING_WERCKMEISTER_III,
-                              TUNING_VALLOTTI}) {
+                              TUNING_VALLOTTI,
+                              TUNING_THIRD_COMMA_MEANTONE,
+                              TUNING_KIRNBERGER_III,
+                              TUNING_YOUNG_II}) {
         CHECK(table[C] == 0.0);
         double circle = 0.0;
         for (int pc = 0; pc < 12; ++pc)
@@ -165,7 +200,9 @@ TEST_CASE("find_temperament unknown returns nullopt", "[tuning][temperament][cor
 
 TEST_CASE("list_temperament_names returns all", "[tuning][temperament][core]") {
     auto names = list_temperament_names();
-    REQUIRE(names.size() == 5);
+    REQUIRE(names.size() == 8);
+    for (const auto name : names)
+        CHECK(find_temperament(name).has_value());
 }
 
 // =============================================================================
@@ -256,4 +293,35 @@ TEST_CASE("tempered_frequency rejects non-finite or non-positive frequency state
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error() == ErrorCode::InvalidFrequency);
     }
+}
+
+TEST_CASE("find_temperament returns the table that belongs to the name",
+          "[tuning][temperament][core]") {
+    // The size of the major third C-E, in cents above 12-TET, tells the tables apart: a comma
+    // wide, pure (5/4 is 13.69 cents flat), or tempered by the fifths C-G-D-A-E.
+    constexpr double PURE_THIRD = -13.686;
+    constexpr double SC = 21.506;
+    constexpr double PC = 23.460;
+    const double pythagorean = PURE_THIRD + SC;
+    const std::pair<std::string_view, double> thirds[] = {
+        {"equal", 0.0},
+        {"pythagorean", pythagorean},
+        {"quarter_comma_meantone", PURE_THIRD},
+        {"third_comma_meantone", pythagorean - 4.0 * SC / 3.0},
+        {"werckmeister_iii", pythagorean - 3.0 * PC / 4.0},
+        {"kirnberger_iii", PURE_THIRD},
+        {"vallotti", pythagorean - 4.0 * PC / 6.0},
+        {"young_ii", pythagorean - 4.0 * PC / 6.0},
+    };
+    for (const auto& [name, third] : thirds) {
+        CAPTURE(name);
+        const auto found = find_temperament(name);
+        REQUIRE(found.has_value());
+        CHECK(found->name == name);
+        CHECK_THAT(found->table[4], WithinAbs(third, 0.01));
+    }
+    // Pairs that share that third differ at F sharp: Kirnberger's lies one pure fifth above B.
+    CHECK(find_temperament("kirnberger_iii")->table[6] !=
+          find_temperament("quarter_comma_meantone")->table[6]);
+    CHECK(find_temperament("young_ii")->table[6] != find_temperament("vallotti")->table[6]);
 }

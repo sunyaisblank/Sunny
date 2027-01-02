@@ -8,7 +8,10 @@
 
 namespace sunny::core {
 
-Result<PitchClass> note_to_pitch_class(std::string_view name) noexcept {
+namespace {
+
+/// Semitones of a note name above the C of its own octave, below 0 or above 11 for Cb or B#.
+Result<int> note_semitones(std::string_view name) noexcept {
     if (name.empty()) {
         return std::unexpected(ErrorCode::InvalidNoteName);
     }
@@ -68,7 +71,21 @@ Result<PitchClass> note_to_pitch_class(std::string_view name) noexcept {
         }
     }
 
-    return PitchClass::wrapped(base_pc + modifier % 12);
+    return base_pc + modifier;
+}
+
+} // namespace
+
+Result<PitchClass> note_to_pitch_class(std::string_view name) noexcept {
+    const auto semitones = note_semitones(name);
+    if (!semitones) return std::unexpected(semitones.error());
+    return PitchClass::wrapped(*semitones);
+}
+
+Result<int> note_octave_offset(std::string_view name) noexcept {
+    const auto semitones = note_semitones(name);
+    if (!semitones) return std::unexpected(semitones.error());
+    return *semitones >= 0 ? *semitones / 12 : -((11 - *semitones) / 12);
 }
 
 } // namespace sunny::core

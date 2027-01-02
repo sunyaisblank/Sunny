@@ -5,6 +5,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 #include <sunny/core/pitch/pitch_class_set.hpp>
@@ -438,36 +439,40 @@ bool similarity_R0(const PitchClassSet& a, const PitchClassSet& b) {
     return true;
 }
 
-bool similarity_R1(const PitchClassSet& a, const PitchClassSet& b) {
-    if (a.size() != b.size()) return false;
+namespace {
 
-    auto iv_a = pcs_interval_vector(a);
-    auto iv_b = pcs_interval_vector(b);
+enum class FourEntryAgreement { None, Interchanged, NotInterchanged };
 
-    int diff_count = 0;
-    for (int i = 0; i < 6; ++i) {
-        int diff = std::abs(iv_a[i] - iv_b[i]);
-        if (diff != 0) {
-            ++diff_count;
-            if (diff != 1) return false; // Must differ by exactly 1
-        }
+/// Classify two equal-cardinality ICVs that agree in exactly four entries. The entries of an ICV
+/// sum to n(n-1)/2, so equal cardinality rules out agreement in exactly five.
+FourEntryAgreement classify_four_entry_agreement(const PitchClassSet& a, const PitchClassSet& b) {
+    if (a.size() != b.size()) return FourEntryAgreement::None;
+
+    const auto iv_a = pcs_interval_vector(a);
+    const auto iv_b = pcs_interval_vector(b);
+
+    std::array<std::size_t, 2> differing{};
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < iv_a.size(); ++i) {
+        if (iv_a[i] == iv_b[i]) continue;
+        if (count == differing.size()) return FourEntryAgreement::None;
+        differing[count++] = i;
     }
-    return diff_count == 1;
+    if (count != differing.size()) return FourEntryAgreement::None;
+
+    const auto [p, q] = differing;
+    return iv_a[p] == iv_b[q] && iv_a[q] == iv_b[p] ? FourEntryAgreement::Interchanged
+                                                    : FourEntryAgreement::NotInterchanged;
+}
+
+} // namespace
+
+bool similarity_R1(const PitchClassSet& a, const PitchClassSet& b) {
+    return classify_four_entry_agreement(a, b) == FourEntryAgreement::Interchanged;
 }
 
 bool similarity_R2(const PitchClassSet& a, const PitchClassSet& b) {
-    if (a.size() != b.size()) return false;
-
-    auto iv_a = pcs_interval_vector(a);
-    auto iv_b = pcs_interval_vector(b);
-
-    int diff_count = 0;
-    for (int i = 0; i < 6; ++i) {
-        if (iv_a[i] != iv_b[i]) {
-            ++diff_count;
-        }
-    }
-    return diff_count == 1;
+    return classify_four_entry_agreement(a, b) == FourEntryAgreement::NotInterchanged;
 }
 
 bool similarity_Rp(const PitchClassSet& a, const PitchClassSet& b) {

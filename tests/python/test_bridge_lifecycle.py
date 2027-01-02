@@ -15,6 +15,7 @@ binary as the client. Timeouts are injected so that no test waits 30 s.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import queue
@@ -134,9 +135,12 @@ class _RemoteScript:
         self.close()
 
 
+MCP_EXECUTABLE = "sunny-mcp.exe" if os.name == "nt" else "sunny-mcp"
+
+
 def _sunny_mcp_binary() -> Path:
     override = os.environ.get("SUNNY_MCP_BINARY")
-    candidate = Path(override) if override else PROJECT_ROOT / ".bin" / "sunny-mcp"
+    candidate = Path(override) if override else PROJECT_ROOT / ".bin" / MCP_EXECUTABLE
     if not candidate.is_file():
         pytest.skip(f"sunny-mcp not built at {candidate}")
     return candidate
@@ -326,3 +330,90 @@ def test_host_name_is_resolved_rather_than_parsed_as_a_literal(live_application,
     with _RemoteScript() as peer:
         client = mcp_client(peer.port, host="localhost")
         _assert_live_session_state(client.call_tool("get_ableton_session_state"))
+
+
+TICKING_CLIENT = """
+import json, socket, struct, sys
+request = json.dumps({"type": "get", "path": "song", "name": "tempo"}).encode()
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=60) as sock:
+    for _ in range(5):
+        sock.sendall(struct.pack(">I", len(request)) + request)
+        data = b""
+        while len(data) < 4 or len(data) < 4 + struct.unpack(">I", data[:4])[0]:
+            chunk = sock.recv(65536)
+            assert chunk
+            data += chunk
+        assert json.loads(data[4:])["value"] == 120.0
+"""
+
+
+def _hold_interpreter(seconds: float) -> None:
+    """Sleep without releasing the interpreter lock, as Live does between ticks."""
+    if sys.platform == "win32":
+        ctypes.PyDLL("kernel32").Sleep(int(seconds * 1000))
+    else:
+        ctypes.PyDLL(None).usleep(int(seconds * 1_000_000))
+
+
+def test_requests_finish_within_few_ticks_of_a_host_that_holds_the_interpreter():
+    """Neither a socket step nor a sequential client's next request costs a Live tick."""
+    surface = SunnyControlSurface.__new__(SunnyControlSurface)
+    surface._initialise_request_lifecycle()
+    surface._handler = SimpleNamespace(handle=lambda request: {"success": True, "value": 120.0})
+    scheduled: queue.SimpleQueue = queue.SimpleQueue()
+    surface.schedule_message = lambda delay, callback: scheduled.put(callback)
+    surface._server = TcpServer(port=0, handler=surface._process_request)
+    server = threading.Thread(target=surface._server.serve_forever, daemon=True)
+    server.start()
+    assert surface._server._ready.wait(5)
+    client = subprocess.Popen(
+        [sys.executable, "-c", TICKING_CLIENT, str(surface._server.bound_port)]
+    )
+    try:
+        ticks = 0
+        end = time.monotonic() + 60
+        while client.poll() is None and time.monotonic() < end:
+            _hold_interpreter(0.05)
+            while not scheduled.empty():
+                scheduled.get()()
+            surface.update_display()
+            ticks += surface._server._client_socket is not None
+        assert client.returncode == 0
+        assert ticks <= 5 + 2, ticks
+        started = time.perf_counter()
+        surface.update_display()
+        assert time.perf_counter() - started < 0.005, "An idle bridge must not pause Live"
+    finally:
+        client.kill()
+        client.wait()
+        surface._server.shutdown()
+        server.join(5)
+
+
+@pytest.mark.parametrize(("workflow_open", "served"), [(False, 2), (True, 4)])
+def test_only_a_workflow_keeps_a_tick_open_for_a_slower_next_request(
+    monkeypatch, workflow_open, served
+):
+    """The client writes a durable record between two steps; other clients cost no such wait."""
+    surface = SunnyControlSurface.__new__(SunnyControlSurface)
+    surface._initialise_request_lifecycle()
+    surface._managed_registry = SimpleNamespace(workflow_open=workflow_open)
+    clock = [0.0]
+    monkeypatch.setattr(
+        surface_module, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    )
+    waits, runs = [], []
+
+    def run():
+        surface._pending_requests.clear()
+        runs.append(clock[0])
+        clock[0] += 0.03
+
+    def share(queued, follow_up=False, workflow=False):
+        waits.append((follow_up, workflow))
+        surface._pending_requests[run] = run
+
+    surface._server = SimpleNamespace(share_interpreter=share)
+    surface.update_display()
+    assert waits == [(False, False)] + [(True, workflow_open)] * served
+    assert len(runs) == served, "No request starts after the limit of the tick"

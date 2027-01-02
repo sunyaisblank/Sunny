@@ -11,6 +11,7 @@
  * Tools registered (§6.1):
  *
  * Profile management:
+ * - ingest_midi, ingest_musicxml, ingest_batch
  * - create_composer_profile, create_ingested_work, remove_ingested_work
  * - assign_work_to_composer, assign_work_to_period
  * - add_period_profile, set_work_metadata
@@ -27,6 +28,7 @@
  * - query_how_would_x_handle
  *
  * Corpus-level:
+ * - list_composer_profiles, list_corpus_works, get_work_analysis
  * - validate_corpus, get_corpus_json
  */
 

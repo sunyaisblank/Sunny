@@ -112,6 +112,32 @@ TEST_CASE("undo history keeps only the newest capacity snapshots", "[score-ir][u
     CHECK_FALSE(undo(score, stack).has_value());
 }
 
+TEST_CASE("undo history holds 64 snapshots by default and none at capacity zero",
+          "[score-ir][undo]") {
+    auto score = make_valid_score(1);
+    UndoStack stack;
+    const auto edit = [&](int step) {
+        const auto instrument = step % 2 == 0 ? InstrumentType::Violin : InstrumentType::Viola;
+        REQUIRE(assign_instrument(score, PartId{100}, instrument, &stack));
+    };
+    for (int step = 0; step < 65; ++step)
+        edit(step);
+    CHECK(stack.undo_entries.size() == 64);
+
+    // With recording disabled a new mutation still clears the redo history.
+    REQUIRE(undo(score, stack));
+    REQUIRE(stack.can_redo());
+    stack.capacity = 0;
+    edit(0);
+    CHECK_FALSE(stack.can_redo());
+    CHECK(stack.undo_entries.size() == 63);
+
+    UndoStack disabled;
+    disabled.capacity = 0;
+    REQUIRE(assign_instrument(score, PartId{100}, InstrumentType::Cello, &disabled));
+    CHECK_FALSE(disabled.can_undo());
+}
+
 TEST_CASE("undo on empty stack fails", "[score-ir][undo]") {
     auto score = make_valid_score(1);
     UndoStack stack;
@@ -154,7 +180,7 @@ TEST_CASE("modify_pitch with undo restores original pitch", "[score-ir][undo]") 
     REQUIRE(undo_result.has_value());
 
     // Verify pitch restored
-    updated = voice.events[0].as_note_group();
+    updated = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(updated != nullptr);
     CHECK(updated->notes[0].pitch == original_pitch);
     CHECK_FALSE(stack.can_undo());
@@ -212,7 +238,7 @@ TEST_CASE("insert_note with undo removes the inserted event", "[score-ir][undo]"
     // After undo, the voice should revert (event count may change)
     // The inserted note should be gone; verify no note group remains at offset 3/4
     bool has_note_at_34 = false;
-    for (const auto& ev : voice.events) {
+    for (const auto& ev : score.parts[0].measures[0].voices[0].events) {
         if (ev.is_note_group() && ev.offset == Beat{3, 4}) {
             has_note_at_34 = true;
         }
@@ -289,7 +315,7 @@ TEST_CASE("transpose_region with undo restores original pitches", "[score-ir][un
     REQUIRE(undo_result.has_value());
 
     // Should be back to C4
-    updated = voice.events[0].as_note_group();
+    updated = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(updated != nullptr);
     CHECK(updated->notes[0].pitch.letter == 0); // C
     CHECK(updated->notes[0].pitch.octave == 4);
@@ -338,8 +364,16 @@ TEST_CASE("version increases through undo and redo", "[score-ir][undo]") {
 
     auto ur = undo(score, stack);
     REQUIRE(ur.has_value());
-    // Version should increase monotonically (never reused), even on undo
-    CHECK(score.version >= 3);
+    // Undo and redo are state transitions of their own, so each adds exactly one.
+    CHECK(score.version == 3);
+
+    REQUIRE(redo(score, stack));
+    CHECK(score.version == 4);
+
+    // An edit after an undo must not take the version of the edit that was undone.
+    REQUIRE(undo(score, stack));
+    REQUIRE(modify_duration(score, target, Beat{1, 4}, &stack));
+    CHECK(score.version == 6);
 }
 
 // =============================================================================
@@ -366,12 +400,14 @@ TEST_CASE("redo after undo restores post-mutation pitch", "[score-ir][undo]") {
     // Undo back to C4
     auto ur = undo(score, stack);
     REQUIRE(ur.has_value());
-    CHECK(voice.events[0].as_note_group()->notes[0].pitch == original_pitch);
+    CHECK(score.parts[0].measures[0].voices[0].events[0].as_note_group()->notes[0].pitch ==
+          original_pitch);
 
     // Redo back to D4
     auto rr = redo(score, stack);
     REQUIRE(rr.has_value());
-    CHECK(voice.events[0].as_note_group()->notes[0].pitch == new_pitch);
+    CHECK(score.parts[0].measures[0].voices[0].events[0].as_note_group()->notes[0].pitch ==
+          new_pitch);
 }
 
 // =============================================================================
@@ -401,7 +437,7 @@ TEST_CASE("set_dynamic undo restores original dynamic", "[score-ir][undo]") {
     auto ur = undo(score, stack);
     REQUIRE(ur.has_value());
 
-    updated = voice.events[0].as_note_group();
+    updated = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(updated != nullptr);
     CHECK(updated->notes[0].dynamic == DynamicLevel::mf);
 }
@@ -872,7 +908,7 @@ TEST_CASE("group of 3 mutations undoes as one", "[score-ir][undo][group]") {
     auto ur = undo(score, stack);
     REQUIRE(ur.has_value());
 
-    auto* restored = voice.events[0].as_note_group();
+    auto* restored = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(restored != nullptr);
     CHECK(restored->notes[0].pitch == p0);
     CHECK(restored->notes[1].pitch == p1);
@@ -906,7 +942,7 @@ TEST_CASE("group of 3 mutations redoes as one", "[score-ir][undo][group]") {
     auto rr = redo(score, stack);
     REQUIRE(rr.has_value());
 
-    auto* restored = voice.events[0].as_note_group();
+    auto* restored = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(restored != nullptr);
     CHECK(restored->notes[0].pitch == q0);
     CHECK(restored->notes[1].pitch == q1);
@@ -936,7 +972,7 @@ TEST_CASE("nested groups collapse into single undo entry", "[score-ir][undo][gro
     auto ur = undo(score, stack);
     REQUIRE(ur.has_value());
 
-    auto* restored = voice.events[0].as_note_group();
+    auto* restored = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(restored != nullptr);
     CHECK(restored->notes[0].pitch == SpelledPitch{0, 0, 4});
 }
@@ -1130,10 +1166,10 @@ TEST_CASE("undo-redo-undo cycle does not accumulate events", "[score-ir][undo][a
     REQUIRE(ur2.has_value());
 
     // Event count should match original — no accumulation
-    CHECK(voice.events.size() == original_count);
+    CHECK(score.parts[0].measures[0].voices[0].events.size() == original_count);
 
     // Pitch should be restored to original
-    auto* restored = voice.events[0].as_note_group();
+    auto* restored = score.parts[0].measures[0].voices[0].events[0].as_note_group();
     REQUIRE(restored != nullptr);
     CHECK(restored->notes[0].pitch == original_pitch);
 }

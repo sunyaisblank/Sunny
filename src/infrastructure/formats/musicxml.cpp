@@ -108,7 +108,8 @@ sunny::core::Result<sunny::core::SpelledPitch> parse_harmony_pitch(pugi::xml_nod
         if (name != step_name && name != alter_name)
             return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
     }
-    if (!has_only_attributes(parent.child(step_name), {}) ||
+    // root-step text only changes how the step is printed.
+    if (!has_only_attributes(parent.child(step_name), {"text"}) ||
         (parent.child(alter_name) && !has_only_attributes(parent.child(alter_name), {})))
         return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
     const auto step = trim_xml_token(parent.child(step_name).text().get());
@@ -128,9 +129,13 @@ sunny::core::Result<sunny::core::SpelledPitch> parse_harmony_pitch(pugi::xml_nod
 }
 
 sunny::core::Result<MusicXmlHarmony>
-parse_harmony(pugi::xml_node node, sunny::core::Beat cursor, int divisions) {
-    if (!has_only_attributes(node, {}))
+parse_harmony(pugi::xml_node node, sunny::core::Beat cursor, int divisions, std::string& reason) {
+    // print-frame only draws a frame round the printed symbol.
+    if (!has_only_attributes(node, {"print-frame"})) {
+        reason =
+            std::string{"unsupported harmony attribute '"} + node.first_attribute().name() + "'";
         return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+    }
     const auto root_count = child_count(node, "root");
     const auto numeral_count = child_count(node, "numeral");
     if (root_count + numeral_count != 1 || child_count(node, "kind") != 1 ||
@@ -283,6 +288,79 @@ parse_harmony(pugi::xml_node node, sunny::core::Beat cursor, int divisions) {
     return result;
 }
 
+/// Semitones from written to sounding pitch stated by <transpose>. Empty where the element is
+/// malformed, doubles the part, addresses one staff, or states letter steps other than the usual
+/// ones for its semitones: the Score holds semitones only, so such a spelling would be lost.
+std::optional<int> parse_transpose(pugi::xml_node node) {
+    if (node.attribute("number") || node.child("double")) return std::nullopt;
+    for (auto child : node.children()) {
+        const std::string_view name{child.name()};
+        if (name != "diatonic" && name != "chromatic" && name != "octave-change")
+            return std::nullopt;
+    }
+    const auto chromatic = parse_xml_int(node.child("chromatic"));
+    const auto octaves = node.child("octave-change") ? parse_xml_int(node.child("octave-change"))
+                                                     : std::optional<int>{0};
+    if (!chromatic || !octaves || *chromatic < -48 || *chromatic > 48 || *octaves < -4 ||
+        *octaves > 4)
+        return std::nullopt;
+    const int semitones = *chromatic + 12 * *octaves;
+    if (const auto diatonic = node.child("diatonic")) {
+        const auto steps = parse_xml_int(diatonic);
+        if (!steps || *steps < -28 || *steps > 28 ||
+            *steps + 7 * *octaves !=
+                sunny::core::conventional_diatonic_interval(semitones).diatonic)
+            return std::nullopt;
+    }
+    return semitones;
+}
+
+/// Move a part read at written pitch to sounding pitch: notes, key signatures and harmony.
+/// False where a transposed numeral key would need more than seven sharps or flats.
+bool apply_transposition(MusicXmlPart& part) {
+    const auto interval = sunny::core::conventional_diatonic_interval(part.transposition);
+    // Fifths by which a sounding key signature differs from the written one.
+    const int fifths_shift = 7 * interval.chromatic - 12 * interval.diatonic;
+    // A part that opens without a signature has the written signature of no sharps or flats.
+    if (fifths_shift != 0 && !part.measures.front().key_fifths)
+        part.measures.front().key_fifths = 0;
+    const auto sounding = [&](sunny::core::SpelledPitch pitch) {
+        return sunny::core::apply_interval(pitch, interval);
+    };
+    for (auto& measure : part.measures) {
+        if (measure.key_fifths) {
+            *measure.key_fifths += fifths_shift;
+            if (measure.key_mode)
+                if (const auto adjustment = mode_fifths_adjustment(*measure.key_mode))
+                    measure.key_tonic =
+                        sunny::core::from_line_of_fifths(*measure.key_fifths - *adjustment, 4);
+        }
+        for (auto& note : measure.notes)
+            if (!note.is_rest) note.pitch = sounding(note.pitch);
+        for (auto& harmony : measure.harmonies) {
+            auto& symbol = harmony.symbol;
+            // A chord root and bass name pitch classes; the model fixes their octaves.
+            const auto in_octave = [&](sunny::core::SpelledPitch pitch) {
+                auto moved = sounding(pitch);
+                moved.octave = pitch.octave;
+                return moved;
+            };
+            if (symbol.numeral) {
+                const int fifths = symbol.numeral->key.fifths + fifths_shift;
+                if (fifths < -7 || fifths > 7) return false;
+                symbol.numeral->key.fifths = static_cast<std::int8_t>(fifths);
+                const auto root = sunny::core::derive_chord_numeral_root(*symbol.numeral);
+                if (!root) return false;
+                symbol.root = *root;
+            } else {
+                symbol.root = in_octave(symbol.root);
+            }
+            if (symbol.bass) symbol.bass = in_octave(*symbol.bass);
+        }
+    }
+    return true;
+}
+
 bool valid_compact_harmony(const MusicXmlHarmony& harmony) {
     const auto& symbol = harmony.symbol;
     if (harmony.offset < sunny::core::Beat::zero() || symbol.root.letter > 6 ||
@@ -366,253 +444,571 @@ void append_compact_harmony(pugi::xml_node measure, const MusicXmlHarmony& sourc
             *checked_beat_to_mxml_duration(source.offset, divisions));
 }
 
+/// Whether a part's notes are one stream the compact writer can state: each
+/// follows the last, on one staff, with nothing the writer would drop.
+bool is_sequential(const MusicXmlPart& part) {
+    for (const auto& measure : part.measures) {
+        if (!measure.clefs.empty()) return false;
+        sunny::core::Beat cursor = sunny::core::Beat::zero();
+        sunny::core::Beat anchor = sunny::core::Beat::zero();
+        if (!measure.directions.empty()) return false;
+        for (const auto& note : measure.notes) {
+            if (note.staff != 1 || note.tie_start || note.tie_stop || note.grace || note.cue ||
+                !note.visible || note.time_modification || note.let_ring || !note.lyrics.empty() ||
+                !note.dynamics.empty() || note.sound_dynamics || !note.slurs.empty() ||
+                (note.onset && *note.onset != (note.is_chord ? anchor : cursor)))
+                return false;
+            if (note.is_chord) continue;
+            const auto next = sunny::core::checked_add(cursor, note.duration);
+            if (!next) return false;
+            anchor = cursor;
+            cursor = *next;
+        }
+    }
+    return true;
+}
+
 } // anonymous namespace
 
 // =============================================================================
 // parse_musicxml
 // =============================================================================
 
-sunny::core::Result<MusicXmlScore> parse_musicxml(std::string_view xml) {
+namespace {
+
+using Unretained = std::map<std::string, std::uint64_t>;
+
+/// Reads one score-partwise document. Every refusal names what was refused and,
+/// inside a part, the part, the measure and the element.
+class Reader {
+  public:
+    explicit Reader(MusicXmlDiagnostic* diagnostic) : diagnostic_(diagnostic) {}
+
+    sunny::core::Result<MusicXmlScore> read(std::string_view xml);
+
+  private:
+    std::unexpected<sunny::core::ErrorCode> refuse(std::string reason, std::string element) {
+        if (diagnostic_) *diagnostic_ = {std::move(reason), part_, measure_, std::move(element)};
+        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+    }
+    void skip(std::string name) { ++score_.unretained[std::move(name)]; }
+
+    sunny::core::VoidResult read_part(pugi::xml_node node, MusicXmlPart& part);
+    sunny::core::VoidResult read_attributes(pugi::xml_node node,
+                                            MusicXmlPart& part,
+                                            MusicXmlMeasure& measure,
+                                            sunny::core::Beat cursor);
+    sunny::core::VoidResult
+    read_note(pugi::xml_node node, MusicXmlMeasure& measure, sunny::core::Beat& cursor);
+    sunny::core::Result<sunny::core::Beat> read_duration(pugi::xml_node node);
+    void read_marks(pugi::xml_node node, MusicXmlNote& note);
+    sunny::core::VoidResult
+    read_direction(pugi::xml_node node, MusicXmlMeasure& measure, sunny::core::Beat cursor);
+    void read_sound(pugi::xml_node node, MusicXmlDirection point, MusicXmlMeasure& measure);
+    void read_barline(pugi::xml_node node, MusicXmlMeasure& measure, sunny::core::Beat cursor);
+
+    MusicXmlDiagnostic* diagnostic_;
+    MusicXmlScore score_;
+    std::string part_;
+    std::string measure_;
+    std::optional<int> divisions_;
+    std::optional<int> transposition_; ///< Stated by <transpose> in the current part
+};
+
+sunny::core::Result<MusicXmlScore> Reader::read(std::string_view xml) {
     pugi::xml_document doc;
     std::string xml_str(xml);
     auto parse_result = doc.load_string(xml_str.c_str());
-    if (!parse_result) {
-        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-    }
+    if (!parse_result) return refuse(parse_result.description(), "");
 
     auto score_node = doc.child("score-partwise");
-    if (!score_node) {
-        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-    }
+    if (!score_node)
+        return refuse("root element is not score-partwise", doc.document_element().name());
 
-    MusicXmlScore score;
-
-    // Parse title from <work><work-title> or <movement-title>
-    auto work_title = score_node.child("work").child("work-title");
-    if (work_title) {
-        score.title = work_title.text().get();
+    // Title from <work><work-title> or <movement-title>
+    const auto work = score_node.child("work");
+    if (const auto work_title = work.child("work-title")) score_.title = work_title.text().get();
+    if (work.child("work-number")) skip("work-number");
+    if (score_node.child("movement-number")) skip("movement-number");
+    if (const auto movement = score_node.child("movement-title")) {
+        if (score_.title.empty())
+            score_.title = movement.text().get();
+        else
+            skip("movement-title");
     }
-    auto movement = score_node.child("movement-title");
-    if (movement && score.title.empty()) {
-        score.title = movement.text().get();
-    }
+    for (auto child : score_node.child("identification").children())
+        if (const std::string_view name{child.name()}; name == "creator" || name == "rights")
+            skip(std::string{name});
+    for ([[maybe_unused]] auto credit : score_node.children("credit"))
+        skip("credit");
 
-    // Parse part-list
     auto part_list = score_node.child("part-list");
-    if (!part_list) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+    if (!part_list) return refuse("no part-list", "score-partwise");
 
-    std::set<std::string> declared_part_ids;
+    std::map<std::string, std::string> names;
+    for (auto group : part_list.children("part-group"))
+        if (std::string_view{group.attribute("type").value()} == "start") skip("part-group");
     for (auto score_part : part_list.children("score-part")) {
         const std::string id = score_part.attribute("id").as_string();
-        if (id.empty() || !score_part.child("part-name") || !declared_part_ids.insert(id).second)
-            return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+        part_ = id;
+        if (id.empty() || !score_part.child("part-name") ||
+            !names.emplace(id, score_part.child("part-name").text().get()).second)
+            return refuse("part without a unique id and a part-name", "score-part");
+        for (auto child : score_part.children("score-instrument"))
+            if (child != score_part.child("score-instrument")) skip("score-instrument");
     }
-    if (declared_part_ids.empty()) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+    part_.clear();
+    if (names.empty()) return refuse("no parts declared", "part-list");
 
-    // Parse parts
-    std::set<std::string> parsed_part_ids;
+    std::map<std::string, pugi::xml_node> instruments;
+    std::map<std::string, std::string> abbreviations;
+    for (auto score_part : part_list.children("score-part")) {
+        instruments.emplace(score_part.attribute("id").as_string(),
+                            score_part.child("score-instrument"));
+        abbreviations.emplace(score_part.attribute("id").as_string(),
+                              score_part.child("part-abbreviation").text().get());
+    }
+    std::set<std::string> parsed;
     for (auto part_node : score_node.children("part")) {
         MusicXmlPart part;
         part.id = part_node.attribute("id").as_string();
-        if (!declared_part_ids.contains(part.id) || !parsed_part_ids.insert(part.id).second)
-            return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+        part_ = part.id;
+        measure_.clear();
+        const auto name = names.find(part.id);
+        if (name == names.end() || !parsed.insert(part.id).second)
+            return refuse("undeclared or repeated part", "part");
+        part.name = name->second;
+        part.abbreviation = abbreviations[part.id];
+        const auto instrument = instruments[part.id];
+        part.instrument_name = trim_xml_token(instrument.child("instrument-name").text().get());
+        part.instrument_sound = trim_xml_token(instrument.child("instrument-sound").text().get());
+        if (auto read = read_part(part_node, part); !read) return std::unexpected(read.error());
+        score_.parts.push_back(std::move(part));
+    }
+    part_.clear();
+    measure_.clear();
+    if (score_.parts.size() != names.size())
+        return refuse("a declared part is missing", "part-list");
 
-        // Look up part name from part-list
-        if (part_list) {
-            for (auto sp : part_list.children("score-part")) {
-                if (std::string(sp.attribute("id").as_string()) == part.id) {
-                    auto pn = sp.child("part-name");
-                    if (pn) part.name = pn.text().get();
-                    break;
-                }
+    return std::move(score_);
+}
+
+sunny::core::Result<sunny::core::Beat> Reader::read_duration(pugi::xml_node node) {
+    if (!divisions_) return refuse("duration before divisions", node.name());
+    const auto units = parse_xml_int(node.child("duration"));
+    if (!units || *units <= 0)
+        return refuse("missing, non-integer or non-positive duration", node.name());
+    return mxml_duration_to_beat(*units, *divisions_);
+}
+
+sunny::core::VoidResult Reader::read_part(pugi::xml_node part_node, MusicXmlPart& part) {
+    using sunny::core::Beat;
+    divisions_.reset();
+    transposition_.reset();
+    for (auto measure_node : part_node.children("measure")) {
+        MusicXmlMeasure measure;
+        measure.label = trim_xml_token(measure_node.attribute("number").value());
+        measure_ = measure.label;
+        if (measure.label.empty()) return refuse("measure without a number", "measure");
+        measure.number = parse_xml_int(measure.label).value_or(0);
+
+        Beat cursor = Beat::zero();
+        const auto reach = [&]() {
+            if (cursor > measure.extent) measure.extent = cursor;
+        };
+        for (auto child : measure_node.children()) {
+            const std::string_view name{child.name()};
+            if (name == "note") {
+                if (auto read = read_note(child, measure, cursor); !read) return read;
+            } else if (name == "backup" || name == "forward") {
+                const auto duration = read_duration(child);
+                if (!duration) return std::unexpected(duration.error());
+                const auto moved = name == "backup" ? sunny::core::checked_sub(cursor, *duration)
+                                                    : sunny::core::checked_add(cursor, *duration);
+                if (!moved || *moved < Beat::zero())
+                    return refuse("cursor moves before the start of the measure",
+                                  std::string{name});
+                cursor = *moved;
+            } else if (name == "attributes") {
+                if (auto read = read_attributes(child, part, measure, cursor); !read) return read;
+            } else if (name == "harmony") {
+                if (!divisions_) return refuse("harmony before divisions", "harmony");
+                std::string reason = "unsupported or malformed harmony";
+                auto harmony = parse_harmony(child, cursor, *divisions_, reason);
+                if (!harmony) return refuse(std::move(reason), "harmony");
+                if (child.attribute("print-frame")) skip("harmony print-frame");
+                if (child.child("root").child("root-step").attribute("text"))
+                    skip("harmony root-step text");
+                measure.harmonies.push_back(std::move(*harmony));
+            } else if (name == "direction") {
+                if (auto read = read_direction(child, measure, cursor); !read) return read;
+            } else if (name == "sound") {
+                MusicXmlDirection point;
+                point.offset = cursor;
+                read_sound(child, point, measure);
+            } else if (name == "barline") {
+                read_barline(child, measure, cursor);
+            } else if (name != "print") { // page and system layout
+                skip(std::string{name});
             }
+            reach();
         }
+        part.measures.push_back(std::move(measure));
+    }
+    measure_.clear();
+    if (part.measures.empty()) return refuse("part without measures", "part");
+    part.transposition = transposition_.value_or(0);
+    if (part.transposition != 0 && !apply_transposition(part))
+        return refuse("transposed chord numeral key beyond seven sharps or flats", "harmony");
+    return {};
+}
 
-        std::optional<int> divisions;
-
-        for (auto measure_node : part_node.children("measure")) {
-            MusicXmlMeasure measure;
-            const auto measure_number = parse_xml_int(measure_node.attribute("number").value());
-            if (!measure_number) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-            measure.number = *measure_number;
-
-            // This compact representation is sequential. It cannot retain cursor rewinds or
-            // advances, nor can its measure-level attributes retain mid-measure changes.
-            if (measure_node.child("backup") || measure_node.child("forward") ||
-                child_count(measure_node, "attributes") > 1)
-                return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-            bool seen_note = false;
-            for (auto child : measure_node.children()) {
-                if (std::string_view{child.name()} == "note") seen_note = true;
-                if (seen_note && std::string_view{child.name()} == "attributes")
-                    return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+sunny::core::VoidResult Reader::read_attributes(pugi::xml_node attrs,
+                                                MusicXmlPart& part,
+                                                MusicXmlMeasure& measure,
+                                                sunny::core::Beat cursor) {
+    for (auto child : attrs.children()) {
+        const std::string_view name{child.name()};
+        if (name == "divisions") {
+            const auto value = parse_xml_int(child);
+            if (!value || *value <= 0)
+                return refuse("non-integer or non-positive divisions", "divisions");
+            divisions_ = *value;
+        } else if (name == "staves") {
+            const auto value = parse_xml_int(child);
+            if (!value || *value < 1 || *value > 255)
+                return refuse("invalid staff count", "staves");
+            part.staves = std::max(part.staves, *value);
+        } else if (name == "clef") {
+            MusicXmlClef clef;
+            clef.offset = cursor;
+            const auto number = child.attribute("number");
+            const auto staff = number ? parse_xml_int(number.value()) : std::optional<int>{1};
+            const auto line =
+                child.child("line") ? parse_xml_int(child.child("line")) : std::optional<int>{0};
+            const auto octave = child.child("clef-octave-change")
+                                    ? parse_xml_int(child.child("clef-octave-change"))
+                                    : std::optional<int>{0};
+            if (!staff || *staff < 1 || *staff > 255 || !line || !octave)
+                return refuse("invalid clef", "clef");
+            clef.staff = *staff;
+            clef.sign = trim_xml_token(child.child("sign").text().get());
+            clef.line = *line;
+            clef.octave_change = *octave;
+            measure.clefs.push_back(std::move(clef));
+        } else if (name == "key") {
+            // MusicXML's other legal branch is a sequence of key-step/key-alter
+            // pairs. MusicXmlMeasure does not carry that spelling algebra, so
+            // reject it rather than treating a missing fifths node as zero.
+            const auto fifths =
+                child.child("fifths") ? parse_xml_int(child.child("fifths")) : std::nullopt;
+            if (!fifths || *fifths < -64 || *fifths > 64)
+                return refuse("key without a usable fifths value", "key");
+            std::optional<std::string> mode;
+            if (const auto mode_node = child.child("mode")) {
+                mode = trim_xml_token(mode_node.text().get());
+                if (!valid_musicxml_mode(*mode)) return refuse("unknown key mode", "mode");
             }
-
-            // Attributes
-            auto attrs = measure_node.child("attributes");
-            if (attrs) {
-                if (attrs.child("transpose") || attrs.child("for-part") || attrs.child("staves"))
-                    return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                auto div_node = attrs.child("divisions");
-                if (div_node) {
-                    const auto d = parse_xml_int(div_node);
-                    if (!d || *d <= 0)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    divisions = *d;
-                }
-
-                auto key_node = attrs.child("key");
-                if (key_node) {
-                    if (child_count(attrs, "key") > 1)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    const auto fifths_node = key_node.child("fifths");
-                    // MusicXML's other legal branch is a sequence of
-                    // key-step/key-alter pairs.  MusicXmlMeasure does not carry
-                    // that spelling algebra, so reject it rather than treating
-                    // a missing fifths node as zero.
-                    if (!fifths_node)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    const auto fifths = parse_xml_int(fifths_node);
-                    if (!fifths) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-
-                    auto mode_node = key_node.child("mode");
-                    std::string mode;
-                    if (mode_node) {
-                        mode = trim_xml_token(mode_node.text().get());
-                        if (!valid_musicxml_mode(mode))
-                            return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                        measure.key_mode = mode;
-                    }
-                    measure.key_fifths = *fifths;
-                    if (const auto adjustment = mode_fifths_adjustment(mode)) {
-                        measure.key_tonic =
-                            sunny::core::from_line_of_fifths(*fifths - *adjustment, 4);
-                    }
-                    measure.key_is_major = major_minor_family(mode);
-                }
-
-                auto time_node = attrs.child("time");
-                if (time_node) {
-                    if (child_count(attrs, "time") > 1 || child_count(time_node, "beats") != 1 ||
-                        child_count(time_node, "beat-type") != 1 ||
-                        time_node.child("senza-misura") || time_node.child("interchangeable"))
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    const auto beats = parse_xml_int(time_node.child("beats"));
-                    const auto beat_type = parse_xml_int(time_node.child("beat-type"));
-                    if (!beats || !beat_type || *beats <= 0 || *beat_type <= 0)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    measure.time_signature = {*beats, *beat_type};
-                }
+            if (measure.key_fifths && *measure.key_fifths == *fifths && measure.key_mode == mode)
+                continue;
+            if (measure.key_fifths || child_count(attrs, "key") > 1)
+                return refuse("more than one key in a measure", "key");
+            if (cursor != sunny::core::Beat::zero())
+                return refuse("key change within a measure", "key");
+            measure.key_fifths = *fifths;
+            measure.key_mode = mode;
+            if (mode) {
+                if (const auto adjustment = mode_fifths_adjustment(*mode))
+                    measure.key_tonic = sunny::core::from_line_of_fifths(*fifths - *adjustment, 4);
+                measure.key_is_major = major_minor_family(*mode);
             }
-
-            // Harmony is a point event relative to the MusicXML cursor. The
-            // compact profile has one sequential cursor and rejects explicit
-            // backup/forward above, so this scan reconstructs exact local
-            // offsets without inventing a voice or staff assignment.
-            sunny::core::Beat harmony_cursor = sunny::core::Beat::zero();
-            for (auto child : measure_node.children()) {
-                const std::string_view name{child.name()};
-                if (name == "harmony") {
-                    if (!divisions) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    auto harmony = parse_harmony(child, harmony_cursor, *divisions);
-                    if (!harmony) return std::unexpected(harmony.error());
-                    measure.harmonies.push_back(std::move(*harmony));
-                } else if (name == "note") {
-                    if (!divisions) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    const auto units = parse_xml_int(child.child("duration"));
-                    if (!units || *units <= 0)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    if (!child.child("chord")) {
-                        const auto next = sunny::core::checked_add(
-                            harmony_cursor, mxml_duration_to_beat(*units, *divisions));
-                        if (!next) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                        harmony_cursor = *next;
-                    }
-                }
-            }
-
-            // Notes
-            for (auto note_node : measure_node.children("note")) {
-                MusicXmlNote note;
-
-                if (note_node.child("grace") || note_node.child("cue") ||
-                    note_node.child("unpitched") || note_node.child("staff"))
-                    return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-
-                // Rest
-                const bool has_rest = static_cast<bool>(note_node.child("rest"));
-                const bool has_pitch = static_cast<bool>(note_node.child("pitch"));
-                if (has_rest == has_pitch)
-                    return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                if (has_rest) {
-                    note.is_rest = true;
-                } else {
-                    // Pitch
-                    auto pitch_node = note_node.child("pitch");
-                    const auto step_text = trim_xml_token(pitch_node.child("step").text().get());
-                    const int letter =
-                        step_text.size() == 1 ? step_to_letter(step_text.front()) : -1;
-                    const auto octave = parse_xml_int(pitch_node.child("octave"));
-                    if (letter < 0 || !octave || *octave < 0 || *octave > 9)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-
-                    int alter = 0;
-                    auto alter_node = pitch_node.child("alter");
-                    if (alter_node) {
-                        const auto parsed_alter = parse_xml_int(alter_node);
-                        if (!parsed_alter ||
-                            *parsed_alter < std::numeric_limits<std::int8_t>::min() ||
-                            *parsed_alter > std::numeric_limits<std::int8_t>::max())
-                            return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                        alter = *parsed_alter;
-                    }
-
-                    note.pitch = sunny::core::SpelledPitch{static_cast<uint8_t>(letter),
-                                                           static_cast<int8_t>(alter),
-                                                           static_cast<int8_t>(*octave)};
-                }
-
-                // Chord flag
-                if (note_node.child("chord")) {
-                    note.is_chord = true;
-                }
-
-                // Voice
-                auto voice_node = note_node.child("voice");
-                if (voice_node) {
-                    const auto voice = parse_xml_int(voice_node);
-                    if (!voice || *voice < 1 || *voice > 256)
-                        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                    note.voice = *voice;
-                }
-
-                // Duration
-                auto dur_node = note_node.child("duration");
-                const auto units = parse_xml_int(dur_node);
-                if (!dur_node || !units || *units <= 0 || !divisions)
-                    return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-                note.duration = mxml_duration_to_beat(*units, *divisions);
-
-                if (note.is_chord &&
-                    (note.is_rest || measure.notes.empty() || measure.notes.back().is_rest ||
-                     measure.notes.back().voice != note.voice ||
-                     measure.notes.back().duration != note.duration))
-                    return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-
-                measure.notes.push_back(note);
-            }
-
-            part.measures.push_back(std::move(measure));
+        } else if (name == "time") {
+            if (child_count(attrs, "time") > 1 || child_count(child, "beats") != 1 ||
+                child_count(child, "beat-type") != 1 || child.child("senza-misura") ||
+                child.child("interchangeable"))
+                return refuse("unsupported time signature", "time");
+            const auto beats = parse_xml_int(child.child("beats"));
+            const auto beat_type = parse_xml_int(child.child("beat-type"));
+            if (!beats || !beat_type || *beats <= 0 || *beat_type <= 0)
+                return refuse("unsupported time signature", "time");
+            const std::pair signature{*beats, *beat_type};
+            if (measure.time_signature == signature) continue;
+            if (measure.time_signature)
+                return refuse("more than one time signature in a measure", "time");
+            if (cursor != sunny::core::Beat::zero())
+                return refuse("time change within a measure", "time");
+            measure.time_signature = signature;
+        } else if (name == "transpose") {
+            const auto semitones = parse_transpose(child);
+            if (!semitones) return refuse("unsupported transposition", "transpose");
+            // One transposition holds for a whole part, so it must precede the part's music.
+            const bool before_music =
+                part.measures.empty() && measure.notes.empty() && measure.harmonies.empty();
+            const bool changes =
+                transposition_ ? *transposition_ != *semitones : *semitones != 0 && !before_music;
+            if (changes) return refuse("transposition change within a part", "transpose");
+            transposition_ = *semitones;
+        } else if (name == "for-part") {
+            return refuse("concert score with per-part transposition", "for-part");
+        } else {
+            skip(std::string{name});
         }
+    }
+    return {};
+}
 
-        if (part.measures.empty()) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
-        score.parts.push_back(std::move(part));
+sunny::core::VoidResult
+Reader::read_note(pugi::xml_node node, MusicXmlMeasure& measure, sunny::core::Beat& cursor) {
+    MusicXmlNote note;
+    note.grace = static_cast<bool>(node.child("grace"));
+    note.cue = static_cast<bool>(node.child("cue"));
+    note.visible = std::string_view{node.attribute("print-object").value()} != "no";
+    note.is_chord = static_cast<bool>(node.child("chord"));
+
+    if (node.child("unpitched")) return refuse("unpitched note", "unpitched");
+    const bool has_rest = static_cast<bool>(node.child("rest"));
+    const auto pitch_node = node.child("pitch");
+    if (has_rest == static_cast<bool>(pitch_node))
+        return refuse("note needs exactly one of pitch and rest", "note");
+    if (has_rest) {
+        note.is_rest = true;
+    } else {
+        const auto step_text = trim_xml_token(pitch_node.child("step").text().get());
+        const int letter = step_text.size() == 1 ? step_to_letter(step_text.front()) : -1;
+        const auto octave = parse_xml_int(pitch_node.child("octave"));
+        if (letter < 0 || !octave || *octave < 0 || *octave > 9)
+            return refuse("invalid step or octave", "pitch");
+        int alter = 0;
+        if (const auto alter_node = pitch_node.child("alter")) {
+            const auto parsed = parse_xml_int(alter_node);
+            if (!parsed || *parsed < std::numeric_limits<std::int8_t>::min() ||
+                *parsed > std::numeric_limits<std::int8_t>::max())
+                return refuse("non-integer or out-of-range alteration", "alter");
+            alter = *parsed;
+        }
+        note.pitch = sunny::core::SpelledPitch{
+            static_cast<uint8_t>(letter), static_cast<int8_t>(alter), static_cast<int8_t>(*octave)};
     }
 
-    if (score.parts.size() != declared_part_ids.size())
-        return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+    if (const auto voice_node = node.child("voice")) {
+        const auto voice = parse_xml_int(voice_node);
+        if (!voice || *voice < 1 || *voice > 256)
+            return refuse("voice is not a number from 1 to 256", "voice");
+        note.voice = *voice;
+    }
+    if (const auto staff_node = node.child("staff")) {
+        const auto staff = parse_xml_int(staff_node);
+        if (!staff || *staff < 1 || *staff > 255) return refuse("invalid staff", "staff");
+        note.staff = *staff;
+    }
+    for (auto tie : node.children("tie")) {
+        const std::string_view type{tie.attribute("type").value()};
+        if (type == "start") note.tie_start = true;
+        if (type == "stop") note.tie_stop = true;
+    }
+    if (const auto modification = node.child("time-modification")) {
+        const auto actual = parse_xml_int(modification.child("actual-notes"));
+        const auto normal = parse_xml_int(modification.child("normal-notes"));
+        if (!actual || !normal || *actual < 1 || *actual > 255 || *normal < 1 || *normal > 255)
+            return refuse("invalid time-modification", "time-modification");
+        note.time_modification = {*actual, *normal};
+    }
+    read_marks(node, note);
 
-    return score;
+    // A grace note has no duration and does not move the cursor.
+    if (!note.grace) {
+        const auto duration = read_duration(node);
+        if (!duration) return std::unexpected(duration.error());
+        note.duration = *duration;
+    }
+    if (note.is_chord) {
+        const auto* previous = measure.notes.empty() ? nullptr : &measure.notes.back();
+        if (note.is_rest || !previous || previous->is_rest || previous->voice != note.voice ||
+            previous->grace != note.grace)
+            return refuse("chord member does not follow a note of its voice", "chord");
+        if (previous->duration != note.duration)
+            return refuse("chord members of unequal duration", "chord");
+        note.onset = previous->onset;
+    } else {
+        note.onset = cursor;
+        const auto next = sunny::core::checked_add(cursor, note.duration);
+        if (!next) return refuse("measure position overflows", "note");
+        cursor = *next;
+    }
+    measure.notes.push_back(std::move(note));
+    return {};
+}
+
+/// Read the marks on a note that the Score import carries, and count the
+/// others. Ties and tuplet numbers are read above; type, dot, accidental, stem
+/// and beam only draw what the pitch and duration already state.
+void Reader::read_marks(pugi::xml_node node, MusicXmlNote& note) {
+    for (auto lyric : node.children("lyric")) {
+        MusicXmlLyric read;
+        read.number = trim_xml_token(lyric.attribute("number").value());
+        int texts = 0;
+        for (auto text : lyric.children("text")) {
+            if (texts++ > 0) read.text += ' ';
+            read.text += text.text().get();
+        }
+        // A lyric without text only continues or ends an extender line.
+        if (texts == 0) {
+            if (!lyric.child("extend")) skip("lyric without text");
+            continue;
+        }
+        read.elision = texts > 1;
+        read.syllabic = trim_xml_token(lyric.child("syllabic").text().get());
+        const std::string_view extend{lyric.child("extend").attribute("type").value()};
+        read.extend = lyric.child("extend") && (extend.empty() || extend == "start");
+        note.lyrics.push_back(std::move(read));
+    }
+    if (node.child("notehead")) skip("notehead");
+    if (const auto dynamics = node.attribute("dynamics")) note.sound_dynamics = dynamics.value();
+    for (auto notations : node.children("notations"))
+        for (auto mark : notations.children()) {
+            const std::string_view name{mark.name()};
+            const std::string_view type{mark.attribute("type").value()};
+            if (name == "tuplet") continue;
+            if (name == "tied") {
+                if (type == "let-ring") note.let_ring = true;
+            } else if (name == "slur" && (type == "start" || type == "stop")) {
+                const auto number = parse_xml_int(mark.attribute("number").value());
+                note.slurs.push_back({number.value_or(1), type == "start"});
+            } else if (name == "slur") {
+                // A continuation only shapes the printed curve.
+            } else if (name == "dynamics") {
+                for (auto item : mark.children()) {
+                    const std::string_view item_name{item.name()};
+                    note.dynamics.push_back(item_name == "other-dynamics"
+                                                ? "other:" + std::string{item.text().get()}
+                                                : std::string{item_name});
+                }
+            } else if (name == "articulations" || name == "ornaments" || name == "technical") {
+                for (auto item : mark.children())
+                    skip("notation " + std::string{item.name()});
+            } else {
+                skip("notation " + std::string{name});
+            }
+        }
+}
+
+sunny::core::VoidResult
+Reader::read_direction(pugi::xml_node node, MusicXmlMeasure& measure, sunny::core::Beat cursor) {
+    using Kind = MusicXmlDirection::Kind;
+    MusicXmlDirection point;
+    point.offset = cursor;
+    if (const auto offset = node.child("offset")) {
+        if (!divisions_) return refuse("offset before divisions", "offset");
+        const auto units = parse_xml_int(offset);
+        std::optional<sunny::core::Beat> moved;
+        if (units)
+            if (const auto sum =
+                    sunny::core::checked_add(cursor, mxml_duration_to_beat(*units, *divisions_)))
+                moved = *sum;
+        // An offset only says where the mark is printed or heard from: one that
+        // cannot be used leaves the mark at the cursor, and is counted.
+        if (moved && *moved >= sunny::core::Beat::zero())
+            point.offset = *moved;
+        else
+            skip("direction offset");
+    }
+    if (const auto staff = node.child("staff")) {
+        const auto value = parse_xml_int(staff);
+        if (value && *value >= 1 && *value <= 255) point.staff = *value;
+    }
+    if (const auto voice = node.child("voice")) {
+        const auto value = parse_xml_int(voice);
+        if (value && *value >= 1 && *value <= 256) point.voice = *value;
+    }
+    const auto add = [&](Kind kind, std::string value) {
+        auto direction = point;
+        direction.kind = kind;
+        direction.value = std::move(value);
+        measure.directions.push_back(std::move(direction));
+    };
+    for (auto type : node.children("direction-type"))
+        for (auto mark : type.children()) {
+            const std::string_view name{mark.name()};
+            if (name == "dynamics") {
+                for (auto item : mark.children()) {
+                    const std::string_view item_name{item.name()};
+                    add(Kind::Dynamic,
+                        item_name == "other-dynamics" ? "other:" + std::string{item.text().get()}
+                                                      : std::string{item_name});
+                }
+            } else if (name == "words") {
+                add(Kind::Words, mark.text().get());
+            } else if (name == "rehearsal") {
+                add(Kind::Rehearsal, mark.text().get());
+            } else if (name == "wedge") {
+                const std::string_view wedge{mark.attribute("type").value()};
+                point.number = parse_xml_int(mark.attribute("number").value()).value_or(1);
+                if (wedge == "crescendo")
+                    add(Kind::Crescendo, {});
+                else if (wedge == "diminuendo")
+                    add(Kind::Diminuendo, {});
+                else if (wedge == "stop")
+                    add(Kind::WedgeStop, {});
+                else
+                    skip("direction wedge " + std::string{wedge});
+                point.number = 1;
+            } else if (name == "metronome" && mark.child("beat-unit") && mark.child("per-minute") &&
+                       child_count(mark, "beat-unit") == 1) {
+                point.unit = trim_xml_token(mark.child("beat-unit").text().get());
+                point.dots = static_cast<int>(child_count(mark, "beat-unit-dot"));
+                add(Kind::Metronome, mark.child("per-minute").text().get());
+                point.unit.clear();
+                point.dots = 0;
+            } else {
+                skip("direction " + std::string{name});
+            }
+        }
+    for (auto sound : node.children("sound"))
+        read_sound(sound, point, measure);
+    return {};
+}
+
+void Reader::read_sound(pugi::xml_node node, MusicXmlDirection point, MusicXmlMeasure& measure) {
+    using Kind = MusicXmlDirection::Kind;
+    for (auto attribute : node.attributes()) {
+        const std::string_view name{attribute.name()};
+        if (name != "tempo" && name != "dynamics") {
+            skip("sound " + std::string{name});
+            continue;
+        }
+        point.kind = name == "tempo" ? Kind::Tempo : Kind::SoundDynamics;
+        point.value = attribute.value();
+        measure.directions.push_back(point);
+    }
+    for (auto child : node.children())
+        skip("sound " + std::string{child.name()});
+}
+
+void Reader::read_barline(pugi::xml_node node, MusicXmlMeasure& measure, sunny::core::Beat cursor) {
+    const std::string_view location{node.attribute("location").value()};
+    for (auto mark : node.children()) {
+        const std::string_view name{mark.name()};
+        const std::string_view direction{mark.attribute("direction").value()};
+        if (name == "bar-style" && trim_xml_token(mark.text().get()) == "regular") continue;
+        const bool forward = direction == "forward" && location == "left";
+        const bool backward = direction == "backward" && location != "left" && location != "middle";
+        if (name == "repeat" && (forward || backward) && !mark.attribute("times")) {
+            MusicXmlDirection point;
+            point.kind = forward ? MusicXmlDirection::Kind::RepeatForward
+                                 : MusicXmlDirection::Kind::RepeatBackward;
+            point.offset = cursor;
+            measure.directions.push_back(std::move(point));
+        } else {
+            skip("barline " + std::string{name});
+        }
+    }
+}
+
+} // anonymous namespace
+
+sunny::core::Result<MusicXmlScore> parse_musicxml(std::string_view xml,
+                                                  MusicXmlDiagnostic* diagnostic) {
+    return Reader{diagnostic}.read(xml);
 }
 
 // =============================================================================
@@ -624,7 +1020,8 @@ sunny::core::Result<std::string> write_musicxml(const MusicXmlScore& score) {
 
     std::set<std::string> part_ids;
     for (const auto& part : score.parts) {
-        if (part.id.empty() || part.measures.empty() || !part_ids.insert(part.id).second)
+        if (part.id.empty() || part.measures.empty() || !part_ids.insert(part.id).second ||
+            part.staves != 1 || part.transposition != 0 || !is_sequential(part))
             return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
     }
 
@@ -664,14 +1061,18 @@ sunny::core::Result<std::string> write_musicxml(const MusicXmlScore& score) {
 
         for (const auto& measure : part.measures) {
             auto m = part_node.append_child("measure");
-            m.append_attribute("number") = measure.number;
+            if (measure.label.empty())
+                m.append_attribute("number") = measure.number;
+            else
+                m.append_attribute("number") = measure.label.c_str();
 
             // Attributes (if this measure has key, time, or is first)
             const bool has_key = measure.key_fifths.has_value() || measure.key_tonic.has_value();
             if (!has_key && (measure.key_mode.has_value() || measure.key_is_major.has_value()))
                 return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
 
-            bool need_attrs = measure.time_signature.has_value() || has_key || measure.number == 1;
+            bool need_attrs =
+                measure.time_signature.has_value() || has_key || &measure == &part.measures.front();
             if (need_attrs) {
                 auto attrs = m.append_child("attributes");
                 attrs.append_child("divisions").text().set(divisions);
@@ -832,8 +1233,8 @@ musicxml_to_note_events(const MusicXmlScore& score) {
 
 sunny::core::Result<MusicXmlScore>
 note_events_to_musicxml(std::span<const sunny::core::NoteEvent> events, int key_lof) {
-    // from_line_of_fifths and default_spelling store accidentals in int8_t and
-    // search six fifth-steps around the key centre.
+    // from_line_of_fifths and spell_midi store accidentals in int8_t, and a spelling lies up to
+    // six fifths from the key centre.
     if (key_lof < -891 || key_lof > 888)
         return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
 
@@ -870,10 +1271,9 @@ note_events_to_musicxml(std::span<const sunny::core::NoteEvent> events, int key_
             if (ev.muted || !group_is_pitched || ev.duration != *group_duration)
                 return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
 
-            const auto octave = static_cast<std::int8_t>(ev.pitch / 12 - 1);
-            const auto pitch_class = sunny::core::pitch_class(ev.pitch);
-            const auto spelling = sunny::core::default_spelling(pitch_class, key_lof, octave);
-            measure.notes.push_back({spelling, ev.duration, false, true, 1});
+            const auto spelling = sunny::core::spell_midi(ev.pitch, key_lof);
+            if (!spelling) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+            measure.notes.push_back({*spelling, ev.duration, false, true, 1});
             continue;
         }
 
@@ -890,9 +1290,9 @@ note_events_to_musicxml(std::span<const sunny::core::NoteEvent> events, int key_
         note.is_chord = false;
         note.voice = 1;
         if (!ev.muted) {
-            const auto octave = static_cast<std::int8_t>(ev.pitch / 12 - 1);
-            const auto pitch_class = sunny::core::pitch_class(ev.pitch);
-            note.pitch = sunny::core::default_spelling(pitch_class, key_lof, octave);
+            const auto spelling = sunny::core::spell_midi(ev.pitch, key_lof);
+            if (!spelling) return std::unexpected(sunny::core::ErrorCode::InvalidMusicXml);
+            note.pitch = *spelling;
         }
         measure.notes.push_back(note);
 

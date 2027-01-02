@@ -271,3 +271,18 @@ TEST_CASE("ly_fragment rejects non-default release velocity",
     REQUIRE_FALSE(fragment.has_value());
     CHECK(fragment.error() == ErrorCode::TargetValueUnrepresentable);
 }
+
+TEST_CASE("ly_pitch names every accidental LilyPond has and no other", "[lilypond][format]") {
+    // Notation Reference 1.1.1: Dutch names run from double flat to double sharp.
+    CHECK(ly_pitch({6, -2, 3}) == std::string{"beses"});
+    CHECK(ly_pitch({3, 2, 3}) == std::string{"fisis"});
+    CHECK_FALSE(ly_pitch({6, -3, 3}).has_value());
+    CHECK_FALSE(ly_pitch({3, 3, 3}).has_value());
+}
+
+TEST_CASE("ly_fragment writes a respelled note in the octave where it sounds",
+          "[lilypond][format]") {
+    // c = C3, so MIDI 59 as Cb4 is ces' and MIDI 60 as B#3 is bis.
+    CHECK(ly_fragment(std::array{NoteEvent{59, Beat::zero(), Beat{1, 4}, 80}}, -6) == "ces'4");
+    CHECK(ly_fragment(std::array{NoteEvent{60, Beat::zero(), Beat{1, 4}, 80}}, 7) == "bis4");
+}

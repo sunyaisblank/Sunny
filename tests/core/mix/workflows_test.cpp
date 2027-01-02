@@ -13,6 +13,10 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <limits>
+#include <set>
+#include <string>
+#include <sunny/core/mix/serialization.hpp>
 #include <sunny/core/mix/validation.hpp>
 #include <sunny/core/mix/workflows.hpp>
 
@@ -316,7 +320,7 @@ TEST_CASE("add_aux_effect appends to aux effect chain", "[mix-ir][workflow]") {
 
 TEST_CASE("add_master_effect appends to master chain", "[mix-ir][workflow]") {
     auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}});
-    add_master_effect(graph, {MixEffectId{1}, MixLimiter{}, true});
+    REQUIRE(add_master_effect(graph, {MixEffectId{1}, MixLimiter{}, true}));
     CHECK(graph.master_bus.insert_chain.effects.size() == 1);
 }
 
@@ -335,6 +339,122 @@ TEST_CASE("Mix effect scalar paths are total over materialised parameters",
     }
     CHECK_FALSE(get_mix_effect_parameter(effect, "bands[1].frequency").has_value());
     CHECK_FALSE(get_mix_effect_parameter(effect, "bands[0].dynamic.missing").has_value());
+}
+
+TEST_CASE("Mix effect scalar paths list exactly the active fields of every effect",
+          "[mix-ir][workflow][device-parameter]") {
+    using Paths = std::set<std::string>;
+    const auto check = [](const MixEffectParameters& parameters, const Paths& expected) {
+        const MixEffect effect{MixEffectId{1}, parameters, true};
+        const auto paths = mix_effect_parameter_paths(effect);
+        CAPTURE(parameters.index());
+        CHECK(Paths(paths.begin(), paths.end()) == expected);
+        CHECK(paths.size() == expected.size());
+        for (const auto& path : paths) {
+            INFO(path);
+            CHECK(get_mix_effect_parameter(effect, path).has_value());
+        }
+    };
+    const Paths compressor{"threshold",
+                           "ratio",
+                           "attack",
+                           "release",
+                           "knee",
+                           "makeup_gain",
+                           "detection",
+                           "topology",
+                           "sidechain.source",
+                           "stereo_link"};
+    const Paths gate{
+        "threshold", "ratio", "attack", "hold", "release", "range", "sidechain.source"};
+    const auto within = [](const std::string& prefix, const Paths& paths) {
+        Paths result;
+        for (const auto& path : paths)
+            result.insert(prefix + path);
+        return result;
+    };
+
+    MixEQ eq;
+    eq.bands.push_back({1200.0f, -2.0f, 1.5f, MixEQBandType::Peak, std::nullopt});
+    check(eq,
+          {"linear_phase",
+           "auto_gain",
+           "bands[0].frequency",
+           "bands[0].gain",
+           "bands[0].q",
+           "bands[0].band_type"});
+
+    check(MixCompressor{}, compressor);
+    MixCompressor filtered;
+    filtered.sidechain.filter = SidechainFilter{MixEQBandType::LowCut, 200.0f, 1.0f};
+    auto with_filter = compressor;
+    with_filter.insert(
+        {"sidechain.filter.filter_type", "sidechain.filter.frequency", "sidechain.filter.q"});
+    check(filtered, with_filter);
+    check(MixGate{}, gate);
+    check(MixLimiter{}, {"ceiling", "release", "lookahead", "algorithm"});
+
+    MixMultibandDynamics multiband;
+    multiband.crossover_frequencies = {400.0f};
+    multiband.bands.resize(2);
+    multiband.bands[0].compressor = MixCompressor{};
+    multiband.bands[1].expander = MixGate{};
+    Paths bands{"crossover_slope",
+                "crossover_frequencies[0]",
+                "bands[0].gain",
+                "bands[0].solo",
+                "bands[1].gain",
+                "bands[1].solo"};
+    bands.merge(within("bands[0].compressor.", compressor));
+    bands.merge(within("bands[1].expander.", gate));
+    check(multiband, bands);
+
+    MixSaturation saturation;
+    const Paths common{"algorithm.type", "drive", "mix", "output_level"};
+    saturation.algorithm.type = SaturationTypeTag::Soft;
+    check(saturation, common);
+    saturation.algorithm.type = SaturationTypeTag::Tape;
+    auto tape = common;
+    tape.insert({"algorithm.tape_speed", "algorithm.tape_bias"});
+    check(saturation, tape);
+    saturation.algorithm.type = SaturationTypeTag::Console;
+    auto console = common;
+    console.insert("algorithm.console_type");
+    check(saturation, console);
+
+    MixStereoProcessor stereo;
+    check(stereo, {"width", "mid_side_balance"});
+    stereo.mono_below = 120.0f;
+    check(stereo, {"width", "mid_side_balance", "mono_below"});
+
+    Paths delay{"tempo_synced",
+                "delay_ms",
+                "feedback",
+                "stereo_mode",
+                "stereo_offset",
+                "low_cut_hz",
+                "high_cut_hz",
+                "modulation_rate",
+                "modulation_depth",
+                "mix"};
+    check(MixDelay{}, delay);
+
+    MixReverb reverb;
+    Paths room{"algorithm",
+               "decay_time",
+               "pre_delay",
+               "damping",
+               "diffusion",
+               "size",
+               "early_reflections_level",
+               "low_cut_hz",
+               "high_cut_hz",
+               "mix"};
+    reverb.algorithm = MixReverbAlgorithm::Hall;
+    check(reverb, room);
+    reverb.algorithm = MixReverbAlgorithm::Shimmer;
+    room.insert("shimmer_pitch");
+    check(reverb, room);
 }
 
 TEST_CASE("Mix effect path inventory distinguishes non-parameter target residuals",
@@ -403,6 +523,35 @@ TEST_CASE("set_channel_level updates fader", "[mix-ir][workflow]") {
     auto result = set_channel_level(graph, graph.channels[0].id, -6.0f);
     REQUIRE(result.has_value());
     CHECK(graph.channels[0].fader.level_db == Catch::Approx(-6.0f));
+}
+
+TEST_CASE("set_channel_flags edits only selected authored booleans atomically",
+          "[mix-ir][workflow][channel-flags]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}, PartId{2}});
+    graph.channels[0].solo = true;
+    graph.channels[0].fader.level_db = -6.0f;
+    graph.channels[0].input_trim = -7.5f;
+    const auto original = mix_to_json(graph);
+    REQUIRE(set_channel_flags(graph, graph.channels[0].id, true));
+    auto expected = original;
+    expected["channels"][0]["mute"] = true;
+    CHECK(mix_to_json(graph) == expected);
+    REQUIRE(set_channel_flags(graph, graph.channels[0].id, false, false));
+    expected["channels"][0]["mute"] = false;
+    expected["channels"][0]["solo"] = false;
+    CHECK(mix_to_json(graph) == expected);
+    REQUIRE(set_channel_flags(graph, graph.channels[1].id, std::nullopt, true));
+    expected["channels"][1]["solo"] = true;
+    CHECK(mix_to_json(graph) == expected);
+    const auto before_failure = mix_to_json(graph);
+    auto missing = set_channel_flags(graph, ChannelStripId{900}, true, true);
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error() == ErrorCode::MixNotFound);
+    CHECK(mix_to_json(graph) == before_failure);
+    auto empty = set_channel_flags(graph, graph.channels[0].id);
+    REQUIRE_FALSE(empty);
+    CHECK(empty.error() == ErrorCode::MixInvalidParameter);
+    CHECK(mix_to_json(graph) == before_failure);
 }
 
 TEST_CASE("set_channel_relative_level sets relative fader", "[mix-ir][workflow]") {
@@ -497,6 +646,23 @@ TEST_CASE("relative fader mutation rejects cycles and missing references transac
     CHECK_FALSE(graph.channels[1].fader.relative_level.has_value());
 }
 
+TEST_CASE("relative faders may reach the +12 dB ceiling but not pass it",
+          "[mix-ir][workflow][relative-level]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}, PartId{2}});
+    REQUIRE(set_channel_level(graph, graph.channels[1].id, 8.0f).has_value());
+    RelativeLevel relative;
+    relative.reference.type = LevelReferenceType::Channel;
+    relative.reference.channel_id = graph.channels[1].id;
+    relative.offset_db = 4.0f;
+    REQUIRE(set_channel_relative_level(graph, graph.channels[0].id, relative).has_value());
+    const auto at_ceiling = resolve_relative_levels(graph);
+    REQUIRE(at_ceiling.has_value());
+    CHECK(at_ceiling->levels[0].resolved_level_db == 12.0f);
+    relative.offset_db = 4.5f;
+    CHECK_FALSE(set_channel_relative_level(graph, graph.channels[0].id, relative).has_value());
+    CHECK(graph.channels[0].fader.relative_level->offset_db == 4.0f);
+}
+
 TEST_CASE("absolute channel level clears relative intent and enforces the fader ceiling",
           "[mix-ir][workflow][relative-level]") {
     auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}, PartId{2}});
@@ -551,6 +717,17 @@ TEST_CASE("set_channel_spatial validates bounds", "[mix-ir][workflow]") {
     SpatialPosition invalid_depth;
     invalid_depth.depth = -0.1f;
     CHECK_FALSE(set_channel_spatial(graph, graph.channels[0].id, invalid_depth).has_value());
+
+    SpatialPosition invalid_width;
+    invalid_width.width = 1.5f;
+    CHECK_FALSE(set_channel_spatial(graph, graph.channels[0].id, invalid_width).has_value());
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    SpatialPosition undefined;
+    undefined.elevation = nan;
+    CHECK_FALSE(set_channel_spatial(graph, graph.channels[0].id, undefined).has_value());
+    CHECK_FALSE(set_channel_pan(graph, graph.channels[0].id, nan).has_value());
+    CHECK(graph.channels[0].spatial.pan == -0.5f);
 }
 
 TEST_CASE("set_channel_pan validates range", "[mix-ir][workflow]") {
@@ -661,7 +838,7 @@ TEST_CASE("Mix automation targets resolve every structural path family of spec 9
                 .has_value());
     MixLimiter limiter;
     limiter.ceiling = -1.0f;
-    add_master_effect(graph, {MixEffectId{2}, limiter, true});
+    REQUIRE(add_master_effect(graph, {MixEffectId{2}, limiter, true}));
 
     const auto read = [&](const std::string& path) {
         return get_mix_automation_target(graph, path);
@@ -670,6 +847,12 @@ TEST_CASE("Mix automation targets resolve every structural path family of spec 9
     CHECK(read("channels[7].fader.level_db") == -3.0f);
     CHECK(read("channels[7].sends[30].level_db") == -9.0f);
     CHECK(read("channels[7].spatial.pan") == 0.0f);
+    graph.channels[0].spatial.depth = 0.25f;
+    graph.channels[0].spatial.elevation = 0.5f;
+    graph.channels[0].spatial.width = 0.75f;
+    CHECK(read("channels[7].spatial.depth") == 0.25f);
+    CHECK(read("channels[7].spatial.elevation") == 0.5f);
+    CHECK(read("channels[7].spatial.width") == 0.75f);
     CHECK(read("channels[7].insert_chain.effects[0].parameters.threshold") == -18.0f);
     CHECK(read("group_buses[20].fader.level_db") == 0.0f);
     CHECK(read("master_bus.fader.level_db") == 0.0f);
@@ -833,8 +1016,8 @@ TEST_CASE("apply_seating_template seats channels by section, not by position",
                                    {{graph.channels[0].id, OrchestralSection::Cello},
                                     {graph.channels[1].id, OrchestralSection::ViolinII}})
                 .has_value());
-    CHECK(graph.channels[0].spatial.pan < 0.0f);
-    CHECK(graph.channels[1].spatial.pan >= 0.2f);
+    CHECK(graph.channels[0].spatial.pan == Catch::Approx(-0.6f));
+    CHECK(graph.channels[1].spatial.pan == Catch::Approx(0.4f));
     CHECK(graph.channels[2].spatial.pan == 0.9f);
 }
 
@@ -864,4 +1047,130 @@ TEST_CASE("validate returns diagnostics", "[mix-ir][workflow]") {
     auto diags = validate(graph);
     // Should at least get X4 (no insert) and I1 (no intent)
     CHECK(diags.size() >= 2);
+}
+
+TEST_CASE("Mix effect mutations refuse invalid parameters at every owner atomically",
+          "[mix-ir][workflow][authoring]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{17}});
+    REQUIRE(create_group_bus(graph, GroupBusId{7}, "Group", {}));
+    REQUIRE(create_aux_bus(graph, AuxBusId{8}, "Aux"));
+    const auto before = mix_to_json(graph);
+    MixCompressor invalid;
+    invalid.ratio = 0.25f;
+    invalid.attack = -10.0f;
+    CHECK_FALSE(add_channel_effect(graph, ChannelStripId{1}, {MixEffectId{5}, invalid, true}));
+    CHECK(mix_to_json(graph) == before);
+    CHECK_FALSE(add_bus_effect(graph, GroupBusId{7}, {MixEffectId{5}, invalid, true}));
+    CHECK(mix_to_json(graph) == before);
+    CHECK_FALSE(add_aux_effect(graph, AuxBusId{8}, {MixEffectId{5}, invalid, true}));
+    CHECK(mix_to_json(graph) == before);
+    CHECK_FALSE(add_master_effect(graph, {MixEffectId{5}, invalid, true}));
+    CHECK(mix_to_json(graph) == before);
+    MixCompressor boundary;
+    boundary.ratio = 1.0f;
+    boundary.attack = 0.0f;
+    REQUIRE(add_channel_effect(graph, ChannelStripId{1}, {MixEffectId{5}, boundary, true}));
+    const auto accepted = mix_to_json(graph);
+    CHECK_FALSE(add_master_effect(graph, {MixEffectId{5}, MixLimiter{}, true}));
+    CHECK_FALSE(replace_mix_effect(graph, MixEffectId{5}, invalid, true));
+    CHECK(mix_to_json(graph) == accepted);
+}
+
+TEST_CASE(
+    "Mix effect order preserves lane identity and removal requires explicit reference cleanup",
+    "[mix-ir][workflow][authoring]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{17}});
+    REQUIRE(add_channel_effect(graph, ChannelStripId{1}, {MixEffectId{5}, MixCompressor{}, true}));
+    REQUIRE(add_channel_effect(graph, ChannelStripId{1}, {MixEffectId{9}, MixCompressor{}, true}));
+    REQUIRE(add_automation(graph,
+                           {"channels[17].insert_chain.effects[0].parameters.threshold",
+                            {{SCORE_START, -10.0f}},
+                            InterpolationMode::Linear,
+                            std::nullopt}));
+    const auto before = mix_to_json(graph);
+    // Effect 9 would take the removed effect's position and wrongly inherit its lane.
+    CHECK_FALSE(remove_mix_effect(graph, MixEffectId{5}));
+    CHECK(mix_to_json(graph) == before);
+    CHECK_FALSE(
+        reorder_mix_effects(graph, "channels[17].insert_chain", {MixEffectId{5}, MixEffectId{5}}));
+    CHECK(mix_to_json(graph) == before);
+    REQUIRE(
+        reorder_mix_effects(graph, "channels[17].insert_chain", {MixEffectId{9}, MixEffectId{5}}));
+    CHECK(graph.automation[0].target ==
+          "channels[17].insert_chain.effects[1].parameters.threshold");
+    const auto reordered = mix_to_json(graph);
+    CHECK_FALSE(remove_mix_effect(graph, MixEffectId{5}));
+    CHECK(mix_to_json(graph) == reordered);
+    REQUIRE(remove_mix_effect(graph, MixEffectId{9}));
+    CHECK(graph.automation[0].target ==
+          "channels[17].insert_chain.effects[0].parameters.threshold");
+    REQUIRE(remove_mix_automation(graph, 0));
+    REQUIRE(remove_mix_effect(graph, MixEffectId{5}));
+    CHECK(graph.channels[0].insert_chain.effects.empty());
+}
+
+TEST_CASE("Every admitted Mix effect variant rejects an independent invalid domain fixture",
+          "[mix-ir][workflow][authoring]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{1}});
+    const auto before = mix_to_json(graph);
+    std::vector<MixEffectParameters> invalid;
+    MixEQ eq;
+    eq.bands = {MixEQBand{}};
+    eq.bands[0].q = 0.0f;
+    invalid.emplace_back(eq);
+    MixCompressor compressor;
+    compressor.ratio = 0.25f;
+    invalid.emplace_back(compressor);
+    MixGate gate;
+    gate.hold = -1.0f;
+    invalid.emplace_back(gate);
+    MixLimiter limiter;
+    limiter.lookahead = -1.0f;
+    invalid.emplace_back(limiter);
+    MixMultibandDynamics multiband;
+    multiband.crossover_frequencies = {1000.0f, 500.0f};
+    multiband.bands.resize(3);
+    invalid.emplace_back(multiband);
+    MixSaturation saturation;
+    saturation.mix = 1.01f;
+    invalid.emplace_back(saturation);
+    MixStereoProcessor stereo;
+    stereo.width = -0.1f;
+    invalid.emplace_back(stereo);
+    MixDelay delay;
+    delay.delay_ms = 0.0f;
+    invalid.emplace_back(delay);
+    MixReverb reverb;
+    reverb.pre_delay = -1.0f;
+    invalid.emplace_back(reverb);
+    limiter = MixLimiter{};
+    limiter.algorithm = static_cast<LimiterAlgorithm>(255);
+    invalid.emplace_back(limiter);
+    for (const auto& parameters : invalid) {
+        CAPTURE(parameters.index());
+        CHECK_FALSE(add_master_effect(graph, {MixEffectId{1}, parameters, true}));
+        CHECK(mix_to_json(graph) == before);
+    }
+}
+
+TEST_CASE("Mix replacement cannot silently discard automation and retained mapping semantics",
+          "[mix-ir][workflow][authoring]") {
+    auto graph = create_mix_graph(MixGraphId{1}, {PartId{17}});
+    REQUIRE(add_channel_effect(graph, ChannelStripId{1}, {MixEffectId{5}, MixCompressor{}, true}));
+    REQUIRE(add_automation(graph,
+                           {"channels[17].insert_chain.effects[0].parameters.threshold",
+                            {{SCORE_START, -10.0f}},
+                            InterpolationMode::Linear,
+                            std::nullopt}));
+    MixDeviceParameter mapping;
+    mapping.parameter_name = "Threshold";
+    mapping.source_min = -100.0f;
+    mapping.source_max = 0.0f;
+    REQUIRE(map_mix_effect_parameter(graph, MixEffectId{5}, "threshold", mapping));
+    const auto before = mix_to_json(graph);
+    CHECK_FALSE(replace_mix_effect(graph, MixEffectId{5}, MixReverb{}, true));
+    CHECK(mix_to_json(graph) == before);
+    REQUIRE(remove_mix_automation(graph, 0));
+    REQUIRE(remove_mix_parameter_mapping(graph, MixEffectId{5}, "threshold"));
+    REQUIRE(replace_mix_effect(graph, MixEffectId{5}, MixReverb{}, true));
 }

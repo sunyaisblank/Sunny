@@ -671,6 +671,23 @@ sunny::core::Result<MidiFile> compiled_midi_to_file(const sunny::core::CompiledM
         if (!added) return std::unexpected(added.error());
     }
 
+    // The track lasts to the Score end, or to a later event such as a lengthened note.
+    auto end_tick = checked_tick(compiled.end_tick);
+    if (!end_tick) return std::unexpected(end_tick.error());
+    for (const auto& tempo : file.tempos)
+        end_tick = std::max(*end_tick, tempo.tick);
+    for (const auto& signature : file.time_signatures)
+        end_tick = std::max(*end_tick, signature.tick);
+    for (const auto& signature : file.key_signatures)
+        end_tick = std::max(*end_tick, signature.tick);
+    for (const auto& program : file.program_changes)
+        end_tick = std::max(*end_tick, program.tick);
+    for (const auto& cc : file.control_changes)
+        end_tick = std::max(*end_tick, cc.tick);
+    for (const auto& note : file.notes)
+        end_tick = std::max(*end_tick, note.tick + note.duration_ticks);
+    file.track_end_ticks = {*end_tick};
+
     return file;
 }
 

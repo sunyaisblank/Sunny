@@ -168,43 +168,25 @@ SectionalForm classify_form(std::span<const std::string> section_labels) {
     }
     if (has_expo && has_dev && has_recap) return SectionalForm::Sonata;
 
-    // Count how many times the first section's base appears
-    int first_count = 0;
+    // Collapse repeats and variants of one section, so that A A' B B' reads as A B
+    std::vector<std::string> sections;
     for (const auto& label : section_labels) {
-        if (is_variant_of(std::string(label), first_base)) ++first_count;
+        auto base = base_label(std::string(label));
+        if (sections.empty() || sections.back() != base) sections.push_back(std::move(base));
     }
-
-    // Rondo: first section appears 3+ times, alternating with contrasting sections
-    if (first_count >= 3) return SectionalForm::Rondo;
 
     // A B → Binary
-    if (n == 2) return SectionalForm::Binary;
+    if (sections.size() == 2) return SectionalForm::Binary;
 
-    // A B A → Ternary or Rounded Binary
-    if (n == 3) {
-        std::string lb0 = base_label(std::string(section_labels[0]));
-        std::string lb2 = base_label(std::string(section_labels[2]));
-        std::string lb1 = base_label(std::string(section_labels[1]));
-        if (lb0 == lb2 && lb0 != lb1) {
-            if (is_variant_of(std::string(section_labels[2]), lb0) &&
-                section_labels[2] != section_labels[0]) {
-                return SectionalForm::RoundedBinary;
-            }
-            return SectionalForm::Ternary;
-        }
-    }
+    const auto refrains = std::count(sections.begin(), sections.end(), first_base);
 
-    // Longer: check for A X A pattern
-    if (n > 3) {
-        std::string lb0 = base_label(std::string(section_labels[0]));
-        std::string lb_last = base_label(std::string(section_labels[n - 1]));
-        if (lb0 == lb_last && first_count == 2) {
-            if (is_variant_of(std::string(section_labels[n - 1]), lb0) &&
-                section_labels[n - 1] != section_labels[0]) {
-                return SectionalForm::RoundedBinary;
-            }
-            return SectionalForm::Ternary;
-        }
+    // Rondo: the first section returns at least twice, each time after an episode
+    if (refrains >= 3) return SectionalForm::Rondo;
+
+    // A X A → Ternary, or Rounded Binary if the return is varied
+    if (refrains == 2 && sections.back() == first_base) {
+        return section_labels[n - 1] == section_labels[0] ? SectionalForm::Ternary
+                                                          : SectionalForm::RoundedBinary;
     }
 
     // No repetition at all → Through-composed

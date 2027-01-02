@@ -177,32 +177,47 @@ TEST_CASE("tritone_substitution", "[harmony][core]") {
 }
 
 TEST_CASE("common_tone_diminished", "[harmony][core]") {
-    SECTION("CT dim of C = C# dim7") {
-        auto ct = common_tone_diminished(0, 4);
-        REQUIRE(ct.has_value());
-        REQUIRE(ct->root == 1); // C#
-        REQUIRE(ct->quality == "dim7");
-        REQUIRE(ct->notes.size() == 4);
+    // D#°7 = {D#, F#, A, C} embellishes C (Aldwell-Schachter, Kostka-Payne): the common tone is
+    // the root of the embellished chord, and the diminished root is its raised second degree.
+    for (int target = 0; target < 12; ++target) {
+        const auto root = PitchClass::wrapped(target);
+        const auto chord = common_tone_diminished(root, 4);
+        REQUIRE(chord.has_value());
+        CHECK(chord->root == PitchClass::wrapped(target + 3));
+        CHECK(chord->quality == "dim7");
+        CHECK(chord->notes.size() == 4);
+        const auto pcs = chord->pitch_classes();
+        CHECK(std::find(pcs.begin(), pcs.end(), root) != pcs.end());
     }
+}
 
-    SECTION("CT dim of G = Ab dim7") {
-        auto ct = common_tone_diminished(7, 4);
-        REQUIRE(ct.has_value());
-        REQUIRE(ct->root == 8); // Ab
+TEST_CASE("neapolitan_sixth is a first inversion or an error", "[harmony][core]") {
+    for (int key = 0; key < 12; ++key) {
+        for (int octave = -1; octave <= 9; ++octave) {
+            const auto chord = neapolitan_sixth(PitchClass::wrapped(key), false, octave);
+            // The highest sounding member is the root one octave up.
+            const int root = 12 * (octave + 1) + (key + 1) % 12;
+            INFO("key " << key << ", octave " << octave);
+            REQUIRE(chord.has_value() == (root + 12 <= 127));
+            if (!chord) {
+                CHECK(chord.error() == ErrorCode::ChordGenerationFailed);
+                continue;
+            }
+            CHECK(chord->inversion == 1);
+            CHECK(std::vector<int>(chord->notes.begin(), chord->notes.end()) ==
+                  std::vector<int>{root + 4, root + 7, root + 12});
+        }
     }
+}
 
-    SECTION("CT dim shares common tone with target") {
-        // CT dim of C: C#, E, G, Bb
-        // Target C major: C, E, G
-        // Common tone: C is not in the dim chord, but E and G are
-        auto ct = common_tone_diminished(0, 4);
-        REQUIRE(ct.has_value());
-        auto pcs = ct->pitch_classes();
-        // The dim chord contains the root of the target enharmonically
-        // C#dim7 = {1, 4, 7, 10} — shares 4(E) and 7(G) with C major {0, 4, 7}
-        bool has_e = std::find(pcs.begin(), pcs.end(), 4) != pcs.end();
-        bool has_g = std::find(pcs.begin(), pcs.end(), 7) != pcs.end();
-        REQUIRE(has_e);
-        REQUIRE(has_g);
-    }
+TEST_CASE("augmented sixths stand above the flat sixth within the octave", "[harmony][core]") {
+    // In C: A flat 4, C5, (D5 or E flat 5,) F sharp 5
+    const auto notes = [](AugSixthType type, PitchClass key) {
+        return augmented_sixth(type, key, 4).value().notes;
+    };
+    CHECK(notes(AugSixthType::Italian, 0) == std::vector<MidiNote>{68, 72, 78});
+    CHECK(notes(AugSixthType::French, 0) == std::vector<MidiNote>{68, 72, 74, 78});
+    CHECK(notes(AugSixthType::German, 0) == std::vector<MidiNote>{68, 72, 75, 78});
+    // In E the flat sixth is C, below every other tone's pitch class.
+    CHECK(notes(AugSixthType::German, 4) == std::vector<MidiNote>{60, 64, 67, 70});
 }

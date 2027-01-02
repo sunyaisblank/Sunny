@@ -17,8 +17,15 @@ constexpr Temperament TEMPERAMENTS[] = {
     {"quarter_comma_meantone",
      TUNING_QUARTER_COMMA_MEANTONE,
      "Pure major thirds, fifths narrowed by 1/4 syntonic comma"},
+    {"third_comma_meantone",
+     TUNING_THIRD_COMMA_MEANTONE,
+     "Pure minor thirds, fifths narrowed by 1/3 syntonic comma"},
     {"werckmeister_iii", TUNING_WERCKMEISTER_III, "4 fifths narrowed by 1/4 Pythagorean comma"},
     {"vallotti", TUNING_VALLOTTI, "6 fifths tempered by 1/6 Pythagorean comma"},
+    {"kirnberger_iii",
+     TUNING_KIRNBERGER_III,
+     "4 fifths narrowed by 1/4 syntonic comma, one by the schisma; C-E pure"},
+    {"young_ii", TUNING_YOUNG_II, "6 fifths from C narrowed by 1/6 Pythagorean comma"},
 };
 
 constexpr std::string_view TEMPERAMENT_NAMES[] = {
@@ -27,6 +34,9 @@ constexpr std::string_view TEMPERAMENT_NAMES[] = {
     "quarter_comma_meantone",
     "werckmeister_iii",
     "vallotti",
+    "third_comma_meantone",
+    "kirnberger_iii",
+    "young_ii",
 };
 
 } // namespace

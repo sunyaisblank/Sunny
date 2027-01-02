@@ -18,12 +18,12 @@ namespace sunny::infrastructure {
  * state, but includes Song/Clip runtime predicates, current tempo/signature, Scene launch
  * overrides, Song scale state, the tractable identity/pseudo-octave subset of global tuning,
  * tracks, version-coupled Arrangement Clip and Take Lane counts, exact occupied Session Clip slots,
- * Track Session/Arrangement indices, conditional hold and channel-resolved momentary meters, Clip
- * structural/launch/envelope/groove/runtime state, device identities and
- * reported latencies, bounded mixer-parameter value/domain/operability state, Return Track
- * mute/solo gates, master devices, and cue points. The tuning
- * dictionaries, per-track bypass, instrument support, delay-compensation configuration, Track
- * Delay, and complete render-path latency remain explicit residuals.
+ * Track Session/Arrangement indices, hold and channel-resolved momentary meters, each null where
+ * Live refuses the reading for the kind of Track, Clip structural/launch/envelope/groove/runtime
+ * state, device identities and reported latencies, bounded mixer-parameter value/domain/operability
+ * state, Return Track mute/solo gates, master devices, and cue points. The tuning dictionaries,
+ * per-track bypass, instrument support, delay-compensation configuration, Track Delay, and complete
+ * render-path latency remain explicit residuals.
  */
 struct AbletonTargetSnapshot {
     std::uint32_t schema_version = SUNNY_TARGET_SNAPSHOT_SCHEMA_VERSION;

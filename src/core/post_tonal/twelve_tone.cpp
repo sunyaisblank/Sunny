@@ -178,14 +178,10 @@ CombinatorialityResult analyse_combinatoriality(const ToneRow& row) {
         }
     }
 
-    // RI-combinatoriality: I_n applied to the first hexachord of R_0
-    // On the set level this reduces to checking I_n of the second hexachord == complement of second
-    // hexachord But per spec: reverse P_0 first half elements, take as set, check I_n == complement
-    PitchClassSet h2 = hexachord(row, false);
-    PitchClassSet h2_complement = hexachord_complement(h2);
+    // RI-combinatoriality: RI_n begins with I_n of the second hexachord, reversed, and that must
+    // complete the first hexachord to the aggregate, so I_n maps the second hexachord onto itself.
     for (int n = 0; n < 12; ++n) {
-        PitchClassSet inv_h2 = serial_invert_set(h2, n);
-        if (inv_h2 == h2_complement) {
+        if (serial_invert_set(complement, n) == complement) {
             result.ri_combinatorial = true;
             result.ri_level = n;
             break;

@@ -701,88 +701,250 @@ SemanticTimbreDescriptor analyze_physical(const PhysicalModelSource& pm) {
 }
 
 // =============================================================================
-// Preset key parameter extraction
+// Preset snapshot: every continuous leaf of the active structure
 // =============================================================================
 
-void extract_subtractive_params(const SubtractiveSynth& sub, std::map<std::string, float>& params) {
-    params["source.filter.cutoff"] = sub.filter.cutoff;
-    params["source.filter.resonance"] = sub.filter.resonance;
-    params["source.filter.drive"] = sub.filter.drive;
-    params["source.filter.env_depth"] = sub.filter.envelope_depth;
-    for (std::size_t i = 0; i < sub.oscillators.size(); ++i) {
-        std::string prefix = "source.oscillators[" + std::to_string(i) + "].";
-        params[prefix + "tune_cents"] = sub.oscillators[i].tune_cents;
-        params[prefix + "level"] = sub.oscillators[i].level;
-        params[prefix + "pulse_width"] = sub.oscillators[i].pulse_width;
-    }
-    params["source.amplifier.velocity_sensitivity"] = sub.amplifier.velocity_sensitivity;
+using ParameterState = std::map<std::string, float>;
+
+std::string at_index(const std::string& path, std::size_t index) {
+    return path + "[" + std::to_string(index) + "]";
 }
 
-void extract_fm_params(const FMSynth& fm, std::map<std::string, float>& params) {
-    params["source.feedback"] = fm.feedback;
-    for (std::size_t i = 0; i < fm.operators.size(); ++i) {
-        std::string prefix = "source.operators[" + std::to_string(i) + "].";
-        params[prefix + "ratio"] = fm.operators[i].ratio;
-        params[prefix + "level"] = fm.operators[i].level;
-        params[prefix + "detune"] = fm.operators[i].detune;
+void snapshot(const Envelope& envelope, const std::string& path, ParameterState& out) {
+    out[path + ".velocity_sensitivity"] = envelope.velocity_sensitivity;
+    out[path + ".key_tracking"] = envelope.key_tracking;
+    for (std::size_t i = 0; i < envelope.stages.size(); ++i) {
+        const auto stage = at_index(path + ".stages", i);
+        out[stage + ".duration"] = envelope.stages[i].duration;
+        out[stage + ".target_level"] = envelope.stages[i].target_level;
+        out[stage + ".curvature"] = envelope.stages[i].curvature;
     }
 }
 
-void extract_wavetable_params(const WavetableSynth& wt, std::map<std::string, float>& params) {
-    params["source.position"] = wt.position;
-    if (wt.filter) {
-        params["source.filter.cutoff"] = wt.filter->cutoff;
-        params["source.filter.resonance"] = wt.filter->resonance;
+void snapshot(const Filter& filter, const std::string& path, ParameterState& out) {
+    out[path + ".cutoff"] = filter.cutoff;
+    out[path + ".resonance"] = filter.resonance;
+    out[path + ".drive"] = filter.drive;
+    out[path + ".key_tracking"] = filter.key_tracking;
+    out[path + ".envelope_depth"] = filter.envelope_depth;
+    out[path + ".config.bandwidth"] = filter.config.bandwidth;
+    out[path + ".config.comb_feedback"] = filter.config.comb_feedback;
+    if (filter.envelope) snapshot(*filter.envelope, path + ".envelope", out);
+}
+
+void snapshot(const Waveform& waveform, const std::string& path, ParameterState& out) {
+    if (waveform.type == WaveformType::SuperSaw)
+        out[path + ".super_saw_detune"] = waveform.super_saw_detune;
+    for (std::size_t i = 0; i < waveform.custom_harmonics.size(); ++i) {
+        const auto harmonic = at_index(path + ".custom_harmonics", i);
+        out[harmonic + ".amplitude"] = waveform.custom_harmonics[i].amplitude;
+        out[harmonic + ".phase"] = waveform.custom_harmonics[i].phase;
     }
-    params["source.amplifier.velocity_sensitivity"] = wt.amplifier.velocity_sensitivity;
-    params["source.amplifier.key_tracking"] = wt.amplifier.key_tracking;
 }
 
-void extract_granular_params(const GranularSynth& gr, std::map<std::string, float>& params) {
-    params["source.grain_size"] = gr.grain_size;
-    params["source.grain_density"] = gr.grain_density;
-    params["source.position"] = gr.position;
-    params["source.position_random"] = gr.position_random;
-    params["source.pitch_random"] = gr.pitch_random;
-    params["source.spray"] = gr.spray;
-    params["source.stereo_spread"] = gr.stereo_spread;
-    params["source.reverse_probability"] = gr.reverse_probability;
-}
-
-void extract_additive_params(const AdditiveSynth& add, std::map<std::string, float>& params) {
-    for (std::size_t i = 0; i < add.partials.size(); ++i) {
-        std::string prefix = "source.partials[" + std::to_string(i) + "].";
-        params[prefix + "ratio"] = add.partials[i].ratio;
-        params[prefix + "amplitude"] = add.partials[i].amplitude;
-        params[prefix + "phase"] = add.partials[i].phase;
-        params[prefix + "detune"] = add.partials[i].detune;
+void snapshot(const std::vector<std::pair<float, float>>& points,
+              const std::string& path,
+              ParameterState& out) {
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        out[at_index(path, i) + ".x"] = points[i].first;
+        out[at_index(path, i) + ".y"] = points[i].second;
     }
-    params["source.global_envelope.velocity_sensitivity"] =
-        add.global_envelope.velocity_sensitivity;
-    params["source.global_envelope.key_tracking"] = add.global_envelope.key_tracking;
 }
 
-void extract_physical_params(const PhysicalModelSource& pm, std::map<std::string, float>& params) {
-    params["source.coupling"] = pm.coupling;
-    params["source.damping"] = pm.damping;
-    params["source.brightness"] = pm.brightness;
-    params["source.exciter.amplitude"] = pm.exciter.amplitude;
-    params["source.exciter.brightness"] = pm.exciter.brightness;
-    params["source.exciter.noise_mix"] = pm.exciter.noise_mix;
-    params["source.resonator.frequency_ratio"] = pm.resonator.frequency_ratio;
-    params["source.resonator.decay"] = pm.resonator.decay;
-    params["source.resonator.inharm"] = pm.resonator.inharm;
-    params["source.model.reed_stiffness"] = pm.model.reed_stiffness;
-    params["source.model.lip_mass"] = pm.model.lip_mass;
-    params["source.model.bow_pressure"] = pm.model.bow_pressure;
-    params["source.model.bow_speed"] = pm.model.bow_speed;
+void snapshot(const SoundSourceData& source, const std::string& path, ParameterState& out) {
+    std::visit(
+        [&](const auto& s) {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, SubtractiveSynth>) {
+                for (std::size_t i = 0; i < s.oscillators.size(); ++i) {
+                    const auto oscillator = at_index(path + ".oscillators", i);
+                    out[oscillator + ".tune_cents"] = s.oscillators[i].tune_cents;
+                    out[oscillator + ".phase"] = s.oscillators[i].phase;
+                    out[oscillator + ".pulse_width"] = s.oscillators[i].pulse_width;
+                    out[oscillator + ".level"] = s.oscillators[i].level;
+                    snapshot(s.oscillators[i].waveform, oscillator + ".waveform", out);
+                }
+                for (std::size_t i = 0; i < s.oscillator_mix.size(); ++i)
+                    out[at_index(path + ".oscillator_mix", i)] = s.oscillator_mix[i];
+                snapshot(s.filter, path + ".filter", out);
+                if (s.filter_2) snapshot(*s.filter_2, path + ".filter_2", out);
+                snapshot(s.amplifier, path + ".amplifier", out);
+                if (s.noise) out[path + ".noise.level"] = s.noise->level;
+                if (s.unison) {
+                    out[path + ".unison.detune"] = s.unison->detune;
+                    out[path + ".unison.stereo_spread"] = s.unison->stereo_spread;
+                    out[path + ".unison.blend"] = s.unison->blend;
+                }
+                if (s.portamento) out[path + ".portamento.time"] = s.portamento->time;
+            } else if constexpr (std::is_same_v<T, FMSynth>) {
+                out[path + ".feedback"] = s.feedback;
+                for (std::size_t i = 0; i < s.operators.size(); ++i) {
+                    const auto& op = s.operators[i];
+                    const auto prefix = at_index(path + ".operators", i);
+                    out[prefix + ".ratio"] = op.ratio;
+                    if (op.fixed_frequency) out[prefix + ".fixed_frequency"] = *op.fixed_frequency;
+                    out[prefix + ".level"] = op.level;
+                    out[prefix + ".detune"] = op.detune;
+                    snapshot(op.envelope, prefix + ".envelope", out);
+                    snapshot(op.waveform, prefix + ".waveform", out);
+                }
+                for (std::size_t i = 0; i < s.algorithm.custom_routing.size(); ++i)
+                    out[at_index(path + ".algorithm.custom_routing", i) + ".depth"] =
+                        s.algorithm.custom_routing[i].depth;
+            } else if constexpr (std::is_same_v<T, WavetableSynth>) {
+                out[path + ".position"] = s.position;
+                if (s.filter) snapshot(*s.filter, path + ".filter", out);
+                snapshot(s.amplifier, path + ".amplifier", out);
+            } else if constexpr (std::is_same_v<T, GranularSynth>) {
+                out[path + ".grain_size"] = s.grain_size;
+                out[path + ".grain_density"] = s.grain_density;
+                out[path + ".position"] = s.position;
+                out[path + ".position_random"] = s.position_random;
+                out[path + ".pitch_random"] = s.pitch_random;
+                out[path + ".spray"] = s.spray;
+                out[path + ".stereo_spread"] = s.stereo_spread;
+                out[path + ".reverse_probability"] = s.reverse_probability;
+                out[path + ".grain_envelope.trapezoid_attack_ratio"] =
+                    s.grain_envelope.trapezoid_attack_ratio;
+                out[path + ".grain_envelope.trapezoid_release_ratio"] =
+                    s.grain_envelope.trapezoid_release_ratio;
+            } else if constexpr (std::is_same_v<T, AdditiveSynth>) {
+                for (std::size_t i = 0; i < s.partials.size(); ++i) {
+                    const auto& partial = s.partials[i];
+                    const auto prefix = at_index(path + ".partials", i);
+                    out[prefix + ".ratio"] = partial.ratio;
+                    out[prefix + ".amplitude"] = partial.amplitude;
+                    out[prefix + ".phase"] = partial.phase;
+                    out[prefix + ".detune"] = partial.detune;
+                    if (partial.envelope) snapshot(*partial.envelope, prefix + ".envelope", out);
+                }
+                snapshot(s.global_envelope, path + ".global_envelope", out);
+            } else if constexpr (std::is_same_v<T, PhysicalModelSource>) {
+                out[path + ".coupling"] = s.coupling;
+                out[path + ".damping"] = s.damping;
+                out[path + ".brightness"] = s.brightness;
+                out[path + ".exciter.amplitude"] = s.exciter.amplitude;
+                out[path + ".exciter.brightness"] = s.exciter.brightness;
+                out[path + ".exciter.noise_mix"] = s.exciter.noise_mix;
+                out[path + ".resonator.frequency_ratio"] = s.resonator.frequency_ratio;
+                out[path + ".resonator.decay"] = s.resonator.decay;
+                out[path + ".resonator.inharm"] = s.resonator.inharm;
+                out[path + ".model.reed_stiffness"] = s.model.reed_stiffness;
+                out[path + ".model.lip_mass"] = s.model.lip_mass;
+                out[path + ".model.bow_pressure"] = s.model.bow_pressure;
+                out[path + ".model.bow_speed"] = s.model.bow_speed;
+            } else if constexpr (std::is_same_v<T, SamplerSource>) {
+                out[path + ".tuning_offset"] = s.tuning_offset;
+                if (s.filter) snapshot(*s.filter, path + ".filter", out);
+                if (s.envelope_override)
+                    snapshot(*s.envelope_override, path + ".envelope_override", out);
+                for (std::size_t i = 0; i < s.microphone_positions.size(); ++i)
+                    out[at_index(path + ".microphone_positions", i) + ".level"] =
+                        s.microphone_positions[i].level;
+            } else {
+                for (std::size_t i = 0; i < s.layers.size(); ++i)
+                    if (s.layers[i]) snapshot(*s.layers[i], at_index(path + ".layers", i), out);
+                for (std::size_t i = 0; i < s.routing.mix_levels.size(); ++i)
+                    out[at_index(path + ".routing.mix_levels", i)] = s.routing.mix_levels[i];
+            }
+        },
+        source.data);
 }
 
-void extract_sampler_params(const SamplerSource& sam, std::map<std::string, float>& params) {
-    params["source.tuning_offset"] = sam.tuning_offset;
-    if (sam.filter) {
-        params["source.filter.cutoff"] = sam.filter->cutoff;
-        params["source.filter.resonance"] = sam.filter->resonance;
+void snapshot(const Effect& effect, const std::string& path, ParameterState& out) {
+    out[path + ".mix"] = effect.mix;
+    std::visit(
+        [&](const auto& e) {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, DistortionEffect>) {
+                out[path + ".drive"] = e.drive;
+                out[path + ".tone"] = e.tone;
+                out[path + ".output_level"] = e.output_level;
+                out[path + ".algorithm.sample_rate_reduction"] = e.algorithm.sample_rate_reduction;
+                out[path + ".algorithm.ring_mod_frequency"] = e.algorithm.ring_mod_frequency;
+            } else if constexpr (std::is_same_v<T, DelayEffect>) {
+                out[path + ".delay_time.ms"] = e.delay_time.ms;
+                out[path + ".feedback"] = e.feedback;
+                out[path + ".stereo_offset"] = e.stereo_offset;
+                if (e.filter) snapshot(*e.filter, path + ".filter", out);
+                out[path + ".modulation_rate"] = e.modulation_rate;
+                out[path + ".modulation_depth"] = e.modulation_depth;
+            } else if constexpr (std::is_same_v<T, ReverbEffect>) {
+                out[path + ".algorithm.shimmer_pitch"] = e.algorithm.shimmer_pitch;
+                out[path + ".decay_time"] = e.decay_time;
+                out[path + ".pre_delay"] = e.pre_delay;
+                out[path + ".damping"] = e.damping;
+                out[path + ".diffusion"] = e.diffusion;
+                out[path + ".size"] = e.size;
+                out[path + ".early_reflections_level"] = e.early_reflections_level;
+                out[path + ".eq_low_cut"] = e.eq_low_cut;
+                out[path + ".eq_high_cut"] = e.eq_high_cut;
+            } else if constexpr (std::is_same_v<T, ChorusEffect>) {
+                out[path + ".rate"] = e.rate;
+                out[path + ".depth"] = e.depth;
+                out[path + ".feedback"] = e.feedback;
+                out[path + ".stereo_spread"] = e.stereo_spread;
+            } else if constexpr (std::is_same_v<T, PhaserEffect>) {
+                out[path + ".rate"] = e.rate;
+                out[path + ".depth"] = e.depth;
+                out[path + ".feedback"] = e.feedback;
+                out[path + ".center_frequency"] = e.center_frequency;
+            } else if constexpr (std::is_same_v<T, FlangerEffect>) {
+                out[path + ".rate"] = e.rate;
+                out[path + ".depth"] = e.depth;
+                out[path + ".feedback"] = e.feedback;
+                out[path + ".manual"] = e.manual;
+            } else if constexpr (std::is_same_v<T, EQEffect>) {
+                for (std::size_t i = 0; i < e.bands.size(); ++i) {
+                    const auto band = at_index(path + ".bands", i);
+                    out[band + ".frequency"] = e.bands[i].frequency;
+                    out[band + ".gain"] = e.bands[i].gain;
+                    out[band + ".q"] = e.bands[i].q;
+                }
+            } else {
+                out[path + ".threshold"] = e.threshold;
+                out[path + ".ratio"] = e.ratio;
+                out[path + ".attack"] = e.attack;
+                out[path + ".release"] = e.release;
+                out[path + ".knee"] = e.knee;
+                out[path + ".makeup_gain"] = e.makeup_gain;
+                if (e.sidechain && e.sidechain->filter)
+                    snapshot(*e.sidechain->filter, path + ".sidechain.filter", out);
+            }
+        },
+        effect.parameters);
+}
+
+void snapshot(const ModulationMatrix& matrix, ParameterState& out) {
+    for (std::size_t i = 0; i < matrix.lfos.size(); ++i) {
+        const auto& lfo = matrix.lfos[i];
+        const auto path = at_index("modulation.lfos", i);
+        out[path + ".phase"] = lfo.phase;
+        out[path + ".symmetry"] = lfo.symmetry;
+        out[path + ".fade_in"] = lfo.fade_in;
+        out[path + ".delay"] = lfo.delay;
+        out[path + ".rate.hz"] = lfo.rate.hz;
+        snapshot(lfo.custom_points, path + ".custom_points", out);
+    }
+    for (std::size_t i = 0; i < matrix.envelopes.size(); ++i)
+        snapshot(matrix.envelopes[i], at_index("modulation.envelopes", i), out);
+    for (std::size_t i = 0; i < matrix.step_sequencers.size(); ++i) {
+        const auto& sequencer = matrix.step_sequencers[i];
+        const auto path = at_index("modulation.step_sequencers", i);
+        out[path + ".smooth"] = sequencer.smooth;
+        for (std::size_t step = 0; step < sequencer.steps.size(); ++step)
+            out[at_index(path + ".steps", step)] = sequencer.steps[step];
+    }
+    for (std::size_t i = 0; i < matrix.macro_knobs.size(); ++i) {
+        const auto& macro = matrix.macro_knobs[i];
+        const auto path = at_index("modulation.macro_knobs", i);
+        out[path + ".value"] = macro.value;
+        for (std::size_t m = 0; m < macro.mappings.size(); ++m) {
+            const auto mapping = at_index(path + ".mappings", m);
+            out[mapping + ".min"] = macro.mappings[m].min;
+            out[mapping + ".max"] = macro.mappings[m].max;
+            snapshot(macro.mappings[m].curve.custom_points, mapping + ".curve.custom_points", out);
+        }
     }
 }
 
@@ -832,6 +994,12 @@ Result<void> set_sound_source(TimbreProfile& profile, SoundSourceData source) {
 
 Result<void> add_effect(TimbreProfile& profile, Effect effect) {
     profile.insert_chain.effects.push_back(std::move(effect));
+    if (std::ranges::any_of(validate_timbre(profile), [](const Diagnostic& diagnostic) {
+            return diagnostic.severity == ValidationSeverity::Error;
+        })) {
+        profile.insert_chain.effects.pop_back();
+        return std::unexpected(ErrorCode::TimbreInvalidParameter);
+    }
     return {};
 }
 
@@ -1020,6 +1188,86 @@ Result<void> reorder_effects(TimbreProfile& profile, const std::vector<EffectId>
     return {};
 }
 
+Result<void> replace_effect(TimbreProfile& profile, Effect replacement) {
+    const auto found = std::ranges::find(profile.insert_chain.effects, replacement.id, &Effect::id);
+    if (found == profile.insert_chain.effects.end()) return std::unexpected(not_found());
+    EffectReferenceState previous(profile);
+    auto after = previous.effects;
+    after[static_cast<std::size_t>(found - profile.insert_chain.effects.begin())] =
+        std::move(replacement);
+    if (!relocate_effect_references(profile, previous.effects, after)) {
+        previous.restore(profile);
+        return std::unexpected(ErrorCode::InvalidModTarget);
+    }
+    profile.insert_chain.effects = std::move(after);
+    if (has_error(validate_timbre(profile))) {
+        previous.restore(profile);
+        return std::unexpected(ErrorCode::TimbreInvalidParameter);
+    }
+    return {};
+}
+
+Result<void> remove_automation(TimbreProfile& profile, std::size_t index) {
+    if (index >= profile.parameter_automation.size()) return std::unexpected(not_found());
+    profile.parameter_automation.erase(profile.parameter_automation.begin() +
+                                       static_cast<std::ptrdiff_t>(index));
+    return {};
+}
+
+Result<void> remove_modulation(TimbreProfile& profile, std::size_t index) {
+    if (index >= profile.modulation.routings.size()) return std::unexpected(not_found());
+    profile.modulation.routings.erase(profile.modulation.routings.begin() +
+                                      static_cast<std::ptrdiff_t>(index));
+    return {};
+}
+
+Result<void> remove_macro(TimbreProfile& profile, std::uint8_t index) {
+    const auto found = std::ranges::find(profile.modulation.macro_knobs, index, &MacroKnob::index);
+    if (found == profile.modulation.macro_knobs.end()) return std::unexpected(not_found());
+    EffectReferenceState previous(profile);
+    const auto position = static_cast<std::size_t>(found - profile.modulation.macro_knobs.begin());
+    const auto relocate = [&](std::string& path) -> bool {
+        const auto prefix = std::string{"modulation.macro_knobs["};
+        if (!path.starts_with(prefix)) return true;
+        auto segments = split_path(path);
+        if (!segments || segments->size() < 3) return false;
+        const auto old = parse_index((*segments)[2]);
+        if (!old || *old >= previous.modulation.macro_knobs.size()) return false;
+        if (*old == position) return false;
+        if (*old > position) {
+            const auto close = path.find(']', prefix.size());
+            path = prefix + std::to_string(*old - 1) + path.substr(close);
+        }
+        return true;
+    };
+    profile.modulation.macro_knobs.erase(found);
+    bool relocated = true;
+    for (auto& routing : profile.modulation.routings)
+        relocated &= relocate(routing.target);
+    for (auto& macro : profile.modulation.macro_knobs)
+        for (auto& mapping : macro.mappings)
+            relocated &= relocate(mapping.target);
+    for (auto& automation : profile.parameter_automation)
+        relocated &= relocate(automation.parameter_path);
+    std::map<std::string, DeviceParameter> rendering;
+    for (const auto& [key, mapping] : profile.rendering.parameter_map) {
+        auto path = key;
+        relocated &= relocate(path);
+        rendering.emplace(std::move(path), mapping);
+    }
+    profile.rendering.parameter_map = std::move(rendering);
+    if (!relocated || has_error(validate_timbre(profile))) {
+        previous.restore(profile);
+        return std::unexpected(ErrorCode::InvalidModTarget);
+    }
+    return {};
+}
+
+Result<void> remove_parameter_mapping(TimbreProfile& profile, const std::string& path) {
+    if (profile.rendering.parameter_map.erase(path) == 0) return std::unexpected(not_found());
+    return {};
+}
+
 // =============================================================================
 // Parameter Access
 // =============================================================================
@@ -1203,8 +1451,15 @@ Result<void> add_automation(TimbreProfile& profile, TimbreAutomation automation)
 // Semantic Descriptors
 // =============================================================================
 
-void set_semantic_descriptors(TimbreProfile& profile, SemanticTimbreDescriptor descriptors) {
+Result<void> set_semantic_descriptors(TimbreProfile& profile,
+                                      SemanticTimbreDescriptor descriptors) {
+    auto previous = profile.semantic_descriptors;
     profile.semantic_descriptors = std::move(descriptors);
+    if (has_error(validate_timbre(profile))) {
+        profile.semantic_descriptors = std::move(previous);
+        return std::unexpected(ErrorCode::TimbreInvalidParameter);
+    }
+    return {};
 }
 
 SemanticTimbreDescriptor analyze_timbre(const TimbreProfile& profile) {
@@ -1256,7 +1511,10 @@ std::vector<TimbrePreset> search_presets(const std::vector<TimbrePreset>& librar
         int score = 0;
 
         if (query.name_contains) {
-            if (p.name.find(*query.name_contains) == std::string::npos) continue;
+            const bool in_name = p.name.find(*query.name_contains) != std::string::npos;
+            const bool in_description =
+                p.description && p.description->find(*query.name_contains) != std::string::npos;
+            if (!in_name && !in_description) continue;
             score += 10;
         }
 
@@ -1276,19 +1534,30 @@ std::vector<TimbrePreset> search_presets(const std::vector<TimbrePreset>& librar
         }
         if (!query.required_tags.empty() && !all_tags) continue;
 
-        if (query.min_brightness && p.semantic_descriptors.brightness < *query.min_brightness)
+        const auto& semantic = p.semantic_descriptors;
+        const auto within = [](float value, const DescriptorRange& range) {
+            return (!range.minimum || value >= *range.minimum) &&
+                   (!range.maximum || value <= *range.maximum);
+        };
+        if (!within(semantic.brightness, query.brightness) ||
+            !within(semantic.warmth, query.warmth) ||
+            !within(semantic.roughness, query.roughness) || !within(semantic.width, query.width) ||
+            !within(semantic.density, query.density) ||
+            !within(semantic.movement, query.movement) || !within(semantic.weight, query.weight))
             continue;
-        if (query.max_brightness && p.semantic_descriptors.brightness > *query.max_brightness)
+        if (query.compatible_with &&
+            std::ranges::any_of(p.parameter_state, [&](const auto& parameter) {
+                return !get_parameter(*query.compatible_with, parameter.first);
+            }))
             continue;
-        if (query.min_warmth && p.semantic_descriptors.warmth < *query.min_warmth) continue;
-        if (query.max_warmth && p.semantic_descriptors.warmth > *query.max_warmth) continue;
 
         candidates.push_back({&p, score});
     }
 
-    std::sort(candidates.begin(),
-              candidates.end(),
-              [](const ScoredPreset& a, const ScoredPreset& b) { return a.score > b.score; });
+    std::stable_sort(
+        candidates.begin(), candidates.end(), [](const ScoredPreset& a, const ScoredPreset& b) {
+            return a.score > b.score;
+        });
 
     std::vector<TimbrePreset> results;
     for (std::size_t i = 0; i < std::min(candidates.size(), query.max_results); ++i) {
@@ -1298,24 +1567,33 @@ std::vector<TimbrePreset> search_presets(const std::vector<TimbrePreset>& librar
 }
 
 Result<void> load_preset(TimbreProfile& profile, const TimbrePreset& preset) {
-    // Record each overwritten value and roll back on the first failure, so a
-    // failure part-way through leaves the profile exactly as it was. The
-    // profile is move-only, so it cannot simply be copied and committed.
+    // Write every value before validating: a stored state can be valid as a
+    // whole and still pass through invalid intermediate combinations. Each
+    // overwritten value is kept so that a failure restores the profile, which
+    // is move-only and so cannot be copied and committed.
     std::vector<std::pair<float*, float>> applied;
+    auto previous_descriptors = profile.semantic_descriptors;
+    const auto restore = [&] {
+        for (auto entry = applied.rbegin(); entry != applied.rend(); ++entry)
+            *entry->first = entry->second;
+        profile.semantic_descriptors = std::move(previous_descriptors);
+    };
     for (const auto& [path, value] : preset.parameter_state) {
-        float* slot = nullptr;
-        if (auto segments = split_path(path)) {
-            if (auto resolved = resolve_path(profile, *segments)) slot = *resolved;
+        const auto segments = split_path(path);
+        const auto slot = segments ? resolve_path(profile, *segments)
+                                   : Result<float*>{std::unexpected(invalid_path())};
+        if (!slot) {
+            restore();
+            return std::unexpected(slot.error());
         }
-        const float previous = slot != nullptr ? *slot : 0.0f;
-        if (auto r = set_parameter(profile, path, value); !r) {
-            for (auto restore = applied.rbegin(); restore != applied.rend(); ++restore)
-                *restore->first = restore->second;
-            return r;
-        }
-        applied.emplace_back(slot, previous);
+        applied.emplace_back(*slot, **slot);
+        **slot = value;
     }
     profile.semantic_descriptors = preset.semantic_descriptors;
+    if (has_error(validate_timbre(profile))) {
+        restore();
+        return std::unexpected(ErrorCode::TimbreInvalidParameter);
+    }
     return {};
 }
 
@@ -1325,25 +1603,12 @@ TimbrePreset save_preset(const TimbreProfile& profile, TimbrePresetId id, const 
     preset.name = name;
     preset.semantic_descriptors = profile.semantic_descriptors;
 
-    std::visit(
-        [&](const auto& s) {
-            using T = std::decay_t<decltype(s)>;
-            if constexpr (std::is_same_v<T, SubtractiveSynth>)
-                extract_subtractive_params(s, preset.parameter_state);
-            else if constexpr (std::is_same_v<T, FMSynth>)
-                extract_fm_params(s, preset.parameter_state);
-            else if constexpr (std::is_same_v<T, WavetableSynth>)
-                extract_wavetable_params(s, preset.parameter_state);
-            else if constexpr (std::is_same_v<T, GranularSynth>)
-                extract_granular_params(s, preset.parameter_state);
-            else if constexpr (std::is_same_v<T, AdditiveSynth>)
-                extract_additive_params(s, preset.parameter_state);
-            else if constexpr (std::is_same_v<T, PhysicalModelSource>)
-                extract_physical_params(s, preset.parameter_state);
-            else if constexpr (std::is_same_v<T, SamplerSource>)
-                extract_sampler_params(s, preset.parameter_state);
-        },
-        profile.source.data);
+    snapshot(profile.source, "source", preset.parameter_state);
+    for (std::size_t i = 0; i < profile.insert_chain.effects.size(); ++i)
+        snapshot(profile.insert_chain.effects[i],
+                 at_index("insert_chain.effects", i),
+                 preset.parameter_state);
+    snapshot(profile.modulation, preset.parameter_state);
 
     return preset;
 }
@@ -1351,7 +1616,8 @@ TimbrePreset save_preset(const TimbreProfile& profile, TimbrePresetId id, const 
 Result<void>
 morph_presets(TimbreProfile& profile, PresetMorph morph, const std::vector<TimbrePreset>& library) {
     // TI-11: morph interval must be non-degenerate (start < end) and lie in the score
-    if (morph.start < SCORE_START || !(morph.start < morph.end))
+    if (morph.start < SCORE_START || !(morph.start < morph.end) ||
+        !validate_mapping_curve(morph.curve))
         return std::unexpected(ErrorCode::TimbreInvalidParameter);
     const auto known = [&](TimbrePresetId id) {
         return std::ranges::any_of(library,

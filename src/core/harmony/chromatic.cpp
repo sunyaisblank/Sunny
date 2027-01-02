@@ -21,15 +21,12 @@ Result<ChordVoicing> neapolitan_sixth(PitchClass key_root, bool /*is_minor*/, in
         return std::unexpected(chord.error());
     }
 
-    // First inversion: move the root up an octave; the factory refuses a
-    // raise past MIDI 127, matching the old guard.
+    // First inversion: move the root up an octave
+    const auto raised = MidiNote::from_int(chord->notes[0] + 12);
+    if (!raised) return std::unexpected(ErrorCode::ChordGenerationFailed);
+    chord->notes[0] = *raised;
+    std::sort(chord->notes.begin(), chord->notes.end());
     chord->inversion = 1;
-    if (chord->notes.size() >= 3) {
-        if (auto raised = MidiNote::from_int(chord->notes[0] + 12)) {
-            chord->notes[0] = *raised;
-            std::sort(chord->notes.begin(), chord->notes.end());
-        }
-    }
 
     return chord;
 }
@@ -115,8 +112,8 @@ Result<ChordVoicing> tritone_substitution(PitchClass chord_root, int octave) {
 }
 
 Result<ChordVoicing> common_tone_diminished(PitchClass target_root, int octave) {
-    // CT dim root is one semitone above the target root
-    PitchClass ct_root = transpose(target_root, 1);
+    // Built on the raised second degree, so that its diminished seventh is the target root
+    PitchClass ct_root = transpose(target_root, 3);
     return generate_chord(ct_root, "dim7", octave);
 }
 

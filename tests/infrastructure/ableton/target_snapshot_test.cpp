@@ -172,6 +172,8 @@ json valid_snapshot() {
                                 {"signature_denominator", 4},
                                 {"start_marker", 0.0},
                                 {"end_marker", 4.0},
+                                {"loop_start", 0.0},
+                                {"loop_end", 4.0},
                                 {"end_time", 4.0},
                                 {"looping", false},
                                 {"muted", false},
@@ -200,8 +202,8 @@ json valid_snapshot() {
                                    routing_dictionary("Ch. 1", "channel_1")}))},
                  {"input_meter_level", 0.0},
                  {"output_meter_level", 0.0},
-                 {"input_meter_left", 0.0},
-                 {"input_meter_right", 0.0},
+                 {"input_meter_left", nullptr},
+                 {"input_meter_right", nullptr},
                  {"output_meter_left", 0.0},
                  {"output_meter_right", 0.0},
                  {"output_routing_type", routing_dictionary("Master", "master")},
@@ -219,6 +221,7 @@ json valid_snapshot() {
                  {"has_audio_output", true},
                  {"has_midi_output", false},
                  {"is_frozen", false},
+                 {"is_foldable", false},
                  {"arm", false},
                  {"implicit_arm", false},
                  {"back_to_arranger", false},
@@ -281,6 +284,107 @@ TEST_CASE("target snapshot equality ignores meter levels but not structure",
     auto renamed = sounding;
     renamed.song_state["tracks"][0]["name"] = "Renamed";
     CHECK_FALSE(equivalent_target_snapshot(*parsed, renamed));
+}
+
+TEST_CASE("target snapshot has stereo meters only on a side that carries audio",
+          "[ableton][target-snapshot][regression]") {
+    auto encoded = valid_snapshot();
+    auto& track = encoded["song"]["tracks"][0];
+    for (const auto* meter : {"input_meter_left", "input_meter_right"}) {
+        track[meter] = 0.0;
+        CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+        track[meter] = nullptr;
+    }
+
+    track["has_midi_input"] = false;
+    track["has_audio_input"] = true;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    track["input_meter_left"] = 0.25;
+    track["input_meter_right"] = 0.5;
+    CHECK(target_snapshot_from_json(encoded).has_value());
+}
+
+TEST_CASE("target snapshot reads null only where a Group Track has no such state",
+          "[ableton][target-snapshot][regression]") {
+    for (const auto* property : {"arrangement_clip_count", "arm", "implicit_arm"}) {
+        CAPTURE(property);
+        auto encoded = valid_snapshot();
+        encoded["song"]["tracks"][0][property] = nullptr;
+        CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+
+        encoded = valid_snapshot();
+        auto& group = encoded["song"]["tracks"][0];
+        const auto ordinary = group[property];
+        group["is_foldable"] = true;
+        group["arrangement_clip_count"] = nullptr;
+        group["arm"] = nullptr;
+        group["implicit_arm"] = nullptr;
+        CHECK(target_snapshot_from_json(encoded).has_value());
+        group[property] = ordinary;
+        CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    }
+}
+
+TEST_CASE("target snapshot takes the end of an unlooped Clip from its loop points",
+          "[ableton][target-snapshot][regression]") {
+    auto encoded = valid_snapshot();
+    auto& clip = encoded["song"]["tracks"][0]["clips"][0];
+    // Live 12.4.5 lets the end marker lie far behind the played end.
+    clip["end_marker"] = 512.0;
+    CHECK(target_snapshot_from_json(encoded).has_value());
+
+    clip["start_marker"] = 1.0;
+    clip["loop_start"] = 1.0;
+    clip["length"] = 3.0;
+    clip["end_time"] = 3.0;
+    CHECK(target_snapshot_from_json(encoded).has_value());
+
+    const auto valid = encoded;
+    for (const auto& [property, wrong] :
+         std::initializer_list<std::pair<const char*, json>>{{"end_time", 4.0},
+                                                             {"length", 4.0},
+                                                             {"loop_start", 0.5},
+                                                             {"loop_end", 1.0},
+                                                             {"loop_end", 8.0},
+                                                             {"loop_end", nullptr}}) {
+        CAPTURE(property, wrong);
+        encoded = valid;
+        encoded["song"]["tracks"][0]["clips"][0][property] = wrong;
+        CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    }
+
+    // Live 12.4.5 lets an unlooped Clip start past its end marker, which it does not play to.
+    encoded = valid;
+    auto& past = encoded["song"]["tracks"][0]["clips"][0];
+    past["end_marker"] = 0.5;
+    CHECK(target_snapshot_from_json(encoded).has_value());
+    past["end_marker"] = nullptr;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    past["end_marker"] = 0.5;
+    past["looping"] = nullptr;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    // A looped Clip never does.
+    past["looping"] = true;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+
+    // Unwarped audio states its loop points in seconds, but its length in beats.
+    encoded = valid;
+    auto& audio = encoded["song"]["tracks"][0]["clips"][0];
+    audio["length"] = 6.0;
+    audio["end_time"] = 6.0;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    audio["is_audio_clip"] = true;
+    audio["is_midi_clip"] = false;
+    CHECK(target_snapshot_from_json(encoded).has_value());
+    audio["loop_end"] = 1.0;
+    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+
+    // The markers of a looped Clip lie apart from its loop.
+    encoded = valid;
+    auto& looped = encoded["song"]["tracks"][0]["clips"][0];
+    looped["looping"] = true;
+    looped["loop_start"] = 2.0;
+    CHECK(target_snapshot_from_json(encoded).has_value());
 }
 
 TEST_CASE("target snapshot parser retains an exact structural precondition",
@@ -749,7 +853,7 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     encoded = valid_snapshot();
     encoded["song"]["tracks"][0]["available_input_routing_types"]["available_input_routing_types"] =
         json::array({routing_dictionary("No Input", "no_input")});
-    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    CHECK(target_snapshot_from_json(encoded).has_value());
 
     encoded = valid_snapshot();
     encoded["song"]["tracks"][0].erase("input_meter_level");
@@ -802,7 +906,7 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     encoded["song"]["tracks"][0]["output_meter_right"] = nullptr;
     CHECK(target_snapshot_from_json(encoded).has_value());
 
-    encoded["song"]["tracks"][0]["input_meter_left"] = 0.0;
+    encoded["song"]["tracks"][0]["output_meter_left"] = 0.0;
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
 
     encoded = valid_snapshot();
@@ -827,12 +931,12 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     encoded["song"]["tracks"][0]["available_output_routing_types"]
            ["available_output_routing_types"] =
                json::array({routing_dictionary("Group 1", "group_1")});
-    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    CHECK(target_snapshot_from_json(encoded).has_value());
 
     encoded = valid_snapshot();
     encoded["song"]["return_tracks"][0]["available_output_routing_channels"]
            ["available_output_routing_channels"] = json::array();
-    CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+    CHECK(target_snapshot_from_json(encoded).has_value());
 
     encoded = valid_snapshot();
     encoded["song"]["tracks"][0]["back_to_arranger"] = 0;
@@ -866,6 +970,7 @@ TEST_CASE("target snapshot parser rejects ambiguous or malformed topology",
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
 
     encoded = valid_snapshot();
+    encoded["song"]["tracks"][0]["clips"][0]["looping"] = true;
     encoded["song"]["tracks"][0]["clips"][0]["end_marker"] = -1.0;
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
 
@@ -1095,4 +1200,11 @@ TEST_CASE("target snapshot pitch, groove, and Arrangement/Take Lane topology ava
 
     encoded["song"]["tuning_system"] = {{"name", "12-TET"}, {"pseudo_octave_in_cents", 1200.0}};
     CHECK(target_snapshot_from_json(encoded).error() == ErrorCode::ProtocolError);
+
+    // Live 12.1 and later report no tuning system until one is loaded.
+    encoded = valid_snapshot();
+    encoded["song"]["tuning_system"] = nullptr;
+    const auto untuned = target_snapshot_from_json(encoded);
+    REQUIRE(untuned.has_value());
+    CHECK(untuned->song_state.at("tuning_system").is_null());
 }

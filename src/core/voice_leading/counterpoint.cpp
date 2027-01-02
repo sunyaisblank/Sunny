@@ -350,6 +350,12 @@ SpeciesCheckResult check_third_species(std::span<const MidiNote> cantus,
                                       "weak_step",
                                       "Dissonant weak beat must be left by step");
                     }
+                } else {
+                    add_violation(v,
+                                  static_cast<int>(i),
+                                  b,
+                                  "weak_step",
+                                  "Dissonant weak beat must be left by step to a following note");
                 }
             }
         }
@@ -564,11 +570,34 @@ SpeciesCheckResult check_fifth_species(std::span<const MidiNote> cantus,
         MidiNote cp_first = counterpoint[cp_idx];
         int iv = abs_interval(lower(cantus[i], cp_first), upper(cantus[i], cp_first));
         if (!is_consonant(iv)) {
-            add_violation(v,
-                          static_cast<int>(i),
-                          0,
-                          "downbeat_consonance",
-                          "Downbeat must be consonant in florid counterpoint");
+            // A dissonant downbeat is a suspension: held from a consonant preparation and resolved
+            // down by step to a consonance within the measure.
+            const auto consonant_with = [&](std::size_t measure, MidiNote cp) {
+                return is_consonant(
+                    abs_interval(lower(cantus[measure], cp), upper(cantus[measure], cp)));
+            };
+            const bool prepared = i > 0 && counterpoint[cp_idx - 1] == cp_first &&
+                                  consonant_with(i - 1, counterpoint[cp_idx - 1]);
+            const bool resolved =
+                npm > 1 && is_step(melodic_interval(cp_first, counterpoint[cp_idx + 1])) &&
+                counterpoint[cp_idx + 1] < cp_first && consonant_with(i, counterpoint[cp_idx + 1]);
+            if (!prepared || !resolved) {
+                add_violation(v,
+                              static_cast<int>(i),
+                              0,
+                              "downbeat_consonance",
+                              "Downbeat must be consonant or a prepared, resolved suspension");
+            }
+        }
+        if (i > 0) {
+            const auto previous = cp_idx - static_cast<std::size_t>(notes_per_measure[i - 1]);
+            if (parallel_perfect(cantus[i - 1], counterpoint[previous], cantus[i], cp_first)) {
+                add_violation(v,
+                              static_cast<int>(i),
+                              0,
+                              "parallel_perfect",
+                              "Parallel fifths or octaves between downbeats");
+            }
         }
 
         // Weak beats: dissonance by step only
@@ -596,6 +625,12 @@ SpeciesCheckResult check_fifth_species(std::span<const MidiNote> cantus,
                                       "weak_step",
                                       "Dissonant weak beat must be left by step");
                     }
+                } else {
+                    add_violation(v,
+                                  static_cast<int>(i),
+                                  b,
+                                  "weak_step",
+                                  "Dissonant weak beat must be left by step to a following note");
                 }
             }
         }

@@ -70,7 +70,20 @@ tick_after_itm(ItmHostSnapshot host, std::int64_t ppq, std::int64_t delay_ticks)
     if (floor_tick > std::numeric_limits<std::int64_t>::max() - delay_ticks - 1)
         return std::unexpected(sunny::core::ErrorCode::ArithmeticOverflow);
 
-    const auto first_future_tick = floor_tick + 1;
+    // Both the quotient above and h(k) round, so compare neighbouring ticks in
+    // the host domain: the first future tick is the least k with h(k) > c.
+    auto first_future_tick = floor_tick + 1;
+    if (floor_tick > 0) {
+        const auto below = map_tick_to_itm(floor_tick, ppq, host.ticks_per_quarter);
+        if (below && *below > host.current_tick) first_future_tick = floor_tick;
+    }
+    const auto first = map_tick_to_itm(first_future_tick, ppq, host.ticks_per_quarter);
+    if (!first) return std::unexpected(first.error());
+    if (*first <= host.current_tick) {
+        if (first_future_tick >= std::numeric_limits<std::int64_t>::max() - delay_ticks)
+            return std::unexpected(sunny::core::ErrorCode::ArithmeticOverflow);
+        ++first_future_tick;
+    }
     const auto target_tick = first_future_tick + delay_ticks;
     const auto mapped = map_tick_to_itm(target_tick, ppq, host.ticks_per_quarter);
     if (!mapped) return std::unexpected(mapped.error());

@@ -188,8 +188,9 @@ generate_scale_from_generator(PitchClass root, int generator, int cardinality) {
 
 bool has_deep_scale_property(int generator, int cardinality) {
     int g = ((generator % 12) + 12) % 12;
-    int d = std::gcd(g, 12);
-    return d == 1 && cardinality <= 12;
+    // Only six or seven consecutive terms of an aggregate generator give six different
+    // interval-class multiplicities.
+    return std::gcd(g, 12) == 1 && (cardinality == 6 || cardinality == 7);
 }
 
 } // namespace sunny::core

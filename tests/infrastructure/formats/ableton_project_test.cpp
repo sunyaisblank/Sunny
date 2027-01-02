@@ -149,6 +149,8 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
                                       {"signature_denominator", 4},
                                       {"start_marker", 0.0},
                                       {"end_marker", 4.0},
+                                      {"loop_start", 0.0},
+                                      {"loop_end", 4.0},
                                       {"end_time", 4.0},
                                       {"looping", false},
                                       {"muted", false},
@@ -179,8 +181,8 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
                      {{"display_name", "Ch. 1"}, {"identifier", "channel_1"}}})}}},
              {"input_meter_level", 0.0},
              {"output_meter_level", 0.0},
-             {"input_meter_left", 0.0},
-             {"input_meter_right", 0.0},
+             {"input_meter_left", nullptr},
+             {"input_meter_right", nullptr},
              {"output_meter_left", 0.0},
              {"output_meter_right", 0.0},
              {"output_routing_type", {{"display_name", "Master"}, {"identifier", "master"}}},
@@ -199,6 +201,7 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
              {"has_audio_output", true},
              {"has_midi_output", false},
              {"is_frozen", false},
+             {"is_foldable", false},
              {"arm", false},
              {"implicit_arm", false},
              {"back_to_arranger", false},
@@ -302,6 +305,20 @@ AbletonTargetSnapshot make_post_snapshot(const Score& score, const MixGraph& mix
 
 class ProjectFailureTransport final : public LomTransport {
   public:
+    Result<std::optional<LegacyPlanningAuthority>> capture_legacy_authority() override {
+        return std::optional(
+            LegacyPlanningAuthority{nlohmann::json{{"schema_version", 1},
+                                                   {"bridge_instance", std::string(32, 'b')},
+                                                   {"document_token", std::string(32, 'd')},
+                                                   {"scope_id", std::string(32, 'a')}},
+                                    0,
+                                    std::string(32, '1')});
+    }
+    std::expected<void, std::string>
+    activate_legacy_workflow(const LegacyWorkflowRecipe&) override {
+        return {};
+    }
+
     explicit ProjectFailureTransport(std::size_t fail_at) : fail_at_(fail_at) {}
 
     LomResponse send(const LomRequest& request) override {
@@ -367,6 +384,20 @@ enum class FinalParameterMode : std::uint8_t {
 
 class ProjectNoteTransport final : public LomTransport {
   public:
+    Result<std::optional<LegacyPlanningAuthority>> capture_legacy_authority() override {
+        return std::optional(
+            LegacyPlanningAuthority{nlohmann::json{{"schema_version", 1},
+                                                   {"bridge_instance", std::string(32, 'b')},
+                                                   {"document_token", std::string(32, 'd')},
+                                                   {"scope_id", std::string(32, 'a')}},
+                                    0,
+                                    std::string(32, '1')});
+    }
+    std::expected<void, std::string>
+    activate_legacy_workflow(const LegacyWorkflowRecipe&) override {
+        return {};
+    }
+
     ProjectNoteTransport(AbletonTargetSnapshot before,
                          AbletonTargetSnapshot after,
                          FinalNoteMode mode = FinalNoteMode::Exact,
@@ -847,6 +878,19 @@ TEST_CASE("project plans retain route assumptions and final snapshots verify exa
     CHECK(divergent->track_gates[0].output_routing.selected_output_available_verified);
     CHECK(divergent->track_gates[0].output_routing.source_target_identity_mapped);
     CHECK_FALSE(divergent->track_gates[0].output_routing.verified);
+
+    // Live 12.4.5 retains a selection that it no longer offers; it is observed, never verified.
+    auto unavailable_snapshot = make_post_snapshot(score, mix);
+    unavailable_snapshot.song_state["tracks"][0]["available_output_routing_channels"] = {
+        {"available_output_routing_channels",
+         nlohmann::json::array({{{"display_name", "1"}, {"identifier", "mono_1"}}})}};
+    const auto unavailable = evaluate_project_ableton_postconditions(
+        project, attempt.compilation->part_tracks, unavailable_snapshot, &*attempt.compilation);
+    REQUIRE(unavailable.has_value());
+    const auto& retained = unavailable->track_gates.at(0).output_routing;
+    CHECK(retained.selected_output_observed);
+    CHECK_FALSE(retained.selected_channel_available_verified);
+    CHECK_FALSE(retained.verified);
 }
 
 TEST_CASE("project postconditions expose Track output and external solo gating",
@@ -913,12 +957,13 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
     CHECK(evidence->track_gates[0].input_meter_hold_quiescent_verified);
     CHECK(evidence->track_gates[0].output_meter_hold_quiescent_verified);
     CHECK(evidence->track_gates[0].meter_hold_quiescence_verified);
-    CHECK(evidence->track_gates[0].observed_input_meter_left == 0.0);
-    CHECK(evidence->track_gates[0].observed_input_meter_right == 0.0);
+    // The Track's input is MIDI, so Live has no stereo input meters to observe.
+    CHECK_FALSE(evidence->track_gates[0].observed_input_meter_left.has_value());
+    CHECK_FALSE(evidence->track_gates[0].observed_input_meter_right.has_value());
     CHECK(evidence->track_gates[0].observed_output_meter_left == 0.0);
     CHECK(evidence->track_gates[0].observed_output_meter_right == 0.0);
     CHECK(evidence->track_gates[0].momentary_meter_levels_observed);
-    CHECK(evidence->track_gates[0].input_stereo_momentary_quiescent_verified);
+    CHECK_FALSE(evidence->track_gates[0].input_stereo_momentary_quiescent_verified);
     CHECK(evidence->track_gates[0].output_stereo_momentary_quiescent_verified);
     CHECK(evidence->track_gates[0].meter_momentary_quiescence_verified);
     CHECK(evidence->track_gates[0].meter_quiescence_verified);
@@ -1430,6 +1475,7 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
         project, part_tracks, divergent_clip_snapshot, &*compilation);
     REQUIRE(clip_evidence.has_value());
     CHECK_FALSE(clip_evidence->clips[0].clip_identity_verified);
+    CHECK_FALSE(clip_evidence->clips[0].playback_end_verified);
     CHECK_FALSE(clip_evidence->clips[0].verified);
 
     divergent_clip_snapshot = snapshot;
@@ -1439,7 +1485,9 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
     CHECK(clip_evidence.error() == ErrorCode::ProtocolError);
 
     divergent_clip_snapshot = snapshot;
-    divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["end_marker"] = 3.0;
+    // The end marker alone does not make the Clip play to the requested end.
+    divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["loop_end"] = 3.0;
+    divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["length"] = 3.0;
     divergent_clip_snapshot.song_state["tracks"][0]["clips"][0]["end_time"] = 3.0;
     clip_evidence = evaluate_project_ableton_postconditions(
         project, part_tracks, divergent_clip_snapshot, &*compilation);
@@ -1639,6 +1687,18 @@ TEST_CASE("project postconditions expose Track output and external solo gating",
     REQUIRE(evidence.has_value());
     CHECK(evidence->track_gates_verified == 1);
     CHECK_FALSE(evidence->track_gates[1].verified);
+
+    // A Group Track where the generated Track should be has no arm state to verify.
+    snapshot = make_post_snapshot(score, mix);
+    snapshot.song_state["tracks"][0]["is_foldable"] = true;
+    for (const auto* property : {"arrangement_clip_count", "arm", "implicit_arm"})
+        snapshot.song_state["tracks"][0][property] = nullptr;
+    evidence = evaluate_project_ableton_postconditions(project, part_tracks, snapshot);
+    REQUIRE(evidence.has_value());
+    CHECK_FALSE(evidence->track_gates[0].observed_arm.has_value());
+    CHECK_FALSE(evidence->track_gates[0].disarmed_verified);
+    CHECK_FALSE(evidence->track_gates[0].arrangement_content_absent_verified);
+    CHECK_FALSE(evidence->track_gates[0].verified);
 
     snapshot = make_post_snapshot(score, mix);
     snapshot.song_state["tracks"][0]["is_frozen"] = true;
@@ -2452,6 +2512,68 @@ TEST_CASE("project apply rejects changed output-routing provenance before mutati
     CHECK(attempt.error == ErrorCode::ProjectPlanProjectChanged);
     CHECK(attempt.mutation_journal.empty());
     CHECK(target.entries().empty());
+}
+
+TEST_CASE("project planning needs a snapshot and an unused first Scene",
+          "[ableton][project][plan][precondition]") {
+    auto score = make_score();
+    auto first = make_profile(1, score.parts[0].id);
+    auto second = make_profile(2, score.parts[1].id);
+    const std::vector<const TimbreProfile*> profiles{&first, &second};
+    auto mix = create_mix_graph(MixGraphId{1}, {score.parts[0].id, score.parts[1].id});
+    const ProjectView project{score, profiles, mix};
+
+    struct NoSnapshot final : LomTransport {
+        unsigned sends = 0;
+        LomResponse send(const LomRequest&) override {
+            ++sends;
+            return {true, std::nullopt, std::nullopt};
+        }
+        LomResponse send_notes(const LomPath&, const std::vector<LomNoteData>&) override {
+            ++sends;
+            return {true, std::nullopt, std::nullopt};
+        }
+        [[nodiscard]] bool is_connected() const override { return true; }
+        [[nodiscard]] bool records_without_execution() const noexcept override { return true; }
+        [[nodiscard]] Result<std::optional<AbletonTargetProfile>> target_profile() override {
+            return std::optional<AbletonTargetProfile>{};
+        }
+        [[nodiscard]] Result<std::optional<AbletonTargetSnapshot>> target_snapshot() override {
+            return std::optional<AbletonTargetSnapshot>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> scene_count() override {
+            return std::optional<std::uint32_t>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> return_track_count() override {
+            return std::optional<std::uint32_t>{};
+        }
+        [[nodiscard]] Result<std::optional<std::uint32_t>> device_count(const LomPath&) override {
+            return std::optional<std::uint32_t>{};
+        }
+    } missing;
+    const auto unobserved = plan_project_to_ableton(project, missing);
+    REQUIRE_FALSE(unobserved.has_value());
+    CHECK(static_cast<int>(unobserved.error()) == 9005);
+    CHECK(missing.sends == 0);
+
+    CommandBuffer target;
+    const auto original = target.target_snapshot();
+    REQUIRE(original.has_value());
+    REQUIRE(original->has_value());
+    REQUIRE_FALSE(original->value().song_state.at("scenes").empty());
+    const auto plan_with = [&](const char* field, const nlohmann::json& value) {
+        auto snapshot = original->value();
+        snapshot.song_state["scenes"][0][field] = value;
+        target.set_target_snapshot(std::move(snapshot));
+        const auto plan = plan_project_to_ableton(project, target);
+        CHECK(target.entries().empty());
+        return plan.has_value() ? 0 : static_cast<int>(plan.error());
+    };
+    CHECK(plan_with("name", "Verse idea") == 9007);
+    CHECK(plan_with("tempo_enabled", true) == 9007);
+    CHECK(plan_with("time_signature_enabled", true) == 9007);
+    CHECK(plan_with("name", "") == 0);
+    CHECK(plan_with("name", score.metadata.title) == 0);
 }
 
 TEST_CASE("project command guard declines a divergent plan before the wrong mutation",

@@ -32,6 +32,12 @@ set_target_properties(
     PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON
 )
 
+# As in the package build: <windows.h> defines min and max macros that break
+# std::numeric_limits<T>::max() in Sunny's headers.
+if(WIN32)
+    target_compile_definitions(sunny_max_sdk_header_check PRIVATE NOMINMAX)
+endif()
+
 if(MSVC)
     target_compile_options(sunny_max_sdk_header_check PRIVATE /W4 /WX)
 else()

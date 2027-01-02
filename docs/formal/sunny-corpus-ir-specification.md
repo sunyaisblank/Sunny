@@ -52,7 +52,7 @@ Inherits all conventions from preceding specifications. Additional conventions:
 
 ### 0.5 Implemented Runtime Profile
 
-The current runtime provides an in-memory CorpusDatabase, versioned JSON serialisation, MIDI and uncompressed MusicXML ingestion, analytical and lifecycle workflows, synchronised composer/period profiles, comparison, and 22 MCP tools. It does not ingest audio, MEI, ABC, Humdrum, or compressed `.mxl`; it has no SQLite index or automatic persistence. Those formats and storage extensions are not accepted by the current MCP surface.
+The current runtime provides an in-memory CorpusDatabase, versioned JSON serialisation, MIDI and uncompressed MusicXML ingestion, analytical and lifecycle workflows, synchronised composer/period profiles, comparison, and the MCP tools in §6.1. It does not ingest audio, MEI, ABC, Humdrum, or compressed `.mxl`; it has no SQLite index or automatic persistence. Those formats and storage extensions are not accepted by the current MCP surface.
 
 ---
 
@@ -67,7 +67,7 @@ The ingestion pipeline converts external music representations into Score IR doc
 | Format | Fidelity | Primary Use Case |
 |--------|----------|-----------------|
 | MIDI (SMF Type 0/1) | Medium | Piano reductions, keyboard works, sequenced arrangements |
-| MusicXML (uncompressed text) | Structural subset | Parts, canonical measures, numeric voices, notes/rests, chord ownership, typed single-chord harmony points, integer durations and spellings, globally coherent traditional key/metre maps |
+| MusicXML (uncompressed text) | Structural subset | Parts, staves, numeric voices, bar numbers and actual lengths, notes/rests, chord ownership, tuplets, typed single-chord harmony points, integer durations and spellings, traditional key/metre maps with per-part keys and metres of the same bar length, ties, lyrics, dynamics, tempo and marks |
 
 MEI, ABC, Humdrum **kern, audio, and compressed MusicXML (`.mxl`) are outside the implemented ingestion boundary and are rejected rather than guessed.
 
@@ -183,19 +183,93 @@ Each ingested Score IR carries an *IngestionConfidence* record:
 | `source_format` | `String` | Original format |
 | `manual_corrections` | `Vec<ManualCorrection>` | Human corrections and machine-recorded source facts that the analytical Score projection did not preserve exactly |
 
-For MusicXML ingestion, metre, spelling, and voice-separation confidence are currently recorded as
-1.0. Key confidence is 1.0 when an explicit key is found; otherwise it is the global pitch-profile
-estimate. Both quantisation residuals are zero because this path retains the admitted exact
-MusicXML durations rather than applying Stage 2. These values describe the implemented structural
-extraction, not preservation of every notation field.
+For MusicXML ingestion, spelling and voice-separation confidence are recorded as 1.0, because both
+are read from the source. Metre confidence is 1.0 when the first bar states a time signature and 0.8
+otherwise. Key confidence is 1.0 when the opening key signature states a mode. Where it states none,
+or no key is stated, the value is that of the pitch-profile estimate, below 1.0. Both quantisation
+residuals are zero because this path retains the admitted exact MusicXML durations rather than
+applying Stage 2. These values describe the implemented structural extraction, not preservation of
+every notation field.
 
 ### 1.4 MusicXML Ingestion
 
-The current ingester accepts uncompressed `<score-partwise>` MusicXML and maps a fail-closed structural subset into Score IR: declared parts, canonical 1…N measure numbering, numeric voices, sequential pitched notes/rests, equal-duration chord ownership, typed single-chord harmony points, integer divisions/durations/alterations, spelled pitches, and every globally coherent bar-level traditional key and time-signature change. A harmony point retains its exact cursor-relative measure offset and maps root-or-numeral, explicit numeral key, kind, bass, inversion, and ordered add/alter/subtract degrees into a `ChordSymbolEvent` in the primary voice. The numeral root spelling is derived by the same core authority used by Score validation. All parts must have the same measure count and effective key/metre context at each bar; divergent part-local contexts are rejected because this Corpus profile does not project them into `Measure.local_key` or `Measure.local_time`.
+The ingester accepts uncompressed `<score-partwise>` MusicXML. It reads each part as a timeline:
+`backup`, `forward`, several `attributes` elements in a measure and changes of `divisions` are
+applied in document order.
 
-The low-level reader rejects cursor `backup`/`forward`, mid-measure attributes, decimal timing and microtonal alterations, additive/composite metre syntax, string voice labels, non-numeric measure labels, multi-staff/transposition state, grace/cue/unpitched notes, and malformed or missing numeric fields. Harmony `function`, stacked chords, frames, fractional alterations, non-primary staff assignment, and unretained semantic/display attributes are likewise rejected. These are legal in broader MusicXML but absent from the compact type algebra. Traditional key ingestion retains the exact signed `<fifths>` value and every registered MusicXML mode (major, minor, the seven church modes, Ionian/Aeolian aliases); the tonic is derived with that mode's line-of-fifths adjustment. MusicXML's alternative non-traditional `key-step`/`key-alter` branch and interval-free `none` mode are rejected, never reinterpreted as C major. Every note insertion must preserve exact measure tiling, and every harmony offset must lie strictly inside its declared measure, after which the populated Score is revalidated and analysed.
+**Bars.** Bars are numbered 1…N by position. The source `number` is kept as the bar's label, and
+need not be numeric. A bar's length is the furthest point that any part's notes and cursor moves
+reach; a bar with no content has its metre's length. A first bar shorter than its metre is a pickup,
+as is the second half of a bar split in two whose lengths sum to the metre (Score IR §2.5). All
+parts must have the same number of measures.
 
-This remains intentionally bounded corpus ingestion, not a total inverse of the MusicXML compiler. The typed harmony subset is invertible; free-form `kind` display text is retained only as one opaque extension where unambiguous and is never parsed as a second harmony language. Imported parts currently use Piano/Treble defaults, tempo defaults to 120 BPM, note velocity defaults to 80, and notation details such as dynamics, articulations, lyrics, slurs, ties, clef changes, and later map changes are not copied into the IngestedWork. The confidence record must not be interpreted as publication-quality round-trip fidelity.
+**Staves and voices.** A part's staff count and opening clefs come from the file; later clefs become
+`ClefChange` directions. Each MusicXML voice keeps its number and stands, per bar, on the staff that
+holds most of its events; an event on another staff names it (Score IR §4.2). Time the source covers
+only by moving the cursor becomes rests that are not printed, as do rests with `print-object="no"`.
+Notes that overlap within one voice are refused.
+
+**Notes.** Pitches keep their spelling. Chord members must have equal durations. A tuplet bracket is
+made from each complete run of one `time-modification` ratio; a note of an incomplete run keeps its
+exact length without a bracket. A chord symbol maps root-or-numeral, explicit numeral key, kind,
+bass, inversion and ordered degrees into a `ChordSymbolEvent` at its cursor position, in the first
+voice of the top staff.
+
+**Keys and metre.** Every bar-level key and time-signature change is mapped. The signed `<fifths>`
+value is retained and the tonic follows from the mode. `<mode>` is optional in MusicXML. Where it is
+absent, the ingester tells major from its relative minor by correlating the notes the signature
+governs, each tied note once, with the Krumhansl-Kessler profiles. This is an estimate, recorded as
+one; a mode stated by one part holds for a part that states the same signature. The first part gives
+the Score's time and key maps. A part with another key keeps it as the bar's `local_key`. A part with
+another time signature of the same bar length keeps it as `local_time`; parts whose bar lengths
+differ are refused, because the file states no ratio between their note values.
+
+**Transposing parts.** A part's `<transpose>` is applied on reading, so that its notes, key
+signatures and chord symbols enter the Score at sounding pitch, and `PartDefinition.transposition`
+keeps the written-to-sounding interval in semitones, `<octave-change>` included. A key signature
+moves with the interval and keeps its spelling, even past seven sharps or flats; a part that opens
+without a signature reads the written signature of none. The Score derives letter steps from the
+semitones (Score IR §3.2.4), so the source's `<diatonic>`, where stated, must be that usual value.
+One transposition holds for a whole part: it is stated before the part's first note or chord symbol,
+and may be restated but not changed. `<double>`, a `<transpose>` for one staff and `<for-part>` are
+refused.
+
+**Ties.** `<tie type="start">` joins the note to the same spelled pitch that begins where it ends and
+states `<tie type="stop">`: in its own voice first, else in another voice or on another staff of the
+part. The Score then holds one attack of the summed length (Score IR S7). A start with no such note,
+a stop that no start reaches, let-ring ties and ties on grace or cue notes stay untied and are
+counted.
+
+**Text and marks.** Lyrics keep their verse, syllabic place and extender; a word that the source does
+not close within one voice is closed, and counted. An extender on a syllable that its word continues
+past is dropped, and counted. A dynamic mark stands on the first note it
+governs. A note's velocity is the source's sounding `dynamics` value (a percentage of velocity 90),
+else the level of the mark in force, else 80, and the record counts each of the three. Tempo comes
+from `<sound tempo>`, or from a metronome mark where there is none; 120 is a recorded default.
+Wedges that pair become hairpins, slurs that pair within one voice without overlapping are kept, and
+words, rehearsal marks and repeat barlines are carried. A part's instrument is read from
+`instrument-sound`; a part with lyrics is a voice; a part that states no known sound is Piano by
+default, and the record says so.
+
+**Losses.** Every loss is an entry in `manual_corrections` with a count: among them grace and cue
+notes, which are left out of the sounding music; unjoined ties; chord members on a second staff;
+tuplet notes without a bracket; marks with no Score form or no note to stand on; every default; and
+each kind of element that is not carried, including articulations, ornaments, fermatas,
+arpeggios, endings, jumps and metadata. Elements that only draw what pitch and duration already
+state (`type`, `dot`, `accidental`, `stem`, `beam`, `print`) are not counted.
+
+**Refusals.** A refusal names the reason, the part, the source measure number and the element. The
+MCP tools return them as `reason`, `part`, `measure` and `element`, and repeat them in `message`.
+Refused: decimal timing and microtonal alterations, additive or composite metre, string voice
+labels, key or time changes within a measure, parts whose bars differ in length by metre,
+the transpositions named above, unpitched notes, chords of unequal duration, non-traditional `key-step`/`key-alter`
+signatures, the interval-free `none` mode, malformed or missing numeric fields, and positions that
+have no common unit in exact 64-bit arithmetic. Harmony `function`, stacked chords, frames,
+fractional alterations, a staff other than the first and unretained attributes are also refused. A
+harmony's `print-frame` and the display `text` of its root step are accepted and counted.
+
+This remains bounded corpus ingestion, not an inverse of the MusicXML compiler. The confidence
+record must not be read as publication-quality round-trip fidelity.
 
 ### 1.5 Ingested Work
 
@@ -219,6 +293,7 @@ This remains intentionally bounded corpus ingestion, not a total inverse of the 
 | `year_composed` | `Option<u16>` | Year of composition (approximate) |
 | `period` | `Option<String>` | Stylistic period (for secondary classification only) |
 | `genre` | `Option<String>` | Genre label (secondary) |
+| `work_identifier` | `Option<String>` | Names the work that this entry is, or is part of; entries with equal identifiers are one work (§3.15) |
 | `instrumentation` | `String` | Original instrumentation |
 | `source_format` | `String` | Format of the ingested file |
 | `source_description` | `Option<String>` | e.g., "Piano reduction by the composer", "MIDI arrangement by [username]", "Urtext edition" |
@@ -420,7 +495,7 @@ same folding governs the rhythmic record's onsets, durations, and syncopation in
 |-------|------|-------------|
 | `label` | `String` | Section label |
 | `start_bar` | `u32` | Starting bar |
-| `end_bar` | `u32` | Ending bar |
+| `end_bar` | `u32` | First bar after the section, so `length_bars = end_bar - start_bar` |
 | `length_bars` | `u32` | Duration in bars |
 | `key` | `KeySignature` | Primary key of the section |
 | `tempo` | `f32` | Primary tempo |
@@ -780,7 +855,20 @@ This allows the system to distinguish, for example, early Beethoven (op. 1–20,
 
 ### 3.14 Signature Patterns
 
-**Definition 3.14.1**. A *SignaturePattern* is a distinctive musical fingerprint — a pattern so characteristic of this composer that its presence is a strong stylistic signal. These are extracted by comparing the composer's patterns against the corpus average and identifying statistically significant deviations.
+**Definition 3.14.1**. A detected *SignaturePattern* is an observed harmonic bigram whose
+proportion is greater in this composer's analysed works than in analysed works owned by other
+composers. Unassigned works and the target composer are excluded from the baseline. Each work
+is counted once. Only length-two progression inventories are currently admitted; longer sparse
+patterns do not supply a complete opportunity denominator.
+
+For counts `x/n` and `y/m`, let `p=(x+y)/(n+m)`. The descriptive contrast is
+`z=(x/n-y/m)/sqrt(p*(1-p)*(1/n+1/m))`. Detection retains positive contrasts at least 1.5 when
+both populations have observations and the variance is positive. Identical rates produce no
+signature. Missing target or comparison observations produce explicit unavailability. The
+selection threshold is a heuristic: overlapping harmonic windows are not independent trials,
+and this statistic supplies neither a calibrated significance level nor a prediction of style.
+The MCP result exposes the observation denominators and contributing work identities; each
+pattern retains its target occurrences and a description of both counts.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -788,7 +876,7 @@ This allows the system to distinguish, for example, early Beethoven (op. 1–20,
 | `description` | `String` | Human-readable description |
 | `domain` | `PatternDomain` | Closed analytical domain enum |
 | `pattern_data` | `PatternData` | The pattern itself |
-| `distinctiveness` | `f32` | How much more frequent this pattern is for this composer than for others (ratio or z-score) |
+| `distinctiveness` | `f32` | Descriptive pooled-proportion z for newly detected harmonic bigrams; historical supplied values retain their original provenance |
 | `examples` | `Vec<(Id<IngestedWork>, ScoreTime)>` | Specific instances |
 
 **PatternData** is the current four-alternative C++ sum type. `PatternDomain` supplies the musical
@@ -807,24 +895,39 @@ The v3–v4 JSON tags are respectively `string_sequence`, `interval_sequence`, `
 ### 3.15 Deterministic aggregation and tractability boundary
 
 For a composer or period, let W be its unique member works whose `analysis_complete` flag is true.
-A rebuild starts from a neutral `StyleProfile`, sets `sample_size` to `n`, the number of works in
-W, and sets `confidence = min(0.95, 1 - 1/(0.2n + 1))` when W is non-empty. It then applies the closed
+A rebuild starts from a neutral `StyleProfile`, sets `sample_size` to `n`, the number of distinct
+works in W: the number of distinct `work_identifier` values plus the number of members without
+one. It sets `confidence = min(0.95, 1 - 1/(0.2n + 1))` when W is non-empty: 0.5 at 5 works, 0.667
+at 10, 0.8 at 20 and the limit of 0.95 from 95. Confidence states only how many distinct works the
+statistics rest on; it does not measure how representative or accurate they are. Movements of one
+work given as separate entries count once, and every member's analysis still enters the statistics
+below. The rebuild then applies the closed
 rules below. A normalised count distribution divides each merged count by the merged total. A
-per-work mean divides by `n`, so an analysed work's explicit zero contributes as zero. An
-evidence-only mean excludes records that cannot denote an observation (empty melodic sentinels,
-empty tempo curves, unmatched or constant correlation curves, or absent orchestration).
+per-work mean divides by the number of eligible observations for that individual field. The
+runtime dependency catalogue maps each profile field to the analysis fields its producer consumes.
+An unavailable source domain, an unavailable source field (including descendants of a named
+unavailable parent), or an undefined required sample contributes neither a value nor a denominator.
+Cross-domain fields use their actual sources: formal climax placement consumes dynamic evidence,
+and density/dynamic correlation consumes both curves. Legacy supplied values remain unqualified
+and retain their supplied meaning. An eligible explicit zero contributes as zero. Empty melodic
+sentinels, empty tempo curves, unmatched or constant correlation curves, and absent orchestration
+cannot denote their respective observations. Conditional melodic limits apply per lane: one-note
+lanes remain eligible for range and chromaticism, but do not contribute to conjunctness when the
+analysis marks fewer-than-two-attack conjunctness unavailable. A partial-bar-proportion limitation
+currently excludes that work's proportional fields conservatively, since the stored formal record
+has no offsets identifying only its partial sections.
 
 | Domain | Deterministic aggregate from `WorkAnalysis` |
 |--------|------------------------------------------------|
 | Harmonic | Merge chord counts; normalise them and progression occurrence counts; rank progressions by descending occurrence then lexical sequence; union and lexically order their contexts. Average modulation count, harmonic-rhythm mean/variance, chromatic-event count divided by each work's chord count, and named chromatic/cadence event counts per work. Normalise modulation techniques, tonal-plan relationship entries, and cadence codes. Count tonal-plan key labels. `deceptive_cadence_frequency` is DC events per work. |
-| Melodic | Exclude an empty voice sentinel using `note_count` plus the legacy explicit-evidence fields. Merge and normalise interval, contour, and scale-degree counts; rank intervals by descending count then signed interval. Average voice conjunctness, chromaticism, and `range_high-range_low`. `sequence_frequency` is sequential thematic occurrences divided by all thematic occurrences. |
+| Melodic | Exclude an empty voice sentinel using `note_count` plus the legacy explicit-evidence fields. Merge and normalise interval, contour, and scale-degree counts; rank intervals by descending count then signed interval. Within a work, average voice conjunctness, chromaticism, and `range_high-range_low` weighted by each lane's `note_count` (weight 1 where none is stated), then average the works equally. `sequence_frequency` is sequential thematic occurrences divided by all thematic occurrences. |
 | Rhythmic | Merge and normalise duration counts; rank duration labels by descending count then lexical label; merge metre counts; compute base-2 Shannon entropy over duration frequencies. Average syncopation, metrical complexity, and rubato per work. Tempo is the population mean and population standard deviation of every tempo-profile sample. Motif consistency is motifs with more than one occurrence divided by all catalogued motifs. |
-| Formal | Count form codes and average total bars. For each section label, average the supplied proportional observations. Average recapitulation/exposition ratios only for works containing both positive values, and development only where positive. A slow introduction requires the earliest section to be labelled introduction and have a lower positive tempo than the next section; a coda must be the final section. Transition `character` values are ranked by descending work-record count then lexical value. Climax position is an evidence-only mean. Golden adherence per observed climax is `clamp(1 - abs(position - 0.618)/0.618, 0, 1)`. |
+| Formal | Count form codes and average total bars. For each section label, average the supplied proportional observations. Average recapitulation/exposition ratios only for works containing a positive exposition and a named recapitulation, and development only where a development observation is named; supplied zero recapitulation/development remains a measured zero. A slow introduction requires the earliest section to be labelled introduction and have a lower positive tempo than the next section; a coda must be the final section. Transition `character` values are ranked by descending work-record count then lexical value. Climax position is an evidence-only mean. Golden adherence per observed climax is `clamp(1 - abs(position - 0.618)/0.618, 0, 1)`. |
 | Voice leading | Average parallel-fifth, parallel-octave, and crossing counts per work; average common-tone retention and independence. The preferred motion is the greatest aggregate proportion in deterministic order contrary, oblique, similar, parallel and stays empty if all are zero. Leading-tone and seventh resolution rates are weighted by each `ResolutionPattern.frequency`. Spacing counts at or below 12 semitones are close; above 12 are open; at least 60% selects close/open, otherwise mixed. |
-| Textural | Average work density and register span; take the global minimum/maximum density sample; sum each texture proportion and divide by `n`. For each work, inner-join density and dynamic curves by exact `ScoreTime`, compute Pearson correlation only with at least two samples and non-zero variance, then average the defined correlations. |
+| Textural | Average work density and register span; take the global minimum/maximum density sample; sum each texture proportion and divide by the number of works eligible for that field. For each work, inner-join density and dynamic curves by exact `ScoreTime`, compute Pearson correlation only with at least two samples and non-zero variance, then average the defined correlations. |
 | Dynamic | Select the softest/loudest non-empty labelled extremes, merge dynamic-level counts, and average change/subito counts per work. For each non-empty shape, map its maximum intensity to the nearest declared ordinary dynamic. A range at or below `1e-5` is stationary; an interior maximum/minimum at least 25% of the range beyond both endpoints is arch/inverted arch; at least two non-zero direction changes is oscillating; otherwise endpoint displacement of at least ±25% is ascending/descending, with the residual complex. Modal values are retained with stable enum/key tie-breaking. No shape leaves the neutral `Stationary` default. |
 | Orchestration | Include only present orchestration records. Average instrument-use and melody-carrier maps over those records. Canonicalise a combination's instrument set lexically, merge exact combination and doubling keys by summed frequency, and order them by key. Build-up techniques contain `register expansion` when declared and `instrument accretion` when a crescendo has more than one ordered entry. |
-| Motivic | Average thematic economy and density per work. Merge and normalise transformation-event codes. Fragmentation and sequence frequencies divide their corresponding event counts by all transformation events. |
+| Motivic | Average thematic economy and density per work. Merge and normalise transformation-event codes. Fragmentation and sequence frequencies divide their corresponding event counts by transformation events from works eligible for the respective classification. |
 
 The following style fields currently have no source evidence carrier and therefore remain neutral
 after every deterministic rebuild: `tonal_ambiguity_index`, `average_phrase_length`,
@@ -843,23 +946,37 @@ into an automatic-analysis claim.
 
 The current `analyze_score` boundary is exact:
 
-| Domain | Automatically produced from Score | Represented but only caller/annotation supplied in the current analyser |
+| Domain | Automatically produced from Score | Explicitly unavailable in automatic analysis |
 |---|---|---|
-| Harmonic | Chord vocabulary; bigram progressions and cadences when Score harmonic annotations exist; harmonic-rhythm mean/variance and per-bar curve; tonal plan | Modulations, chromatic techniques, tonicisation counts, section harmonic rates |
-| Melodic | Per-Part zero/non-zero note count, range, intervals, scale degrees, conjunctness, chromaticism, and primary Part by note count | Tessitura, contours, leap resolution, ascending/descending runs, thematic material |
-| Rhythmic | Durations, global metres, onset density, syncopation proxy, tempo samples, metrical-complexity proxy, rest proportion, section note density | Rhythmic motifs and rubato degree |
-| Formal | Top-level Score sections, their lengths/key labels/front-map tempo, proportions, limited binary/ternary/rondo label classification, and tonal plan | Section character/subsections, thematic assignments, symmetry analysis, richer form classification |
-| Voice leading | Adjacent-Part, first-note-per-bar motion proportions, parallel fifth/octave counts, crossing count, spacing counts | Voice independence, common-tone retention, tendency-tone resolution patterns |
-| Textural | Per-bar active-Part density, average span, section density, and monophonic/homophonic/polyphonic proportions | Spacing profile |
-| Dynamic | Explicit marking distribution/range, hairpins, marking changes, composite-accent count, evidence-only carried per-bar shape/climax, and section ranges | Nothing additional in the current record |
-| Orchestration | Multi-Part instrument use and highest-note melody carrier | Instrument combinations, doublings, crescendo patterns, density/orchestration correlation |
-| Motivic | Neutral empty record only | Thematic units, transformation inventory, developmental techniques, density, economy |
+| Harmonic | Exact sounding boundaries and active key/mode; supplied annotations or finite chord/Roman-numeral/cadence recognition; chord vocabulary, bigrams, cadence codes, harmonic rhythm, tonal plan | Modulation inventory, named chromatic techniques, tonicisation frequency, section rates, cadence approach and structural status |
+| Melodic | Every `(PartId, voice_index)` lane selects its highest newly attacked MIDI note at each exact onset after individual tie folding; directed intervals include the full ±127 domain; range, 10th/90th note-order-statistic tessitura, active-key degrees/chromaticism, primary lane by selected attack count, among voice parts where any has a note | Contours, leap resolution, ascending/descending runs; range/tessitura/chromaticism for empty lanes and conjunctness with fewer than two attacks |
+| Rhythmic | Individual folded note durations and attacks retain chord/unison multiplicity; printed-rest proportion counts voice allocations once; grouped-meter sustain syncopation; global/local metre inventory; instantaneous effective quarter-BPM at tempo events; section attacks per touched global bar | Rhythmic motifs, rubato |
+| Formal | Core finite label-pattern classifier, including ABACA rondo; supplied sections with bar-index lengths/proportions, exact section-start key/mode and effective quarter-BPM including ramps/metric modulation, declared tonal plan | Thematic assignment, symmetry, section character/subsections; form classification without sections, lengths/proportions for partial-bar sections |
+| Voice leading | Exact sounding-boundary slices select the highest sounding MIDI note per lane; all simultaneous lane pairs; moving consecutive-pair motion, equal nonzero displacement for parallel perfect intervals, strict order reversal for crossings, compound spacing, previous-slice unique-pitch retention | Independence and tendency-tone resolutions; all motion-dependent fields when no consecutive moving pair exists |
+| Textural | Global-bar count of sounding (Part, voice) streams and note-register inventories, their means and section density | Mono-/homo-/polyphonic classification and spacing profile |
+| Dynamic | Explicit written note marks and hairpins, one mark per Part, time and level; typed intensity ordering; changes counted within each Part in time order, latest mark in time carried by bar, first maximum as climax | Section dynamic ranges; mark-dependent fields when only hairpins are supplied |
+| Orchestration | Multi-Part instrument-name bar presence (union across same-name Parts) and highest visited MIDI pitch as a bar melody-carrier heuristic | Combinations, doublings, orchestral crescendos, density/orchestration correlation; the whole domain for single-Part scores |
+| Motivic | Exhaustive contiguous 3–8 selected-note windows per lane, matched by exact directed intervals and rational duration ratios; greedy nonoverlap within a lane and independent occurrences across lanes; repetition, exact transposition and uniform duration scaling; exact Part/voice/start/end/key context and union-of-covered-attacks density | Thematic economy, developmental techniques, fragmentation and sequential-repetition classifications/frequencies (including the copied melodic sequence frequency); the whole domain when no eligible window exists |
 
-These are algorithm identities, not musicological equivalence claims. In particular, the rhythmic
-syncopation value is an off-quarter-grid onset ratio, form recognition is label-pattern matching,
-texture density counts active Parts, and voice leading samples first notes in consecutive bars of
-adjacent Parts. Replacing any proxy with a richer analyser changes the evidence function and must
-receive tests, documentation, and schema/version review if persisted meaning changes.
+All nine automatic evidence entries are `Heuristic`: exact symbolic arithmetic does not establish
+that the musical selection or interpretation is exhaustive. Zero candidate matches with eligible
+windows is a measured finite absence; zero eligible windows is unavailable. Matching uses rational
+durations, while persisted float rhythmic cells retain original whole-note durations as summaries.
+
+Syncopation is the share of nongrace attacks whose folded allocation sustains strictly beyond a
+later stronger boundary. Strength is 3 at the bar downbeat, 2 at a later grouped beat start, 1 at an
+interior denominator-unit pulse, and 0 elsewhere. Ending exactly at a boundary does not count;
+ties across bars do, and local grouping is evaluated within the global bar frame. In a pickup or
+other upbeat bar (Score IR §2.5) metrical position is counted from where its metre would have begun,
+so the bar opens on no downbeat. Form classification
+uses supplied labels. Texture counts bar inventories and cannot establish sounding simultaneity.
+Voice leading examines all simultaneous structural lanes at exact event boundaries, using their
+highest sounding pitch. These are declared finite evidence functions, not musicological equivalence
+claims. Uncomputed fields remain explicitly unavailable even when another field in the same domain
+has observations. All-rest or grace-only works have no eligible syncopation denominator; a
+nongrace downbeat attack supplies a valid measured zero. Voice-leading spacing, moving pairs,
+and previous unique-pitch retention have independent observations: stationary reattacked notes
+can supply retention without pitch motion, and one lane can supply retention without pair spacing.
 
 ---
 
@@ -881,11 +998,20 @@ The Corpus IR supports comparison between any two ComposerProfiles across all an
 | `formal_divergence` | `f32` | Statistical distance between formal profiles |
 | `most_similar_dimensions` | `Vec<String>` | Domains where the composers are most alike |
 | `most_divergent_dimensions` | `Vec<String>` | Domains where they differ most |
+| `unavailable_dimensions` | `Vec<String>` | Domains with no observations for at least one composer |
 | `shared_patterns` | `Vec<SignaturePattern>` | Patterns common to both |
 | `distinctive_to_a` | `Vec<SignaturePattern>` | Patterns present in A but not B |
 | `distinctive_to_b` | `Vec<SignaturePattern>` | Patterns present in B but not A |
 
-Statistical distance is computed using the Jensen-Shannon divergence for probability distributions and Euclidean distance for scalar values, normalised to a [0, 1] scale.
+Statistical distance is computed using the Jensen-Shannon divergence for probability distributions and Euclidean distance for scalar values, normalised to a [0, 1] scale. The harmonic, melodic and
+rhythmic distances are the base-2 Jensen-Shannon divergences of the chord, interval and duration
+distributions. The formal distance is `min(1, |a - b| / 500)` for average work lengths `a` and `b`
+in bars. A dimension without observations for both composers has no distance: it is listed in
+`unavailable_dimensions`, its value is 0, and it is not ranked. The ranked lists name the single
+least and most distant observed dimension.
+
+Two signature patterns are the same when their domain and pattern data are equal. Shared patterns
+are returned as composer A holds them.
 
 ### 4.2 Evolutionary Analysis
 
@@ -896,7 +1022,7 @@ For a single composer with works spanning a long period, the Corpus IR can analy
 | Field | Type | Description |
 |-------|------|-------------|
 | `composer` | `Id<ComposerProfile>` | The composer |
-| `periods` | `Vec<PeriodProfile>` | Chronological period profiles |
+| `periods` | `Vec<PeriodProfile>` | Period profiles in order of year, undated periods last |
 | `trends` | `Vec<EvolutionaryTrend>` | Identified trends across periods |
 
 **EvolutionaryTrend**:
@@ -909,6 +1035,13 @@ For a single composer with works spanning a long period, the Corpus IR can analy
 | `late_value` | `f32` | Characteristic value in the latest period |
 | `description` | `String` | e.g., "Harmonic vocabulary expands from 12 chord types to 28" |
 
+A period is dated when either end of its year range is known. Trends compare the dated periods; when
+fewer than two are dated, every period is compared in its stored order. The runtime reports two
+dimensions: `harmonic_vocabulary`, where a change counts when one value exceeds the other by more
+than 10%, and `chromatic_density`, where it counts when the values differ by more than 0.05. Over
+all ordered pairs of periods, counted rises alone give `Increasing`, counted falls alone
+`Decreasing`, both together `NonMonotonic`, and neither `Stable`.
+
 This is how the system captures observations such as Beethoven's increasing formal freedom, Debussy's growing harmonic ambiguity, or Stravinsky's shift from late-Romantic to neoclassical to serial practice.
 
 ---
@@ -917,7 +1050,7 @@ This is how the system captures observations such as Beethoven's increasing form
 
 ### 5.1 Composition-Time Queries
 
-These queries are designed for use during active composition, when the agent needs to make an informed creative decision.
+These queries are designed for use during active composition, when the agent needs to make an informed creative decision. The names are conceptual: `query_style_profile` returns the whole profile and so answers every query from `GetStyleProfile` to `GetSignaturePatterns` except `GetFormalProportions`, which is `get_formal_template`. The tools in §6.1 answer the others.
 
 | Query | Parameters | Returns |
 |-------|-----------|---------|
@@ -937,13 +1070,15 @@ These queries are designed for use during active composition, when the agent nee
 
 ### 5.2 The HowWouldXHandle Query
 
-**Definition 5.2.1**. The *HowWouldXHandle* query is the highest-level query in the Corpus IR. It accepts a natural-language description of a compositional situation and returns the most relevant insights from the composer's profile and corpus.
+**Definition 5.2.1**. The currently supported *HowWouldXHandle* query retrieves annotated
+sections by lexical criteria and aggregates observations from those passages. It does not
+predict a composer's decisions from arbitrary natural-language situations.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `composer_id` | `Id<ComposerProfile>` | Which composer |
 | `situation` | `String` | Natural-language description of the compositional problem |
-| `focus` | `Vec<String>` | Which analytical domains to prioritise (optional) |
+| `focus` | `Vec<String>` | Analytical domains whose tendencies are listed first (optional) |
 
 **Example situations**:
 
@@ -953,7 +1088,19 @@ These queries are designed for use during active composition, when the agent nee
 - "Handling the retransition back to the tonic before the recapitulation"
 - "Writing a coda that references the opening material"
 
-The query matches the situation description against the formal, harmonic, textural, and motivic analysis records to find relevant passages in the corpus. It returns:
+Every significant case-insensitive alphanumeric query token must occur in the section label or
+character annotation. Articles, the prepositions `in`, `of`, `at`, and the words `section`,
+`sections`, `passage` are ignored. Substring fragments do not match words. An empty significant
+query or an absent annotated context returns no contextual evidence, rather than substituting
+global style averages. The complex example situations above require matching annotations; they
+are not claims of semantic inference.
+
+The current tendencies are recognised harmonic changes and symbolic attack counts per bar.
+Only passages with complete per-bar observations contribute; overlapping passage annotations
+count each `(work, bar)` once. Missing observations are unavailable, whereas measured zero
+counts remain valid. Signatures are returned only when their supporting occurrences fall inside
+a matching passage. Global style information remains separately available from
+`query_style_profile`. The query returns:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -967,7 +1114,7 @@ The query matches the situation description against the formal, harmonic, textur
 |-------|------|-------------|
 | `work_id` | `Id<IngestedWork>` | Which work |
 | `region` | `(ScoreTime, ScoreTime)` | Which passage |
-| `relevance_score` | `f32` | How closely this example matches the query (0.0–1.0) |
+| `relevance_score` | `f32` | Lexical token coverage (currently 1 for a complete match), not calibrated semantic relevance |
 | `analysis_summary` | `String` | Concise analytical description of what happens in this passage |
 | `harmonic_reduction` | `Vec<String>` | Roman numeral analysis of the passage |
 | `formal_context` | `String` | Where in the formal structure this passage occurs |
@@ -978,8 +1125,13 @@ The query matches the situation description against the formal, harmonic, textur
 |-------|------|-------------|
 | `domain` | `String` | Analytical domain |
 | `observation` | `String` | e.g., "In development sections, this composer increases harmonic rhythm by 40% relative to exposition" |
-| `confidence` | `f32` | Based on sample size |
-| `supporting_examples_count` | `u32` | How many examples support this tendency |
+| `confidence` | `f32` | 1 for exact aggregation of supplied observations; not calibrated analytical or statistical confidence |
+| `supporting_examples_count` | `u32` | Number of fully observed matching annotated passages |
+
+MCP passage responses expose `region_start` and `region_end` in exact ScoreTime coordinates.
+Context responses additionally report `available`, `statistics_available`, a declared `method`
+and an actionable unavailable reason. These fields distinguish a matching annotation, measured
+local statistics and unavailable evidence.
 
 ### 5.3 Corpus-Level Queries
 
@@ -990,6 +1142,19 @@ The query matches the situation description against the formal, harmonic, textur
 | `SearchByPattern` | pattern_data, corpus_scope | Works/passages containing the specified pattern |
 | `GetCorpusStatistics` | — | Aggregate statistics across the entire corpus |
 | `MostDistinctiveFeature` | composer_id, domain | Single most statistically distinctive feature |
+
+`list_composer_profiles` and `list_corpus_works` return identities and descriptive data in ascending
+ID order. Both accept a `limit` of 1–200 (default 50). Start with no cursor, then pass each
+non-null `next_after_id` as the exclusive `after_id` on the next request with the same filters.
+The final page returns `next_after_id: null`. Each page reads the current session. Composer
+filter `name_contains` is a case-sensitive substring. Work filter `composer_id` selects the
+current owner, with 0 for unassigned works. A composer's `work_count` includes catalogue entries
+without an analysis. Only analysed works contribute to `sample_size`.
+
+`get_corpus_json` returns the data for `GetCorpusStatistics` together with full profiles and works.
+For a corpus too large for one MCP reply, use the paged tools and `workspace_save`.
+Pattern search is limited to `get_progression_examples` and `find_examples`.
+`MostDistinctiveFeature` is reserved and has no tool.
 
 ---
 
@@ -1003,7 +1168,7 @@ The query matches the situation description against the formal, harmonic, textur
 |------|-------------|
 | `ingest_midi` | Ingest a MIDI file into the corpus |
 | `ingest_musicxml` | Ingest a MusicXML file |
-| `ingest_batch` | Ingest an explicit array of MIDI/MusicXML work payloads |
+| `ingest_batch` | Ingest an explicit array of MIDI, MusicXML or metadata-only work payloads |
 | `create_composer_profile` | Create a new ComposerProfile |
 | `create_ingested_work` | Create a metadata-only work entry |
 | `remove_ingested_work` | Remove a work plus all composer/period reverse references without reusing its session id |
@@ -1030,12 +1195,15 @@ The query matches the situation description against the formal, harmonic, textur
 | `query_how_would_x_handle` | Get insights for a described compositional situation |
 | `find_examples` | Find passages matching specific analytical criteria |
 | `get_progression_examples` | Find examples of a specific chord progression in a composer's corpus |
-| `get_formal_template` | Get typical formal proportions and tonal plan for a form type from a composer |
+| `get_formal_template` | Get average section proportions, and each work's tonal plan, for a form type from a composer |
 
 **Corpus inspection tools**:
 
 | Tool | Description |
 |------|-------------|
+| `list_composer_profiles` | Page through composers and their work and analysis counts |
+| `list_corpus_works` | Page through work IDs, metadata and analysis status, optionally by owner |
+| `get_work_analysis` | Return one work's metadata, ingestion confidence and complete analysis with each domain's method and availability |
 | `validate_corpus` | Validate the corpus and return diagnostics, with `valid` (no Error diagnostic) and `loadable` (no load-blocking structural Error) |
 | `get_corpus_json` | Serialise the complete in-memory corpus |
 
@@ -1043,12 +1211,12 @@ The query matches the situation description against the formal, harmonic, textur
 
 1. **Collect**: Gather MIDI or MusicXML files for a composer.
 2. **Create profile**: `create_composer_profile("Sergei Rachmaninov", birth_year=1873, death_year=1943)`.
-3. **Ingest**: call `ingest_batch` with an array of `{title, midi_base64/musicxml, composer_id, format}` objects. Each supplied document is processed through the ingestion pipeline (§1).
-4. **Assign**: `assign_work_to_composer(work_id, composer_id)` for each ingested work. Set metadata: title, opus, year, instrumentation, whether it is a reduction.
+3. **Ingest** with `ingest_batch`. Each object in `works` carries `title`, `composer_id`, and either `format: "midi"` with `midi_base64` or `format: "musicxml"` with `musicxml`. Batch MIDI accepts the legacy key `data` in place of `midi_base64`. Supplying both is an error. A catalogue entry without a score has `format: "metadata"` and a `source_format`; it adds nothing to a style profile. MIDI can include `quantise_grid` in divisions per whole note (1–65535).
+4. **Inspect the receipts** in input order. Successful entries receive consecutive work IDs, join their composers and are analysed automatically. Rejected entries report an error and consume no IDs. The accepted set is published together after the affected profiles have been refreshed. Single and batch imports and `set_work_metadata` accept `opus`, `year_composed`, `instrumentation`, `genre`, `source_description`, `is_reduction`, `original_instrumentation`, `movement` and `tags`. Record the source edition in `source_description`.
 5. **Assign periods** (optional): `assign_work_to_period(work_id, composer_id, "Early")`, etc.
-6. **Analyse**: `analyze_work(work_id)` for each work. This runs the full analytical decomposition (§2) using the theory engine and synchronously refreshes affected composer and period aggregates.
+6. **Review evidence** with `get_work_analysis(work_id)`. An explicit `analyze_work(work_id)` repeats the analytical decomposition (§2) and refreshes composer and period aggregates.
 7. **Verify/rebuild profile** (optional): `rebuild_style_profile(composer_id)` deterministically recomputes the composer and period StyleProfiles from their analysed work memberships. Normal lifecycle workflows already perform this refresh; the explicit operation is useful after assembling or migrating a value outside those workflows.
-8. **Detect signatures**: `detect_signature_patterns(composer_id)`. This identifies statistically distinctive patterns by comparing against the corpus mean.
+8. **Detect signatures**: `detect_signature_patterns(composer_id)`. This reports descriptive harmonic-bigram contrasts against other composers, with explicit observation denominators and unavailable comparison evidence.
 9. **Query**: The profile is now available for composition-time queries.
 
 ### 6.3 Composition Workflow Integration
@@ -1086,7 +1254,7 @@ There is no runtime SQLite pattern index, comparison cache, or binary storage ba
 
 #### 7.1.1 JSON schema and migration boundary
 
-Corpus JSON schema version 4 is the current write format. Its strict projection covers every
+Corpus JSON schema version 7 is the current write format. Its strict projection covers every
 authoritative field of `IngestedWork`, `WorkMetadata`, `IngestionConfidence`, `WorkAnalysis`,
 `ComposerProfile`, `PeriodProfile`, `StyleProfile`, and `SignaturePattern`, including optional
 orchestration, composer active periods, all tonal plans and thematic structures, and the complete
@@ -1105,17 +1273,41 @@ historical model. Version 4 adds the required `duration_quantisation_residual`, 
 confidence dimension to be finite and in `[0,1]`, and requires both residuals to be finite and
 non-negative. Versions 1–3 migrate the historically unobserved duration residual to zero; this is
 a migration default, not evidence that old ingestion preserved durations. Full-corpus loads of
-versions 2–4 run validation, but only the structural Error rules (C2, C14, C15, and C16) block
+versions 2–5 run validation, but only the structural Error rules (C2, C14, C15, C16, and C17) block
 loading; ingestion and analysis quality findings (C1 and C3–C13) describe the evidence rather than
 the document's integrity, so a state produced by Sunny's own tools always reloads, and they remain
 diagnostics for `validate_corpus`. Version-2 migration loads retain their historical pre-freshness
-validation contract and therefore skip C15. Writers emit v4
-only. A supported-schema document round-trips every value represented by that schema; only v4 is
-field-complete with respect to the current Corpus IR.
+validation contract and therefore skip C15. Version 5 adds required per-domain method/availability
+evidence and nullable exact melodic voice identities and thematic end positions. Versions 1–4
+retain supplied analysis values with absent evidence and voice/end provenance; they do not invent
+voice zero or a passage end. A standalone work from version 5 on also rejects contradictory C17
+evidence. Version 6 omits the `analysis` of a work that has none and the `style_profile` of a
+composer without statistics, so a catalogue of many unanalysed works stays small; a reader takes
+each as empty, and still requires the analysis of a work marked complete. It also weighs each melodic lane of a style profile by its note
+count, so a load of versions 3–5 derives the profile statistics again from the stored work analyses,
+keeping signature patterns, before it validates them.
+Version 7 adds the optional `work_identifier`; earlier works have none, so each counts as itself.
+Writers emit v7 only. A supported-schema document round-trips every value represented by that
+schema; only version 7 and, apart from that field, versions 5 and 6 are field-complete with respect to the current Corpus IR.
 
 ### 7.2 Incremental Updates
 
-When ownership, analysis, period membership, or work existence changes through a lifecycle workflow, affected composer and period aggregates are rebuilt synchronously before the operation returns. Composer signature patterns are invalidated when their underlying composer membership or analysis set changes and are populated only by the explicit detection workflow. Period-only changes preserve composer signatures. There is no background refresh or background persistence. Directly assembled C++ values and migration loads can retain supplied aggregates until `rebuild_style_profile` or another lifecycle workflow is invoked; C15 reports this stale state during direct validation, and a v3/v4 corpus load rejects it. Strict v2–v4 corpus loads reject graph contradictions through C14.
+When ownership, analysis, period membership, or work existence changes through a lifecycle workflow, affected composer and period aggregates are rebuilt synchronously before the operation returns. Composer signature patterns are invalidated when their underlying composer membership or analysis set changes and are populated only by the explicit detection workflow. Period-only changes preserve composer signatures. There is no background refresh or background persistence. Directly assembled C++ values and migration loads can retain supplied aggregates until `rebuild_style_profile` or another lifecycle workflow is invoked; C15 reports this stale state during direct validation, and a v3–v5 corpus load rejects it. Strict v2–v5 corpus loads reject graph contradictions through C14.
+
+Each `WorkAnalysis.evidence` entry uses one of `Unqualified`, `ExactSymbolic`, `Heuristic`, or
+`Unavailable`, with a named method, observation count and explicit unavailable field paths.
+Computed entries require positive observations and no unavailable reason. Unavailable entries
+require a reason and zero observations. Missing legacy entries are unqualified. Only an explicitly
+unavailable source domain or field is excluded from that profile field's values and denominator;
+supplied unqualified values remain represented and are reported as such by MCP inspection. The
+style confidence is a sample-size heuristic, not a probability of analytical accuracy.
+`get_work_analysis` exposes the complete record, each domain's qualification and its unavailable
+field paths. `query_style_profile` retains domain counts and adds `availability[domain].fields[name]`
+for every profile field: computed, unavailable, unqualified and contributing work counts, source
+field dependencies and methods, availability/status and qualification. Counts refer to distinct
+analysed works eligible for that field; they are not attack, lane or curve-sample weighting counts.
+A domain-level computed status does not qualify every field. Fields without an aggregate producer
+have unavailable field status even when other fields in their domain have observations.
 
 ---
 
@@ -1137,20 +1329,21 @@ When ownership, analysis, period membership, or work existence changes through a
 |------|----------|-------------|
 | C6 | Error | Harmonic analysis coverage, the proportion of the work's bars that carry at least one recognised chord, is less than 80%; a work with no recognised chord has zero coverage |
 | C7 | Warning | Formal segmentation produced sections shorter than 4 bars (possible over-segmentation) |
-| C8 | Warning | No thematic units identified (work may be too short or too complex for automated extraction) |
-| C9 | Info | Orchestration analysis not possible (single-instrument work) |
+| C8 | Warning | An analysed work has no identified thematic units (work may be too short or too complex for automated extraction) |
+| C9 | Info | An analysed work has no orchestration analysis (single-instrument work) |
 
 ### 8.3 Profile Validation
 
 | Rule | Severity | Description |
 |------|----------|-------------|
-| C10 | Warning | Style profile based on fewer than 5 works (low statistical reliability) |
-| C11 | Info | Style profile based on fewer than 10 works (moderate reliability) |
+| C10 | Warning | Style profile based on fewer than 5 analysed works, its `sample_size` (low statistical reliability) |
+| C11 | Info | Style profile based on 5 to 9 analysed works (moderate reliability) |
 | C12 | Warning | Period profile has fewer than 3 works (insufficient for period characterisation) |
 | C13 | Info | Signature pattern distinctiveness below 1.5 standard deviations (may not be truly distinctive) |
 | C14 | Error | Corpus map identities, composer ownership, period membership, or bounded period ranges contradict one another |
 | C15 | Error | A composer or period's deterministic non-signature StyleProfile differs from the aggregate of its unique analysed work membership |
 | C16 | Error | A confidence dimension is non-finite or outside `[0,1]`, or an onset/duration quantisation residual is non-finite or negative |
+| C17 | Error | An analysis evidence domain/kind/method/count/reason contradicts its availability, unavailable fields repeat, or optional thematic span/voice or melodic lane provenance is invalid or contradicts its embedded Score. A thematic voice belongs to its starting measure; a melodic lane must occur in a measure of the named Part. Legacy absent voice indices remain unqualified. |
 
 ---
 
@@ -1184,20 +1377,21 @@ Theory Spec ←── Score IR ←── Timbre IR
 
 The Corpus IR depends on the Theory Spec (it uses the theory engine for analysis) and on the Score IR (ingested works are stored as Score IR documents). It does not depend on the Timbre IR or Mix IR (corpus analysis is concerned with compositional content, not production parameters). The Mix IR's reference profile system (§8 of the Mix IR Spec) is a parallel but independent concept: it analyses *recordings* for production characteristics, while the Corpus IR analyses *scores* for compositional characteristics.
 
-### 9.2 Tool Count
+### 9.2 Tool Groups
 
-The full MCP tool set across the IR specifications and aggregate project model:
+The MCP tools across the IR specifications and aggregate project model:
 
-| Registration group | Tools | Examples |
-|--------------------|------:|----------|
-| Core and Ableton | 11 | `analyze_harmony`, `voice_lead`, `get_ableton_session_state`, `get_ableton_remote_log` |
-| Score IR | 31 | `score_create`, `score_insert_chord_symbol`, `score_compile_to_musicxml` |
-| Timbre IR | 22 | `set_sound_source`, `map_timbre_parameter`, `validate_timbre` |
-| Mix IR | 27 | `set_channel_relative_level`, `resolve_mix_fader_levels`, `validate_mix` |
-| Corpus IR | 22 | `ingest_midi`, `remove_ingested_work`, `query_how_would_x_handle` |
-| Project | 4 | `project_validate`, `project_plan_to_ableton`, `project_apply_ableton_plan`, `project_compile_to_ableton` |
+| Registration group | Examples |
+|--------------------|----------|
+| Core and Ableton | `analyze_harmony`, `voice_lead`, `get_ableton_session_state`, `get_ableton_remote_log` |
+| Score IR | `score_create`, `score_remove_part`, `score_reorder_parts`, `score_compile_to_musicxml` |
+| Timbre IR | `set_sound_source`, `map_timbre_parameter`, `validate_timbre` |
+| Mix IR | `set_channel_relative_level`, `resolve_mix_fader_levels`, `validate_mix` |
+| Corpus IR | `ingest_midi`, `get_work_analysis`, `query_how_would_x_handle` |
+| Project and workspace | `create_project`, `bind_project`, `get_project_json`, `project_plan_to_ableton`, `project_apply_ableton_plan` |
+| Managed native realization | `project_realization_create`, `project_realization_reconcile` |
 
-Total: 117 MCP tools. `tools/list` is the runtime authority.
+`tools/list` is the runtime authority for the complete inventory.
 
 ---
 
@@ -1221,7 +1415,7 @@ Total: 117 MCP tools. `tools/list` is the runtime authority.
 8. Signature patterns are populated only by the explicit detection workflow and are invalidated when their underlying composer analysis set changes.
 9. `remove_ingested_work` removes all reverse references, refreshes affected aggregates, and never rewinds the session id sequence. Failed lifecycle and mixed metadata/period operations leave corpus state unchanged.
 10. C14 checks root map key/embedded-id agreement, ownership and reverse references, signature-example membership, unique period membership, metadata agreement, unique labels, valid ranges, and non-overlap for fully bounded period ranges.
-11. C15 compares every composer and period's deterministic aggregate against its analysed membership after C14 succeeds. Explicit signature patterns are excluded because they belong to the separate detection lifecycle. Version-2 migration loads skip this newer invariant; direct validation and v3/v4 loads enforce it.
+11. C15 compares every composer and period's deterministic aggregate against its analysed membership after C14 succeeds. Explicit signature patterns are excluded because they belong to the separate detection lifecycle. Version-2 migration loads skip this newer invariant; direct validation and v3–v5 loads enforce it.
 12. `IngestionConfidence` dimensions are finite values in `[0,1]`; onset and duration quantisation residuals are finite non-negative whole-note RMS errors. A zero migrated duration residual in schema v1–v3 means “historically absent,” not “measured lossless.”
 
 ---

@@ -16,6 +16,7 @@
 #include <catch2/matchers/catch_matchers_vector.hpp>
 #include <cstdlib>
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sunny/core/pitch/pitch_class.hpp>
@@ -885,4 +886,86 @@ TEST_CASE("voice_lead_nearest_tone bounds the voice count it searches",
     const auto over_limit = voice_lead_nearest_tone(source, target);
     REQUIRE_FALSE(over_limit.has_value());
     CHECK(over_limit.error() == ErrorCode::VoiceLeadingFailed);
+}
+
+TEST_CASE("voice_lead_optimal attains the least motion of an exhaustive search",
+          "[voiceleading][core]") {
+    const std::vector<std::vector<MidiNote>> sources = {{60, 64, 67},
+                                                        {48, 55, 60, 64},
+                                                        {40, 47, 56, 59},
+                                                        {60, 61, 62, 63},
+                                                        {0, 3, 9},
+                                                        {118, 122, 127}};
+    const std::vector<std::vector<int>> chords = {
+        {0, 4, 7, 10}, {5, 9, 0, 5}, {1, 5, 8, 11}, {11, 2, 5, 8}, {6, 6, 10, 1}, {3, 7, 10, 2}};
+    for (const auto& source : sources) {
+        for (const auto& chord : chords) {
+            for (const bool lock_bass : {false, true}) {
+                std::vector<PitchClass> targets;
+                for (std::size_t i = 0; i < source.size(); ++i)
+                    targets.push_back(PitchClass::wrapped(chord[i]));
+
+                // Least cost over every bijection, each voice free to take any octave. With a
+                // locked bass, voice 0 takes its nearest tone and bounds the others below.
+                const auto nearest = [](int from, int pc, int low) {
+                    int best = 1000;
+                    for (int pitch = pc; pitch <= 127; pitch += 12)
+                        if (pitch >= low) best = std::min(best, std::abs(pitch - from));
+                    return best;
+                };
+                int bass = 0;
+                if (lock_bass) {
+                    int distance = 1000;
+                    for (int pitch = chord[0]; pitch <= 127; pitch += 12) {
+                        if (std::abs(pitch - source[0]) < distance) {
+                            distance = std::abs(pitch - source[0]);
+                            bass = pitch;
+                        }
+                    }
+                }
+                std::vector<std::size_t> order(source.size());
+                std::iota(order.begin(), order.end(), std::size_t{0});
+                int least = 1000;
+                do {
+                    if (lock_bass && order[0] != 0) continue;
+                    int total = 0;
+                    for (std::size_t i = 0; i < source.size(); ++i)
+                        total += nearest(source[i], chord[order[i]], i == 0 ? 0 : bass);
+                    least = std::min(least, total);
+                } while (std::next_permutation(order.begin(), order.end()));
+
+                const auto result = voice_lead_optimal(source, targets, lock_bass);
+                INFO("source " << static_cast<int>(source[0]) << ", chord " << chord[0]
+                               << ", locked " << lock_bass);
+                if (least >= 1000) {
+                    CHECK_FALSE(result.has_value());
+                    continue;
+                }
+                REQUIRE(result.has_value());
+                CHECK(result->total_motion == least);
+                CHECK(std::is_sorted(result->voiced_notes.begin(), result->voiced_notes.end()));
+                std::multiset<int> placed;
+                for (auto note : result->voiced_notes)
+                    placed.insert(note % 12);
+                std::multiset<int> expected(
+                    chord.begin(), chord.begin() + static_cast<std::ptrdiff_t>(source.size()));
+                CHECK(placed == expected);
+                if (lock_bass) CHECK(result->voiced_notes[0] % 12 == chord[0]);
+            }
+        }
+    }
+}
+
+TEST_CASE("Voicings that leave the MIDI range are refused", "[voiceleading][core]") {
+    // G9 is 127: G7 in close position from there has no room for its third.
+    CHECK(generate_close_voicing(std::vector<PitchClass>{7, 11, 2, 5}, 9).empty());
+    CHECK(generate_close_voicing(std::vector<PitchClass>{0, 4, 7}, 9) ==
+          std::vector<MidiNote>{120, 124, 127});
+
+    const std::vector<MidiNote> low = {0, 4, 7, 11};
+    CHECK_FALSE(generate_drop2_voicing(low).has_value());
+    CHECK_FALSE(generate_drop3_voicing(low).has_value());
+    CHECK_FALSE(generate_drop24_voicing(low).has_value());
+    CHECK_FALSE(generate_spread_voicing(low).has_value());
+    CHECK(generate_open_voicing(low).empty());
 }

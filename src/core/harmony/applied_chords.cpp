@@ -91,13 +91,7 @@ Result<ChordVoicing> generate_secondary_dominant(std::string_view notation,
     const auto& ac = *parsed;
 
     // Validate target
-    if (!is_valid_secondary_target_degree(ac.target_degree)) {
-        return std::unexpected(ErrorCode::InvalidAppliedChord);
-    }
-
-    // Get target pitch class from scale
-    if (ac.target_degree < 0 ||
-        static_cast<std::size_t>(ac.target_degree) >= scale_intervals.size()) {
+    if (!is_valid_secondary_target_degree(ac.target_degree, scale_intervals)) {
         return std::unexpected(ErrorCode::InvalidAppliedChord);
     }
 
@@ -116,17 +110,16 @@ Result<ChordVoicing> generate_secondary_dominant(std::string_view notation,
     return chord;
 }
 
-bool is_valid_secondary_target_degree(int target_degree) {
-    if (target_degree < 0 || target_degree > 6) return false;
+bool is_valid_secondary_target_degree(int target_degree, std::span<const Interval> scale) {
+    // The tonic's own dominant is the primary dominant, not a secondary one.
+    if (target_degree <= 0 || static_cast<std::size_t>(target_degree) >= scale.size()) return false;
 
-    // Degree 0 (I/i) is already tonic; V/I is the primary dominant, not secondary
-    if (target_degree == 0) return false;
-
-    // Degree 6 (vii°) is diminished; cannot be a valid secondary target
-    // in common-practice harmony (no stable resolution point)
-    if (target_degree == 6) return false;
-
-    return true;
+    const auto size = scale.size();
+    const auto degree = static_cast<std::size_t>(target_degree);
+    const int root = scale[degree];
+    const int third = ((scale[(degree + 2) % size] - root) % 12 + 12) % 12;
+    const int fifth = ((scale[(degree + 4) % size] - root) % 12 + 12) % 12;
+    return fifth == 7 && (third == 3 || third == 4);
 }
 
 } // namespace sunny::core

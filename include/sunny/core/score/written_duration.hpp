@@ -26,8 +26,8 @@ namespace sunny::core {
 
 /// One written glyph: base value 2^exponent whole notes plus dots.
 struct WrittenNoteValue {
-    int exponent; ///< 1 = breve, 0 = whole, -2 = quarter, -10 = 1024th
-    int dots;     ///< 0..2
+    int exponent = 0; ///< 1 = breve, 0 = whole, -2 = quarter, -10 = 1024th
+    int dots = 0;     ///< 0..2
 
     /// Written length in whole notes: 2^exponent * (2 - 2^-dots).
     [[nodiscard]] Beat length() const {

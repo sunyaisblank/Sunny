@@ -40,6 +40,21 @@ constexpr int DEFAULT_PPQ = 480;
 // AbsoluteBeat (SS-IR §5.2)
 // =============================================================================
 
+// =============================================================================
+// Bar length
+// =============================================================================
+
+/// The exceptional-bar entry at a position, or nullptr for an ordinary bar.
+[[nodiscard]] const BarEntry* find_bar_entry(const TimeSignatureMap& time_map,
+                                             std::uint32_t bar) noexcept;
+
+/// Length of a bar: its own where recorded, otherwise that of its time signature.
+[[nodiscard]] Result<Beat> bar_duration(const TimeSignatureMap& time_map, std::uint32_t bar);
+
+/// Length of a Part's measure: a local time signature, where present, states it.
+[[nodiscard]] Result<Beat> measure_duration(const TimeSignatureMap& time_map,
+                                            const Measure& measure);
+
 /**
  * @brief Compute cumulative beat position from score start
  *
@@ -63,6 +78,37 @@ constexpr int DEFAULT_PPQ = 480;
 [[nodiscard]] Result<ScoreTime> absolute_beat_to_score_time(Beat absolute,
                                                             const TimeSignatureMap& time_map,
                                                             std::uint32_t total_bars);
+
+// =============================================================================
+// Event placement (SS-IR §4.3)
+// =============================================================================
+
+/// Whether a Direction closes the music before it. Only these may stand at the Score end.
+[[nodiscard]] constexpr bool is_closing_direction(DirectionType type) noexcept {
+    using enum DirectionType;
+    return type == DoubleBarline || type == FinalBarline || type == RepeatEnd ||
+           type == OttavaEnd || type == PedalUp;
+}
+
+/**
+ * @brief Whether an Event may stand at its offset
+ *
+ * Offsets lie in [0, measure_duration). A closing Direction may also stand
+ * exactly at the end of the last bar; after any earlier bar its one form is
+ * offset zero of the next bar.
+ */
+[[nodiscard]] bool
+admits_event_offset(const Event& event, Beat measure_duration, bool last_bar) noexcept;
+
+/**
+ * @brief Where an Event stands in its Part
+ *
+ * A closing Direction at the end of the last bar stands at the Score end,
+ * (total_bars + 1, 0), where spans that reach the end also stop. Regions are
+ * half-open, so none contains it.
+ */
+[[nodiscard]] ScoreTime
+event_position(const Score& score, const Measure& measure, const Event& event);
 
 // =============================================================================
 // RealTime (SS-IR §5.3)

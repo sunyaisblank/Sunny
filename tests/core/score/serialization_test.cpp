@@ -354,7 +354,7 @@ TEST_CASE("schema eight preserves typed chord numeral and degree algebra",
     score.parts[0].measures[0].voices[0].events.push_back(Event{EventId{1002}, Beat{1, 2}, chord});
 
     auto encoded = score_to_json(score);
-    REQUIRE(encoded["schema_version"] == 8);
+    REQUIRE(encoded["schema_version"] == SCORE_IR_SCHEMA_VERSION);
     const auto& event = encoded["parts"][0]["measures"][0]["voices"][0]["events"][1];
     CHECK(event["numeral"] ==
           nlohmann::json{{"root", 5}, {"alteration", 0}, {"key", {{"fifths", 0}, {"mode", 0}}}});
@@ -1024,6 +1024,37 @@ TEST_CASE("out-of-range narrow integers reject instead of wrapping",
     }
 }
 
+TEST_CASE("Score JSON integers and fixed arrays are read exactly or not at all",
+          "[score-ir][serialisation][trust-boundary]") {
+    auto score = make_serialisation_score();
+    score.tone_row = ToneRow{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}};
+    score.parts[0].measures[0].local_time = make_time_signature(4, 4).value();
+    auto& group = std::get<NoteGroup>(score.parts[0].measures[0].voices[0].events[0].payload);
+    group.notes[0].ornament = Ornament{};
+    const auto original = score_to_json(score);
+    REQUIRE(score_from_json(original).has_value());
+
+    using Pointer = nlohmann::json::json_pointer;
+    const std::int64_t wraps_to_two = (std::int64_t{1} << 32) + 2;
+    for (const char* path :
+         {"/parts/0/definition/transposition",
+          "/parts/0/measures/0/voices/0/events/0/notes/0/ornament/trill_interval",
+          "/time_map/0/groups/0",
+          "/parts/0/measures/0/local_time/groups/0"}) {
+        INFO(path);
+        auto fractional = original;
+        fractional.at(Pointer{path}) = fractional.at(Pointer{path}).get<int>() + 0.5;
+        CHECK(score_from_json(fractional).error() == ErrorCode::FormatError);
+        auto wide = original;
+        wide.at(Pointer{path}) = wraps_to_two;
+        CHECK(score_from_json(wide).error() == ErrorCode::FormatError);
+    }
+
+    auto long_row = original;
+    long_row["tone_row"].push_back(0);
+    CHECK(score_from_json(long_row).error() == ErrorCode::FormatError);
+}
+
 TEST_CASE("out-of-range BeatUnit rejects", "[score-ir][serialisation][trust-boundary]") {
     auto original = make_serialisation_score();
     auto j = score_to_json(original);
@@ -1081,4 +1112,123 @@ TEST_CASE("out-of-range PitchClass root rejects", "[score-ir][serialisation][tru
     j["harmonic_annotations"][0]["chord"]["root"] = 15;
     auto result = score_from_json(j);
     CHECK_FALSE(result.has_value());
+}
+
+TEST_CASE("schema nine persists every typed identity reservation canonically",
+          "[score-ir][serialisation][identity][reservation]") {
+    auto score = make_serialisation_score();
+    score.identity_reservations.events.insert(EventId{17});
+    score.identity_reservations.parts.insert(PartId{17});
+    score.identity_reservations.sections.insert(SectionId{17});
+    score.identity_reservations.tuplets.insert(TupletId{17});
+    score.identity_reservations.beams.insert(BeamGroupId{17});
+    const auto expected = collect_score_identities(score);
+    auto encoded = score_to_json(score);
+    REQUIRE(encoded["schema_version"] == SCORE_IR_SCHEMA_VERSION);
+    REQUIRE(encoded["identity_reservations"]["sections"] == nlohmann::json::array({17, 200}));
+    auto restored = score_from_json(encoded);
+    REQUIRE(restored);
+    REQUIRE(restored->identity_reservations == expected);
+    REQUIRE(score_to_json(*restored) == encoded);
+}
+
+TEST_CASE("schema nine rejects malformed reservations and omitted live identities",
+          "[score-ir][serialisation][identity][reservation]") {
+    const auto encoded = score_to_json(make_serialisation_score());
+    const auto reject = [&](nlohmann::json malformed) {
+        auto loaded = score_from_json(malformed);
+        REQUIRE_FALSE(loaded);
+        REQUIRE(loaded.error() == ErrorCode::FormatError);
+    };
+    auto malformed = encoded;
+    malformed.erase("identity_reservations");
+    reject(malformed);
+    malformed = encoded;
+    malformed["identity_reservations"].erase("tuplets");
+    reject(malformed);
+    for (auto array : {nlohmann::json::array({-1}),
+                       nlohmann::json::array({1.5}),
+                       nlohmann::json::array({"1"}),
+                       nlohmann::json::array({1, 1}),
+                       nlohmann::json::array({2, 1}),
+                       nlohmann::json("1")}) {
+        malformed = encoded;
+        malformed["identity_reservations"]["tuplets"] = std::move(array);
+        reject(malformed);
+    }
+    malformed = encoded;
+    malformed["identity_reservations"]["events"] = nlohmann::json::array();
+    reject(malformed);
+}
+
+TEST_CASE("legacy identity migration records represented IDs and preserves positive holes",
+          "[score-ir][serialisation][identity][reservation]") {
+    auto score = make_serialisation_score();
+    auto encoded = score_to_json(score);
+    const auto live = collect_score_identities(score);
+    for (int schema : {1, 4, 7, 8}) {
+        encoded["schema_version"] = schema;
+        encoded.erase("identity_reservations");
+        auto migrated = score_from_json(encoded);
+        REQUIRE(migrated);
+        REQUIRE(migrated->identity_reservations == live);
+    }
+}
+
+TEST_CASE("schema ten persists exceptional bars and older documents have none",
+          "[score-ir][serialisation][bars]") {
+    const auto ordinary = make_serialisation_score();
+    auto encoded = score_to_json(ordinary);
+    CHECK_FALSE(encoded.contains("bar_map"));
+    encoded["schema_version"] = 9;
+    const auto migrated = score_from_json(encoded);
+    REQUIRE(migrated);
+    CHECK(migrated->time_map.bars.empty());
+
+    auto labelled = ordinary;
+    labelled.time_map.bars.push_back({1, "0", std::nullopt, false});
+    const auto written = score_to_json(labelled);
+    REQUIRE(written.at("bar_map").size() == 1);
+    CHECK(written.at("bar_map")[0].at("label") == "0");
+    const auto restored = score_from_json(written);
+    REQUIRE(restored);
+    CHECK(restored->time_map.bars == labelled.time_map.bars);
+
+    auto outside = written;
+    outside["bar_map"][0]["bar"] = 1000;
+    CHECK_FALSE(score_from_json(outside));
+}
+
+TEST_CASE("schema eleven persists a note's staff and the voice its tie reaches",
+          "[score-ir][serialisation][ties]") {
+    auto score = make_serialisation_score();
+    auto encoded = score_to_json(score);
+    encoded["schema_version"] = 10;
+    const auto migrated = score_from_json(encoded);
+    REQUIRE(migrated);
+    CHECK(score_to_json(*migrated) == score_to_json(score));
+
+    score.parts[0].definition.staff_count = 2;
+    score.parts[0].definition.staff_clefs = {Clef::Treble, Clef::Bass};
+    auto& event = score.parts[0].measures[0].voices[0].events[0];
+    REQUIRE(event.is_note_group());
+    event.staff_index = 1;
+    auto& note = std::get<NoteGroup>(event.payload).notes[0];
+    note.tie_forward = true;
+    note.tie_voice = 1;
+    // The tie reaches a second voice of the next bar.
+    auto second = score.parts[0].measures[0].voices[0];
+    second.voice_index = 1;
+    second.events[0].id = EventId{2002};
+    second.events[0].staff_index.reset();
+    auto& target = std::get<NoteGroup>(second.events[0].payload).notes[0];
+    target.tie_forward = false;
+    target.tie_voice.reset();
+    score.parts[0].measures[1].voices.push_back(std::move(second));
+    retain_score_identities(score, ScoreIdentityReservations{score.identity_reservations});
+    const auto restored = score_from_json(score_to_json(score));
+    REQUIRE(restored);
+    const auto& read = restored->parts[0].measures[0].voices[0].events[0];
+    CHECK(read.staff_index == std::uint8_t{1});
+    CHECK(read.as_note_group()->notes[0].tie_voice == std::uint8_t{1});
 }

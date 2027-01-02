@@ -1143,8 +1143,8 @@ TEST_CASE("v1 CorpusDatabase fixture still loads", "[corpus-ir][serialisation][v
     REQUIRE(c.composers.size() == 1);
     REQUIRE(c.works.size() == 1);
     CHECK(c.composers[1].name == "Frederic Chopin");
-    CHECK(c.works[42].metadata.title == "Moonlight Sonata");
-    CHECK(c.works[42].analysis.formal_analysis.total_duration_bars == 200);
+    CHECK(c.works[42]->metadata.title == "Moonlight Sonata");
+    CHECK(c.works[42]->analysis.formal_analysis.total_duration_bars == 200);
 }
 
 TEST_CASE("v1 corpus load skips validate-on-load", "[corpus-ir][serialisation][v1]") {
@@ -1154,7 +1154,7 @@ TEST_CASE("v1 corpus load skips validate-on-load", "[corpus-ir][serialisation][v
     j["works"]["42"]["analysis"]["harmonic_analysis"]["chord_vocabulary"] = {{"I", 10}};
     auto result = corpus_from_json(j);
     REQUIRE(result.has_value());
-    CHECK(result->works[42].analysis.harmonic_analysis.chord_vocabulary.at("I") == 10);
+    CHECK(result->works[42]->analysis.harmonic_analysis.chord_vocabulary.at("I") == 10);
 }
 
 // =============================================================================
@@ -1214,6 +1214,10 @@ TEST_CASE("v4 ComposerProfile round-trip preserves every style and pattern-data 
     auto result = composer_profile_from_json(encoded);
     REQUIRE(result.has_value());
     CHECK(composer_profile_to_json(*result) == encoded);
+    CHECK(result->style_profile == profile.style_profile);
+    REQUIRE(result->period_profiles.size() == profile.period_profiles.size());
+    for (std::size_t index = 0; index < profile.period_profiles.size(); ++index)
+        CHECK(result->period_profiles[index].profile == profile.period_profiles[index].profile);
 
     auto& p = *result;
     CHECK(p.name == "Frederic Chopin");
@@ -1240,8 +1244,20 @@ TEST_CASE("v4 ComposerProfile round-trip preserves every style and pattern-data 
     CHECK(std::holds_alternative<std::string>(p.style_profile.signature_patterns[3].pattern_data));
 }
 
-TEST_CASE("v4 JSON projection names every authoritative corpus field",
-          "[corpus-ir][serialisation][v4][schema]") {
+TEST_CASE("a v5 work without one of its confidence fields is refused",
+          "[corpus-ir][serialisation][v5][schema]") {
+    const auto encoded = ingested_work_to_json(make_work());
+    REQUIRE(ingested_work_from_json(encoded).has_value());
+    for (const auto& [field, value] : encoded["ingestion_confidence"].items()) {
+        auto incomplete = encoded;
+        incomplete["ingestion_confidence"].erase(field);
+        INFO(field);
+        CHECK_FALSE(ingested_work_from_json(incomplete).has_value());
+    }
+}
+
+TEST_CASE("v5 JSON projection names every authoritative corpus field",
+          "[corpus-ir][serialisation][v5][schema]") {
     const auto work = ingested_work_to_json(make_work());
     check_keys(work,
                {"schema_version",
@@ -1285,7 +1301,8 @@ TEST_CASE("v4 JSON projection names every authoritative corpus field",
                 "textural_analysis",
                 "dynamic_analysis",
                 "orchestration_analysis",
-                "motivic_analysis"});
+                "motivic_analysis",
+                "evidence"});
     const auto& harmonic = analysis["harmonic_analysis"];
     check_keys(harmonic,
                {"chord_vocabulary",
@@ -1311,9 +1328,14 @@ TEST_CASE("v4 JSON projection names every authoritative corpus field",
     check_keys(harmonic["tonal_plan"]["key_sequence"][0], {"key", "relationship", "start_bar"});
 
     const auto& melodic = analysis["melodic_analysis"];
-    check_keys(melodic, {"per_voice_analysis", "primary_melody_voice", "thematic_material"});
+    check_keys(melodic,
+               {"per_voice_analysis",
+                "primary_melody_voice",
+                "primary_melody_voice_index",
+                "thematic_material"});
     check_keys(melodic["per_voice_analysis"][0],
                {"part_id",
+                "voice_index",
                 "note_count",
                 "range_low",
                 "range_high",
@@ -1338,7 +1360,7 @@ TEST_CASE("v4 JSON projection names every authoritative corpus field",
     check_keys(melodic["thematic_material"][0],
                {"id", "label", "intervals", "rhythm", "contour", "occurrences"});
     check_keys(melodic["thematic_material"][0]["occurrences"][0],
-               {"position", "part_id", "transformation", "key"});
+               {"position", "part_id", "voice_index", "end", "transformation", "key"});
 
     const auto& rhythmic = analysis["rhythmic_analysis"];
     check_keys(rhythmic,
@@ -1589,8 +1611,8 @@ TEST_CASE("v4 CorpusDatabase round-trip", "[corpus-ir][serialisation][v4]") {
     REQUIRE(c.composers.size() == 1);
     REQUIRE(c.works.size() == 1);
     CHECK(c.composers[1].name == "Frederic Chopin");
-    CHECK(c.works[42].metadata.title == "Moonlight Sonata");
-    CHECK(c.works[42].analysis.harmonic_analysis.modulation_inventory.size() == 1);
+    CHECK(c.works[42]->metadata.title == "Moonlight Sonata");
+    CHECK(c.works[42]->analysis.harmonic_analysis.modulation_inventory.size() == 1);
 }
 
 // =============================================================================
@@ -1630,7 +1652,7 @@ TEST_CASE("v2 CorpusDatabase fixture still validates and loads",
     REQUIRE(result.has_value());
     CHECK(result->composers.at(1).name == "Frederic Chopin");
     CHECK(result->composers.at(1).style_profile.harmonic_profile.chord_vocabulary_size == 999);
-    CHECK(result->works.at(42).metadata.title == "Moonlight Sonata");
+    CHECK(result->works.at(42)->metadata.title == "Moonlight Sonata");
 }
 
 TEST_CASE("v3 IngestedWork migrates the historically unobserved duration residual",
@@ -1645,7 +1667,7 @@ TEST_CASE("v3 CorpusDatabase remains a strict migration input",
           "[corpus-ir][serialisation][v3][migration]") {
     auto result = corpus_from_json(legacy_corpus_v3(make_corpus()));
     REQUIRE(result.has_value());
-    CHECK(result->works.at(42).ingestion_confidence.duration_quantisation_residual == 0.0f);
+    CHECK(result->works.at(42)->ingestion_confidence.duration_quantisation_residual == 0.0f);
 }
 
 // =============================================================================
@@ -1778,9 +1800,9 @@ TEST_CASE("missing schema_version is refused", "[corpus-ir][serialisation]") {
     CHECK(corpus_result.error() == ErrorCode::FormatError);
 }
 
-TEST_CASE("schema_version 5 is refused", "[corpus-ir][serialisation]") {
+TEST_CASE("future corpus schema version is refused", "[corpus-ir][serialisation]") {
     auto j = corpus_to_json(make_corpus());
-    j["schema_version"] = 5;
+    j["schema_version"] = CORPUS_IR_SCHEMA_VERSION + 1;
     auto result = corpus_from_json(j);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error() == ErrorCode::FormatError);
@@ -1810,9 +1832,15 @@ TEST_CASE("v4 corpus analysis-quality diagnostics do not block loading",
     auto db = make_corpus();
     // C6 Error: harmonic coverage below 80% is an analysis-quality finding about
     // the work, not a broken document, so the saved corpus reloads unchanged.
-    db.works[42].analysis.harmonic_analysis.chord_vocabulary = {{"I", 10}};
-    db.works[42].analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar.assign(200, 0.0f);
-    db.works[42].analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar[0] = 10.0f;
+    db.works[42].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.chord_vocabulary = {{"I", 10}};
+    });
+    db.works[42].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar.assign(200, 0.0f);
+    });
+    db.works[42].revise([&](IngestedWork& stored_work) {
+        stored_work.analysis.harmonic_analysis.harmonic_rhythm.changes_per_bar[0] = 10.0f;
+    });
     // Keep the composer aggregate fresh (C15) so C6 is the only Error.
     auto signatures = std::move(db.composers[1].style_profile.signature_patterns);
     REQUIRE(rebuild_style_profile(db, ComposerProfileId{1}).has_value());
@@ -1834,4 +1862,18 @@ TEST_CASE("v4 corpus validate-on-load blocks stale derived aggregates",
     auto result = corpus_from_json(encoded);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error() == ErrorCode::ValidationOnLoadFailed);
+}
+
+TEST_CASE("an older corpus derives its style statistics again instead of being refused",
+          "[corpus-ir][serialisation][v5][aggregate]") {
+    const auto corpus = make_corpus();
+    auto encoded = corpus_to_json(corpus);
+    encoded["schema_version"] = 5;
+    // A statistic that the current aggregation does not give from these works.
+    encoded["composers"]["1"]["style_profile"]["harmonic_profile"]["harmonic_rhythm_mean"] = 99.0f;
+    const auto migrated = corpus_from_json(encoded);
+    REQUIRE(migrated.has_value());
+    CHECK(migrated->composers.at(1).style_profile == corpus.composers.at(1).style_profile);
+    // What it saves loads again.
+    CHECK(corpus_from_json(corpus_to_json(*migrated)).has_value());
 }

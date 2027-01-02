@@ -10,16 +10,20 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sunny/core/types/music_types.hpp>
 #include <sunny/core/types/note_event.hpp>
 #include <variant>
 #include <vector>
 
 namespace sunny::infrastructure {
+struct LegacyOperationReceipt;
 
 /// LOM path segments
 struct LomPath {
@@ -68,6 +72,23 @@ struct LomResponse {
     std::optional<LomValue> value;
     std::optional<std::string> error;
     LomDeliveryState delivery = LomDeliveryState::ResponseReceived;
+    // Internal typed evidence; never serialized in the bridge envelope.
+    std::shared_ptr<const LegacyOperationReceipt> legacy_receipt = nullptr;
+};
+
+/// Original epoch carried by a validated stateful native-family frame. Existing
+/// Managed envelopes carry D only; their production authority wrapper verifies B.
+struct NativeFrameOrigin {
+    std::string document_token;
+    std::optional<std::string> bridge_instance;
+};
+
+/// One complete closed validation plus its transport admission classification.
+/// A valid raw mutation requires origin but carries no native-family authority.
+struct LomRequestClassification {
+    bool read_only = false;
+    bool requires_native_origin = false;
+    std::optional<NativeFrameOrigin> native_origin = std::nullopt;
 };
 
 /// Note data for clip operations
@@ -91,6 +112,15 @@ class LomProtocol {
   public:
     /// Prove that a request belongs to the complete current peer algebra.
     [[nodiscard]] static sunny::core::Result<void> validate_request(const LomRequest& request);
+    /// Validate once; consumers should reuse all three returned admission fields.
+    [[nodiscard]] static sunny::core::Result<LomRequestClassification>
+    classify_request(const LomRequest& request);
+    [[nodiscard]] static bool is_read_only_request(const LomRequest& request) noexcept;
+    /// Includes retained previews, which observe Live without changing musical state.
+    [[nodiscard]] static bool requires_native_origin(const LomRequest& request) noexcept;
+    /// Only top-level stateful Managed/Ordinary/Legacy envelopes can carry authority.
+    [[nodiscard]] static sunny::core::Result<NativeFrameOrigin>
+    native_frame_origin(const LomRequest& request);
 
     /// Prove the canonical Clip.add_new_notes request represented by this batch.
     [[nodiscard]] static sunny::core::Result<void>
@@ -151,5 +181,14 @@ namespace LomPaths {
         {"song", "tracks", std::to_string(track), "clip_slots", std::to_string(slot), "clip"}};
 }
 } // namespace LomPaths
+
+/// Whether a Return Track at @p index carries the name @p tag. Live puts the
+/// Return's letter before the name it was given: "Room" reads "B-Room".
+[[nodiscard]] inline bool
+return_track_named(std::string_view name, std::size_t index, std::string_view tag) {
+    if (name == tag) return true;
+    return index < 26 && name.size() == tag.size() + 2 &&
+           name[0] == static_cast<char>('A' + index) && name[1] == '-' && name.substr(2) == tag;
+}
 
 } // namespace sunny::infrastructure

@@ -429,6 +429,10 @@ TEST_CASE("from_quality_and_number parsing", "[interval][diatonic]") {
 
         // No number
         CHECK(!from_quality_and_number("P").has_value());
+
+        // A number beyond the integer range is refused, not wrapped
+        CHECK(!from_quality_and_number("P99999999999").has_value());
+        CHECK(!from_quality_and_number("P4294967297").has_value()); // 2^32 + 1
     }
 
     SECTION("Round-trip with quality_abbreviation") {

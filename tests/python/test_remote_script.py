@@ -3,22 +3,25 @@
 The server tests pin the wire protocol used by the C++ ``TcpTransport``:
 4-byte big-endian length prefix followed by UTF-8 JSON, request/response
 over a single connection. The handler tests run against ``live_model``, the
-shared offline model of Live's Python API, so that no Ableton instance is
-required and no test can accept a host shape Live itself would reject.
+shared offline model of the source-observed Python API. It checks the modeled
+subset without an Ableton instance; exact-host qualification remains separate.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import queue
 import socket
 import struct
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 
 import pytest
 from live_model import (
+    ABSENT,
     ArgumentError,
     AutomationState,
     ClipSlotPlayingStatus,
@@ -40,6 +43,7 @@ from live_model import (
     native_device,
     restore,
 )
+from Sunny import server as server_module
 from Sunny import surface as surface_module
 from Sunny.handler import (
     BRIDGE_PROTOCOL_VERSION,
@@ -47,6 +51,9 @@ from Sunny.handler import (
     LomHandler,
     _request_allowed,
 )
+from Sunny.legacy import NativeGraph
+from Sunny.managed import ManagedRegistry, _digest
+from Sunny.native_control import PeerControl, peer_scope
 from Sunny.server import TcpServer
 from Sunny.surface import (
     DEFAULT_BIND_HOST,
@@ -290,8 +297,110 @@ def _call(handler, path, name, *args):
     return _request(handler, "call", path, name, *args)
 
 
-def _set(handler, path, name, value):
-    return _request(handler, "set", path, name, value)
+def _native_journal(handler, command):
+    """Run one native-authority unit operation on the real registry and live peer.
+
+    Each independent adapter check explicitly captures a fresh original scope.
+    This does not model the C++ durable workflow or MCP reader admission; those
+    have separate integration fixtures. Never reinterpret an outer success as
+    acknowledgement, or execute again after a partial native outcome.
+    """
+    registry = ManagedRegistry(handler._surface)
+    authorized = LomHandler(handler._surface, managed_registry=registry)
+    registry.attach_handler(authorized)
+    left, right = socket.socketpair()
+    left.settimeout(1.0)
+    right.settimeout(1.0)
+    peer = PeerControl(left)
+    peer.phase("native")
+
+    def native_frame(name, *args):
+        # The production server serializes a handler's outer response as
+        # length-prefixed JSON. Exercise that real encoding/decoding boundary
+        # so native IntEnum facts become plain wire integers without relaxing
+        # the caller's scalar assertions. The owned peer sees no pipelined
+        # input: replies flow from its native socket to the opposite socket.
+        response = handler._surface.song().finish(_call(authorized, "song", name, *args))
+        _send_frame(left, _versioned(response))
+        received = _recv_frame(right)
+        assert received.pop("bridge_protocol_version") == BRIDGE_PROTOCOL_VERSION
+        return received
+
+    try:
+        with peer_scope(peer):
+            context = native_frame("sunny_managed_context")
+            assert context["success"], context
+            captured = native_frame("sunny_legacy_scope", {**context["value"], "scope_id": None})
+            assert captured["success"], captured
+            scope = captured["value"]
+            assert scope["outcome"] == "ready", scope
+            original = {
+                key: scope[key]
+                for key in ("schema_version", "bridge_instance", "document_token", "scope_id")
+            }
+            intent = {
+                **original,
+                "workflow_id": uuid.uuid4().hex,
+                "operation_id": uuid.uuid4().hex,
+                "ordinal": 1,
+                "graph_revision": 0,
+                "command": command,
+            }
+            prepared = native_frame("sunny_legacy_prepare", intent)
+            assert prepared["success"], prepared
+            journal = prepared["value"]
+            token = {
+                **{key: value for key, value in intent.items() if key != "command"},
+                "fingerprint": _digest(intent),
+            }
+            assert all(journal[key] == value for key, value in token.items())
+            assert journal["started_calls"] == journal["returned_calls"] == 0
+            assert journal["native_mutation_started"] is False
+            if journal["outcome"] == "prepared":
+                executed = native_frame("sunny_legacy_execute", token)
+                assert executed["success"], executed
+                journal = executed["value"]
+                assert journal["outcome"] in {"acknowledged", "partial", "declined"}, journal
+                if journal["outcome"] == "acknowledged":
+                    assert journal["native_mutation_started"] is True
+                    assert journal["started_calls"] == journal["returned_calls"] >= 1
+                    assert journal["result"]["graph_revision"] >= 0
+                    assert journal["error"] is None
+            else:
+                assert journal["outcome"] == "declined", journal
+            # Query only: a failed or ambiguous execution never gains a retry.
+            assert native_frame("sunny_legacy_operation", token) == {
+                "success": True,
+                "value": journal,
+            }
+            finished = native_frame("sunny_legacy_finish", original)
+            assert finished["success"] and finished["value"]["outcome"] == "closed"
+            return journal
+    finally:
+        registry._legacy.close()
+        peer.close()
+        left.close()
+        right.close()
+
+
+def _native_request(handler, request):
+    """Expose the original adapter value only after a typed acknowledgement."""
+    command = {key: request[key] for key in ("type", "path", "name", "args")}
+    journal = _native_journal(handler, command)
+    if journal["outcome"] == "acknowledged":
+        return {"success": True, "value": journal["result"]["value"]}
+    assert journal["result"] is None
+    return {"success": False, "error": journal["error"]}
+
+
+def _native_call(handler, path, name, *args):
+    return _native_request(
+        handler, {"type": "call", "path": path, "name": name, "args": list(args)}
+    )
+
+
+def _native_set(handler, path, name, value):
+    return _native_request(handler, {"type": "set", "path": path, "name": name, "args": [value]})
 
 
 def _wire_note(pitch, start_time, duration, velocity=100, release_velocity=64.0):
@@ -368,7 +477,7 @@ def test_add_new_notes_passes_midi_note_specifications_and_reads_back_midi_notes
         _wire_note(64, 1.0 / 3.0, 2.0 / 3.0, velocity=90, release_velocity=23.0),
     ]
 
-    response = _call(handler, clip_path, "add_new_notes", {"notes": notes})
+    response = _native_call(handler, clip_path, "add_new_notes", {"notes": notes})
     assert response == {"success": True, "value": [1, 2]}
     assert all(type(note_id) is int for note_id in response["value"])
     assert [
@@ -414,7 +523,7 @@ def test_note_readback_rejects_malformed_host_notes(live, monkeypatch):
     _, clip = _midi_track_with_clip(live)
     handler = LomHandler(live.surface)
     clip_path = "song/tracks/0/clip_slots/0/clip"
-    assert _call(handler, clip_path, "add_new_notes", {"notes": [_wire_note(60, 0.0, 1.0)]})[
+    assert _native_call(handler, clip_path, "add_new_notes", {"notes": [_wire_note(60, 0.0, 1.0)]})[
         "success"
     ]
     note = clip.get_all_notes_extended()[0]
@@ -433,9 +542,83 @@ def test_note_readback_rejects_malformed_host_notes(live, monkeypatch):
         setattr(note, field, original)
 
     monkeypatch.setattr(clip, "add_new_notes", lambda specifications: None)
-    response = _call(handler, clip_path, "add_new_notes", {"notes": [_wire_note(62, 1.0, 1.0)]})
-    assert response["success"] is False
-    assert "note IDs" in response["error"]
+    journal = _native_journal(
+        handler,
+        {
+            "type": "call",
+            "path": clip_path,
+            "name": "add_new_notes",
+            "args": [{"notes": [_wire_note(62, 1.0, 1.0)]}],
+        },
+    )
+    assert journal["outcome"] == "partial"
+    assert journal["native_mutation_started"] is True
+    assert journal["started_calls"] == journal["returned_calls"] == 1
+    assert journal["result"] is None
+    assert journal["error"] == "Clip.add_new_notes returned no note IDs"
+
+
+@pytest.mark.parametrize("version", [(11, 0, 0), (11, 1, 0), (12, 3, 5)])
+def test_versioned_note_population_readback_keeps_finite_range_coverage(version, monkeypatch):
+    """11.0 lacks full-population access; the finite query selects starts across all pitches."""
+    live = LiveSet(version).install(monkeypatch)
+    _, clip = _midi_track_with_clip(live)
+    handler = LomHandler(live.surface)
+    path = "song/tracks/0/clip_slots/0/clip"
+    notes = [
+        _wire_note(0, 0.0, 1.0),
+        _wire_note(60, 1.0 / 3.0, 2.0 / 3.0),
+        _wire_note(127, 3.75, 1.0),  # Duration crosses the queried end.
+        _wire_note(62, 4.0, 1.0),
+        _wire_note(64, 8.0, 1.0),
+    ]
+    # Internal ABI setup deliberately includes starts outside the original
+    # four-beat range. This is not a physical or prepared-authority writer;
+    # the 11.0 gateway separately forbids such unobserved additions.
+    assert handler._add_new_notes(clip, notes) == [1, 2, 3, 4, 5]
+    query = {
+        "return": NOTE_FIELDS,
+        "from_pitch": 0,
+        "pitch_span": 128,
+        "from_time": 0.0,
+        "time_span": 4.0,
+    }
+    ranged = _call(handler, path, "get_notes_extended", query)
+    assert ranged["success"] is True
+    assert [
+        (note["note_id"], note["pitch"], note["start_time"]) for note in ranged["value"]["notes"]
+    ] == [(1, 0, 0.0), (2, 60, 1.0 / 3.0), (3, 127, 3.75)]
+    assert all(set(note) == set(NOTE_FIELDS) for note in ranged["value"]["notes"])
+    assert hasattr(clip, "get_all_notes_extended") is (version >= (11, 1))
+    full = _call(handler, path, "get_all_notes_extended", {"return": NOTE_FIELDS})
+    if version < (11, 1):
+        assert full["success"] is False
+    else:
+        assert [note["note_id"] for note in full["value"]["notes"]] == [1, 2, 3, 4, 5]
+    for field, invalid in (
+        ("time_span", 0.0),
+        ("time_span", float("inf")),
+        ("from_time", -1.0),
+        ("from_pitch", False),
+        ("pitch_span", 127),
+        ("unknown", 0),
+    ):
+        malformed = {**query, field: invalid}
+        assert _call(handler, path, "get_notes_extended", malformed)["success"] is False
+    assert len(clip.get_notes_by_id([1, 2, 3, 4, 5])) == 5
+
+
+def test_legacy_model_omits_unavailable_extended_note_methods():
+    """A pre-11 model cannot accidentally satisfy the modern note contract."""
+    _, clip = _midi_track_with_clip(LiveSet((10, 1, 0)))
+    for name in (
+        "add_new_notes",
+        "get_notes_by_id",
+        "get_notes_extended",
+        "get_all_notes_extended",
+        "remove_notes_by_id",
+    ):
+        assert not hasattr(clip, name)
 
 
 def test_handler_enforces_get_set_call_algebra_without_silent_noops(live):
@@ -454,14 +637,14 @@ def test_handler_enforces_get_set_call_algebra_without_silent_noops(live):
     assert no_value["success"] is False
     assert "outside Sunny bridge protocol" in no_value["error"]
 
-    assert _set(handler, "song", "tempo", 137.5) == {
+    assert _native_set(handler, "song", "tempo", 137.5) == {
         "success": True,
         "value": {"property": "tempo", "requested": 137.5, "observed": 137.5},
     }
     assert live.song.tempo == 137.5
 
     live.song.scenes[0].enable_launch_overrides(128.0, 7, 8)
-    assert _set(handler, "song/scenes/0", "time_signature_enabled", False) == {
+    assert _native_set(handler, "song/scenes/0", "time_signature_enabled", False) == {
         "success": True,
         "value": {"property": "time_signature_enabled", "requested": False, "observed": False},
     }
@@ -477,23 +660,26 @@ def test_structural_calls_return_no_private_host_object(live):
     """Live returns the created Track or Scene; the adapter reports success, not the object."""
     handler = LomHandler(live.surface)
 
-    assert _call(handler, "song", "create_midi_track", -1) == {"success": True, "value": None}
-    assert _call(handler, "song", "create_midi_track", 0) == {"success": True, "value": None}
-    assert _call(handler, "song", "create_return_track") == {"success": True, "value": None}
-    assert _call(handler, "song", "create_scene", 0) == {"success": True, "value": None}
+    assert _native_call(handler, "song", "create_midi_track", -1) == {
+        "success": True,
+        "value": None,
+    }
+    assert _native_call(handler, "song", "create_midi_track", 0) == {"success": True, "value": None}
+    assert _native_call(handler, "song", "create_return_track") == {"success": True, "value": None}
+    assert _native_call(handler, "song", "create_scene", 0) == {"success": True, "value": None}
     assert [track.name for track in live.song.tracks] == ["1-MIDI", "1-MIDI"]
     assert len(live.song.scenes) == 2
     assert all(len(track.clip_slots) == 2 for track in live.song.tracks)
     assert all(len(track.mixer_device.sends) == 1 for track in live.song.tracks)
 
-    assert _call(handler, "song/tracks/0/clip_slots/0", "create_clip", 4.0) == {
+    assert _native_call(handler, "song/tracks/0/clip_slots/0", "create_clip", 4.0) == {
         "success": True,
         "value": None,
     }
-    occupied = _call(handler, "song/tracks/0/clip_slots/0", "create_clip", 4.0)
+    occupied = _native_call(handler, "song/tracks/0/clip_slots/0", "create_clip", 4.0)
     assert occupied["success"] is False
     assert "not empty" in occupied["error"]
-    assert _call(handler, "song/tracks/0/clip_slots/0", "delete_clip") == {
+    assert _native_call(handler, "song/tracks/0/clip_slots/0", "delete_clip") == {
         "success": True,
         "value": None,
     }
@@ -515,7 +701,7 @@ def test_mixer_enum_assignment_reads_back_as_plain_integers(live):
         ("song/tracks/0", "arm", False),
         ("song/tracks/0", "implicit_arm", False),
     ):
-        response = _set(handler, path, property_name, value)
+        response = _native_set(handler, path, property_name, value)
         assert response == {
             "success": True,
             "value": {"property": property_name, "requested": value, "observed": value},
@@ -546,7 +732,7 @@ def test_generated_return_gate_uses_exact_boolean_and_stereo_pan_readback(live):
         ("song/return_tracks/0/mixer_device/track_activator", "value", 1.0),
         ("song/return_tracks/0/mixer_device/panning", "value", 0.25),
     ):
-        assert _set(handler, path, property_name, value) == {
+        assert _native_set(handler, path, property_name, value) == {
             "success": True,
             "value": {"property": property_name, "requested": value, "observed": value},
         }
@@ -571,7 +757,7 @@ def test_generated_main_gate_uses_exact_activator_and_centered_stereo_pan_readba
         ("song/master_track/mixer_device", "panning_mode", 0),
         ("song/master_track/mixer_device/panning", "value", 0.0),
     ):
-        assert _set(handler, path, property_name, value) == {
+        assert _native_set(handler, path, property_name, value) == {
             "success": True,
             "value": {"property": property_name, "requested": value, "observed": value},
         }
@@ -586,11 +772,11 @@ def test_mixer_display_value_writes_fader_and_send_levels(live):
     track = live.song.create_midi_track(-1)
     handler = LomHandler(live.surface)
 
-    assert _set(handler, "song/tracks/0/mixer_device/volume", "display_value", -6.0) == {
+    assert _native_set(handler, "song/tracks/0/mixer_device/volume", "display_value", -6.0) == {
         "success": True,
         "value": {"property": "display_value", "requested": -6.0, "observed": -6.0},
     }
-    assert _set(handler, "song/tracks/0/mixer_device/sends/0", "display_value", -12.0) == {
+    assert _native_set(handler, "song/tracks/0/mixer_device/sends/0", "display_value", -12.0) == {
         "success": True,
         "value": {"property": "display_value", "requested": -12.0, "observed": -12.0},
     }
@@ -598,13 +784,24 @@ def test_mixer_display_value_writes_fader_and_send_levels(live):
     assert 0.0 < track.mixer_device.sends[0].value < 1.0
 
 
-def test_clip_groove_clear_uses_null_object_assignment_and_exact_readback(live):
+def test_a_groove_that_live_gave_a_clip_is_reported_with_its_remedy(live):
+    """Live 12.4.5 refuses to clear a groove, so the user must turn off its source."""
+    _, clip = _midi_track_with_clip(live)
+    groove = clip.groove = Groove()
+    response = _native_set(
+        LomHandler(live.surface), "song/tracks/0/clip_slots/0/clip", "groove", None
+    )
+    assert response["success"] is False
+    assert "Auto Load Groove" in response["error"]
+    assert clip.groove is groove
+
+
+def test_clip_without_a_groove_needs_no_native_write(live):
     """A Sunny clip cannot inherit a non-destructive playback groove."""
     _, clip = _midi_track_with_clip(live)
-    clip.groove = Groove()
     handler = LomHandler(live.surface)
 
-    assert _set(handler, "song/tracks/0/clip_slots/0/clip", "groove", None) == {
+    assert _native_set(handler, "song/tracks/0/clip_slots/0/clip", "groove", None) == {
         "success": True,
         "value": {"property": "groove", "requested": None, "observed": None},
     }
@@ -627,7 +824,7 @@ def test_clip_launch_tuple_is_assigned_with_exact_scalar_readback(live):
         ("legato", False),
         ("velocity_amount", 0.0),
     ):
-        response = _set(handler, "song/tracks/0/clip_slots/0/clip", property_name, value)
+        response = _native_set(handler, "song/tracks/0/clip_slots/0/clip", property_name, value)
         assert response == {
             "success": True,
             "value": {"property": property_name, "requested": value, "observed": value},
@@ -638,15 +835,86 @@ def test_clip_launch_tuple_is_assigned_with_exact_scalar_readback(live):
     assert clip.launch_quantization == Quantization.q_no_q
 
 
-def test_clip_envelope_clear_returns_exact_absence_evidence(live):
-    """The adapter maps the public destructive call to one closed Boolean observation."""
+def test_internal_clip_envelope_clear_adapter_returns_exact_absence_evidence(live):
+    """Unit-test retained dispatch's ABI, without granting prepared authority.
+
+    Existing opaque envelope content cannot be authorized by the native
+    gateway. Its refusal/preservation and an authorized empty Clip success
+    are tested independently below; this direct phase is only adapter unit
+    execution on a real graph, not a native permit or physical wire path.
+    """
     _, clip = _midi_track_with_clip(live)
     clip.add_envelope("Track Volume")
     handler = LomHandler(live.surface)
+    registry = ManagedRegistry(live.surface)
+    registry.attach_handler(handler)
+    left, right = socket.socketpair()
+    peer = PeerControl(left)
+    peer.phase("native")
+    phases = []
 
-    response = _call(handler, "song/tracks/0/clip_slots/0/clip", "sunny_clear_all_envelopes")
-    assert response == {"success": True, "value": {"has_envelopes": False}}
+    def adapter_phase(label, callback, *args):
+        phases.append(label)
+        return callback(*args)
+
+    try:
+        with peer_scope(peer):
+            graph = NativeGraph(registry)
+            try:
+                value = handler.handle_retained(
+                    {
+                        "type": "call",
+                        "path": "song/tracks/0/clip_slots/0/clip",
+                        "name": "sunny_clear_all_envelopes",
+                        "args": [],
+                    },
+                    graph,
+                    phase=adapter_phase,
+                )
+            finally:
+                graph.close()
+    finally:
+        registry._legacy.close()
+        peer.close()
+        left.close()
+        right.close()
+    assert value == {"has_envelopes": False}
+    assert type(value["has_envelopes"]) is bool
+    assert phases == ["clear_envelopes"]
     assert clip.has_envelopes is False
+
+
+def test_authorized_empty_clip_envelope_clear_has_literal_absence_evidence(live):
+    """The actual native gateway acknowledges the useful fresh-Clip primitive."""
+    _, clip = _midi_track_with_clip(live)
+    response = _native_call(
+        LomHandler(live.surface), "song/tracks/0/clip_slots/0/clip", "sunny_clear_all_envelopes"
+    )
+    assert response == {"success": True, "value": {"has_envelopes": False}}
+    assert type(response["value"]["has_envelopes"]) is bool
+    assert clip.has_envelopes is False
+
+
+def test_native_clear_refuses_and_preserves_existing_opaque_envelopes(live):
+    """An adapter's ability to clear does not establish complete content authority."""
+    _, clip = _midi_track_with_clip(live)
+    clip.add_envelope("Track Volume")
+    before = set(clip._envelopes)
+    journal = _native_journal(
+        LomHandler(live.surface),
+        {
+            "type": "call",
+            "path": "song/tracks/0/clip_slots/0/clip",
+            "name": "sunny_clear_all_envelopes",
+            "args": [],
+        },
+    )
+    assert journal["outcome"] == "declined"
+    assert journal["started_calls"] == journal["returned_calls"] == 0
+    assert journal["native_mutation_started"] is False
+    assert journal["error"] == "Complete existing envelope content authority is unavailable"
+    assert clip.has_envelopes is True
+    assert clip._envelopes == before == {"Track Volume"}
 
 
 def test_handler_requires_current_protocol_envelope_and_rejects_reflection_before_lom_access(
@@ -680,6 +948,66 @@ def test_handler_requires_current_protocol_envelope_and_rejects_reflection_befor
         "success": False,
         "error": "Request contains unknown fields",
     }
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "path", "name", "args"),
+    [
+        ("set", "song", "tempo", [137.5]),
+        ("set", "song/scenes/0", "name", ["Verse"]),
+        ("set", "song/tracks/0", "mute", [False]),
+        ("set", "song/tracks/0/mixer_device/panning", "value", [0.25]),
+        ("set", "song/tracks/0/clip_slots/0/clip", "groove", [None]),
+        ("call", "song", "create_midi_track", [-1]),
+        ("call", "song", "create_return_track", []),
+        ("call", "song", "create_scene", [0]),
+        ("call", "song", "sunny_set_cue", [16.0, "Verse"]),
+        ("call", "song/tracks/0", "insert_device", ["Operator", 0]),
+        ("call", "song/tracks/0/clip_slots/0", "create_clip", [4.0]),
+        ("call", "song/tracks/0/clip_slots/0", "delete_clip", []),
+        (
+            "call",
+            "song/tracks/0/clip_slots/0/clip",
+            "add_new_notes",
+            [{"notes": [_wire_note(60, 0.0, 1.0)]}],
+        ),
+        ("call", "song/tracks/0/clip_slots/0/clip", "sunny_clear_all_envelopes", []),
+        (
+            "call",
+            "song/tracks/0/devices/0",
+            "sunny_set_device_parameter",
+            ["Filter Freq", 0.5, "value", 0.0, 1.0],
+        ),
+        (
+            "call",
+            "song/tracks/0",
+            "sunny_set_output_routing_type",
+            [_type_route("Master", RoutingTypeCategory.master)],
+        ),
+    ],
+)
+def test_raw_current_protocol_mutations_refuse_before_native_access(
+    live, monkeypatch, registered, kind, path, name, args
+):
+    """A closed musical command cannot bypass authority by using its raw frame."""
+    assert _request_allowed(kind, path, name, args)
+    reached = []
+
+    def unexpected_song(self):
+        reached.append(True)
+        raise AssertionError("Raw mutation must be refused before reaching Live")
+
+    monkeypatch.setattr(live.surface.__class__, "song", unexpected_song)
+    registry = ManagedRegistry(live.surface) if registered else None
+    handler = LomHandler(live.surface, managed_registry=registry)
+    if registry:
+        registry.attach_handler(handler)
+    assert _request(handler, kind, path, name, *args) == {
+        "success": False,
+        "error": "Raw native mutation requires prepared scope authority",
+    }
+    assert reached == []
 
 
 def test_current_protocol_operation_algebra_covers_compilers_without_open_ended_lom_access():
@@ -941,13 +1269,100 @@ def test_response_serialisation_rejects_private_or_non_json_host_values(live):
     assert "unsupported private object" in response["error"]
 
 
+CLIP_PATH = "song/tracks/0/clip_slots/0/clip"
+
+
+def _clip_extent(clip):
+    return {
+        name: getattr(clip, name)
+        for name in ("start_marker", "end_marker", "loop_start", "loop_end")
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "calls", "expected"),
+    [
+        ("end_marker", 6.0, 2, (0.0, 6.0, 0.0, 6.0)),
+        ("end_marker", 2.0, 2, (0.0, 2.0, 0.0, 2.0)),
+        ("end_marker", 4.0, 1, (0.0, 4.0, 0.0, 4.0)),
+        ("start_marker", 1.0, 1, (1.0, 4.0, 1.0, 4.0)),
+    ],
+)
+def test_markers_of_an_unlooped_clip_move_what_it_plays(live, name, value, calls, expected):
+    """Live ignores its start_marker, and its end_marker alone does not change its end."""
+    _, clip = _midi_track_with_clip(live)
+    clip.looping = False
+    command = {"type": "set", "path": CLIP_PATH, "name": name, "args": [value]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == "acknowledged", journal
+    assert journal["started_calls"] == journal["returned_calls"] == calls
+    assert journal["result"]["value"] == {"property": name, "requested": value, "observed": value}
+    assert tuple(_clip_extent(clip).values()) == expected
+    assert clip.length == expected[3] - expected[2]
+
+
+@pytest.mark.parametrize(
+    ("looping", "name", "value", "reason"),
+    [
+        (False, "start_marker", 4.0, "not before"),
+        (True, "start_marker", 4.0, "not before"),
+        (False, "end_marker", 0.0, "not after"),
+        (True, "end_marker", 0.0, "not after"),
+    ],
+)
+def test_impossible_clip_markers_are_refused_before_any_change(live, looping, name, value, reason):
+    """Live would raise, or put the marker at another beat."""
+    _, clip = _midi_track_with_clip(live)
+    clip.looping = looping
+    before = _clip_extent(clip)
+    command = {"type": "set", "path": CLIP_PATH, "name": name, "args": [value]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == "declined" and reason in journal["error"], journal
+    assert journal["started_calls"] == 0 and _clip_extent(clip) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("start_marker", 1.0, (1.0, 2.0, 1.0, 4.0)),
+        ("end_marker", 3.5, (3.0, 3.5, 3.0, 3.5)),
+        ("end_marker", 4.0, (3.0, 4.0, 3.0, 4.0)),
+        ("start_marker", 2.5, None),
+        ("end_marker", 2.5, None),
+    ],
+)
+def test_a_clip_that_starts_past_its_end_marker_can_be_repaired(live, name, value, expected):
+    """Live 12.4.5 accepts such an unlooped Clip; a marker moves exactly or is refused."""
+    _, clip = _midi_track_with_clip(live)
+    clip.looping = False
+    clip.end_marker = 2.0
+    clip.loop_start = 3.0
+    before = tuple(_clip_extent(clip).values())
+    assert before == (3.0, 2.0, 3.0, 4.0)
+    command = {"type": "set", "path": CLIP_PATH, "name": name, "args": [value]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == ("acknowledged" if expected else "declined"), journal
+    assert tuple(_clip_extent(clip).values()) == (expected or before)
+    if expected is None:
+        assert "this Clip's" in journal["error"] and journal["started_calls"] == 0
+
+
+def test_a_looped_clip_start_beyond_its_loop_is_refused(live):
+    """Live folds such a start into the loop, so the readback would differ."""
+    _, clip = _midi_track_with_clip(live)
+    clip.loop_end = 2.0
+    command = {"type": "set", "path": CLIP_PATH, "name": "start_marker", "args": [3.0]}
+    journal = _native_journal(LomHandler(live.surface), command)
+    assert journal["outcome"] == "declined" and clip.start_marker == 0.0, journal
+
+
 def test_sunny_set_cue_creates_named_cue_and_restores_playhead(live):
     """The bridge adapter gives Song's toggle-only cue API safe set semantics."""
     song = live.song
-    song.current_song_time = 9.0
+    song.place_playhead(9.0)
     handler = LomHandler(live.surface)
 
-    assert _call(handler, "song", "sunny_set_cue", 16.0, "Verse") == {
+    assert _native_call(handler, "song", "sunny_set_cue", 16.0, "Verse") == {
         "success": True,
         "value": {
             "action": "created",
@@ -960,7 +1375,7 @@ def test_sunny_set_cue_creates_named_cue_and_restores_playhead(live):
     assert song.current_song_time == 9.0
     assert [(cue.time, cue.name) for cue in song.cue_points] == [(16.0, "Verse")]
 
-    assert _call(handler, "song", "sunny_set_cue", 16.0, "Chorus") == {
+    assert _native_call(handler, "song", "sunny_set_cue", 16.0, "Chorus") == {
         "success": True,
         "value": {
             "action": "updated",
@@ -1003,7 +1418,10 @@ def test_sunny_set_device_parameter_requires_exact_enabled_parameter(live):
         "automation_state": 0,
     }
 
-    assert handler.handle(request) == {"success": True, "value": {**observation, "requested": 0.25}}
+    assert _native_request(handler, request) == {
+        "success": True,
+        "value": {**observation, "requested": 0.25},
+    }
     assert parameter.value == 0.25
     observation_request = _versioned(
         {
@@ -1042,11 +1460,11 @@ def test_sunny_set_device_parameter_requires_exact_enabled_parameter(live):
     assert disabled["success"] is True
     assert disabled["value"]["is_enabled"] is False
     assert disabled["value"]["state"] == 2
-    refused = handler.handle(request)
+    refused = _native_request(handler, request)
     assert refused["success"] is False
     assert "disabled" in refused["error"]
     restore(parameter, "is_enabled")
-    refused = handler.handle(request)
+    refused = _native_request(handler, request)
     assert refused["success"] is False
     assert "cannot be changed" in refused["error"]
     restore(parameter, "state")
@@ -1066,22 +1484,26 @@ def test_sunny_set_device_parameter_requires_exact_enabled_parameter(live):
     restore(parameter, "is_quantized")
 
     request["args"] = ["Dry/Wet", 0.375, "display_value", 0.0, 1.0]
-    response = handler.handle(request)
+    response = _native_request(handler, request)
     assert response["success"] is True
     assert response["value"]["property"] == "display_value"
     assert response["value"]["observed"] == 0.375
     assert parameter.display_value == 0.375
 
     request["args"] = ["Dry/Wet", 0.75, "value", 0.0, 2.0]
-    response = handler.handle(request)
+    response = _native_request(handler, request)
     assert response["success"] is False
     assert "does not match expected" in response["error"]
     assert parameter.value == 0.375
 
     request["args"] = ["Unknown", 0.5, "value", 0.0, 1.0]
-    response = handler.handle(request)
+    # Keep the exact private adapter lookup error, independently of the
+    # earlier closed gateway's retained-target refusal.
+    with pytest.raises(RuntimeError, match="not found"):
+        handler._set_device_parameter(track.devices[1], *request["args"])
+    response = _native_request(handler, request)
     assert response["success"] is False
-    assert "not found" in response["error"]
+    assert response["error"] == "Retained device parameter is absent or ambiguous"
 
     request["args"] = ["Dry/Wet", 0.5, "not_a_lom_property", 0.0, 1.0]
     response = handler.handle(request)
@@ -1097,7 +1519,7 @@ def test_sunny_set_device_parameter_reports_post_write_automation_override(live)
     parameter.start_automation_playback()
     handler = LomHandler(live.surface)
 
-    response = _call(
+    response = _native_call(
         handler,
         "song/tracks/0/devices/0",
         "sunny_set_device_parameter",
@@ -1118,7 +1540,7 @@ def test_insert_device_returns_exact_identity_type_and_activity_evidence(live):
     track = live.song.create_midi_track(-1)
     handler = LomHandler(live.surface)
 
-    response = _call(handler, "song/tracks/0", "insert_device", "Operator", 0)
+    response = _native_call(handler, "song/tracks/0", "insert_device", "Operator", 0)
     assert response == {
         "success": True,
         "value": {
@@ -1142,7 +1564,7 @@ def test_insert_device_returns_exact_identity_type_and_activity_evidence(live):
     assert type(response["value"]["type"]) is int
     assert [device.name for device in LomHandler._device_chain(track)] == ["Operator"]
 
-    unknown = _call(handler, "song/tracks/0", "insert_device", "Not A Device")
+    unknown = _native_call(handler, "song/tracks/0", "insert_device", "Not A Device")
     assert unknown["success"] is False
     assert "Unknown" in unknown["error"]
 
@@ -1173,6 +1595,10 @@ def test_sunny_set_device_parameter_rejects_ambiguous_name_without_mutation(live
         DeviceParameter("Cutoff", original_name="Filter Frequency"),
         DeviceParameter("Filter Frequency", original_name="Frequency"),
     )
+    for parameter in parameters:
+        # These independent fixture parameters still have native Device
+        # parents; replacing the population must not invent orphan targets.
+        inject(parameter, "canonical_parent", device)
     inject(device, "parameters", parameters)
     handler = LomHandler(live.surface)
 
@@ -1180,7 +1606,12 @@ def test_sunny_set_device_parameter_rejects_ambiguous_name_without_mutation(live
         ("sunny_set_device_parameter", ("Filter Frequency", 0.5, "value", 0.0, 1.0)),
         ("sunny_get_device_parameter", ("Filter Frequency", "value")),
     ):
-        response = _call(handler, "song/tracks/0/devices/0", name, *args)
+        if name == "sunny_set_device_parameter":
+            with pytest.raises(RuntimeError, match="ambiguous"):
+                handler._set_device_parameter(device, *args)
+            response = _native_call(handler, "song/tracks/0/devices/0", name, *args)
+        else:
+            response = _call(handler, "song/tracks/0/devices/0", name, *args)
         assert response["success"] is False
         assert "ambiguous" in response["error"]
     assert [parameter.value for parameter in parameters] == [0.0, 0.0]
@@ -1191,13 +1622,14 @@ def test_sunny_get_device_count_excludes_the_mixer_device_and_rejects_args(live)
     track = live.song.create_midi_track(-1)
     for name in ("Operator", "Saturator", "Reverb"):
         track.insert_device(name)
-    assert len(track.devices) == 4
     handler = LomHandler(live.surface)
-
-    assert _call(handler, "song/tracks/0", "sunny_get_device_count") == {
-        "success": True,
-        "value": 3,
-    }
+    # Live 12.4.5 lists only the three; the documentation includes the mixer device.
+    for devices in (track.devices, (*track.devices, track.mixer_device)):
+        inject(track, "devices", devices)
+        assert _call(handler, "song/tracks/0", "sunny_get_device_count") == {
+            "success": True,
+            "value": 3,
+        }
     response = _call(handler, "song/tracks/0", "sunny_get_device_count", "unexpected")
     assert response["success"] is False
     assert "outside Sunny bridge protocol" in response["error"]
@@ -1210,6 +1642,7 @@ def test_output_routing_is_selected_from_advertised_objects_in_two_stages(live):
     song.create_return_track()
     track = song.create_midi_track(-1)
     track.insert_device("Operator")
+    song.advance_turn()
     handler = LomHandler(live.surface)
     master = _type_route("Master", RoutingTypeCategory.master)
     external = _type_route("Ext. Out", RoutingTypeCategory.external)
@@ -1218,7 +1651,7 @@ def test_output_routing_is_selected_from_advertised_objects_in_two_stages(live):
     track_in = _channel_route("Track In")
     advertised_types = {"available_output_routing_types": [master, external, return_a, return_b]}
 
-    response = _call(handler, "song/tracks/0", "sunny_set_output_routing_type", return_a)
+    response = _native_call(handler, "song/tracks/0", "sunny_set_output_routing_type", return_a)
     assert response == {
         "success": True,
         "value": {
@@ -1232,8 +1665,10 @@ def test_output_routing_is_selected_from_advertised_objects_in_two_stages(live):
     }
     assert track.output_routing_type.attached_object is song.return_tracks[0]
 
-    assert _call(handler, "song/tracks/0", "sunny_set_output_routing_type", external)["success"]
-    channel = _call(
+    assert _native_call(handler, "song/tracks/0", "sunny_set_output_routing_type", external)[
+        "success"
+    ]
+    channel = _native_call(
         handler,
         "song/tracks/0",
         "sunny_set_output_routing_channel",
@@ -1254,20 +1689,44 @@ def test_output_routing_is_selected_from_advertised_objects_in_two_stages(live):
     # An identifier naming an advertised route with another category is not that route.
     impostor = {"display_name": "Master", "identifier": return_a["identifier"]}
     for requested in (_type_route("C-Return", RoutingTypeCategory.track), impostor):
-        unavailable = _call(handler, "song/tracks/0", "sunny_set_output_routing_type", requested)
-        assert unavailable["success"] is False
-        assert "not in available_output_routing_types" in unavailable["error"]
+        # Internal adapter lookup and native preparation enforce the same
+        # negative operation at distinct boundaries, with distinct errors.
+        with pytest.raises(RuntimeError, match="not in available_output_routing_types"):
+            handler._set_output_routing_type(track, requested)
+        unavailable = _native_journal(
+            handler,
+            {
+                "type": "call",
+                "path": "song/tracks/0",
+                "name": "sunny_set_output_routing_type",
+                "args": [requested],
+            },
+        )
+        assert unavailable["outcome"] == "declined"
+        assert unavailable["started_calls"] == unavailable["returned_calls"] == 0
+        assert unavailable["error"] == "Original advertised routing target is absent or ambiguous"
     assert track.output_routing_type.display_name == "Ext. Out"
 
     track.output_routing_type = track.available_output_routing_types[0]
-    changed = _call(
-        handler, "song/tracks/0", "sunny_set_output_routing_channel", external, _channel_route("1")
+    with pytest.raises(RuntimeError, match="changed before channel mutation"):
+        handler._set_output_routing_channel(track, external, _channel_route("1"))
+    changed = _native_journal(
+        handler,
+        {
+            "type": "call",
+            "path": "song/tracks/0",
+            "name": "sunny_set_output_routing_channel",
+            "args": [external, _channel_route("1")],
+        },
     )
-    assert changed["success"] is False
-    assert "changed before channel mutation" in changed["error"]
+    assert changed["outcome"] == "declined"
+    assert changed["started_calls"] == changed["returned_calls"] == 0
+    assert changed["error"] == "Original advertised routing target is absent or ambiguous"
     assert track.output_routing_channel.display_name == "Track In"
 
-    returned = _call(handler, "song/return_tracks/1", "sunny_set_output_routing_type", return_a)
+    returned = _native_call(
+        handler, "song/return_tracks/1", "sunny_set_output_routing_type", return_a
+    )
     assert returned["success"] is True
     assert song.return_tracks[1].output_routing_type.attached_object is song.return_tracks[0]
 
@@ -1283,7 +1742,7 @@ def test_output_routing_mutation_refuses_ambiguous_advertised_routes(live):
     track.insert_device("Operator")
     handler = LomHandler(live.surface)
 
-    response = _call(
+    response = _native_call(
         handler,
         "song/tracks/0",
         "sunny_set_output_routing_type",
@@ -1347,7 +1806,7 @@ def _snapshot_fixture(live, instrument="Operator"):
     track.name = "Part"
     clip.name = "Verse"
     clip.looping = False
-    song.current_song_time = 0.0
+    song.place_playhead(0.0)
     song.set_or_delete_cue()
     song.cue_points[0].name = "Start"
     return track, clip
@@ -1356,6 +1815,7 @@ def _snapshot_fixture(live, instrument="Operator"):
 def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_native_module):
     """The snapshot reads Live's Python types and satisfies the native snapshot validator."""
     track, clip = _snapshot_fixture(live)
+    live.song.advance_turn()
     handler = LomHandler(live.surface)
     request = _versioned(
         {"type": "call", "path": "song", "name": "sunny_get_target_snapshot", "args": []}
@@ -1456,6 +1916,8 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
             "signature_denominator": 4,
             "start_marker": 0.0,
             "end_marker": 4.0,
+            "loop_start": 0.0,
+            "loop_end": 4.0,
             "end_time": 4.0,
             "looping": False,
             "muted": False,
@@ -1488,6 +1950,9 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
         "has_midi_output": False,
     }
     assert part["input_meter_level"] == 0.0 and part["output_meter_right"] == 0.0
+    # Live has no stereo input meters on a MIDI Track.
+    assert part["input_meter_left"] is None and part["input_meter_right"] is None
+    assert part["is_foldable"] is False and part["arm"] is False
     assert song_state["return_tracks"][0]["name"] == "A-Return"
     assert song_state["return_tracks"][0]["output_routing_type"] == _type_route(
         "Master", RoutingTypeCategory.master
@@ -1537,18 +2002,6 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
         "Master",
         "invalid available_output_routing_types",
     )
-    rejected(
-        track,
-        "output_routing_type",
-        RoutingType(("elsewhere",), "Elsewhere", RoutingTypeCategory.external, None),
-        "not in available_output_routing_types",
-    )
-    rejected(
-        track,
-        "input_routing_channel",
-        RoutingChannel(("channel", "Ch. 99"), "Ch. 99"),
-        "not in available_input_routing_channels",
-    )
     for name in ("mute", "solo", "muted_via_solo"):
         rejected(returned, name, 0, f"invalid {name}")
     rejected(mixer, "crossfade_assign", True, "invalid crossfade_assign")
@@ -1575,7 +2028,12 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
     rejected(clip, "is_take_lane_clip", 0, "invalid Live 12+ take-lane identity")
     rejected(clip, "is_take_lane_clip", True, "returned a Take Lane Clip")
     rejected(clip, "end_time", 4, "invalid Clip end_time")
-    rejected(clip, "end_time", 3.0, "incoherent unlooped end_time")
+    rejected(clip, "end_time", 3.0, "incoherent unlooped extent")
+    rejected(clip, "length", 3.0, "incoherent unlooped extent")
+    rejected(clip, "loop_start", 1.0, "incoherent unlooped extent")
+    rejected(clip, "loop_end", 0.0, "inverted loop points")
+    rejected(clip, "loop_end", 4, "invalid Clip loop_end")
+    rejected(track, "is_foldable", 0, "invalid is_foldable")
     rejected(clip, "launch_mode", True, "invalid launch_mode")
     rejected(clip, "launch_quantization", 15, "invalid launch_quantization")
     rejected(clip, "legato", 0, "invalid legato")
@@ -1617,6 +2075,164 @@ def test_target_snapshot_is_single_call_structural_plan_evidence(live, sunny_nat
     assert "outside Sunny bridge protocol" in response["error"]
 
 
+def test_target_snapshot_reads_every_track_kind_as_live_exposes_it(live, sunny_native_module):
+    """Null stands only where Live refuses the property on that Track kind."""
+    song = live.song
+    song.create_return_track()
+    instrument, _ = _midi_track_with_clip(live, instrument="Operator")
+    bare = song.create_midi_track(-1)
+    audio = song.create_audio_track(-1)
+    unlooped = audio.clip_slots[0].hold_audio_clip(32.0)
+    unlooped.end_marker = 512.0
+    audio.hold_arrangement_clip(16.0, 8.0)
+    inner = song.group_tracks(bare, audio)
+    outer = song.group_tracks(inner)
+
+    response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(response["value"]))
+    observed = dict(zip(song.tracks, response["value"]["song"]["tracks"]))
+
+    def nulls(track):
+        names = ("arm", "implicit_arm", "arrangement_clip_count")
+        meters = [
+            f"{side}_meter_{end}" for side in ("input", "output") for end in ("left", "right")
+        ]
+        return {name for name in (*names, *meters) if observed[track][name] is None}
+
+    no_audio_input = {"input_meter_left", "input_meter_right"}
+    no_audio_output = {"output_meter_left", "output_meter_right"}
+    group_only = {"arm", "implicit_arm", "arrangement_clip_count"}
+    assert nulls(instrument) == no_audio_input
+    assert nulls(bare) == no_audio_input | no_audio_output
+    assert nulls(audio) == set()
+    assert nulls(inner) == nulls(outer) == group_only
+    assert {track: state["is_foldable"] for track, state in observed.items()} == {
+        instrument: False,
+        outer: True,
+        inner: True,
+        bare: False,
+        audio: False,
+    }
+    assert observed[audio]["arrangement_clip_count"] == 1
+    [clip] = observed[audio]["clips"]
+    assert (clip["end_marker"], clip["loop_end"], clip["end_time"]) == (512.0, 32.0, 32.0)
+    # A Group's slot launches the Clip below it without holding one.
+    slot = observed[inner]["clip_slots"][0]
+    assert slot["is_group_slot"] and slot["controls_other_clips"] and not slot["has_clip"]
+
+
+def test_target_snapshot_accepts_an_unlooped_clip_that_starts_past_its_end_marker(
+    live, sunny_native_module
+):
+    """One such Clip must not block the whole Set; a looped Clip can never be so."""
+    _, clip = _midi_track_with_clip(live)
+    audio = live.song.create_audio_track(-1).clip_slots[0].hold_audio_clip(8.0)
+    for held in (clip, audio):
+        held.looping = False
+        held.end_marker = 2.0
+        held.loop_start = 3.0
+    handler = LomHandler(live.surface)
+
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    accepted = response["value"]
+    states = [state for track in accepted["song"]["tracks"] for state in track["clips"]]
+    assert [(state["start_marker"], state["end_marker"]) for state in states] == [(3.0, 2.0)] * 2
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(accepted))
+
+    states[1]["looping"] = True
+    with pytest.raises(ValueError, match="violates"):
+        sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(accepted))
+    inject(audio, "looping", True)
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert "inverted start/end markers" in response["error"], response
+
+
+def test_a_clip_with_inverted_markers_can_be_looped_again(live, sunny_native_module):
+    """Live 12.4.5 then makes the played range the markers, inside or before the loop."""
+    _, clip = _midi_track_with_clip(live)
+    handler = LomHandler(live.surface)
+    # The loop, the played start and end, and the start and end markers that Live gave.
+    readings = (
+        ((0.0, 8.0), (3.5, 8.0), (3.5, 8.0)),
+        ((1.0, 2.0), (6.0, 8.0), (1.0, 8.0)),
+        ((1.0, 2.0), (2.0, 8.0), (1.0, 8.0)),
+        ((1.0, 2.0), (1.5, 8.0), (1.5, 8.0)),
+        ((4.0, 6.0), (0.0, 1.0), (0.0, 1.0)),
+    )
+    for loop, played, markers in readings:
+        clip._looping = True
+        clip._loop_start, clip._loop_end = loop
+        clip._start_marker, clip._end_marker = 0.0, 8.0
+        clip.looping = False
+        clip.end_marker = 0.5
+        clip.loop_end = 9.0
+        clip.loop_start, clip.loop_end = played
+        clip.looping = True
+        assert (clip.loop_start, clip.loop_end) == loop
+        assert (clip.start_marker, clip.end_marker) == markers
+        response = _call(handler, "song", "sunny_get_target_snapshot")
+        assert response["success"] is True, response
+        document = json.dumps(response["value"])
+        assert sunny_native_module.validate_ableton_target_snapshot_json(document)
+
+
+def test_target_snapshot_accepts_an_unwarped_audio_clip_in_other_units(live, sunny_native_module):
+    """Live 12.4.5 gives its markers in seconds, but its length and end_time in beats."""
+    song = live.song
+    clip = song.create_audio_track(-1).clip_slots[0].hold_audio_clip(16.0)
+    for name, beats in (("length", 32.0), ("end_time", 32.0)):
+        inject(clip, name, beats)
+    handler = LomHandler(live.surface)
+
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    accepted = response["value"]
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(accepted))
+    [observed] = [clip for track in accepted["song"]["tracks"] for clip in track["clips"]]
+    assert (observed["loop_end"], observed["length"], observed["end_time"]) == (16.0, 32.0, 32.0)
+
+    # The same readings of a MIDI Clip are incoherent to both readers.
+    _, midi = _midi_track_with_clip(live)
+    midi.looping = False
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    incoherent = response["value"]
+    [state] = [c for t in incoherent["song"]["tracks"] for c in t["clips"] if c["is_midi_clip"]]
+    state["length"] = state["end_time"] = state["length"] * 2
+    with pytest.raises(ValueError, match="violates"):
+        sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(incoherent))
+    inject(midi, "length", state["length"])
+    inject(midi, "end_time", state["end_time"])
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert "incoherent unlooped extent" in response["error"], response
+
+
+def test_target_snapshot_records_a_route_whose_audio_device_is_disconnected(
+    live, sunny_native_module
+):
+    """Live 12.4.5 keeps the selected route but stops advertising it."""
+    track, _ = _snapshot_fixture(live)
+    handler = LomHandler(live.surface)
+    gone = RoutingType(("elsewhere",), "Ext. In", RoutingTypeCategory.external, None)
+    inject(track, "input_routing_type", gone)
+    inject(track, "input_routing_channel", RoutingChannel(("channel", "Ch. 99"), "Ch. 99"))
+    inject(track, "output_routing_type", gone)
+
+    response = _call(handler, "song", "sunny_get_target_snapshot")
+    assert response["success"] is True, response
+    observed = response["value"]["song"]["tracks"][0]
+    for direction in ("input", "output"):
+        plural = f"available_{direction}_routing_types"
+        assert observed[f"{direction}_routing_type"]["display_name"] == "Ext. In"
+        assert observed[f"{direction}_routing_type"] not in observed[plural][plural]
+    assert sunny_native_module.validate_ableton_target_snapshot_json(json.dumps(response["value"]))
+    # A route written by Sunny must still be an advertised one afterwards.
+    with pytest.raises(RuntimeError, match="not in available_output_routing_types"):
+        handler._output_routing_snapshot(track)
+
+
 def test_target_snapshot_accepts_live_container_types_for_documented_lists(live):
     """Live may return Base vectors where Cycling '74 documents lists (#22); both are read."""
     track, _ = _snapshot_fixture(live)
@@ -1648,7 +2264,7 @@ def test_target_snapshot_pitch_context_is_version_coupled(monkeypatch):
 def test_target_snapshot_take_lane_state_is_coupled_to_live_12(
     monkeypatch, sunny_native_module, version, take_lanes_available
 ):
-    """A Live 11 Set has no take lanes; its snapshot reports none, and Live 12 still does."""
+    """Live 11 take-lane topology is unobserved; Live 12 exposes its modeled count."""
     live = LiveSet(version).install(monkeypatch)
     _snapshot_fixture(live, instrument=None)
     response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
@@ -1692,6 +2308,58 @@ def test_target_snapshot_rejects_malformed_host_pitch_context(live, owner, name,
     response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
     assert response["success"] is False
     assert "invalid" in response["error"].lower()
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "malformed", "place"),
+    [
+        ("track", "is_frozen", 0, "Track index 1 ('Bass'): Track returned invalid is_frozen"),
+        ("track", "is_frozen", ABSENT, "Track index 1 ('Bass'): is_frozen"),
+        ("track", "name", 7, "Track index 1: "),
+        ("slot", "has_clip", 1, "Track index 1 ('Bass'): slot index 2: ClipSlot returned invalid"),
+        ("clip", "muted", 1, "Track index 1 ('Bass'): slot index 2: Clip returned invalid muted"),
+        ("scene", "is_triggered", 1, "Scene index 1 ('Verse'): Scene returned invalid"),
+        ("return", "mute", 1, "Return Track index 0 ('A-Hall'): Return Track returned invalid"),
+        ("main", "name", 7, "Main Track: "),
+    ],
+)
+def test_target_snapshot_says_which_object_has_an_invalid_property(
+    monkeypatch, owner, name, malformed, place
+):
+    """A Set has many Tracks and slots, so the property alone does not help."""
+    live = LiveSet(midi_tracks=2, return_tracks=1, scenes=3).install(monkeypatch)
+    song = live.song
+    song.tracks[1].name, song.scenes[1].name = "Bass", "Verse"
+    song.return_tracks[0].name = "Hall"
+    slot = song.tracks[1].clip_slots[2]
+    slot.create_clip(4.0)
+    objects = {
+        "track": song.tracks[1],
+        "slot": slot,
+        "clip": slot.clip,
+        "scene": song.scenes[1],
+        "return": song.return_tracks[0],
+        "main": song.master_track,
+    }
+    inject(objects[owner], name, malformed)
+    response = LomHandler(live.surface).handle(
+        {
+            "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
+            "type": "call",
+            "path": "song",
+            "name": "sunny_get_target_snapshot",
+            "args": [],
+        }
+    )
+    assert response["success"] is False and place in response["error"], response
+
+
+def test_target_snapshot_of_a_set_without_a_loaded_tuning_system(live):
+    """Live reports no TuningSystem object until the user loads a tuning."""
+    live.song._tuning_system = None
+    response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
+    assert response["success"], response
+    assert response["value"]["song"]["tuning_system"] is None
 
 
 def test_control_surface_schedules_lom_work():
@@ -1849,6 +2517,150 @@ def test_control_surface_disconnect_preserves_started_request_outcome():
     assert results == [{"success": True, "value": "finished"}]
 
 
+def test_a_reply_over_the_frame_limit_becomes_an_error_that_names_the_request(monkeypatch):
+    """Closing the connection without a reply would hide the reason and the operation."""
+    monkeypatch.setattr(server_module, "MAX_PAYLOAD", 2000)
+    size = 2000
+    server = TcpServer(
+        host="127.0.0.1", port=0, handler=lambda request: {"success": True, "value": "x" * size}
+    )
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    assert server._ready.wait(1)
+    token = "e" * 32
+    request = _versioned(
+        {
+            "type": "call",
+            "path": "song",
+            "name": "sunny_legacy_operation",
+            "args": [{"operation_id": token}],
+        }
+    )
+    try:
+        with socket.create_connection(("127.0.0.1", server.bound_port), 1) as client:
+            client.settimeout(2)
+            _send_frame(client, request)
+            refused = _recv_frame(client)
+            assert refused["success"] is False and set(refused) == {
+                "bridge_protocol_version",
+                "success",
+                "error",
+            }
+            assert f"call song sunny_legacy_operation operation_id={token}" in refused["error"]
+            assert "at most 2000" in refused["error"]
+            size = 10
+            _send_frame(client, request)
+            assert _recv_frame(client)["value"] == "x" * 10
+    finally:
+        server.shutdown()
+        worker.join(timeout=2)
+
+
+def _stepwise_surface(handle):
+    """A surface whose scheduler keeps every callback until the test runs it."""
+    surface = SunnyControlSurface.__new__(SunnyControlSurface)
+    surface._initialise_request_lifecycle()
+    surface._server = SimpleNamespace(
+        shutdown=lambda: None, share_interpreter=lambda *arguments: None
+    )
+    surface._handler = SimpleNamespace(handle=handle)
+    queued = queue.Queue()
+    surface.schedule_message = lambda delay, callback: queued.put((delay, callback))
+    return surface, queued
+
+
+def _start_request(surface, name, results):
+    worker = threading.Thread(
+        target=lambda: results.append((name, surface._process_request({"name": name}))),
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
+def test_control_surface_runs_nothing_between_the_turns_of_one_request():
+    """A second request, such as one after a reconnect, waits for the whole first request."""
+    events, results = [], []
+
+    def handle(request):
+        if request["name"] == "second":
+            events.append("second")
+            return {"success": True}
+
+        def steps():
+            for turn in range(3):
+                events.append(turn)
+                yield
+            return {"success": True, "value": "first"}
+
+        return steps()
+
+    surface, queued = _stepwise_surface(handle)
+    first = _start_request(surface, "first", results)
+    delay, begin = queued.get(timeout=1)
+    assert delay == 0
+    begin()
+    second = _start_request(surface, "second", results)
+    turn = queued.get(timeout=1)
+    offered = queued.get(timeout=1)
+    assert (turn[0], offered[0]) == (1, 0)
+    offered[1]()
+    surface.update_display()
+    assert events == [0] and results == []
+    while first.is_alive():
+        turn[1]()
+        turn = queued.get(timeout=1)
+        first.join(timeout=0.2 if events[-1] == 2 else 0)
+    assert events == [0, 1, 2]
+    turn[1]()
+    second.join(timeout=1)
+    assert events == [0, 1, 2, "second"]
+    assert results == [
+        ("first", {"success": True, "value": "first"}),
+        ("second", {"success": True}),
+    ]
+
+
+@pytest.mark.parametrize("end", ["disconnect", "scheduler", "step"])
+def test_control_surface_ends_a_request_whose_later_turns_cannot_run(end):
+    """The operation concludes its own record and its waiting client gets an answer."""
+    concluded, results = [], []
+
+    def handle(request):
+        def steps():
+            try:
+                yield
+                if end == "step":
+                    raise RuntimeError("step failed")
+                yield
+            finally:
+                concluded.append(True)
+
+        return steps()
+
+    surface, queued = _stepwise_surface(handle)
+    worker = _start_request(surface, "first", results)
+    _, begin = queued.get(timeout=1)
+    if end == "scheduler":
+
+        def refuse(delay, callback):
+            raise RuntimeError("scheduler closed")
+
+        surface.schedule_message = refuse
+    begin()
+    if end != "scheduler":
+        _, turn = queued.get(timeout=1)
+        if end == "disconnect":
+            surface.disconnect()
+        turn()
+    worker.join(timeout=1)
+    assert not worker.is_alive() and concluded == [True]
+    ((_, response),) = results
+    reason = {"disconnect": "disconnected", "scheduler": "closed", "step": "failed"}[end]
+    assert response["success"] is False and reason in response["error"]
+    assert surface._end_continuation is None
+
+
 def test_remote_script_defaults_to_loopback(monkeypatch):
     """The Live bridge is not network-exposed unless explicitly configured."""
     monkeypatch.delenv("SUNNY_BIND_HOST", raising=False)
@@ -1857,8 +2669,40 @@ def test_remote_script_defaults_to_loopback(monkeypatch):
     assert _server_configuration() == (DEFAULT_BIND_HOST, DEFAULT_PORT)
 
 
-def test_remote_script_rejects_invalid_port(monkeypatch):
-    """Malformed environment configuration falls back to the safe default."""
-    monkeypatch.setenv("SUNNY_TCP_PORT", "70000")
+@pytest.mark.parametrize(
+    "port",
+    [
+        "",
+        "0",
+        "65536",
+        "70000",
+        "+9001",
+        "-1",
+        "09001",
+        " 9001",
+        "9001 ",
+        "９００１",
+        "1.0",
+        "0x2329",
+    ],
+)
+def test_remote_script_rejects_invalid_port(monkeypatch, port):
+    """Invalid configuration refuses before listening on another endpoint."""
+    monkeypatch.setenv("SUNNY_TCP_PORT", port)
+    with pytest.raises(ValueError, match="SUNNY_TCP_PORT must"):
+        _server_configuration()
 
-    assert _server_configuration() == (DEFAULT_BIND_HOST, DEFAULT_PORT)
+
+@pytest.mark.parametrize("port", ["1", "9001", "65535"])
+def test_remote_script_accepts_canonical_port(monkeypatch, port):
+    """Both endpoint bounds and the ordinary port share the canonical grammar."""
+    monkeypatch.setenv("SUNNY_TCP_PORT", port)
+    monkeypatch.delenv("SUNNY_BIND_HOST", raising=False)
+    assert _server_configuration() == (DEFAULT_BIND_HOST, int(port))
+
+
+def test_remote_script_rejects_empty_host(monkeypatch):
+    """An empty bind address must not accidentally expose every interface."""
+    monkeypatch.setenv("SUNNY_BIND_HOST", "")
+    with pytest.raises(ValueError, match="SUNNY_BIND_HOST must"):
+        _server_configuration()

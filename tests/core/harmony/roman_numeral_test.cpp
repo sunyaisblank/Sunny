@@ -911,14 +911,9 @@ TEST_CASE("chord recognition round-trip all roots (§16.1.5)", "[harmony][core]"
     // dim7 (symmetric), 6/m6 (enharmonic with m7/mM7 of different root),
     // sus2/sus4 (Csus4 PCS == Fsus2 PCS — inversional ambiguity)
     std::string_view qualities[] = {
-        "major",
-        "minor",
-        "diminished",
-        "7",
-        "maj7",
-        "m7",
-        "m7b5",
-        "mM7",
+        "major", "minor",   "diminished", "7",     "maj7", "m7",   "m7b5", "mM7",  "5",
+        "aug7",  "augmaj7", "add9",       "add11", "69",   "9",    "maj9", "m9",   "11",
+        "maj11", "13",      "m13",        "7b9",   "7#9",  "7#11", "7b13", "7alt",
     };
 
     for (auto quality : qualities) {
@@ -1044,4 +1039,151 @@ TEST_CASE("chord_to_numeral labels F# in C major as #IV not bV", "[harmony][core
     auto result = chord_to_numeral(6, "major", 0, SCALE_MAJOR);
     REQUIRE(result.has_value());
     CHECK(*result == "#IV");
+}
+
+TEST_CASE("Every writable numeral suffix round-trips with its intervals", "[harmony][core]") {
+    const std::pair<const char*, std::vector<int>> cases[] = {
+        {"V", {0, 4, 7}},
+        {"v", {0, 3, 7}},
+        {"vii°", {0, 3, 6}},
+        {"vii°7", {0, 3, 6, 9}},
+        {"viiø7", {0, 3, 6, 10}},
+        {"V+", {0, 4, 8}},
+        {"V+7", {0, 4, 8, 10}},
+        {"I+maj7", {0, 4, 8, 11}},
+        {"V7", {0, 4, 7, 10}},
+        {"Imaj7", {0, 4, 7, 11}},
+        {"ii7", {0, 3, 7, 10}},
+        {"imaj7", {0, 3, 7, 11}},
+        {"V9", {0, 4, 7, 10, 14}},
+        {"ii9", {0, 3, 7, 10, 14}},
+        {"IVmaj9", {0, 4, 7, 11, 14}},
+        {"V11", {0, 4, 7, 10, 14, 17}},
+        {"ii11", {0, 3, 7, 10, 14, 17}},
+        {"IVmaj11", {0, 4, 7, 11, 14, 17}},
+        {"V13", {0, 4, 7, 10, 14, 21}},
+        {"ii13", {0, 3, 7, 10, 14, 21}},
+        {"IVmaj13", {0, 4, 7, 11, 14, 21}},
+        {"V7b9", {0, 4, 7, 10, 13}},
+        {"V7#9", {0, 4, 7, 10, 15}},
+        {"V7#11", {0, 4, 7, 10, 18}},
+        {"V7b13", {0, 4, 7, 10, 20}},
+        {"V7alt", {0, 4, 10, 13, 15, 18, 20}},
+    };
+    for (const auto& [numeral, intervals] : cases) {
+        INFO(numeral);
+        const auto chord = generate_chord_from_numeral(numeral, 0, SCALE_MAJOR, 3);
+        REQUIRE(chord.has_value());
+        std::vector<int> actual;
+        for (auto note : chord->notes)
+            actual.push_back(static_cast<int>(note) - static_cast<int>(chord->notes.front()));
+        CHECK(actual == intervals);
+        CHECK(chord_to_numeral(chord->root, chord->quality, 0, SCALE_MAJOR) ==
+              std::string(numeral));
+    }
+    // No suffix exists for these; the degree and the third's case remain.
+    CHECK(chord_to_numeral(7, "sus4", 0, SCALE_MAJOR) == "V");
+    CHECK(chord_to_numeral(0, "add9", 0, SCALE_MAJOR) == "I");
+    CHECK(chord_to_numeral(2, "m6", 0, SCALE_MAJOR) == "ii");
+    CHECK_FALSE(chord_to_numeral(7, "unregistered", 0, SCALE_MAJOR).has_value());
+}
+
+TEST_CASE("Numerals that name no registered quality are refused", "[harmony][core]") {
+    for (const char* numeral : {"vii°9",
+                                "viiø9",
+                                "V+9",
+                                "vii°maj7",
+                                "viiømaj7",
+                                "v7b9",
+                                "v7alt",
+                                "imaj9",
+                                "Iv",
+                                "iV",
+                                "vI"}) {
+        INFO(numeral);
+        CHECK_FALSE(generate_chord_from_numeral(numeral, 0, SCALE_MAJOR, 4).has_value());
+    }
+}
+
+TEST_CASE("figures alone turn a triad, and only the seventh figures add a seventh",
+          "[harmony][core]") {
+    const auto notes = [](std::string_view numeral) {
+        return generate_chord_from_numeral(numeral, 0, SCALE_MAJOR, 4).value().notes;
+    };
+    CHECK(notes("I") == std::vector<MidiNote>{60, 64, 67});
+    CHECK(notes("I6") == std::vector<MidiNote>{64, 67, 72});
+    CHECK(notes("I64") == std::vector<MidiNote>{67, 72, 76});
+    CHECK(notes("V65") == std::vector<MidiNote>{71, 74, 77, 79});
+    CHECK(notes("V43") == std::vector<MidiNote>{74, 77, 79, 83});
+    CHECK(notes("V42") == std::vector<MidiNote>{77, 79, 83, 86});
+}
+
+TEST_CASE("accidental signs and their ASCII forms name the same degrees", "[harmony][core]") {
+    const auto notes = [](std::string_view numeral) {
+        return generate_chord_from_numeral(numeral, 0, SCALE_MAJOR, 4).value().notes;
+    };
+    CHECK(notes("\u266DVII") == std::vector<MidiNote>{70, 74, 77});
+    CHECK(notes("bVII") == std::vector<MidiNote>{70, 74, 77});
+    CHECK(notes("\u266FIV") == std::vector<MidiNote>{66, 70, 73});
+    CHECK(notes("#IV") == std::vector<MidiNote>{66, 70, 73});
+}
+
+TEST_CASE("every Appendix B name and symbol gives its tabulated intervals", "[harmony][core]") {
+    // Pitch classes above the root, in the order of the table
+    struct Row {
+        std::vector<std::string_view> names;
+        std::vector<int> classes;
+    };
+    const std::vector<Row> rows{
+        {{"major", "M", "maj"}, {0, 4, 7}},
+        {{"minor", "m", "min"}, {0, 3, 7}},
+        {{"diminished", "\u00B0", "dim"}, {0, 3, 6}},
+        {{"augmented", "+", "aug"}, {0, 4, 8}},
+        {{"sus2"}, {0, 2, 7}},
+        {{"sus4"}, {0, 5, 7}},
+        {{"power", "5"}, {0, 7}},
+        {{"7"}, {0, 4, 7, 10}},
+        {{"maj7", "M7", "\u03947"}, {0, 4, 7, 11}},
+        {{"m7", "min7", "-7"}, {0, 3, 7, 10}},
+        {{"half-diminished", "\u00F87", "m7\u266D5"}, {0, 3, 6, 10}},
+        {{"\u00B07", "dim7"}, {0, 3, 6, 9}},
+        {{"m(maj7)", "m\u03947"}, {0, 3, 7, 11}},
+        {{"+maj7", "+\u03947"}, {0, 4, 8, 11}},
+        {{"+7", "aug7"}, {0, 4, 8, 10}},
+        {{"9"}, {0, 4, 7, 10, 2}},
+        {{"maj9"}, {0, 4, 7, 11, 2}},
+        {{"m9"}, {0, 3, 7, 10, 2}},
+        {{"7\u266D9"}, {0, 4, 7, 10, 1}},
+        {{"7\u266F9"}, {0, 4, 7, 10, 3}},
+        {{"11"}, {0, 4, 7, 10, 2, 5}},
+        {{"m11"}, {0, 3, 7, 10, 2, 5}},
+        {{"maj11"}, {0, 4, 7, 11, 2, 5}},
+        {{"7\u266F11"}, {0, 4, 7, 10, 6}},
+        {{"13"}, {0, 4, 7, 10, 2, 9}},
+        {{"maj13"}, {0, 4, 7, 11, 2, 9}},
+        {{"m13"}, {0, 3, 7, 10, 2, 9}},
+        {{"7\u266D13"}, {0, 4, 7, 10, 8}},
+        {{"add9"}, {0, 4, 7, 2}},
+        {{"add11"}, {0, 4, 7, 5}},
+        {{"6"}, {0, 4, 7, 9}},
+        {{"m6"}, {0, 3, 7, 9}},
+        {{"6/9"}, {0, 4, 7, 9, 2}},
+        {{"7alt"}, {0, 4, 10, 1, 3, 6, 8}},
+    };
+    CHECK(rows.size() == 34);
+    for (const auto& row : rows) {
+        for (const auto name : row.names) {
+            CAPTURE(name);
+            const auto intervals = chord_quality_intervals(name);
+            REQUIRE(intervals.has_value());
+            std::vector<int> classes;
+            for (const auto interval : *intervals)
+                classes.push_back(static_cast<int>(interval) % 12);
+            CHECK(classes == row.classes);
+        }
+    }
+    // Capital M is major, so an unlisted M9 or M6 is not read as the minor chord.
+    CHECK_FALSE(chord_quality_intervals("M9").has_value());
+    CHECK_FALSE(chord_quality_intervals("M6").has_value());
+    CHECK(chord_quality_intervals("Maj7") == chord_quality_intervals("maj7"));
 }

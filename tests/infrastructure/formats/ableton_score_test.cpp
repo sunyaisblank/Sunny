@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <map>
 #include <sunny/infrastructure/ableton/transport.hpp>
 #include <sunny/infrastructure/formats/ableton_score.hpp>
@@ -137,6 +138,7 @@ class ScoreReadbackTransport final : public LomTransport {
         requests.push_back(request);
         if (request.type == LomRequestType::CallMethod &&
             (request.property_or_method == "get_notes_by_id" ||
+             request.property_or_method == "get_notes_extended" ||
              request.property_or_method == "get_all_notes_extended")) {
             if (malformed_note_readback)
                 return {true,
@@ -231,7 +233,7 @@ class ScoreReadbackTransport final : public LomTransport {
     [[nodiscard]] bool is_connected() const override { return true; }
 
     [[nodiscard]] Result<std::optional<AbletonTargetProfile>> target_profile() override {
-        return std::optional<AbletonTargetProfile>{modeled_target_profile({12, 3, 0, "12.3.0"})};
+        return std::optional<AbletonTargetProfile>{modeled_target_profile(version)};
     }
 
     [[nodiscard]] Result<std::optional<std::uint32_t>> scene_count() override {
@@ -239,6 +241,7 @@ class ScoreReadbackTransport final : public LomTransport {
     }
 
     std::vector<LomRequest> requests;
+    AbletonVersion version{12, 3, 0, "12.3.0"};
     bool omit_property_evidence = false;
     bool diverge_tempo = false;
     bool malformed_tempo = false;
@@ -703,22 +706,29 @@ TEST_CASE("grace timing reaches Live as finite non-negative clip-note coordinate
     Note grace;
     grace.pitch = SpelledPitch{0, 0, 4};
     grace.grace = GraceType::Acciaccatura;
-    events.push_back(Event{EventId{9101}, Beat::zero(), NoteGroup{{grace}, Beat{1, 16}}});
-    events.push_back(Event{EventId{9102}, Beat{1, 16}, RestEvent{Beat{15, 16}, true}});
+    Note main;
+    main.pitch = SpelledPitch{2, 0, 4};
+    NoteGroup grace_group{{grace}, Beat{1, 16}};
+    NoteGroup main_group{{main}, Beat{15, 16}};
+    grace_group.slur_start = main_group.slur_end = GENERATE(false, true);
+    events.push_back(Event{EventId{9101}, Beat::zero(), grace_group});
+    events.push_back(Event{EventId{9102}, Beat{1, 16}, main_group});
 
     CommandBuffer buffer;
     const auto result = compile_to_ableton(score, buffer, 480);
     REQUIRE(result);
-    CHECK(result->notes_written == 1);
+    CHECK(result->notes_written == 2);
 
     const auto note_call =
         std::find_if(buffer.entries().begin(), buffer.entries().end(), [](const auto& entry) {
             return entry.request.property_or_method == "add_new_notes";
         });
     REQUIRE(note_call != buffer.entries().end());
-    REQUIRE(note_call->notes.size() == 1);
+    REQUIRE(note_call->notes.size() == 2);
     CHECK(note_call->notes[0].start_time == Catch::Approx(0.125));
     CHECK(note_call->notes[0].duration == Catch::Approx(0.125));
+    CHECK(note_call->notes[1].start_time == Catch::Approx(0.25));
+    CHECK(note_call->notes[1].duration == Catch::Approx(3.75));
 }
 
 TEST_CASE("clip length covers articulation-extended sounding notes",
@@ -911,6 +921,42 @@ TEST_CASE("Live 12 note deployment does not claim an unobserved tuning context",
     }));
 }
 
+TEST_CASE("Live 11.0 note readback retains bounded evidence without a complete population verdict",
+          "[ableton][compiler][note-evidence]") {
+    auto score = make_test_score(1);
+    insert_note(score, 0, SpelledPitch{0, 0, 4}, Beat::zero(), Beat{1, 4});
+    ScoreReadbackTransport transport;
+    transport.version = {11, 0, 0, "11.0.0"};
+    const auto result = compile_to_ableton(score, transport);
+    REQUIRE(result.has_value());
+    CHECK(result->notes_verified == 1);
+    CHECK(result->note_batches_verified == 0);
+    REQUIRE(result->note_deployments.size() == 1);
+    CHECK(result->note_deployments[0].properties_verified);
+    CHECK_FALSE(result->note_deployments[0].entire_clip_population_observed);
+    REQUIRE(result->note_deployments[0].observed_time_span.has_value());
+    CHECK(*result->note_deployments[0].observed_time_span == 4.0);
+    REQUIRE(
+        std::none_of(transport.requests.begin(), transport.requests.end(), [](const auto& request) {
+            return request.property_or_method == "get_all_notes_extended";
+        }));
+    const auto query =
+        std::find_if(transport.requests.begin(), transport.requests.end(), [](const auto& request) {
+            return request.property_or_method == "get_notes_extended";
+        });
+    REQUIRE(query != transport.requests.end());
+    const auto& payload = std::get<nlohmann::json>(query->args.at(0));
+    CHECK(payload.at("from_pitch") == 0);
+    CHECK(payload.at("pitch_span") == 128);
+    CHECK(payload.at("from_time") == 0.0);
+    CHECK(payload.at("time_span") == 4.0);
+    CHECK(LomProtocol::validate_request(*query));
+    const auto newer = ableton_note_population_request(
+        LomPaths::clip(0, 0), modeled_target_profile({11, 1, 0, "11.1.0"}), 4.0);
+    CHECK(newer.property_or_method == "get_all_notes_extended");
+    CHECK(std::get<nlohmann::json>(newer.args.at(0)).size() == 1);
+}
+
 TEST_CASE("live note insertion requires exact unique creation IDs",
           "[ableton][compiler][note-evidence]") {
     auto score = make_test_score(1);
@@ -935,6 +981,8 @@ TEST_CASE("live note insertion requires exact unique creation IDs",
     CHECK(result->note_deployments[0].created_note_ids == std::vector<int>{100, 101});
     CHECK(result->note_deployments[0].cardinality_verified);
     CHECK(result->note_deployments[0].properties_verified);
+    CHECK(result->note_deployments[0].entire_clip_population_observed);
+    CHECK_FALSE(result->note_deployments[0].observed_time_span.has_value());
     REQUIRE(result->note_deployments[0].requested_notes.size() == 2);
     CHECK(result->note_deployments[0].requested_notes[0].pitch == 60);
     CHECK(result->note_deployments[0].requested_notes[0].start_time == 0.0);
@@ -1237,6 +1285,40 @@ TEST_CASE("section markers are created through the safe cue adapter", "[ableton]
     CHECK(deployed->marker_deployments[1].verified);
 }
 
+TEST_CASE("sections between Live's bar lines are reported and not sent", "[ableton][compiler]") {
+    auto score = make_test_score(4);
+    // Bar 3 starts at beat 8, bar 4 at beat 11: Live keeps its bar lines every four beats.
+    score.time_map.push_back(TimeSignatureEntry{3, *make_time_signature(3, 4)});
+    for (const std::size_t bar : {2U, 3U}) {
+        auto& event = score.parts[0].measures[bar].voices[0].events[0];
+        std::get<RestEvent>(event.payload).duration = Beat{3, 4};
+    }
+    for (std::uint32_t bar = 1; bar <= 4; ++bar) {
+        ScoreSection section;
+        section.id = SectionId{bar};
+        section.label = std::to_string(bar);
+        section.start = ScoreTime{bar, Beat::zero()};
+        section.end = ScoreTime{bar + 1, Beat::zero()};
+        score.section_map.push_back(section);
+    }
+    CommandBuffer buffer;
+
+    const auto result = compile_to_ableton(score, buffer);
+
+    REQUIRE(result.has_value());
+    CHECK(result->section_nodes_total == 4);
+    CHECK(result->section_nodes_projected == 3);
+    CHECK(result->section_nodes_unprojected == 1);
+    REQUIRE(result->marker_deployments.size() == 3);
+    CHECK(result->marker_deployments[2].requested_time == 8.0);
+    CHECK(std::ranges::any_of(result->warnings, [](const auto& warning) {
+        return warning.starts_with("1 section marker(s) were preserved but not written");
+    }));
+    CHECK(std::ranges::none_of(result->warnings, [](const auto& warning) {
+        return warning.find("nested section node") != std::string::npos;
+    }));
+}
+
 TEST_CASE("section marker positions are preflighted before Ableton mutation",
           "[ableton][compiler][target-value]") {
     auto score = make_test_score(2);
@@ -1367,6 +1449,30 @@ TEST_CASE("standard pedal CC requests remain explicit at the Ableton capability 
         result->warnings.begin(), result->warnings.end(), [](const std::string& warning) {
             return warning.find("Part directives") != std::string::npos;
         }));
+}
+
+TEST_CASE("marks at the Score end leave the Ableton clip length and pedal requests unchanged",
+          "[ableton][compiler][direction][pedal][score-end]") {
+    auto open = make_test_score(1);
+    ScoreDirection down;
+    down.type = DirectionType::PedalDown;
+    open.parts[0].measures[0].voices[0].events.push_back(Event{EventId{9300001}, Beat{1, 4}, down});
+    auto closed = open;
+    for (const auto type : {DirectionType::PedalUp, DirectionType::FinalBarline}) {
+        ScoreDirection mark;
+        mark.type = type;
+        closed.parts[0].measures[0].voices[0].events.push_back(
+            Event{EventId{9300002 + static_cast<std::uint64_t>(type)}, Beat{1, 1}, mark});
+    }
+    CommandBuffer open_buffer;
+    CommandBuffer closed_buffer;
+    const auto open_result = compile_to_ableton(open, open_buffer);
+    const auto closed_result = compile_to_ableton(closed, closed_buffer);
+    REQUIRE(open_result.has_value());
+    REQUIRE(closed_result.has_value());
+    CHECK(closed_result->articulation_control_events_requested == 2);
+    CHECK(closed_result->warnings == open_result->warnings);
+    CHECK(closed_buffer.entries().size() == open_buffer.entries().size());
 }
 
 TEST_CASE("invalid Ableton PPQ is declined", "[ableton][compiler]") {

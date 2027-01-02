@@ -4,16 +4,27 @@
  */
 
 #include "evidence_encoding.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string_view>
 #include <sunny/core/detail/serialization_integer.hpp>
 #include <sunny/core/project/validation.hpp>
+#include <sunny/infrastructure/ableton/authority_transport.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
+#include <sunny/infrastructure/ableton/managed_realization.hpp>
+#include <sunny/infrastructure/ableton/native_units.hpp>
 #include <sunny/infrastructure/ableton/target_profile.hpp>
 #include <sunny/infrastructure/formats/ableton_project.hpp>
+#include <sunny/infrastructure/mcp/project_session.hpp>
 #include <sunny/infrastructure/mcp/project_tools.hpp>
+#include <sunny/infrastructure/mcp/realization_tools.hpp>
+#include <sunny/infrastructure/mcp/session_ids.hpp>
+#include <sunny/infrastructure/mcp/workspace_tools.hpp>
+#include <utility>
 #include <vector>
 
 namespace sunny::infrastructure {
@@ -33,6 +44,13 @@ struct ResolvedProject {
 
     [[nodiscard]] ProjectView view() const { return {*score, profiles, *mix}; }
 };
+
+std::string planning_failure(ErrorCode error) {
+    if (error == ErrorCode::ProjectTargetSceneInUse)
+        return "The first Scene in this Live Set already has its own name, tempo or meter, which "
+               "deployment would replace. Insert an empty Scene above it, then plan again";
+    return "Ableton project planning failed";
+}
 
 json error_response(const std::string& message) {
     return {{"error", message}};
@@ -746,6 +764,9 @@ json note_postcondition_evidence_j(
              {"observed_notes", std::move(observed)},
              {"identity_verified", evidence.identity_verified},
              {"properties_verified", evidence.properties_verified},
+             {"entire_clip_population_observed", evidence.entire_clip_population_observed},
+             {"observed_time_span",
+              evidence.observed_time_span ? json(*evidence.observed_time_span) : json(nullptr)},
              {"verified", evidence.verified}});
     }
     return encoded;
@@ -1201,6 +1222,7 @@ const char* deployment_status_name(formats::AbletonProjectDeploymentStatus statu
     if (status == Status::PlanDiverged) return "plan_diverged";
     if (status == Status::PlanConsumed) return "plan_consumed";
     if (status == Status::PostSnapshotUnavailable) return "post_snapshot_unavailable";
+    if (status == Status::InProgress) return "in_progress";
     return "apply_failed";
 }
 
@@ -1233,6 +1255,8 @@ json mutation_journal_j(const std::vector<AbletonMutationJournalEntry>& journal)
              {"outcome", mutation_outcome_name(entry.outcome)},
              {"response_value", lom_value_j(entry.response_value)},
              {"response_error", entry.response_error ? json(*entry.response_error) : json(nullptr)},
+             {"legacy_receipt",
+              entry.legacy_receipt ? legacy_receipt_to_json(*entry.legacy_receipt) : json{}},
              {"target_may_have_mutated", entry.target_may_have_mutated()}});
     }
     return encoded;
@@ -1249,6 +1273,7 @@ json deployment_attempt_j(const formats::AbletonProjectDeploymentAttempt& attemp
     return {
         {"status", deployment_status_name(attempt.status)},
         {"error_code", attempt.error ? json(static_cast<int>(*attempt.error)) : json(nullptr)},
+        {"refusal", attempt.refusal ? json(*attempt.refusal) : json(nullptr)},
         {"target_may_be_partially_modified", attempt.target_may_be_partially_modified()},
         {"target_before",
          attempt.target_before ? target_snapshot_to_json(*attempt.target_before) : json(nullptr)},
@@ -1266,12 +1291,234 @@ json plan_j(std::uint64_t plan_id, const formats::AbletonProjectDeploymentPlan& 
             {"plan_id", plan_id},
             {"one_shot", true},
             {"ppq", plan.ppq},
+            {"planning_authority",
+             plan.planning_authority ? legacy_authority_to_json(*plan.planning_authority) : json{}},
             {"target_snapshot", target_snapshot_to_json(plan.target_snapshot)},
             {"part_tracks", part_tracks_j(plan.part_tracks)},
             {"output_routing_bindings",
              mcp_detail::encode_output_routing_bindings(plan.output_routing_bindings)},
             {"planned_mutations", planned_mutations_j(plan.mutations)},
             {"preview", std::move(preview)}};
+}
+
+json deployment_in_progress_j(const LegacyWorkflowProgress& progress,
+                              const std::string& tool,
+                              const std::optional<std::string>& reason) {
+    const auto steps = std::to_string(progress.completed_steps) + " of " +
+                       std::to_string(progress.total_steps) + " steps";
+    return {{"success", false},
+            {"state", "in_progress"},
+            {"continue_with_same_call", true},
+            {"workflow_id", progress.workflow_id},
+            {"completed_steps", progress.completed_steps},
+            {"total_steps", progress.total_steps},
+            {"message",
+             (reason ? *reason + ". " : std::string{}) +
+                 "The deployment is not complete: " + steps + " are written. Call " + tool +
+                 " again with the same arguments to continue it. Do not edit the Live Set until "
+                 "the answer has success true"}};
+}
+
+/// Keep a retained deployment from being replaced. Empty when this call may proceed, either to
+/// start a deployment or, with one retained, to continue that one.
+std::optional<json> retained_deployment_refusal(ProjectDeploymentSession& session,
+                                                const LomTransport* transport,
+                                                const std::string& tool,
+                                                const json& arguments) {
+    auto& retained = session.retained;
+    if (retained && !retained->plan.in_progress) retained.reset();
+    if (!retained || (retained->tool == tool && retained->arguments == arguments))
+        return std::nullopt;
+    const auto progress = transport ? transport->suspended_legacy_workflow() : std::nullopt;
+    if (!progress) {
+        retained.reset();
+        return std::nullopt;
+    }
+    return json{{"success", false},
+                {"state", "other_deployment_in_progress"},
+                {"continue_with_same_call", false},
+                {"workflow_id", progress->workflow_id},
+                {"completed_steps", progress->completed_steps},
+                {"total_steps", progress->total_steps},
+                {"error",
+                 "Another project deployment is in progress. Call " + retained->tool +
+                     " again with its original arguments to continue it, or give it up with "
+                     "legacy_ableton_dispose for workflow " +
+                     progress->workflow_id}};
+}
+
+/// Name the durable record of a deployment, as legacy_ableton_* tools take it.
+void name_workflow(json& output,
+                   const formats::AbletonProjectDeploymentAttempt& attempt,
+                   const std::string& workspace_namespace) {
+    output["workspace_namespace"] = workspace_namespace;
+    for (const auto& entry : attempt.mutation_journal) {
+        if (!entry.legacy_receipt) continue;
+        const auto& intent = entry.legacy_receipt->intent;
+        output["workflow_id"] = intent.at("workflow_id");
+        if (entry.outcome != AbletonMutationOutcome::Acknowledged)
+            output["unresolved_operation_id"] = intent.at("operation_id");
+    }
+}
+
+/// Apply the plan, or continue the retained one. A deployment that pauses stays retained.
+json deploy_project(
+    ProjectDeploymentSession& session,
+    const std::string& tool,
+    const json& arguments,
+    std::optional<formats::AbletonProjectDeploymentPlan> fresh,
+    const ProjectView& project,
+    LomTransport& transport,
+    const NativeRealizationSession& runtime,
+    const std::function<void(json&, const formats::AbletonProjectDeploymentPlan&)>& describe,
+    const std::string& failure) {
+    if (fresh) session.retained = {tool, arguments, std::move(*fresh)};
+    auto& plan = session.retained->plan;
+    auto attempt = formats::apply_project_ableton_plan(plan, project, transport, true);
+    const auto& workspace_namespace = runtime.metadata.workspace_namespace;
+    if (plan.in_progress && attempt.progress) {
+        auto output = deployment_in_progress_j(
+            *attempt.progress,
+            tool,
+            attempt.status == formats::AbletonProjectDeploymentStatus::ProjectChanged
+                ? std::optional<std::string>(
+                      "The project was changed after its deployment began. Undo that change, or "
+                      "give the deployment up with legacy_ableton_dispose")
+                : attempt.refusal);
+        output["connected"] = transport.is_connected();
+        output["workspace_namespace"] = workspace_namespace;
+        return output;
+    }
+    json output = attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
+    const bool completed = attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
+    output["success"] = completed;
+    output["state"] = deployment_status_name(attempt.status);
+    output["connected"] = transport.is_connected();
+    output["deployment"] = deployment_attempt_j(attempt);
+    name_workflow(output, attempt, workspace_namespace);
+    describe(output, plan);
+    if (!completed) {
+        output["error"] = failure;
+        if (attempt.refusal) output["message"] = *attempt.refusal;
+        // Says how far the deployment came and what to do, when it left something behind.
+        if (runtime.store)
+            if (const auto refusal = runtime.store->native_write_refusal())
+                output["message"] = *refusal;
+    }
+    FinishedProjectDeployment finished;
+    finished.tool = tool;
+    finished.arguments = arguments;
+    finished.workspace_namespace = workspace_namespace;
+    if (plan.planning_authority)
+        finished.document_token =
+            plan.planning_authority->scope.at("document_token").get<std::string>();
+    finished.project_state = std::move(plan.project_state);
+    finished.report = output.dump();
+    finished.completed = completed;
+    // Nobody receives the answer of a cancelled request. Without it the repeated call would
+    // deploy a second time.
+    finished.delivered = !completed || !request_stop_requested();
+    session.finished = std::move(finished);
+    session.retained.reset();
+    return output;
+}
+
+/// Answer a call that repeats the last completed deployment, when its answer was never received or
+/// when all its evidence is asked for. Nothing is written. Empty when the call is another one:
+/// then it may deploy.
+std::optional<json> finished_deployment_answer(ProjectDeploymentSession& session,
+                                               const std::string& tool,
+                                               const json& arguments,
+                                               bool full,
+                                               const ProjectView& project,
+                                               const std::string& workspace_namespace,
+                                               LomTransport* transport) {
+    auto& finished = session.finished;
+    if (!finished || !finished->completed || (finished->delivered && !full) ||
+        finished->tool != tool || finished->arguments != arguments)
+        return std::nullopt;
+    const auto kept = [&](const std::string& reason) {
+        return json{{"success", false},
+                    {"connected", transport != nullptr && transport->is_connected()},
+                    {"error",
+                     reason + ". The deployment before this call is complete, its answer is kept "
+                              "and nothing was written. Repeat the call"}};
+    };
+    if (request_stop_requested()) return kept("The request ended");
+    const auto state = formats::canonical_project_state(project);
+    bool same = finished->workspace_namespace == workspace_namespace && state &&
+                *state == finished->project_state;
+    if (same && finished->document_token) {
+        if (transport == nullptr || !transport->ensure_connected())
+            return kept("Ableton transport unavailable");
+        const auto context = managed_bridge_context(*transport);
+        if (!context) return kept("Live did not answer");
+        same = context->document_token == *finished->document_token;
+    }
+    if (!same) {
+        finished->delivered = true;
+        return std::nullopt;
+    }
+    auto answer = json::parse(finished->report);
+    answer["already_finished"] = true;
+    answer["message"] = "This is the answer of the deployment that an earlier identical call "
+                        "completed. This call wrote nothing to Live";
+    finished->delivered = !request_stop_requested();
+    return answer;
+}
+
+constexpr const char* DEPLOYMENT_EVIDENCE =
+    "Call project_deployment_evidence with detail \"full\", or with a path for one part. It reads "
+    "the finished deployment from memory and writes nothing to Live";
+
+/// One part of the last finished deployment, labelled as such.
+json deployment_evidence(const ProjectDeploymentSession& session, const json& params) {
+    if (!session.finished)
+        return json{{"success", false},
+                    {"error",
+                     "No project deployment has finished since this server started or opened this "
+                     "workspace. legacy_ableton_history lists the durable record of earlier ones"}};
+    const auto& finished = *session.finished;
+    const auto report = json::parse(finished.report);
+    json output{{"success", true},
+                {"past_attempt", true},
+                {"message",
+                 "Evidence of a deployment that has ended. Live and the project may have changed "
+                 "since"},
+                {"tool", finished.tool},
+                {"arguments", finished.arguments},
+                {"workspace_namespace", finished.workspace_namespace},
+                {"document_token",
+                 finished.document_token ? json(*finished.document_token) : json(nullptr)},
+                {"workflow_id", report.value("workflow_id", json(nullptr))},
+                {"deployment_success", finished.completed}};
+    const auto path = params.value("path", std::string{});
+    const json* part = nullptr;
+    try {
+        part = &report.at(json::json_pointer(path));
+    } catch (const json::exception&) {
+        return error_response("The evidence has no such path; take it from the names in the "
+                              "summary, for example /score/note_deployments");
+    }
+    if (!params.contains("offset") && !params.contains("limit")) {
+        output["evidence"] = *part;
+        return output;
+    }
+    if (!part->is_array()) return error_response("offset and limit need the path of a list");
+    const auto offset =
+        detail::checked_integer_or<std::size_t>(params, "offset", 0, "evidence offset");
+    const auto limit =
+        detail::checked_integer_or<std::size_t>(params, "limit", 32, "evidence limit");
+    const auto begin = std::min(offset, part->size());
+    const auto end = begin + std::min(limit, part->size() - begin);
+    output["total"] = part->size();
+    output["offset"] = begin;
+    output["next_offset"] = end;
+    output["has_more"] = end < part->size();
+    auto& items = output["evidence"] = json::array();
+    for (auto i = begin; i < end; ++i)
+        items.push_back((*part)[i]);
+    return output;
 }
 
 std::optional<ResolvedProject> resolve_stored_project(const StoredProjectDeploymentPlan& stored,
@@ -1304,6 +1551,300 @@ std::optional<ResolvedProject> resolve_stored_project(const StoredProjectDeploym
 } // namespace
 
 void register_project_tools(McpServer& server, const McpSession& session, LomTransport* transport) {
+    auto legacy_history = [runtime = session.realization](bool disposition) {
+        if (disposition && !runtime->namespace_saved_durably)
+            throw std::runtime_error(
+                "Save the current workspace durably before history disposition");
+        if (!runtime->metadata.history_base_directory)
+            throw std::runtime_error("Current workspace native history is unavailable");
+        if (!runtime->store) {
+            auto opened = RealizationStore::open(*runtime->metadata.history_base_directory,
+                                                 runtime->metadata.workspace_namespace,
+                                                 RealizationStoreMode::OpenExisting);
+            if (!opened) {
+                runtime->history_error = opened.error().message;
+                throw std::runtime_error(*runtime->history_error);
+            }
+            runtime->store = std::move(*opened);
+            runtime->history_error.reset();
+        }
+        if (runtime->store->workspace_namespace() != runtime->metadata.workspace_namespace)
+            throw std::runtime_error("Current workspace namespace/history mismatch");
+        return runtime->store;
+    };
+    server.register_tool(
+        "legacy_ableton_request",
+        "Execute one closed musical command with original-document authority and a durable "
+        "workflow fence. sunny_set_cue creates or renames a cue. While Live is stopped, it accepts "
+        "a new cue only on a bar line of the Song signature, and a widened Arrangement grid can "
+        "still move it; the reply then says which cues changed. While Live plays, it accepts one "
+        "only with Global Quantization at None and a playhead that stands still; playback with "
+        "audio is untested",
+        json{{"type", "object"},
+             {"additionalProperties", false},
+             {"required", json::array({"command", "bridge_instance", "document_token"})},
+             {"properties",
+              {{"command", {{"type", "object"}}},
+               {"bridge_instance", {{"type", "string"}, {"pattern", "^[0-9a-f]{32}$"}}},
+               {"document_token", {{"type", "string"}, {"pattern", "^[0-9a-f]{32}$"}}}}}},
+        [transport](const json& params) -> json {
+            json output{{"success", false},
+                        {"workspace_namespace", nullptr},
+                        {"receipt", nullptr},
+                        {"value", nullptr},
+                        {"error", nullptr}};
+            if (!params.is_object() || params.size() != 3 || !params.contains("command") ||
+                !params.contains("bridge_instance") || !params.contains("document_token")) {
+                output["error"] = "Exact closed command and original epoch required";
+                return output;
+            }
+            const auto id_valid = [](const json& v) {
+                if (!v.is_string()) return false;
+                const auto& text = v.get_ref<const std::string&>();
+                return text.size() == 32 && std::ranges::all_of(text, [](char c) {
+                           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                       });
+            };
+            if (!id_valid(params.at("bridge_instance")) || !id_valid(params.at("document_token"))) {
+                output["error"] = "Original epoch IDs must be 32 lowercase hex characters";
+                return output;
+            }
+            auto command = legacy_command_from_json(params.at("command"));
+            if (!command || LomProtocol::is_read_only_request(*command)) {
+                output["error"] = "A validated musical mutation Command is required";
+                return output;
+            }
+            if (!transport || transport->records_without_execution() ||
+                !current_request_control() || native_request_revoked() ||
+                !transport->ensure_connected()) {
+                output["error"] = "Executing admitted native authority transport unavailable";
+                return output;
+            }
+            auto authority = transport->capture_legacy_authority();
+            if (!authority || !authority->has_value()) {
+                output["error"] = "Original native graph capture unavailable";
+                return output;
+            }
+            output["workspace_namespace"] = (**authority).workspace_namespace;
+            if ((**authority).scope.at("bridge_instance") != params.at("bridge_instance") ||
+                (**authority).scope.at("document_token") != params.at("document_token")) {
+                static_cast<void>(transport->finish_legacy_workflow(false));
+                output["error"] =
+                    "Caller original epoch is stale; no workflow or operation was fenced";
+                return output;
+            }
+            LegacyWorkflowRecipe recipe;
+            recipe.kind = "single_request";
+            recipe.authority = **authority;
+            recipe.intent_fingerprint = *managed_detail::managed_digest(params.at("command"));
+            recipe.commands.push_back({{"command", params.at("command")}, {"phase", 0}});
+            if (const auto activated = transport->activate_legacy_workflow(recipe); !activated) {
+                static_cast<void>(transport->finish_legacy_workflow(false));
+                output["error"] = "Saved current durable workspace or original native workflow "
+                                  "activation unavailable: " +
+                                  activated.error();
+                return output;
+            }
+            auto response = transport->send(*command);
+            auto finalized = transport->finish_legacy_workflow(response.success);
+            output["success"] = response.success && finalized.has_value();
+            if (response.legacy_receipt)
+                output["receipt"] = legacy_receipt_to_json(*response.legacy_receipt);
+            if (response.value)
+                output["value"] =
+                    std::visit([](const auto& v) { return json(v); }, *response.value);
+            if (response.error)
+                output["error"] = *response.error;
+            else if (!finalized)
+                output["error"] = "Native evidence retained; durable workflow finalization failed";
+            return output;
+        });
+    json history_schema{{"type", "object"},
+                        {"additionalProperties", false},
+                        {"required", json::array({"workspace_namespace"})},
+                        {"properties",
+                         {{"workspace_namespace", {{"type", "string"}}},
+                          {"workflow_id", {{"type", "string"}}},
+                          {"after_ordinal", {{"type", "integer"}, {"minimum", 0}}},
+                          {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 32}}}}}};
+    mcp_detail::add_report_detail(history_schema);
+    server.register_tool(
+        "legacy_ableton_history",
+        "Inspect current namespace workflow fences without issuing dispatch permits. With "
+        "workflow_id it returns the children in pages, otherwise the list of workflows",
+        std::move(history_schema),
+        [legacy_history](const json& supplied) -> json {
+            auto p = supplied;
+            const bool full = mcp_detail::take_report_detail(p);
+            for (const auto& [key, value] : p.items()) {
+                static_cast<void>(value);
+                if (key != "workspace_namespace" && key != "workflow_id" &&
+                    key != "after_ordinal" && key != "limit")
+                    return error_response("Unknown history field");
+            }
+            auto store = legacy_history(false);
+            if (p.at("workspace_namespace") != store->workspace_namespace())
+                return error_response("Original current workspace namespace required");
+            json records = json::array();
+            if (!p.contains("workflow_id")) {
+                for (const auto& [id, w] : store->legacy_workflows())
+                    records.push_back({{"workflow_id", id},
+                                       {"kind", w.kind},
+                                       {"intent_fingerprint", w.intent_fingerprint},
+                                       {"state", w.state},
+                                       {"child_count", w.operation_ids.size()}});
+                return mcp_detail::present_report(
+                    json{{"success", true},
+                         {"workspace_namespace", store->workspace_namespace()},
+                         {"unresolved", store->has_unresolved_legacy_workflow()},
+                         {"workflows", records}},
+                    full,
+                    "Repeat this read-only call with detail \"full\"");
+            }
+            const auto found = store->find_legacy_workflow(p.at("workflow_id").get<std::string>());
+            if (!found) return error_response("Original workflow is absent");
+            const auto after =
+                           detail::checked_integer_or<unsigned>(p, "after_ordinal", 0, "ordinal"),
+                       limit = detail::checked_integer_or<unsigned>(p, "limit", 32, "limit");
+            if (limit < 1 || limit > 32) return error_response("History limit must be 1..32");
+            const auto& w = *found;
+            for (std::size_t i = after; i < w.children.size() && records.size() < limit; ++i) {
+                const auto& c = w.children[i];
+                json latest =
+                    c.evidence.empty() ? json{} : legacy_receipt_to_json(c.evidence.back());
+                records.push_back(
+                    {{"token", legacy_token(c.prepared)},
+                     {"outcome", latest.is_null() ? json("fenced") : latest.at("outcome")},
+                     {"delivery", latest.is_null() ? json{} : latest.at("delivery")},
+                     {"diagnostic",
+                      !c.evidence.empty() && c.evidence.back().journal
+                          ? c.evidence.back().journal->at("diagnostic")
+                          : json{}}});
+            }
+            return json{{"success", true},
+                        {"workspace_namespace", store->workspace_namespace()},
+                        {"workflow_id", w.workflow_id},
+                        {"state", w.state},
+                        {"disposition", w.disposition ? json(*w.disposition) : json{}},
+                        {"authority", legacy_authority_to_json(w.recipe.authority)},
+                        {"children", records},
+                        {"next_ordinal", after + records.size()},
+                        {"has_more", after + records.size() < w.children.size()}};
+        });
+    mcp_detail::register_read_report_tool(
+        server,
+        "legacy_ableton_reconcile",
+        "Query only one original durable workflow child; never prepare, execute, or resume",
+        json{{"type", "object"},
+             {"additionalProperties", false},
+             {"required", json::array({"workspace_namespace", "workflow_id", "operation_id"})},
+             {"properties",
+              {{"workspace_namespace", {{"type", "string"}}},
+               {"workflow_id", {{"type", "string"}}},
+               {"operation_id", {{"type", "string"}}}}}},
+        [legacy_history, transport](const json& p) -> json {
+            if (!p.is_object() || p.size() != 3 || !p.contains("workspace_namespace") ||
+                !p.contains("workflow_id") || !p.contains("operation_id"))
+                return error_response("Exact original namespace/workflow/operation required");
+            auto store = legacy_history(false);
+            if (p.at("workspace_namespace") != store->workspace_namespace())
+                return error_response("Original current namespace required");
+            const auto found = store->find_legacy_workflow(p.at("workflow_id").get<std::string>());
+            if (!found) return error_response("Original workflow absent");
+            const auto child = std::ranges::find_if(found->children, [&](const auto& c) {
+                return c.prepared.intent.at("operation_id") == p.at("operation_id");
+            });
+            if (child == found->children.end() || !transport || !transport->ensure_connected())
+                return error_response("Original child or read-only transport unavailable");
+            auto receipt = reconcile_legacy_operation(child->prepared, *transport);
+            if (!receipt) return error_response("Original-token query codec failed");
+            auto saved = store->append_legacy_evidence(found->workflow_id, *receipt);
+            return json{{"success", true},
+                        {"workspace_namespace", store->workspace_namespace()},
+                        {"query_only", true},
+                        {"dispatch_permit", false},
+                        {"receipt", legacy_receipt_to_json(*receipt)},
+                        {"history_saved", saved.has_value()},
+                        {"history_error", saved ? json{} : json(saved.error().message)}};
+        });
+    server.register_tool(
+        "legacy_ableton_dispose",
+        "Explicitly acknowledge an unresolved retained native state; does not execute or restore "
+        "any dispatch permit",
+        json{{"type", "object"},
+             {"additionalProperties", false},
+             {"required", json::array({"workspace_namespace", "workflow_id", "retained_state"})},
+             {"properties",
+              {{"workspace_namespace", {{"type", "string"}}},
+               {"workflow_id", {{"type", "string"}}},
+               {"retained_state", {{"type", "string"}, {"minLength", 1}, {"maxLength", 4096}}}}}},
+        [legacy_history, plans = session.deployment, transport](const json& p) -> json {
+            if (!p.is_object() || p.size() != 3 || !p.contains("workspace_namespace") ||
+                !p.contains("workflow_id") || !p.contains("retained_state") ||
+                !current_request_control() || request_stop_requested())
+                return error_response(
+                    "Exact explicit retained-state disposition and current request required");
+            auto store = legacy_history(true);
+            if (p.at("workspace_namespace") != store->workspace_namespace())
+                return error_response("Original current namespace required");
+            auto result = store->dispose_legacy_workflow(p.at("workflow_id").get<std::string>(),
+                                                         p.at("retained_state").get<std::string>());
+            const auto suspended =
+                transport ? transport->suspended_legacy_workflow() : std::nullopt;
+            if (result && suspended && p.at("workflow_id") == suspended->workflow_id) {
+                transport->release_legacy_workflow();
+                plans->retained.reset();
+            }
+            return json{{"success", result.has_value()},
+                        {"workspace_namespace", store->workspace_namespace()},
+                        {"dispatch_permit", false},
+                        {"native_mutation", false},
+                        {"error", result ? json{} : json(result.error().message)}};
+        });
+
+    register_project_authoring_tools(server, session);
+    register_workspace_tools(server, session);
+    register_project_realization_tools(server, session, transport);
+    server.register_tool(
+        "resolve_native_display_value",
+        "Read a finite native parameter's display mapping without writing to Live",
+        {{"type", "object"},
+         {"properties",
+          {{"track_index", {{"type", "integer"}, {"minimum", 0}}},
+           {"device_index", {{"type", "integer"}, {"minimum", 0}}},
+           {"capability_id", {{"type", "string"}}},
+           {"target", {{"type", "number"}}},
+           {"tolerance", {{"type", "number"}, {"minimum", 0}}}}},
+         {"required", {"track_index", "device_index", "capability_id", "target", "tolerance"}}},
+        [transport](const json& params) -> json {
+            if (!transport) return {{"success", false}, {"error", "Ableton transport unavailable"}};
+            const auto track =
+                detail::checked_integer<int>(params.at("track_index"), "track_index");
+            const auto device =
+                detail::checked_integer<int>(params.at("device_index"), "device_index");
+            const auto path = LomPath::parse("song/tracks/" + std::to_string(track) + "/devices/" +
+                                             std::to_string(device));
+            auto observed =
+                resolve_native_display_value(path,
+                                             params.at("capability_id").get<std::string>(),
+                                             params.at("target").get<double>(),
+                                             params.at("tolerance").get<double>(),
+                                             *transport);
+            if (!observed)
+                return {{"success", false},
+                        {"error", "Native display observation rejected"},
+                        {"error_code", static_cast<int>(observed.error())}};
+            return {{"success", observed->status == NativeDisplayResolutionStatus::Candidate},
+                    {"status",
+                     observed->status == NativeDisplayResolutionStatus::Candidate ? "candidate"
+                     : observed->status == NativeDisplayResolutionStatus::Declined
+                         ? "declined"
+                         : "observation_unavailable"},
+                    {"reason", observed->reason},
+                    {"diagnostic", observed->diagnostic},
+                    {"formatter_calls", observed->formatter_calls},
+                    {"evidence", observed->evidence ? *observed->evidence : json(nullptr)}};
+        });
     const auto schema =
         json{{"type", "object"},
              {"properties",
@@ -1314,7 +1855,27 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                {"output_routing_bindings", mcp_detail::output_routing_bindings_schema()}}},
              {"required", json::array({"score_id", "timbre_profile_ids", "mix_graph_id"})}};
 
-    server.register_tool(
+    session.deployment->release_workflow = [transport] {
+        if (transport) transport->release_legacy_workflow();
+    };
+    mcp_detail::register_read_report_tool(
+        server,
+        "project_deployment_evidence",
+        "Return the complete evidence of the last finished project deployment, without touching "
+        "Live. Read a large one in parts: path names a part as in the summary, for example "
+        "/score/note_deployments, and offset and limit take entries of a list. A restart of this "
+        "server or another workspace discards it",
+        json{{"type", "object"},
+             {"properties",
+              {{"path",
+                {{"type", "string"}, {"description", "JSON Pointer to a part; default all of it"}}},
+               {"offset", {{"type", "integer"}, {"minimum", 0}}},
+               {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}}}}}},
+        [plans = session.deployment](const json& params) {
+            return deployment_evidence(*plans, params);
+        });
+    mcp_detail::register_read_report_tool(
+        server,
         "project_validate",
         "Validate Score, Timbre, and Mix documents plus exact PartId correspondence",
         schema,
@@ -1332,7 +1893,8 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                         {"diagnostics", mcp_detail::encode_diagnostics(diagnostics)}};
         });
 
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_plan_to_ableton",
         "Validate, snapshot Ableton, and dry-run an exact one-shot project deployment plan",
         schema,
@@ -1340,10 +1902,24 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
          timbres = session.timbre,
          mixes = session.mix,
          plans = session.deployment,
-         transport](const json& params) {
+         transport](const json& params, bool) {
             std::string error;
             auto project = resolve_project(params, scores, timbres, mixes, error);
             if (!project) return error_response(error);
+            const auto observed_plan_id = plans->plans.empty() ? 0 : plans->plans.rbegin()->first;
+            auto allocation =
+                mcp_detail::checked_session_id_batch(plans->next_plan_id, observed_plan_id);
+            if (!allocation)
+                return json{{"error", "Project deployment plan identity allocation rejected"},
+                            {"error_code", static_cast<int>(allocation.error())}};
+            constexpr std::size_t max_retained_plans = 256;
+            std::vector<std::uint64_t> prune_ids;
+            for (const auto& [plan_id, retained] : plans->plans) {
+                if (plans->plans.size() - prune_ids.size() < max_retained_plans) break;
+                if (retained.consumed) prune_ids.push_back(plan_id);
+            }
+            if (plans->plans.size() - prune_ids.size() >= max_retained_plans)
+                return error_response("Too many unconsumed project deployment plans");
             if (transport == nullptr || !transport->ensure_connected())
                 return json{{"success", false},
                             {"connected", false},
@@ -1362,68 +1938,82 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 return json{{"success", false},
                             {"connected", transport->is_connected()},
                             {"error_code", static_cast<int>(plan.error())},
-                            {"error", "Ableton project planning failed"}};
-            if (plans->next_plan_id == std::numeric_limits<std::uint64_t>::max())
-                return error_response("Project deployment plan ID space exhausted");
-            constexpr std::size_t max_retained_plans = 256;
-            for (auto item = plans->plans.begin();
-                 plans->plans.size() >= max_retained_plans && item != plans->plans.end();) {
-                if (item->second.consumed)
-                    item = plans->plans.erase(item);
-                else
-                    ++item;
-            }
-            if (plans->plans.size() >= max_retained_plans)
-                return error_response("Too many unconsumed project deployment plans");
-
-            const auto plan_id = plans->next_plan_id;
+                            {"error", planning_failure(plan.error())}};
+            const auto plan_id = allocation->first;
             StoredProjectDeploymentPlan stored;
             stored.score_id = project->score_id;
             stored.timbre_profile_ids = project->profile_ids;
             stored.mix_graph_id = project->mix_graph_id;
             stored.plan = std::move(*plan);
-            const auto [position, inserted] = plans->plans.emplace(plan_id, std::move(stored));
-            if (!inserted) return error_response("Project deployment plan ID collision");
-            ++plans->next_plan_id;
-            return plan_j(plan_id, *position->second.plan);
-        });
+            auto response = plan_j(plan_id, *stored.plan);
+            static_cast<void>(response.dump());
+            std::map<std::uint64_t, StoredProjectDeploymentPlan> prepared;
+            prepared.emplace(plan_id, std::move(stored));
+            // All fallible candidate work is complete before canonical publication.
+            plans->plans.merge(prepared);
+            for (const auto retired_id : prune_ids)
+                plans->plans.erase(retired_id);
+            plans->next_plan_id = allocation->next;
+            return response;
+        },
+        "Repeat this call with detail \"full\". It makes another plan and writes nothing to Live");
 
     const auto apply_schema =
         json{{"type", "object"},
              {"properties", {{"plan_id", {{"type", "integer"}, {"minimum", 1}}}}},
              {"required", json::array({"plan_id"})}};
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_apply_ableton_plan",
-        "Apply an unconsumed project plan only if project and Ableton snapshots still match",
+        "Apply an unconsumed project plan only if project and Ableton snapshots still match. A "
+        "large one "
+        "takes several calls: repeat the same call while continue_with_same_call is true, and do "
+        "not edit the Set in between. A large answer is a summary; project_deployment_evidence "
+        "returns all evidence",
         apply_schema,
         [scores = session.score,
          timbres = session.timbre,
          mixes = session.mix,
          plans = session.deployment,
-         transport](const json& params) {
+         runtime = session.realization,
+         transport](const json& params, bool full) {
             const auto plan_id =
                 detail::checked_integer<std::uint64_t>(params.at("plan_id"), "deployment plan id");
+            const std::string tool = "project_apply_ableton_plan";
+            if (auto refusal = retained_deployment_refusal(*plans, transport, tool, params))
+                return *refusal;
             const auto found = plans->plans.find(plan_id);
             if (found == plans->plans.end()) return error_response("Deployment plan not found");
-            if (found->second.consumed || !found->second.plan)
+            const bool continues = plans->retained.has_value();
+            std::string error;
+            auto project = resolve_stored_project(found->second, scores, timbres, mixes, error);
+            if (!continues && (found->second.consumed || !found->second.plan)) {
+                if (project)
+                    if (auto answer =
+                            finished_deployment_answer(*plans,
+                                                       tool,
+                                                       params,
+                                                       full,
+                                                       project->view(),
+                                                       runtime->metadata.workspace_namespace,
+                                                       transport))
+                        return *answer;
                 return json{{"success", false},
                             {"connected", transport != nullptr && transport->is_connected()},
                             {"plan_id", plan_id},
                             {"plan_consumed", true},
                             {"error_code", static_cast<int>(ErrorCode::ProjectPlanConsumed)},
                             {"error", "Deployment plan is one-shot and has already been consumed"}};
+            }
             if (transport == nullptr || !transport->ensure_connected())
                 return json{{"success", false},
                             {"connected", false},
                             {"plan_id", plan_id},
-                            {"plan_consumed", false},
+                            {"plan_consumed", continues},
                             {"error", "Ableton transport unavailable"}};
 
-            std::string error;
-            auto project = resolve_stored_project(found->second, scores, timbres, mixes, error);
             found->second.consumed = true;
-            auto plan = std::move(*found->second.plan);
-            found->second.plan.reset();
+            auto plan = std::exchange(found->second.plan, std::nullopt);
             if (!project)
                 return json{{"success", false},
                             {"connected", transport->is_connected()},
@@ -1432,28 +2022,75 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                             {"error_code", static_cast<int>(ErrorCode::ProjectPlanProjectChanged)},
                             {"error", error}};
 
-            auto attempt = formats::apply_project_ableton_plan(plan, project->view(), *transport);
-            json output =
-                attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
-            output["success"] =
-                attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
-            output["connected"] = transport->is_connected();
-            output["plan_id"] = plan_id;
-            output["plan_consumed"] = true;
-            output["deployment"] = deployment_attempt_j(attempt);
-            if (!output["success"].get<bool>()) output["error"] = "Ableton plan apply failed";
-            return output;
-        });
+            return deploy_project(
+                *plans,
+                tool,
+                params,
+                std::move(plan),
+                project->view(),
+                *transport,
+                *runtime,
+                [plan_id](json& output, const auto&) {
+                    output["plan_id"] = plan_id;
+                    output["plan_consumed"] = true;
+                },
+                "Ableton plan apply failed");
+        },
+        DEPLOYMENT_EVIDENCE);
 
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_compile_to_ableton",
-        "Plan and immediately apply a guarded correspondent project deployment",
+        "Plan and immediately apply a guarded correspondent project deployment. A large one "
+        "takes several calls: repeat the same call while continue_with_same_call is true, and do "
+        "not edit the Set in between. A large answer is a summary; project_deployment_evidence "
+        "returns all evidence",
         schema,
-        [scores = session.score, timbres = session.timbre, mixes = session.mix, transport](
-            const json& params) {
+        [scores = session.score,
+         timbres = session.timbre,
+         mixes = session.mix,
+         plans = session.deployment,
+         runtime = session.realization,
+         transport](const json& params, bool full) {
+            const std::string tool = "project_compile_to_ableton";
+            if (auto refusal = retained_deployment_refusal(*plans, transport, tool, params))
+                return *refusal;
             std::string error;
             auto project = resolve_project(params, scores, timbres, mixes, error);
             if (!project) return error_response(error);
+            if (!plans->retained)
+                if (auto answer = finished_deployment_answer(*plans,
+                                                             tool,
+                                                             params,
+                                                             full,
+                                                             project->view(),
+                                                             runtime->metadata.workspace_namespace,
+                                                             transport))
+                    return *answer;
+
+            const auto describe = [](json& output, const auto& plan) {
+                output["plan"] = {
+                    {"target_snapshot", target_snapshot_to_json(plan.target_snapshot)},
+                    {"planned_mutations", planned_mutations_j(plan.mutations)}};
+            };
+            const std::string failure = "Ableton project compilation failed";
+            if (plans->retained && transport != nullptr && !transport->ensure_connected())
+                return json{{"success", false},
+                            {"connected", false},
+                            {"continue_with_same_call", true},
+                            {"error",
+                             "Ableton transport unavailable; the deployment is in progress and "
+                             "not complete"}};
+            if (plans->retained && transport != nullptr)
+                return deploy_project(*plans,
+                                      tool,
+                                      params,
+                                      std::nullopt,
+                                      project->view(),
+                                      *transport,
+                                      *runtime,
+                                      describe,
+                                      failure);
 
             const auto diagnostics = validate_project(project->view());
             if (std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& diagnostic) {
@@ -1486,21 +2123,19 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 return json{{"success", false},
                             {"connected", transport->is_connected()},
                             {"error_code", static_cast<int>(plan.error())},
-                            {"error", "Ableton project planning failed"}};
+                            {"error", planning_failure(plan.error())}};
             }
-            auto attempt = formats::apply_project_ableton_plan(*plan, project->view(), *transport);
-            json output =
-                attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
-            output["success"] =
-                attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
-            output["connected"] = transport->is_connected();
-            output["plan"] = {{"target_snapshot", target_snapshot_to_json(plan->target_snapshot)},
-                              {"planned_mutations", planned_mutations_j(plan->mutations)}};
-            output["deployment"] = deployment_attempt_j(attempt);
-            if (!output["success"].get<bool>())
-                output["error"] = "Ableton project compilation failed";
-            return output;
-        });
+            return deploy_project(*plans,
+                                  tool,
+                                  params,
+                                  std::move(*plan),
+                                  project->view(),
+                                  *transport,
+                                  *runtime,
+                                  describe,
+                                  failure);
+        },
+        DEPLOYMENT_EVIDENCE);
 }
 
 } // namespace sunny::infrastructure

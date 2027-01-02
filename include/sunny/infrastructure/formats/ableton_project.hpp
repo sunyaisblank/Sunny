@@ -391,7 +391,7 @@ struct AbletonClipPostconditionEvidence {
     bool verified = false;
 };
 
-/** Final full-Clip note evidence for one requested nonempty Part batch. */
+/** Final note evidence for one requested nonempty Part batch, with explicit query coverage. */
 struct AbletonNotePostconditionEvidence {
     sunny::core::PartId part_id;
     int track_index = 0;
@@ -402,6 +402,8 @@ struct AbletonNotePostconditionEvidence {
     std::vector<AbletonNoteDeployment::ObservedNote> observed_notes;
     bool identity_verified = false;
     bool properties_verified = false;
+    bool entire_clip_population_observed = false;
+    std::optional<double> observed_time_span;
     bool verified = false;
 };
 
@@ -631,6 +633,8 @@ struct AbletonProjectDeploymentPlan {
     AbletonProjectCompilationResult preview;
     std::vector<AbletonPlannedMutation> mutations;
     bool consumed = false;
+    bool in_progress = false; // paused; applying the plan again continues it
+    std::optional<LegacyPlanningAuthority> planning_authority = std::nullopt;
 };
 
 enum class AbletonProjectDeploymentStatus : std::uint8_t {
@@ -641,12 +645,15 @@ enum class AbletonProjectDeploymentStatus : std::uint8_t {
     PlanConsumed,
     ApplyFailed,
     PostSnapshotUnavailable,
+    InProgress,
 };
 
 /** Value result retained even when a non-atomic apply fails. */
 struct AbletonProjectDeploymentAttempt {
     AbletonProjectDeploymentStatus status = AbletonProjectDeploymentStatus::ApplyFailed;
     std::optional<sunny::core::ErrorCode> error;
+    std::optional<std::string> refusal; // why no durable workflow was opened or continued
+    std::optional<LegacyWorkflowProgress> progress; // of a deployment that had paused
     std::optional<AbletonProjectCompilationResult> compilation;
     std::optional<AbletonTargetSnapshot> target_before;
     std::optional<AbletonTargetSnapshot> target_after;
@@ -654,6 +661,15 @@ struct AbletonProjectDeploymentAttempt {
 
     [[nodiscard]] bool target_may_be_partially_modified() const;
 };
+
+/**
+ * What a deployment takes from a project, for comparison.
+ *
+ * It leaves out the revision counter of the Score and the identities that it keeps reserved, which
+ * an undo does not take back; neither reaches Ableton Live.
+ */
+[[nodiscard]] sunny::core::Result<nlohmann::json>
+canonical_project_state(const sunny::core::ProjectView& project);
 
 /** Validate, snapshot the target, and dry-run the exact mutation sequence. */
 [[nodiscard]] sunny::core::Result<AbletonProjectDeploymentPlan> plan_project_to_ableton(
@@ -673,11 +689,17 @@ evaluate_project_ableton_postconditions(
     const AbletonTargetSnapshot& snapshot,
     const AbletonProjectCompilationResult* compilation = nullptr);
 
-/** Apply a one-shot plan only while its project and target preconditions hold. */
+/**
+ * Apply a one-shot plan only while its project and target preconditions hold.
+ *
+ * With may_pause, the deployment may return InProgress between two steps; applying the same plan
+ * again in a later MCP request continues it.
+ */
 [[nodiscard]] AbletonProjectDeploymentAttempt
 apply_project_ableton_plan(AbletonProjectDeploymentPlan& plan,
                            const sunny::core::ProjectView& project,
-                           LomTransport& transport);
+                           LomTransport& transport,
+                           bool may_pause = false);
 
 /**
  * @brief Compile one fully-correspondent project into a single Live Set

@@ -28,7 +28,7 @@ namespace sunny::core {
 struct LocatedEvent {
     ScoreTime position;
     PartId part_id;
-    const Event* event;
+    const Event* event = nullptr;
 };
 
 [[nodiscard]] std::vector<LocatedEvent> query_notes_in_range(const Score& score,
@@ -60,7 +60,9 @@ struct LocatedEvent {
  * Selects the latest semantic marking across voices. An explicit dynamic
  * takes precedence over the same note's written velocity; numeric velocity
  * does not establish a semantic marking. Simultaneous markings retain the
- * last note in the part's canonical voice/event/note order.
+ * last note in the part's canonical voice/event/note order. A hairpin that has
+ * ended leaves its ending dynamic, unless a dynamic is stated in it after its
+ * start (SS-IR §9.5).
  */
 [[nodiscard]] std::optional<DynamicLevel>
 query_dynamics_at(const Score& score, PartId part_id, ScoreTime time);
@@ -188,7 +190,7 @@ struct FormSummaryEntry {
     ScoreTime start;
     ScoreTime end;
     KeySignature key;
-    double tempo_bpm;
+    double tempo_bpm = 0.0;
 };
 
 /**
@@ -206,6 +208,9 @@ struct MotifOccurrence {
 
 /**
  * @brief Find occurrences of a pitch-class motif pattern within a region
+ *
+ * Each Voice is searched as its own line of attacks; tied continuations do not repeat a pitch and
+ * a chord contributes its first note.
  */
 [[nodiscard]] std::vector<MotifOccurrence> query_find_motif(const Score& score,
                                                             const std::vector<PitchClass>& pattern,

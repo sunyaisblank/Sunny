@@ -13,6 +13,7 @@
 #include <sunny/core/mix/serialization.hpp>
 #include <sunny/core/score/serialization.hpp>
 #include <sunny/core/timbre/serialization.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/formats/ableton_project.hpp>
 #include <tuple>
 
@@ -845,16 +846,8 @@ requested_note_states(const std::vector<AbletonNoteDeployment::RequestedNote>& n
 Result<void> observe_final_notes(AbletonProjectPostconditionEvidence& result,
                                  LomTransport& transport) {
     if (!result.observed) return std::unexpected(ErrorCode::ProtocolError);
-    const nlohmann::json query = {{"return",
-                                   nlohmann::json::array({"note_id",
-                                                          "pitch",
-                                                          "start_time",
-                                                          "duration",
-                                                          "velocity",
-                                                          "mute",
-                                                          "probability",
-                                                          "velocity_deviation",
-                                                          "release_velocity"})}};
+    auto target_profile = transport.target_profile();
+    if (!target_profile || !*target_profile) return std::unexpected(ErrorCode::ProtocolError);
 
     for (auto& evidence : result.note_batches) {
         if (evidence.deployment_action != AbletonNoteAction::Inserted) {
@@ -876,10 +869,10 @@ Result<void> observe_final_notes(AbletonProjectPostconditionEvidence& result,
             continue;
         }
 
-        const auto response = transport.send(LomProtocol::call_method(
+        const auto response = transport.send(ableton_note_population_request(
             LomPaths::clip(evidence.track_index, static_cast<int>(evidence.slot_index)),
-            "get_all_notes_extended",
-            {query}));
+            **target_profile,
+            clip->requested_end_marker));
         if (!response.success) return std::unexpected(ErrorCode::SendFailed);
         auto observed = parse_ableton_note_readback(response);
         if (!observed) return std::unexpected(observed.error());
@@ -909,11 +902,20 @@ Result<void> observe_final_notes(AbletonProjectPostconditionEvidence& result,
                                      observed_ids == requested_ids;
         evidence.properties_verified =
             unmatched.empty() && evidence.observed_notes.size() == evidence.requested_notes.size();
-        evidence.verified = evidence.identity_verified && evidence.properties_verified;
+        evidence.entire_clip_population_observed = (**target_profile).live_version.at_least(11, 1);
+        if (!evidence.entire_clip_population_observed) {
+            evidence.observed_time_span = clip->requested_end_marker;
+            result.warnings.push_back(
+                "Live 11.0 final note readback for Part " + std::to_string(evidence.part_id.value) +
+                " covers all pitches within [0, " + std::to_string(clip->requested_end_marker) +
+                ") quarter-note beats; notes outside this interval remain unobserved");
+        }
+        evidence.verified = evidence.identity_verified && evidence.properties_verified &&
+                            evidence.entire_clip_population_observed;
         if (evidence.identity_verified) result.notes_verified += matching_notes;
         if (evidence.verified) {
             ++result.note_batches_verified;
-        } else {
+        } else if (!evidence.identity_verified || !evidence.properties_verified) {
             result.warnings.push_back(
                 "Post-deployment Clip notes for Part " + std::to_string(evidence.part_id.value) +
                 " do not prove the exact created-ID set and requested property multiset");
@@ -1094,9 +1096,9 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
     result.observed = true;
     const auto& song = validated->song_state;
     const auto& tracks = song.at("tracks");
-    // Take lanes arrived with Live 12. An earlier Set has none, so their
-    // absence holds by construction and the snapshot carries no take-lane fields.
-    const bool take_lanes_exist = validated->target_profile.live_version.at_least(12, 0);
+    // Live 11 already has take lanes (Live 11 manual, Comping). The adapter
+    // cannot inspect their topology on that version; a null snapshot field is
+    // unavailable evidence, never evidence that the Set has no take lanes.
     if (result.song_state) {
         auto& evidence = *result.song_state;
         if (evidence.requested_is_counting_in || evidence.requested_arrangement_overdub ||
@@ -1269,6 +1271,9 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 evidence.observed_input_meter_left = observed.at("input_meter_left").get<double>();
                 evidence.observed_input_meter_right =
                     observed.at("input_meter_right").get<double>();
+                evidence.momentary_meter_levels_observed = true;
+            }
+            if (!observed.at("output_meter_left").is_null()) {
                 evidence.observed_output_meter_left =
                     observed.at("output_meter_left").get<double>();
                 evidence.observed_output_meter_right =
@@ -1277,8 +1282,10 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
             }
             observe_output_routing(evidence.output_routing, observed);
             evidence.observed_is_frozen = observed.at("is_frozen").get<bool>();
-            evidence.observed_arm = observed.at("arm").get<bool>();
-            evidence.observed_implicit_arm = observed.at("implicit_arm").get<bool>();
+            if (!observed.at("arm").is_null()) {
+                evidence.observed_arm = observed.at("arm").get<bool>();
+                evidence.observed_implicit_arm = observed.at("implicit_arm").get<bool>();
+            }
             evidence.observed_back_to_arranger = observed.at("back_to_arranger").get<bool>();
             evidence.observed_fired_slot_index = observed.at("fired_slot_index").get<int>();
             evidence.observed_playing_slot_index = observed.at("playing_slot_index").get<int>();
@@ -1350,16 +1357,18 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 evidence.observed_output_meter_left && evidence.observed_output_meter_right &&
                 *evidence.observed_output_meter_left == evidence.requested_output_meter_left &&
                 *evidence.observed_output_meter_right == evidence.requested_output_meter_right;
+            // A MIDI input carries no audio, and Live has no stereo meter for it.
             evidence.meter_momentary_quiescence_verified =
-                evidence.input_stereo_momentary_quiescent_verified &&
+                (evidence.input_stereo_momentary_quiescent_verified ||
+                 !*evidence.observed_has_audio_input) &&
                 evidence.output_stereo_momentary_quiescent_verified;
             evidence.meter_quiescence_verified = evidence.meter_hold_quiescence_verified &&
                                                  evidence.meter_momentary_quiescence_verified;
             evidence.unfrozen_verified =
                 *evidence.observed_is_frozen == evidence.requested_is_frozen;
-            evidence.disarmed_verified = *evidence.observed_arm == evidence.requested_arm;
+            evidence.disarmed_verified = evidence.observed_arm == evidence.requested_arm;
             evidence.implicitly_disarmed_verified =
-                *evidence.observed_implicit_arm == evidence.requested_implicit_arm;
+                evidence.observed_implicit_arm == evidence.requested_implicit_arm;
             evidence.session_launch_quiescent_verified =
                 *evidence.observed_fired_slot_index == evidence.requested_fired_slot_index;
             evidence.track_arrangement_playback_aligned_verified =
@@ -1411,9 +1420,8 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 *evidence.observed_arrangement_clip_count ==
                     evidence.requested_arrangement_clip_count;
             evidence.take_lanes_absent_verified =
-                evidence.take_lane_topology_observed
-                    ? *evidence.observed_take_lane_count == evidence.requested_take_lane_count
-                    : !take_lanes_exist;
+                evidence.take_lane_topology_observed &&
+                *evidence.observed_take_lane_count == evidence.requested_take_lane_count;
             evidence.ungrouped_verified = !evidence.observed_group_track_index.has_value();
             evidence.crossfade_neutral_verified =
                 *evidence.observed_crossfade_assign == evidence.requested_crossfade_assign;
@@ -1705,10 +1713,9 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                     (!evidence.location_identity_available ||
                      (evidence.observed_is_session_clip &&
                       *evidence.observed_is_session_clip == evidence.requested_is_session_clip &&
-                      (evidence.observed_is_take_lane_clip
-                           ? *evidence.observed_is_take_lane_clip ==
-                                 evidence.requested_is_take_lane_clip
-                           : !take_lanes_exist)));
+                      evidence.observed_is_take_lane_clip &&
+                      *evidence.observed_is_take_lane_clip ==
+                          evidence.requested_is_take_lane_clip));
                 evidence.observed_length = observed->at("length").get<double>();
                 evidence.observed_signature_numerator =
                     observed->at("signature_numerator").get<int>();
@@ -1718,6 +1725,7 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
                 evidence.observed_end_marker = observed->at("end_marker").get<double>();
                 evidence.observed_end_time = observed->at("end_time").get<double>();
                 evidence.playback_end_verified =
+                    *evidence.observed_is_midi_clip &&
                     equivalent_float(evidence.requested_end_time, *evidence.observed_end_time);
                 evidence.observed_looping = observed->at("looping").get<bool>();
                 evidence.observed_muted = observed->at("muted").get<bool>();
@@ -1865,32 +1873,6 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
     return result;
 }
 
-Result<json> canonical_project_state(const ProjectView& project) {
-    auto score = score_from_json(score_to_json(project.score));
-    auto mix = mix_from_json(mix_to_json(project.mix));
-    if (!score) return std::unexpected(score.error());
-    if (!mix) return std::unexpected(mix.error());
-
-    std::vector<const TimbreProfile*> profiles(project.timbre_profiles.begin(),
-                                               project.timbre_profiles.end());
-    std::sort(profiles.begin(), profiles.end(), [](const auto* lhs, const auto* rhs) {
-        if (lhs == nullptr || rhs == nullptr) return lhs == nullptr && rhs != nullptr;
-        if (lhs->part_id != rhs->part_id) return lhs->part_id < rhs->part_id;
-        return lhs->id < rhs->id;
-    });
-
-    json timbre = json::array();
-    for (const auto* profile : profiles) {
-        if (profile == nullptr) return std::unexpected(ErrorCode::ProjectMissingComponent);
-        auto normalized = timbre_from_json(timbre_to_json(*profile));
-        if (!normalized) return std::unexpected(normalized.error());
-        timbre.push_back(timbre_to_json(*normalized));
-    }
-    return json{{"score", score_to_json(*score)},
-                {"timbre", std::move(timbre)},
-                {"mix", mix_to_json(*mix)}};
-}
-
 json canonical_output_routing_binding_state(const AbletonOutputRoutingBindings& bindings) {
     const auto encode_binding = [](std::uint64_t id, const AbletonOutputRouteBinding& binding) {
         return json{{"id", id},
@@ -1988,7 +1970,46 @@ Result<AbletonTargetSnapshot> inspect_target(LomTransport& transport) {
     return std::move(**snapshot);
 }
 
+/// Deployment names Scene 0 after the Score and clears its launch overrides, so a
+/// Scene that already carries somebody else's name or overrides must not be used.
+bool first_scene_is_in_use(const AbletonTargetSnapshot& target, const std::string& title) {
+    const auto scenes = target.song_state.find("scenes");
+    if (scenes == target.song_state.end() || !scenes->is_array() || scenes->empty()) return false;
+    const auto& scene = scenes->front();
+    const auto name = scene.value("name", std::string{});
+    return (!name.empty() && name != title) || scene.value("tempo_enabled", false) ||
+           scene.value("time_signature_enabled", false);
+}
+
 } // namespace
+
+Result<json> canonical_project_state(const ProjectView& project) {
+    auto score = score_from_json(score_to_json(project.score));
+    auto mix = mix_from_json(mix_to_json(project.mix));
+    if (!score) return std::unexpected(score.error());
+    if (!mix) return std::unexpected(mix.error());
+
+    std::vector<const TimbreProfile*> profiles(project.timbre_profiles.begin(),
+                                               project.timbre_profiles.end());
+    std::sort(profiles.begin(), profiles.end(), [](const auto* lhs, const auto* rhs) {
+        if (lhs == nullptr || rhs == nullptr) return lhs == nullptr && rhs != nullptr;
+        if (lhs->part_id != rhs->part_id) return lhs->part_id < rhs->part_id;
+        return lhs->id < rhs->id;
+    });
+
+    json timbre = json::array();
+    for (const auto* profile : profiles) {
+        if (profile == nullptr) return std::unexpected(ErrorCode::ProjectMissingComponent);
+        auto normalized = timbre_from_json(timbre_to_json(*profile));
+        if (!normalized) return std::unexpected(normalized.error());
+        timbre.push_back(timbre_to_json(*normalized));
+    }
+    auto music = score_to_json(*score);
+    music.erase("version");
+    music.erase("identity_reservations");
+    return json{
+        {"score", std::move(music)}, {"timbre", std::move(timbre)}, {"mix", mix_to_json(*mix)}};
+}
 
 bool AbletonProjectDeploymentAttempt::target_may_be_partially_modified() const {
     return std::any_of(mutation_journal.begin(), mutation_journal.end(), [](const auto& mutation) {
@@ -2007,8 +2028,20 @@ plan_project_to_ableton(const ProjectView& project,
     auto diagnostics = validate_project(project);
     if (has_error(diagnostics)) return std::unexpected(ErrorCode::ProjectValidationFailed);
 
+    auto authority = transport.capture_legacy_authority();
+    if (!authority) return std::unexpected(authority.error());
+    // A plan keeps the graph it was made from until it is applied; a failure lets it go.
+    struct Release {
+        LomTransport& transport;
+        bool active = true;
+        ~Release() {
+            if (active) static_cast<void>(transport.finish_legacy_workflow(false));
+        }
+    } release{transport};
     auto target = inspect_target(transport);
     if (!target) return std::unexpected(target.error());
+    if (first_scene_is_in_use(*target, project.score.metadata.title))
+        return std::unexpected(ErrorCode::ProjectTargetSceneInUse);
 
     CommandBuffer simulation;
     simulation.set_target_snapshot(*target);
@@ -2020,6 +2053,7 @@ plan_project_to_ableton(const ProjectView& project,
     if (!part_tracks) return std::unexpected(part_tracks.error());
     AbletonProjectDeploymentPlan plan;
     plan.ppq = ppq;
+    plan.planning_authority = *authority;
     auto project_state = canonical_project_state(project);
     if (!project_state) return std::unexpected(project_state.error());
     plan.project_state = std::move(*project_state);
@@ -2031,6 +2065,7 @@ plan_project_to_ableton(const ProjectView& project,
     plan.diagnostics = std::move(diagnostics);
     plan.preview = std::move(*preview);
     plan.mutations = planned_mutations_from_journal(recorder.journal());
+    release.active = false;
     return plan;
 }
 
@@ -2066,9 +2101,10 @@ evaluate_project_ableton_postconditions(const ProjectView& project,
 
 AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploymentPlan& plan,
                                                            const ProjectView& project,
-                                                           LomTransport& transport) {
+                                                           LomTransport& transport,
+                                                           bool may_pause) {
     AbletonProjectDeploymentAttempt attempt;
-    if (plan.consumed) {
+    if (plan.consumed && !plan.in_progress) {
         attempt.status = AbletonProjectDeploymentStatus::PlanConsumed;
         attempt.error = ErrorCode::ProjectPlanConsumed;
         return attempt;
@@ -2083,8 +2119,63 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
         output_routing_binding_state != plan.output_routing_binding_state) {
         attempt.status = AbletonProjectDeploymentStatus::ProjectChanged;
         attempt.error = ErrorCode::ProjectPlanProjectChanged;
+        attempt.progress = transport.suspended_legacy_workflow();
         return attempt;
     }
+
+    LegacyWorkflowRecipe recipe;
+    if (plan.planning_authority) {
+        recipe.kind = "project_deployment";
+        recipe.authority = *plan.planning_authority;
+        auto digest = managed_detail::managed_digest(
+            nlohmann::json{{"project", plan.project_state},
+                           {"ppq", plan.ppq},
+                           {"routing", plan.output_routing_binding_state}});
+        if (!digest) {
+            attempt.error = ErrorCode::ProtocolError;
+            attempt.refusal = "The project is too large to identify its deployment, which covers "
+                              "at most 16 MiB of it. Nothing was written. Deploy fewer notes at "
+                              "once: split the project";
+            return attempt;
+        }
+        recipe.intent_fingerprint = *digest;
+        const auto& song = plan.target_snapshot.song_state;
+        recipe.set_size = {
+            song.at("tracks").size(), song.at("scenes").size(), song.at("return_tracks").size()};
+        for (const auto& mutation : plan.mutations)
+            recipe.commands.push_back({{"command", legacy_command(mutation.request)},
+                                       {"phase", static_cast<int>(mutation.phase)}});
+    } else if (!transport.records_without_execution()) {
+        attempt.error = ErrorCode::ProtocolError;
+        return attempt;
+    }
+    if (plan.in_progress) {
+        attempt.progress = transport.suspended_legacy_workflow();
+        if (const auto resumed = transport.resume_legacy_workflow(); !resumed) {
+            plan.in_progress = !resumed.error().ended;
+            attempt.refusal = resumed.error().message;
+            if (plan.in_progress)
+                attempt.status = AbletonProjectDeploymentStatus::InProgress;
+            else
+                attempt.error = ErrorCode::ProjectPlanTargetChanged;
+            return attempt;
+        }
+        plan.in_progress = false;
+    } else if (auto activation = transport.activate_legacy_workflow(recipe); activation) {
+        if (may_pause) transport.allow_legacy_pause();
+    } else {
+        static_cast<void>(transport.finish_legacy_workflow(false));
+        attempt.error = ErrorCode::ProtocolError;
+        attempt.refusal = activation.error();
+        return attempt;
+    }
+    struct FinishGuard {
+        LomTransport& transport;
+        bool active = true;
+        ~FinishGuard() {
+            if (active) static_cast<void>(transport.finish_legacy_workflow(false));
+        }
+    } finish{transport};
 
     auto current = inspect_target(transport);
     if (!current) {
@@ -2147,6 +2238,25 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
     } else if (attempt.status == AbletonProjectDeploymentStatus::Completed) {
         attempt.status = AbletonProjectDeploymentStatus::PostSnapshotUnavailable;
         attempt.error = after.error();
+    }
+    if (transport.legacy_workflow_paused()) {
+        if (auto progress = transport.suspend_legacy_workflow()) {
+            finish.active = false;
+            plan.in_progress = true;
+            AbletonProjectDeploymentAttempt paused;
+            paused.status = AbletonProjectDeploymentStatus::InProgress;
+            paused.progress = std::move(*progress);
+            return paused;
+        }
+        attempt.status = AbletonProjectDeploymentStatus::ApplyFailed;
+        attempt.error = ErrorCode::ProtocolError;
+    }
+    finish.active = false;
+    auto finalized = transport.finish_legacy_workflow(attempt.status ==
+                                                      AbletonProjectDeploymentStatus::Completed);
+    if (!finalized && attempt.status == AbletonProjectDeploymentStatus::Completed) {
+        attempt.status = AbletonProjectDeploymentStatus::ApplyFailed;
+        attempt.error = finalized.error();
     }
     return attempt;
 }

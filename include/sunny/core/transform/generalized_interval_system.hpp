@@ -191,12 +191,9 @@ template <GeneralisedIntervalSystem G>
 [[nodiscard]] std::vector<typename G::Element>
 elements_from_intervals(typename G::Element start,
                         std::span<const typename G::Interval> intervals) {
-    std::vector<typename G::Element> result;
-    result.reserve(intervals.size() + 1);
-    result.push_back(start);
-    for (const auto& iv : intervals) {
-        start = G::transpose(start, iv);
-        result.push_back(start);
+    std::vector<typename G::Element> result(intervals.size() + 1, start);
+    for (std::size_t i = 0; i < intervals.size(); ++i) {
+        result[i + 1] = G::transpose(result[i], intervals[i]);
     }
     return result;
 }

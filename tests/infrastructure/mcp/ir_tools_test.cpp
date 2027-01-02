@@ -13,8 +13,11 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <memory>
+#include <set>
 #include <string>
+#include <sunny/core/timbre/workflows.hpp>
 #include <sunny/infrastructure/ableton/transport.hpp>
+#include <sunny/infrastructure/mcp/core_tools.hpp>
 #include <sunny/infrastructure/mcp/mix_tools.hpp>
 #include <sunny/infrastructure/mcp/project_tools.hpp>
 #include <sunny/infrastructure/mcp/score_tools.hpp>
@@ -284,7 +287,8 @@ struct ProjectFixture {
                          "project_compile_to_ableton",
                          {{"score_id", score_id},
                           {"timbre_profile_ids", json::array({profile_id})},
-                          {"mix_graph_id", graph_id}},
+                          {"mix_graph_id", graph_id},
+                          {"detail", "full"}},
                          id);
     }
 };
@@ -529,3 +533,214 @@ TEST_CASE("morph_presets rejects unknown presets and times before the score star
 }
 
 } // namespace
+
+TEST_CASE("MCP Timbre inspect revise and explicit cleanup repair effect references",
+          "[mcp][ir][authoring]") {
+    McpServer server;
+    auto session = std::make_shared<TimbreSession>();
+    register_timbre_tools(server, session);
+    REQUIRE(succeeded(
+        call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "Fixture"}}, 1)));
+    auto effect =
+        call_tool(server, "add_effect", {{"profile_id", 1}, {"effect_type", "reverb"}}, 2);
+    REQUIRE(succeeded(effect));
+    const auto inspect = [&] {
+        return call_tool(server, "get_timbre_json", {{"profile_id", 1}}, 3);
+    };
+    const auto original = inspect();
+    CHECK(call_tool(server,
+                    "set_parameter",
+                    {{"profile_id", 1}, {"path", "source.filter.cutoff"}, {"value", -100}},
+                    4)
+              .contains("error"));
+    CHECK(inspect() == original);
+    REQUIRE(succeeded(call_tool(server,
+                                "add_automation",
+                                {{"profile_id", 1},
+                                 {"path", "insert_chain.effects[0].mix"},
+                                 {"breakpoints", {{{"bar", 1}, {"value", 0.5}}}}},
+                                5)));
+    CHECK(call_tool(
+              server, "remove_effect", {{"profile_id", 1}, {"effect_id", effect["effect_id"]}}, 6)
+              .contains("error"));
+    REQUIRE(succeeded(
+        call_tool(server, "remove_timbre_automation", {{"profile_id", 1}, {"index", 0}}, 7)));
+    REQUIRE(succeeded(call_tool(server,
+                                "replace_timbre_effect",
+                                {{"profile_id", 1},
+                                 {"effect_id", effect["effect_id"]},
+                                 {"configuration", {{"effect_type", "delay"}, {"delay_ms", 250}}}},
+                                8)));
+    REQUIRE(succeeded(call_tool(
+        server, "remove_effect", {{"profile_id", 1}, {"effect_id", effect["effect_id"]}}, 9)));
+    CHECK(session->find(1)->insert_chain.effects.empty());
+    CHECK(call_tool(server, "remove_timbre_automation", {{"profile_id", 1}, {"index", 0}}, 10)
+              .contains("error"));
+}
+
+TEST_CASE("MCP Mix effect mistakes reject atomically and valid effects remain revisable",
+          "[mcp][ir][authoring]") {
+    McpServer server;
+    auto session = std::make_shared<MixSession>();
+    register_mix_tools(server, session);
+    REQUIRE(succeeded(call_tool(server, "create_mix_graph", {{"part_ids", {17}}}, 1)));
+    const auto inspect = [&] { return call_tool(server, "get_mix_json", {{"graph_id", 1}}, 2); };
+    const auto before = inspect();
+    CHECK(call_tool(server,
+                    "add_channel_effect",
+                    {{"graph_id", 1},
+                     {"channel_id", 1},
+                     {"effect_type", "compressor"},
+                     {"ratio", 0.25},
+                     {"attack", -10}},
+                    3)
+              .contains("error"));
+    CHECK(inspect() == before);
+    CHECK(session->next_effect_id == 1);
+    auto effect = call_tool(server,
+                            "add_channel_effect",
+                            {{"graph_id", 1}, {"channel_id", 1}, {"effect_type", "compressor"}},
+                            4);
+    REQUIRE(succeeded(effect));
+    const auto id = effect["effect_id"];
+    REQUIRE(succeeded(
+        call_tool(server,
+                  "replace_mix_effect",
+                  {{"graph_id", 1},
+                   {"effect_id", id},
+                   {"configuration", {{"effect_type", "compressor"}, {"threshold", -12}}}},
+                  5)));
+    auto parameters =
+        call_tool(server, "inspect_mix_effect", {{"graph_id", 1}, {"effect_id", id}}, 6);
+    CHECK(parameters["parameters"]["threshold"] == -12);
+    REQUIRE(
+        succeeded(call_tool(server, "remove_mix_effect", {{"graph_id", 1}, {"effect_id", id}}, 7)));
+    CHECK(session->find(1)->channels[0].insert_chain.effects.empty());
+}
+
+TEST_CASE("Setting descriptors marks them manual and presets are searchable by profile",
+          "[mcp][timbre][preset]") {
+    McpServer server;
+    auto session = std::make_shared<TimbreSession>();
+    register_timbre_tools(server, session);
+    REQUIRE(
+        succeeded(call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "A"}}, 1)));
+    session->find(1)->semantic_descriptors = sunny::core::analyze_timbre(*session->find(1));
+    REQUIRE(succeeded(
+        call_tool(server, "set_semantic_descriptors", {{"profile_id", 1}, {"warmth", 0.25}}, 2)));
+    CHECK(session->find(1)->semantic_descriptors.derivation == sunny::core::DerivationMode::Manual);
+
+    REQUIRE(succeeded(call_tool(server, "save_preset", {{"profile_id", 1}, {"name", "P"}}, 3)));
+    REQUIRE(succeeded(
+        call_tool(server, "set_sound_source", {{"profile_id", 1}, {"source_type", "fm"}}, 4)));
+    CHECK(call_tool(server, "search_presets", {{"max_warmth", 0.25}}, 5)["count"] == 1);
+    CHECK(call_tool(server, "search_presets", {{"min_warmth", 0.26}}, 6)["count"] == 0);
+    CHECK(call_tool(server, "search_presets", {{"profile_id", 1}}, 7)["count"] == 0);
+    CHECK(call_tool(server, "search_presets", {{"profile_id", 9}}, 8).contains("error"));
+    CHECK(call_tool(server,
+                    "set_sound_source",
+                    {{"profile_id", 1}, {"source_type", "additive"}, {"partial_count", 513}},
+                    9)
+              .contains("error"));
+}
+
+TEST_CASE("Loudness targets take the peak limit and name of their standard",
+          "[mcp][mix][loudness]") {
+    McpServer server;
+    auto session = std::make_shared<MixSession>();
+    register_mix_tools(server, session);
+    REQUIRE(succeeded(call_tool(server, "create_mix_graph", {{"part_ids", {1}}}, 1)));
+    const auto stored = [&](nlohmann::json arguments) {
+        arguments["graph_id"] = 1;
+        REQUIRE(succeeded(call_tool(server, "set_loudness_target", arguments, 2)));
+        return *session->find(1)->master_bus.target_loudness;
+    };
+    using enum sunny::core::LoudnessStandard;
+    CHECK(stored({{"integrated_lufs", -24}, {"standard", 3}}).true_peak_dbfs == -2.0f);
+    CHECK(stored({{"integrated_lufs", -10}, {"standard", 4}}).true_peak_dbfs == -0.5f);
+    CHECK(stored({{"integrated_lufs", -23}, {"standard", 2}}).true_peak_dbfs == -1.0f);
+    CHECK(stored({{"integrated_lufs", -14}}).standard == StreamingLoud);
+    CHECK(stored({{"integrated_lufs", -18}}).standard == Custom);
+}
+
+TEST_CASE("analyze_harmony and generate_negative_harmony answer only for what is a chord",
+          "[mcp][harmony]") {
+    Orchestrator orchestrator;
+    BridgeDispatcher dispatcher;
+    McpServer server;
+    register_sunny_tools(server, orchestrator, dispatcher);
+    for (const auto& notes : {json::array(), json::array({7}), json::array({7, 7})})
+        CHECK(call_tool(server, "analyze_harmony", {{"chord_notes", notes}, {"key_root", 0}}, 1)
+                  .contains("error"));
+    const auto dominant =
+        call_tool(server, "analyze_harmony", {{"chord_notes", {7, 11, 2, 5}}, {"key_root", 0}}, 2);
+    CHECK(dominant["numeral"] == "V7");
+    // The axis lies between E flat and E in C, so C major becomes C minor and back.
+    const auto minor = call_tool(
+        server, "generate_negative_harmony", {{"chord_notes", {0, 4, 7}}, {"key_root", 0}}, 3);
+    CHECK(minor["notes"].get<std::set<int>>() == std::set{0, 3, 7});
+    const auto major = call_tool(
+        server, "generate_negative_harmony", {{"chord_notes", {0, 3, 7}}, {"key_root", 0}}, 4);
+    CHECK(major["notes"].get<std::set<int>>() == std::set{0, 4, 7});
+    CHECK(
+        call_tool(server, "generate_negative_harmony", {{"chord_notes", {12}}, {"key_root", 0}}, 5)
+            .contains("error"));
+}
+
+TEST_CASE("set_channel_depth changes the depth alone and refuses a value outside 0 to 1",
+          "[mcp][mix]") {
+    McpServer server;
+    register_mix_tools(server);
+    const auto graph =
+        call_tool(server, "create_mix_graph", {{"part_ids", {1}}}, 1).at("graph_id").get<int>();
+    const auto channel = [&] {
+        return call_tool(server, "get_mix_json", {{"graph_id", graph}}, 2)["mix_ir"]["channels"][0];
+    };
+    const auto before = channel();
+    const auto set = [&](double depth) {
+        return call_tool(server,
+                         "set_channel_depth",
+                         {{"graph_id", graph}, {"channel_id", before["id"]}, {"depth", depth}},
+                         3);
+    };
+    CHECK(succeeded(set(0.75)));
+    auto expected = before;
+    expected["spatial"]["depth"] = 0.75;
+    CHECK(channel() == expected);
+    CHECK(set(1.5).contains("error"));
+    CHECK(channel() == expected);
+}
+
+TEST_CASE("Timbre macros and parameter mappings can be removed once", "[mcp][timbre]") {
+    McpServer server;
+    register_timbre_tools(server);
+    const auto profile =
+        call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "Lead"}}, 1)
+            .at("profile_id");
+    REQUIRE(succeeded(call_tool(
+        server, "create_macro", {{"profile_id", profile}, {"index", 2}, {"name", "Bright"}}, 2)));
+    const json macro = {{"profile_id", profile}, {"index", 2}};
+    CHECK(succeeded(call_tool(server, "remove_timbre_macro", macro, 3)));
+    CHECK(call_tool(server, "remove_timbre_macro", macro, 4).contains("error"));
+    const json mapping = {{"profile_id", profile}, {"path", "source.filter.cutoff"}};
+    CHECK(call_tool(server, "remove_timbre_parameter_mapping", mapping, 5).contains("error"));
+}
+
+TEST_CASE("A misspelt argument is refused before the tool runs", "[mcp][server]") {
+    McpServer server;
+    register_timbre_tools(server);
+    const auto profile =
+        call_tool(server, "create_timbre_profile", {{"part_id", 1}, {"name", "Lead"}}, 1)
+            .at("profile_id");
+    const auto before = call_tool(server, "get_timbre_json", {{"profile_id", profile}}, 2);
+    const auto refused = server.process_request(
+        {{"jsonrpc", "2.0"},
+         {"method", "tools/call"},
+         {"params",
+          {{"name", "add_effect"},
+           {"arguments",
+            {{"profile_id", profile}, {"effect_type", "reverb"}, {"dampening", 0.2}}}}},
+         {"id", 3}});
+    CHECK(refused.dump().find("dampening is not an advertised property") != std::string::npos);
+    CHECK(call_tool(server, "get_timbre_json", {{"profile_id", profile}}, 4) == before);
+}

@@ -159,7 +159,8 @@ generate_scale_from_generator(PitchClass root, int generator, int cardinality);
 /**
  * @brief Check the deep scale property for a generator/cardinality pair
  *
- * True when gcd(generator, 12) == 1 and cardinality ≤ 12/gcd(generator, 12).
+ * True when the six interval-class multiplicities of the generated set are
+ * all different: gcd(generator, 12) == 1 and cardinality is 6 or 7.
  */
 [[nodiscard]] bool has_deep_scale_property(int generator, int cardinality);
 

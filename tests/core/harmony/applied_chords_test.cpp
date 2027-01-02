@@ -150,6 +150,18 @@ TEST_CASE("is_valid_secondary_target", "[harmony][core]") {
         }
     }
 
+    SECTION("Natural minor excludes the diminished supertonic, not the subtonic") {
+        const bool expected[] = {false, false, true, true, true, true, true};
+        for (int d = 0; d < 7; ++d) {
+            INFO("degree " << d);
+            CHECK(is_valid_secondary_target_degree(d, SCALE_MINOR) == expected[d]);
+        }
+        const auto chord = generate_secondary_dominant("V7/VII", 0, SCALE_MINOR, 4);
+        REQUIRE(chord.has_value());
+        CHECK(chord->root == 5); // F7 is the dominant of B flat
+        CHECK_FALSE(generate_secondary_dominant("V/ii", 0, SCALE_MINOR, 4).has_value());
+    }
+
     SECTION("Out of range fails") {
         REQUIRE_FALSE(is_valid_secondary_target_degree(-1));
         REQUIRE_FALSE(is_valid_secondary_target_degree(7));
@@ -167,4 +179,19 @@ TEST_CASE("invalid secondary dominant targets", "[harmony][core]") {
         auto result = generate_secondary_dominant("V/vii", 0, SCALE_MAJOR, 4);
         REQUIRE_FALSE(result.has_value());
     }
+}
+
+TEST_CASE("an applied leading-tone chord is diminished whether or not it is marked",
+          "[harmony][core]") {
+    // vii of V in C is F sharp, A, C; vii of ii is C sharp, E, G.
+    const auto classes = [](std::string_view numeral) {
+        std::vector<int> result;
+        for (const auto note :
+             generate_secondary_dominant(numeral, 0, SCALE_MAJOR, 4).value().notes)
+            result.push_back(static_cast<int>(note) % 12);
+        return result;
+    };
+    CHECK(classes("vii/V") == std::vector<int>{6, 9, 0});
+    CHECK(classes("vii\u00B0/V") == std::vector<int>{6, 9, 0});
+    CHECK(classes("vii/ii") == std::vector<int>{1, 4, 7});
 }
