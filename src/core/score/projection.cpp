@@ -7,6 +7,19 @@
 
 namespace sunny::core {
 
+namespace {
+
+bool has_tie(const Measure& measure) {
+    for (const auto& voice : measure.voices)
+        for (const auto& event : voice.events)
+            if (const auto* group = event.as_note_group();
+                group && std::ranges::any_of(group->notes, &Note::tie_forward))
+                return true;
+    return false;
+}
+
+} // namespace
+
 std::map<NoteRef, NoteRef> resolve_ties(const Score& score,
                                         const Part& part,
                                         const std::function<bool(const NoteRef&)>& accepts) {
@@ -22,6 +35,8 @@ std::map<NoteRef, NoteRef> resolve_ties(const Score& score,
     std::map<NoteRef, NoteRef> result;
     std::vector<Source> carried; // Ties reaching the barline
     for (const auto& measure : part.measures) {
+        // Without a tie there is nothing to join in this bar.
+        if (carried.empty() && !has_tie(measure)) continue;
         const auto length = measure_duration(score.time_map, measure);
         std::map<Beat, std::vector<Target>> onsets;
         for (const auto& voice : measure.voices)

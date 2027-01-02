@@ -16,8 +16,4 @@ namespace sunny::infrastructure {
  */
 void register_project_authoring_tools(McpServer& server, const McpSession& session);
 
-/** Capture unchanged child schemas and the preset library for review/history. */
-[[nodiscard]] sunny::core::Result<ProjectSnapshot> snapshot_project(const McpSession& session,
-                                                                    const ProjectRecord& project);
-
 } // namespace sunny::infrastructure

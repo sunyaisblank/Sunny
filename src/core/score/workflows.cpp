@@ -4,6 +4,7 @@
  *
  */
 
+#include "coherence.hpp"
 #include "id_allocator.hpp"
 #include "version.hpp"
 
@@ -518,33 +519,21 @@ Result<MutationResult> write_melody(Score& score,
     if (!found) return std::unexpected(ErrorCode::PartNotFound);
     if (melody.empty()) return MutationResult{{}};
 
-    std::optional<Score> before;
-    if (undo) before = score;
-    Score candidate = score;
-
-    MutationResult written;
+    std::vector<NoteInsertion> insertions;
+    insertions.reserve(melody.size());
     for (const auto& entry : melody) {
         Note note;
         note.pitch = entry.pitch;
         note.dynamic = entry.dynamic;
         note.articulation = entry.articulation;
-
-        auto result = insert_note(candidate,
-                                  part_id,
-                                  entry.position.bar,
-                                  voice_index,
-                                  entry.position.beat,
-                                  note,
-                                  entry.duration,
-                                  nullptr);
-        if (!result) return result;
-        std::ranges::move(result->diagnostics, std::back_inserter(written.diagnostics));
+        insertions.push_back({part_id,
+                              entry.position.bar,
+                              voice_index,
+                              entry.position.beat,
+                              {std::move(note)},
+                              entry.duration});
     }
-
-    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    score = std::move(candidate);
-    push_snapshot(undo, std::move(before), "write_melody");
-    return written;
+    return insert_notes(score, insertions, undo, "write_melody");
 }
 
 // =============================================================================
@@ -570,93 +559,26 @@ Result<MutationResult> write_harmony(Score& score,
     }
     if (chords.empty()) return MutationResult{{}};
 
-    std::optional<Score> before;
-    if (undo) before = score;
-    Score candidate = score;
-
+    // Distribute pitches across parts, bottom to top. When the voicing has more
+    // pitches than parts, the surplus is a chord in the topmost part.
+    std::vector<NoteInsertion> insertions;
     for (const auto& entry : chords) {
         const auto& voicing = entry.voicing;
-        std::size_t num_parts = target_parts.size();
-
-        // Distribute pitches across parts, bottom to top. When the voicing
-        // has more pitches than parts, surplus pitches are grouped as a
-        // chord in the topmost part.
-        for (std::size_t pi = 0; pi < num_parts; ++pi) {
-            std::vector<SpelledPitch> pitches_for_part;
-
-            if (pi < num_parts - 1) {
-                // Each lower part gets one pitch (if available)
-                if (pi < voicing.size()) {
-                    pitches_for_part.push_back(voicing[pi]);
-                }
-            } else {
-                // Last part gets all remaining pitches
-                for (std::size_t vi = pi; vi < voicing.size(); ++vi) {
-                    pitches_for_part.push_back(voicing[vi]);
-                }
-            }
-
-            if (pitches_for_part.empty()) continue;
-
-            if (pitches_for_part.size() == 1) {
-                Note note;
-                note.pitch = pitches_for_part[0];
-                auto result = insert_note(candidate,
-                                          target_parts[pi],
-                                          entry.position.bar,
-                                          0,
-                                          entry.position.beat,
-                                          note,
-                                          entry.duration,
-                                          nullptr);
-                if (!result) return result;
-            } else {
-                // Insert the first note to create the NoteGroup event, then
-                // the remaining pitches need to be added. Since insert_note
-                // creates a single-note NoteGroup, we insert the first note
-                // and then find the event to extend it with additional notes.
-                Note first_note;
-                first_note.pitch = pitches_for_part[0];
-                auto result = insert_note(candidate,
-                                          target_parts[pi],
-                                          entry.position.bar,
-                                          0,
-                                          entry.position.beat,
-                                          first_note,
-                                          entry.duration,
-                                          nullptr);
-                if (!result) return result;
-
-                // Locate the event we just inserted and add remaining notes
-                for (auto& part : candidate.parts) {
-                    if (part.id != target_parts[pi]) continue;
-                    for (auto& measure : part.measures) {
-                        if (measure.bar_number != entry.position.bar) continue;
-                        for (auto& voice : measure.voices) {
-                            if (voice.voice_index != 0) continue;
-                            for (auto& event : voice.events) {
-                                if (event.offset == entry.position.beat && event.is_note_group()) {
-                                    auto* ng = std::get_if<NoteGroup>(&event.payload);
-                                    if (ng && ng->duration == entry.duration) {
-                                        for (std::size_t ni = 1; ni < pitches_for_part.size();
-                                             ++ni) {
-                                            Note extra;
-                                            extra.pitch = pitches_for_part[ni];
-                                            ng->notes.push_back(extra);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for (std::size_t pi = 0; pi < target_parts.size() && pi < voicing.size(); ++pi) {
+            const bool topmost = pi + 1 == target_parts.size();
+            std::vector<Note> notes;
+            for (std::size_t vi = pi; vi < (topmost ? voicing.size() : pi + 1); ++vi)
+                notes.emplace_back().pitch = voicing[vi];
+            insertions.push_back({target_parts[pi],
+                                  entry.position.bar,
+                                  0,
+                                  entry.position.beat,
+                                  std::move(notes),
+                                  entry.duration});
         }
     }
-
-    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    score = std::move(candidate);
-    push_snapshot(undo, std::move(before), "write_harmony");
+    auto written = insert_notes(score, insertions, undo, "write_harmony");
+    if (!written) return written;
     return MutationResult{{}};
 }
 
@@ -704,12 +626,10 @@ Result<MutationResult> set_articulation(Score& score,
                                         ArticulationType articulation,
                                         UndoStack* undo) {
     if (!valid_workflow_region(score, region)) return std::unexpected(ErrorCode::InvalidRegion);
-    std::optional<Score> before;
-    if (undo) before = score;
     Score candidate = score;
-    std::vector<std::pair<EventId, std::uint8_t>> targets;
+    std::vector<std::pair<Event*, std::uint8_t>> targets;
 
-    for (const auto& part : candidate.parts) {
+    for (auto& part : candidate.parts) {
         // Skip parts not in the region (empty parts list means all parts)
         if (!region.parts.empty()) {
             bool in_region = false;
@@ -722,7 +642,7 @@ Result<MutationResult> set_articulation(Score& score,
             if (!in_region) continue;
         }
 
-        for (const auto& measure : part.measures) {
+        for (auto& measure : part.measures) {
             ScoreTime measure_start{measure.bar_number, Beat::zero()};
             ScoreTime measure_end{measure.bar_number + 1, Beat::zero()};
 
@@ -731,8 +651,8 @@ Result<MutationResult> set_articulation(Score& score,
             // Stop if the measure starts at or after the region end
             if (measure_start >= region.end) break;
 
-            for (const auto& voice : measure.voices) {
-                for (const auto& event : voice.events) {
+            for (auto& voice : measure.voices) {
+                for (auto& event : voice.events) {
                     if (!event.is_note_group()) continue;
 
                     ScoreTime event_time{measure.bar_number, event.offset};
@@ -743,7 +663,7 @@ Result<MutationResult> set_articulation(Score& score,
 
                     for (std::uint8_t ni = 0; ni < static_cast<std::uint8_t>(ng->notes.size());
                          ++ni) {
-                        targets.emplace_back(event.id, ni);
+                        targets.emplace_back(&event, ni);
                     }
                 }
             }
@@ -751,13 +671,29 @@ Result<MutationResult> set_articulation(Score& score,
     }
 
     if (targets.empty()) return MutationResult{{}};
-    for (const auto& [event_id, note_index] : targets) {
-        auto result = set_articulation(candidate, event_id, note_index, articulation, nullptr);
-        if (!result) return result;
+    if (detail::score_version_exhausted(candidate))
+        return std::unexpected(ErrorCode::ArithmeticOverflow);
+    if (articulation > ArticulationType::BendDown)
+        return std::unexpected(ErrorCode::InvalidMutation);
+
+    // Each note is one step of the version, and every state on the way must be compilable. Once
+    // the first is, only the pairing of glissandi can break: no other rule on errors reads an
+    // articulation, except for its domain.
+    bool compilable = false;
+    for (const auto& [event, note_index] : targets) {
+        if (detail::score_version_exhausted(candidate))
+            return std::unexpected(ErrorCode::ArithmeticOverflow);
+        const bool repaired =
+            detail::assign_articulation(candidate, *event, note_index, articulation);
+        if ((repaired || !compilable) && !is_compilable(candidate))
+            return std::unexpected(ErrorCode::InvalidMutation);
+        compilable = true;
+        ++candidate.version;
     }
-    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    score = std::move(candidate);
-    push_snapshot(undo, std::move(before), "set_articulation");
+    retain_score_identities(candidate, ScoreIdentityReservations{}); // No identity left.
+    std::swap(score, candidate);
+    push_snapshot(
+        undo, undo ? std::optional<Score>{std::move(candidate)} : std::nullopt, "set_articulation");
     return MutationResult{{}};
 }
 
@@ -788,10 +724,9 @@ Result<MutationResult> modify_note(Score& score,
                                    UndoStack* undo) {
     if (!pitch && !duration && !velocity && !release_velocity && !articulation)
         return MutationResult{{}};
-    std::optional<Score> before;
-    if (undo) before = score;
     Score candidate = score;
 
+    // Each step validates the Score, so that it is valid after the last.
     if (pitch) {
         auto result = modify_pitch(candidate, event_id, note_index, *pitch, nullptr);
         if (!result) return result;
@@ -818,9 +753,9 @@ Result<MutationResult> modify_note(Score& score,
         if (!result) return result;
     }
 
-    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    score = std::move(candidate);
-    push_snapshot(undo, std::move(before), "modify_note");
+    std::swap(score, candidate);
+    push_snapshot(
+        undo, undo ? std::optional<Score>{std::move(candidate)} : std::nullopt, "modify_note");
     return MutationResult{{}};
 }
 

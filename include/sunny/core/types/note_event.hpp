@@ -73,6 +73,8 @@ struct ChordVoicing {
         }
         return pcs;
     }
+
+    [[nodiscard]] bool operator==(const ChordVoicing&) const = default;
 };
 
 /**

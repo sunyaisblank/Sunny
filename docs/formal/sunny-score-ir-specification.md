@@ -2187,6 +2187,11 @@ applicable analysis layers stale, and, when an `UndoStack` is supplied, records 
 document snapshot. A rejected mutation leaves the document, version, and undo/redo stacks
 unchanged.
 
+Several notes written by one operation (`insert_notes`, `write_melody`, `write_harmony`, MIDI
+ingestion) give the document, version, diagnostics, and error that one insertion after another
+would give, with one undo entry. The whole Score is validated after the first note; each further
+note validates the bar it enters, and the whole Score again if it has lyrics or a glissando end.
+
 Topology-changing operations construct or prove the complete affected measure partition before
 commit. Semantic endpoint deletion cascades to its paired endpoint. A transform that cannot retain
 a Voice-scoped span or BeamGroup identity removes the complete relation and returns a `MUT1`

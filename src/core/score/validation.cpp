@@ -4,6 +4,8 @@
  *
  */
 
+#include "local_validation.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1468,9 +1470,18 @@ void validate_s13(const Score& score, std::vector<Diagnostic>& out) {
                                       ErrorCode::InvariantViolation));
     }
 
-    // EventId uniqueness
+    // EventId uniqueness. Sorting finds the repeated ids; only then is their order of use needed.
+    std::vector<std::uint64_t> event_ids;
+    for (const auto& part : score.parts)
+        for (const auto& m : part.measures)
+            for (const auto& v : m.voices)
+                for (const auto& e : v.events)
+                    event_ids.push_back(e.id.value);
+    std::ranges::sort(event_ids);
+    const bool repeated = std::ranges::adjacent_find(event_ids) != event_ids.end();
     std::set<std::uint64_t> seen_event_ids;
     for (const auto& part : score.parts) {
+        if (!repeated) break;
         for (const auto& m : part.measures) {
             for (const auto& v : m.voices) {
                 for (const auto& e : v.events) {
@@ -1511,7 +1522,12 @@ void validate_s13(const Score& score, std::vector<Diagnostic>& out) {
 void validate_s14(const Score& score, std::vector<Diagnostic>& out) {
     // Build event-id → note-count map for NonChordTone referential integrity
     std::map<std::uint64_t, std::size_t> event_note_count;
+    const bool has_non_chord_tones =
+        std::ranges::any_of(score.harmonic_annotations, [](const HarmonicAnnotation& annotation) {
+            return !annotation.non_chord_tones.empty();
+        });
     for (const auto& part : score.parts) {
+        if (!has_non_chord_tones) break;
         for (const auto& m : part.measures) {
             for (const auto& v : m.voices) {
                 for (const auto& e : v.events) {
@@ -1526,11 +1542,14 @@ void validate_s14(const Score& score, std::vector<Diagnostic>& out) {
     for (const auto& part : score.parts) {
         for (const auto& m : part.measures) {
             for (const auto& v : m.voices) {
-                const auto tuplet_contexts = collect_tuplet_contexts(v);
+                // Only the members of a BeamGroup are looked up in these.
+                const bool beamed = !v.beam_groups.empty();
+                const auto tuplet_contexts =
+                    beamed ? collect_tuplet_contexts(v) : TupletContextMap{};
                 std::map<std::uint64_t, std::size_t> voice_event_indices;
                 std::map<std::uint64_t, std::size_t> measured_event_indices;
                 std::size_t measured_index = 0;
-                for (std::size_t i = 0; i < v.events.size(); ++i) {
+                for (std::size_t i = 0; beamed && i < v.events.size(); ++i) {
                     const auto& event = v.events[i];
                     voice_event_indices[event.id.value] = i;
                     if (event.is_note_group() || event.is_rest())
@@ -3177,6 +3196,42 @@ bool is_compilable(const Score& score) {
     return std::none_of(diags.begin(), diags.end(), [](const Diagnostic& diagnostic) {
         return diagnostic.severity == ValidationSeverity::Error;
     });
+}
+
+bool detail::is_bar_compilable(const Score& score, const Part& part, std::size_t bar_index) {
+    const auto& measure = part.measures[bar_index];
+
+    // The rules on the content of a bar, applied to a Score that holds only this one.
+    Score extract;
+    extract.metadata.total_bars = score.metadata.total_bars;
+    extract.time_map = score.time_map;
+    extract.parts.push_back({part.id, {}, {measure}, {}, {}});
+    extract.parts[0].definition.staff_count = part.definition.staff_count;
+    std::vector<Diagnostic> diagnostics;
+    validate_s2(extract, diagnostics);
+    validate_s3(extract, diagnostics);
+    validate_s8(extract, diagnostics);
+    validate_s14(extract, diagnostics);
+    validate_s17(extract, diagnostics);
+    validate_s19(extract, diagnostics);
+    validate_s22(extract, diagnostics);
+    validate_s25(extract, diagnostics);
+    if (std::ranges::any_of(diagnostics, [](const Diagnostic& diagnostic) {
+            return diagnostic.severity == ValidationSeverity::Error;
+        }))
+        return false;
+
+    // S7 for the ties that start in this bar. One that starts in the next is not complete here.
+    auto& bars = extract.parts[0].measures;
+    if (bar_index + 1 < part.measures.size()) bars.push_back(part.measures[bar_index + 1]);
+    const auto ties = resolve_ties(extract, extract.parts[0]);
+    for (const auto& voice : measure.voices)
+        for (const auto& event : voice.events)
+            if (const auto* group = event.as_note_group())
+                for (std::size_t index = 0; index < group->notes.size(); ++index)
+                    if (group->notes[index].tie_forward && !ties.contains({event.id.value, index}))
+                        return false;
+    return true;
 }
 
 Result<void> validate_articulation_mapping(const ArticulationMapping& mapping) {

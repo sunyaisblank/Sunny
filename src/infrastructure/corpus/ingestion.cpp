@@ -598,11 +598,9 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
     std::uint8_t maximum_voice = 0;
     for (const auto& note : notes)
         maximum_voice = std::max(maximum_voice, note.voice);
-    for (std::uint32_t bar = 1; bar <= total_bars; ++bar) {
-        for (std::uint16_t voice = 1; voice <= maximum_voice; ++voice) {
-            auto added = add_voice(score, bar, part_id, static_cast<std::uint8_t>(voice));
-            if (!added) return std::unexpected(added.error());
-        }
+    if (maximum_voice > 0) {
+        auto added = add_voices(score, part_id, 1, maximum_voice);
+        if (!added) return std::unexpected(added.error());
     }
 
     // Notes are in onset order, so the next note of each voice is the last one met from the end.
@@ -611,7 +609,7 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
     for (std::size_t index = notes.size(); index-- > 0;)
         next_in_voice[index] = std::exchange(later[notes[index].voice], notes[index].pitch);
 
-    // Insert each note into the score
+    std::vector<NoteInsertion> insertions;
     for (std::size_t note_index = 0; note_index < notes.size(); ++note_index) {
         const auto& vn = notes[note_index];
         if (vn.start < Beat::zero() || vn.duration <= Beat::zero())
@@ -660,16 +658,16 @@ Result<Score> build_score_from_notes(const std::vector<VoicedNote>& notes,
             note.release_velocity = vn.release_velocity;
             note.tie_forward = index + 1 < segments.size();
             const auto& segment = segments[index];
-            auto inserted = insert_note(score,
-                                        part_id,
-                                        segment.bar_index + 1,
-                                        vn.voice,
-                                        segment.offset,
-                                        note,
-                                        segment.duration);
-            if (!inserted) return std::unexpected(inserted.error());
+            insertions.push_back({part_id,
+                                  segment.bar_index + 1,
+                                  vn.voice,
+                                  segment.offset,
+                                  {std::move(note)},
+                                  segment.duration});
         }
     }
+    auto inserted = insert_notes(score, insertions);
+    if (!inserted) return std::unexpected(inserted.error());
 
     score.parts[0].part_directives = part_directives;
 

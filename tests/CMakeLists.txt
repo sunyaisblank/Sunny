@@ -62,6 +62,8 @@ target_sources(
         core/scale/definitions_test.cpp
         core/scale/generation_test.cpp
         core/scale/relationships_test.cpp
+        core/score/authoring_work_test.cpp
+        core/score/batch_equivalence_test.cpp
         core/score/compilation_diagnostics_test.cpp
         core/score/document_test.cpp
         core/score/harmony_analysis_test.cpp
@@ -100,6 +102,7 @@ target_sources(
         core/voice_leading/counterpoint_test.cpp
         core/voice_leading/figured_bass_test.cpp
         core/voice_leading/voice_leading_test.cpp
+        support/allocation_count.cpp
 )
 sunny_enable_warnings(sunny_core_tests)
 sunny_use_utf8_code_page(sunny_core_tests)
@@ -193,6 +196,7 @@ target_sources(
         infrastructure/mcp/server_test.cpp
         infrastructure/mcp/request_control_test.cpp
         infrastructure/orchestrator_test.cpp
+        support/allocation_count.cpp
 )
 if(WIN32)
     target_link_libraries(sunny_infrastructure_tests PRIVATE cldapi)

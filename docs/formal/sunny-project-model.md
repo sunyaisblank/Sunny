@@ -67,7 +67,8 @@ use the same complete project history. Live target tools are outside this local 
 Binding starts a new history and discards incompatible pre-binding Score-only snapshots.
 
 One successful changed request records immutable complete before/after component values, with the
-newest 64 entries retained by default. Any new sibling edit clears redo. Undo/redo restores authored
+newest 64 entries retained by default. The Score after an edit is taken from the session when that
+edit is undone, since until then it is the live one or the next entry's Score before. Any new sibling edit clears redo. Undo/redo restores authored
 Score/Timbre/Mix state and original typed identities together while increasing the Score version
 and project revision. Score's typed identity reservations and observed channel reservations survive
 undo, removal, and redo; they reserve observed identities, preserving unused holes beneath imported

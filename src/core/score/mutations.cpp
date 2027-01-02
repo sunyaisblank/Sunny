@@ -6,6 +6,7 @@
 
 #include "coherence.hpp"
 #include "id_allocator.hpp"
+#include "local_validation.hpp"
 #include "version.hpp"
 
 #include <algorithm>
@@ -230,6 +231,7 @@ Result<void> materialise_tuplet_span(std::vector<Event>& events,
                                      Beat duration,
                                      Beat measure_duration,
                                      detail::FreshIdAllocator<EventId>& event_ids,
+                                     std::optional<detail::FreshIdAllocator<TupletId>>& tuplet_ids,
                                      const Score& score) {
     std::int64_t odd = duration.denominator();
     while (odd % 2 == 0)
@@ -281,8 +283,8 @@ Result<void> materialise_tuplet_span(std::vector<Event>& events,
     }
     if (!visible) return {};
 
-    auto tuplet_ids = detail::tuplet_id_allocator(score);
-    auto tuplet_id = tuplet_ids.allocate();
+    if (!tuplet_ids) tuplet_ids = detail::tuplet_id_allocator(score);
+    auto tuplet_id = tuplet_ids->allocate();
     if (!tuplet_id) return std::unexpected(tuplet_id.error());
     const TupletContext context{*tuplet_id,
                                 static_cast<std::uint8_t>(odd),
@@ -1184,26 +1186,47 @@ bool remove_note_spans_touching(Score& score, const std::set<std::uint64_t>& sel
 // Event-Level Mutations
 // =============================================================================
 
-Result<MutationResult> insert_note(Score& score,
-                                   PartId part_id,
-                                   std::uint32_t bar,
-                                   std::uint8_t voice_index,
-                                   Beat offset,
-                                   Note note,
-                                   Beat duration,
-                                   UndoStack* undo) {
-    if (detail::score_version_exhausted(score))
-        return std::unexpected(ErrorCode::ArithmeticOverflow);
-    const detail::ScoreIdentityCommit identities(score);
-    if (!valid_note_payload(note)) return std::unexpected(ErrorCode::InvalidMutation);
-    Part* part = find_part(score, part_id);
-    if (!part) return std::unexpected(ErrorCode::InvalidMutation);
+namespace {
 
-    if (bar < 1 || bar > part->measures.size()) {
+/// The Voices that an edit changes as they were, put back in place unless the edit is kept.
+class VoiceRollback {
+  public:
+    VoiceRollback() = default;
+    VoiceRollback(const VoiceRollback&) = delete;
+    VoiceRollback& operator=(const VoiceRollback&) = delete;
+    ~VoiceRollback() {
+        for (auto& [voice, original] : originals_)
+            *voice = std::move(original);
+    }
+    void save(Voice& voice) { originals_.try_emplace(&voice, voice); }
+    void keep() noexcept { originals_.clear(); }
+
+  private:
+    std::map<Voice*, Voice> originals_;
+};
+
+/// Identities for one edit, gathered once however many notes it inserts.
+struct InsertionIdentities {
+    detail::FreshIdAllocator<EventId> events;
+    std::optional<detail::FreshIdAllocator<TupletId>> tuplets; // gathered at the first tuplet
+    std::set<EventId> exposed;                                 // of every state the edit passed
+};
+
+/// Put one NoteGroup or its notes into a Voice. The caller validates the bar and advances the
+/// version.
+Result<MutationResult> place_notes(Score& score,
+                                   Part& part,
+                                   const NoteInsertion& insertion,
+                                   InsertionIdentities& identities,
+                                   VoiceRollback& rollback) {
+    const auto& [part_id, bar, voice_index, offset, notes, duration] = insertion;
+    const Note& note = notes.front();
+
+    if (bar < 1 || bar > part.measures.size()) {
         return std::unexpected(ErrorCode::InvalidMutation);
     }
 
-    auto& measure = part->measures[bar - 1];
+    auto& measure = part.measures[bar - 1];
 
     // Find or create the voice
     Voice* target_voice = nullptr;
@@ -1224,19 +1247,19 @@ Result<MutationResult> insert_note(Score& score,
     if (!length || !insertion_end || offset >= *length || *insertion_end > *length)
         return std::unexpected(ErrorCode::InvalidMutation);
 
-    const auto* hairpin = hairpin_at(*part, ScoreTime{bar, offset});
+    const auto* hairpin = hairpin_at(part, ScoreTime{bar, offset});
     const bool hairpin_overrides =
         hairpin &&
         (is_valid_velocity(note.velocity.value) ||
          ((note.dynamic || note.velocity.written) && hairpin->start < ScoreTime{bar, offset}));
-    auto event_ids = detail::event_id_allocator(score);
+    auto& event_ids = identities.events;
 
     // A tuplet duration landing in plain silence first divides its tuplet
     // span into unit rests under a fresh context, so the note joins a
     // complete, marked tuplet instead of floating without a written ratio.
     auto source_events = target_voice->events;
-    auto tupleted =
-        materialise_tuplet_span(source_events, offset, duration, *length, event_ids, score);
+    auto tupleted = materialise_tuplet_span(
+        source_events, offset, duration, *length, event_ids, identities.tuplets, score);
     if (!tupleted) return std::unexpected(tupleted.error());
 
     // Construct the complete replacement before mutating the document. A
@@ -1261,7 +1284,8 @@ Result<MutationResult> insert_note(Score& score,
             if (merged_into_chord || existing.offset != offset || existing.duration() != duration)
                 return std::unexpected(ErrorCode::InvalidMutation);
             Event chord = existing;
-            std::get<NoteGroup>(chord.payload).notes.push_back(note);
+            auto& members = std::get<NoteGroup>(chord.payload).notes;
+            members.insert(members.end(), notes.begin(), notes.end());
             replacement.push_back(std::move(chord));
             merged_into_chord = true;
             continue;
@@ -1307,7 +1331,7 @@ Result<MutationResult> insert_note(Score& score,
 
     if (!merged_into_chord) {
         NoteGroup group;
-        group.notes.push_back(std::move(note));
+        group.notes = notes;
         group.duration = duration;
         if (replacement_tuplet) group.tuplet_context = *replacement_tuplet;
         auto event_id = event_ids.allocate();
@@ -1326,7 +1350,20 @@ Result<MutationResult> insert_note(Score& score,
     }
     if (cursor != *length) return std::unexpected(ErrorCode::InvalidMutation);
 
-    Score before_state = score;
+    // A unit rest that this note itself replaced was never part of the document.
+    std::set<EventId> unused;
+    for (const auto& event : source_events)
+        unused.insert(event.id);
+    for (const auto& event : target_voice->events)
+        unused.erase(event.id);
+    for (const auto& event : replacement) {
+        unused.erase(event.id);
+        identities.exposed.insert(event.id);
+    }
+    for (const auto id : unused)
+        event_ids.release(id);
+
+    rollback.save(*target_voice);
     const auto removed_beam_groups = beam_group_ids_touching(*target_voice, overlapped_event_ids);
     remove_beam_groups(*target_voice, removed_beam_groups);
     for (auto& event : replacement) {
@@ -1335,19 +1372,6 @@ Result<MutationResult> insert_note(Score& score,
             group->beam_group.reset();
     }
     target_voice->events = std::move(replacement);
-
-    if (!is_compilable(score)) {
-        score = std::move(before_state);
-        return std::unexpected(ErrorCode::InvalidMutation);
-    }
-
-    if (auto advanced = identities.advance(score); !advanced)
-        return std::unexpected(advanced.error());
-
-    push_snapshot(
-        undo, undo ? std::optional<Score>{std::move(before_state)} : std::nullopt, "insert_note");
-
-    mark_harmonic_stale(score, bar);
 
     MutationResult result;
     if (hairpin_overrides)
@@ -1366,6 +1390,70 @@ Result<MutationResult> insert_note(Score& score,
              part_id,
              ErrorCode::InvariantViolation});
     return result;
+}
+
+/// Notes whose pairing with others in the Part needs the rules that read all of it.
+bool pairs_across_bars(const Note& note) {
+    return !note.lyrics.empty() || note.articulation == ArticulationType::GlissandoStart ||
+           note.articulation == ArticulationType::GlissandoEnd;
+}
+
+} // namespace
+
+Result<MutationResult> insert_notes(Score& score,
+                                    std::span<const NoteInsertion> insertions,
+                                    UndoStack* undo,
+                                    std::string description) {
+    if (insertions.empty()) return MutationResult{{}};
+    if (detail::score_version_exhausted(score))
+        return std::unexpected(ErrorCode::ArithmeticOverflow);
+    const auto versions_left = std::numeric_limits<std::uint64_t>::max() - score.version;
+    const detail::ScoreIdentityCommit observed(score);
+    InsertionIdentities identities{detail::event_id_allocator(score), std::nullopt, {}};
+    std::optional<Score> before;
+    if (undo) before = score;
+    VoiceRollback rollback;
+
+    MutationResult inserted;
+    for (std::size_t index = 0; index < insertions.size(); ++index) {
+        const auto& insertion = insertions[index];
+        if (index == versions_left) return std::unexpected(ErrorCode::ArithmeticOverflow);
+        if (insertion.notes.empty() || !std::ranges::all_of(insertion.notes, valid_note_payload))
+            return std::unexpected(ErrorCode::InvalidMutation);
+        Part* part = find_part(score, insertion.part);
+        if (!part) return std::unexpected(ErrorCode::InvalidMutation);
+        auto placed = place_notes(score, *part, insertion, identities, rollback);
+        if (!placed) return placed;
+        // After the first insertion the whole Score is known to be valid, so that the next ones
+        // only need their own bar.
+        const bool whole_score =
+            index == 0 || std::ranges::any_of(insertion.notes, pairs_across_bars);
+        if (whole_score ? !is_compilable(score)
+                        : !detail::is_bar_compilable(score, *part, insertion.bar - 1))
+            return std::unexpected(ErrorCode::InvalidMutation);
+        std::ranges::move(placed->diagnostics, std::back_inserter(inserted.diagnostics));
+    }
+
+    observed.retain(score);
+    score.identity_reservations.events.insert(identities.exposed.begin(), identities.exposed.end());
+    score.version += insertions.size();
+    for (const auto& insertion : insertions)
+        mark_harmonic_stale(score, insertion.bar);
+    rollback.keep();
+    push_snapshot(undo, std::move(before), std::move(description));
+    return inserted;
+}
+
+Result<MutationResult> insert_note(Score& score,
+                                   PartId part_id,
+                                   std::uint32_t bar,
+                                   std::uint8_t voice_index,
+                                   Beat offset,
+                                   Note note,
+                                   Beat duration,
+                                   UndoStack* undo) {
+    const NoteInsertion insertion{part_id, bar, voice_index, offset, {std::move(note)}, duration};
+    return insert_notes(score, {&insertion, 1}, undo, "insert_note");
 }
 
 Result<MutationResult> insert_chord_symbol(Score& score,
@@ -1459,7 +1547,6 @@ Result<MutationResult> modify_pitch(Score& score,
                                     UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
-    const detail::ScoreIdentityCommit identities(score);
     if (new_pitch.letter > 6) return std::unexpected(ErrorCode::InvalidMutation);
     auto loc = find_event(score, event_id);
     if (!loc.event) return std::unexpected(ErrorCode::InvalidMutation);
@@ -1469,18 +1556,18 @@ Result<MutationResult> modify_pitch(Score& score,
         return std::unexpected(ErrorCode::InvalidMutation);
     }
 
-    Score before_state = score;
+    std::optional<Score> before;
+    if (undo) before = score;
 
-    ng->notes[note_index].pitch = new_pitch;
+    const auto previous = std::exchange(ng->notes[note_index].pitch, new_pitch);
     if (!is_compilable(score)) {
-        score = std::move(before_state);
+        ng->notes[note_index].pitch = previous;
         return std::unexpected(ErrorCode::InvalidMutation);
     }
-    if (auto advanced = identities.advance(score); !advanced)
+    if (auto advanced = detail::advance_with_all_identities(score); !advanced)
         return std::unexpected(advanced.error());
 
-    push_snapshot(
-        undo, undo ? std::optional<Score>{std::move(before_state)} : std::nullopt, "modify_pitch");
+    push_snapshot(undo, std::move(before), "modify_pitch");
 
     mark_harmonic_stale(score, loc.measure->bar_number);
 
@@ -1494,13 +1581,9 @@ modify_duration(Score& score, EventId event_id, Beat new_duration, UndoStack* un
     const detail::ScoreIdentityCommit identities(score);
     if (new_duration <= Beat::zero()) return std::unexpected(ErrorCode::InvalidMutation);
 
-    Score candidate = score;
-    auto loc = find_event(candidate, event_id);
+    auto loc = find_event(score, event_id);
     if (!loc.event || (!loc.event->is_note_group() && !loc.event->is_rest()))
         return std::unexpected(ErrorCode::InvalidMutation);
-
-    std::optional<Score> before;
-    if (undo) before = score;
 
     Event replacement = *loc.event;
     if (auto* ng = std::get_if<NoteGroup>(&replacement.payload)) {
@@ -1510,19 +1593,22 @@ modify_duration(Score& score, EventId event_id, Beat new_duration, UndoStack* un
     }
 
     const std::uint32_t affected_bar = loc.measure->bar_number;
-    const auto length = part_measure_duration(candidate, *loc.measure);
+    const auto length = part_measure_duration(score, *loc.measure);
     if (!length) return std::unexpected(length.error());
-    auto event_ids = detail::event_id_allocator(candidate);
+    std::optional<Score> before;
+    if (undo) before = score;
+    VoiceRollback rollback;
+    rollback.save(*loc.voice);
+    auto event_ids = detail::event_id_allocator(score);
     auto resized = insert_group_replacing_rests(
         *loc.voice, *length, std::move(replacement), event_ids, event_id);
-    if (!resized || !is_compilable(candidate))
+    if (!resized || !is_compilable(score))
         return std::unexpected(resized ? ErrorCode::InvalidMutation : resized.error());
 
-    if (!is_compilable(candidate)) return std::unexpected(ErrorCode::InvalidMutation);
-    if (auto advanced = identities.advance(candidate); !advanced)
+    if (auto advanced = identities.advance(score); !advanced)
         return std::unexpected(advanced.error());
-    mark_harmonic_stale(candidate, affected_bar);
-    score = std::move(candidate);
+    mark_harmonic_stale(score, affected_bar);
+    rollback.keep();
 
     push_snapshot(undo, std::move(before), "modify_duration");
 
@@ -1536,7 +1622,6 @@ Result<MutationResult> modify_velocity(Score& score,
                                        UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
-    const detail::ScoreIdentityCommit identities(score);
     if (!valid_velocity_value(new_velocity)) return std::unexpected(ErrorCode::InvalidMutation);
     auto loc = find_event(score, event_id);
     if (!loc.event) return std::unexpected(ErrorCode::InvalidMutation);
@@ -1562,7 +1647,7 @@ Result<MutationResult> modify_velocity(Score& score,
         score = std::move(before_state);
         return std::unexpected(ErrorCode::InvalidMutation);
     }
-    if (auto advanced = identities.advance(score); !advanced)
+    if (auto advanced = detail::advance_with_all_identities(score); !advanced)
         return std::unexpected(advanced.error());
 
     push_snapshot(undo,
@@ -1579,7 +1664,6 @@ Result<MutationResult> modify_release_velocity(Score& score,
                                                UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
-    const detail::ScoreIdentityCommit identities(score);
     if (new_release_velocity > 127) return std::unexpected(ErrorCode::InvalidMutation);
     auto loc = find_event(score, event_id);
     if (!loc.event) return std::unexpected(ErrorCode::InvalidMutation);
@@ -1587,19 +1671,44 @@ Result<MutationResult> modify_release_velocity(Score& score,
     auto* ng = std::get_if<NoteGroup>(&loc.event->payload);
     if (!ng || note_index >= ng->notes.size()) return std::unexpected(ErrorCode::InvalidMutation);
 
-    Score before_state = score;
-    ng->notes[note_index].release_velocity = new_release_velocity;
+    std::optional<Score> before;
+    if (undo) before = score;
+    const auto previous =
+        std::exchange(ng->notes[note_index].release_velocity, new_release_velocity);
     if (!is_compilable(score)) {
-        score = std::move(before_state);
+        ng->notes[note_index].release_velocity = previous;
         return std::unexpected(ErrorCode::InvalidMutation);
     }
-    if (auto advanced = identities.advance(score); !advanced)
+    if (auto advanced = detail::advance_with_all_identities(score); !advanced)
         return std::unexpected(advanced.error());
 
-    push_snapshot(undo,
-                  undo ? std::optional<Score>{std::move(before_state)} : std::nullopt,
-                  "modify_release_velocity");
+    push_snapshot(undo, std::move(before), "modify_release_velocity");
     return MutationResult{{}};
+}
+
+bool detail::assign_articulation(Score& score,
+                                 Event& event,
+                                 std::uint8_t note_index,
+                                 std::optional<ArticulationType> articulation) {
+    auto& current = std::get<NoteGroup>(event.payload).notes[note_index].articulation;
+    if (current == articulation) return false;
+    const auto event_id = event.id.value;
+    if (current == ArticulationType::GlissandoStart) {
+        const auto pairs = collect_note_span_pairs(score);
+        if (const auto mate = pairs.gliss_start_to_end.find(event_id);
+            mate != pairs.gliss_start_to_end.end())
+            clear_note_endpoint(score, mate->second, false, false, ArticulationType::GlissandoEnd);
+    } else if (current == ArticulationType::GlissandoEnd) {
+        const auto pairs = collect_note_span_pairs(score);
+        if (const auto mate = pairs.gliss_end_to_start.find(event_id);
+            mate != pairs.gliss_end_to_start.end())
+            clear_note_endpoint(
+                score, mate->second, false, false, ArticulationType::GlissandoStart);
+    }
+    const auto glissando = [](std::optional<ArticulationType> value) {
+        return value == ArticulationType::GlissandoStart || value == ArticulationType::GlissandoEnd;
+    };
+    return glissando(std::exchange(current, articulation)) || glissando(articulation);
 }
 
 Result<MutationResult> set_articulation(Score& score,
@@ -1609,7 +1718,6 @@ Result<MutationResult> set_articulation(Score& score,
                                         UndoStack* undo) {
     if (detail::score_version_exhausted(score))
         return std::unexpected(ErrorCode::ArithmeticOverflow);
-    const detail::ScoreIdentityCommit identities(score);
     if (articulation && !valid_articulation_type(*articulation))
         return std::unexpected(ErrorCode::InvalidMutation);
     auto loc = find_event(score, event_id);
@@ -1620,34 +1728,26 @@ Result<MutationResult> set_articulation(Score& score,
         return std::unexpected(ErrorCode::InvalidMutation);
     }
 
-    Score before_state = score;
+    // Taking away the end of a glissando may change its other end too.
+    auto& current = ng->notes[note_index].articulation;
+    const auto previous = current;
+    std::optional<Score> before;
+    if (undo || previous == ArticulationType::GlissandoStart ||
+        previous == ArticulationType::GlissandoEnd)
+        before = score;
 
-    const auto previous = ng->notes[note_index].articulation;
-    if (previous != articulation && previous == ArticulationType::GlissandoStart) {
-        const auto pairs = collect_note_span_pairs(score);
-        if (const auto mate = pairs.gliss_start_to_end.find(event_id.value);
-            mate != pairs.gliss_start_to_end.end())
-            clear_note_endpoint(score, mate->second, false, false, ArticulationType::GlissandoEnd);
-    }
-    if (previous != articulation && previous == ArticulationType::GlissandoEnd) {
-        const auto pairs = collect_note_span_pairs(score);
-        if (const auto mate = pairs.gliss_end_to_start.find(event_id.value);
-            mate != pairs.gliss_end_to_start.end())
-            clear_note_endpoint(
-                score, mate->second, false, false, ArticulationType::GlissandoStart);
-    }
-
-    ng->notes[note_index].articulation = articulation;
+    detail::assign_articulation(score, *loc.event, note_index, articulation);
     if (!is_compilable(score)) {
-        score = std::move(before_state);
+        if (before)
+            score = std::move(*before);
+        else
+            current = previous;
         return std::unexpected(ErrorCode::InvalidMutation);
     }
-    if (auto advanced = identities.advance(score); !advanced)
+    if (auto advanced = detail::advance_with_all_identities(score); !advanced)
         return std::unexpected(advanced.error());
 
-    push_snapshot(undo,
-                  undo ? std::optional<Score>{std::move(before_state)} : std::nullopt,
-                  "set_articulation");
+    push_snapshot(undo, std::move(before), "set_articulation");
 
     return MutationResult{{}};
 }
@@ -2724,6 +2824,43 @@ Result<MutationResult> add_voice(Score& score,
     return MutationResult{{}};
 }
 
+Result<MutationResult>
+add_voices(Score& score, PartId part_id, std::uint8_t first, std::uint8_t last, UndoStack* undo) {
+    Part* part = find_part(score, part_id);
+    if (!part || first > last) return std::unexpected(ErrorCode::InvalidMutation);
+    const auto count = (std::uint64_t{last} - first + 1) * part->measures.size();
+    if (count > std::numeric_limits<std::uint64_t>::max() - score.version)
+        return std::unexpected(ErrorCode::ArithmeticOverflow);
+    const detail::ScoreIdentityCommit identities(score);
+
+    Part widened = *part;
+    auto event_ids = detail::event_id_allocator(score);
+    for (auto& measure : widened.measures) {
+        const auto duration = part_measure_duration(score, measure);
+        if (!duration) return std::unexpected(duration.error());
+        for (std::uint16_t number = first; number <= last; ++number) {
+            const auto index = static_cast<std::uint8_t>(number);
+            const auto position = std::ranges::lower_bound(
+                measure.voices, index, std::ranges::less{}, &Voice::voice_index);
+            if (position != measure.voices.end() && position->voice_index == index)
+                return std::unexpected(ErrorCode::InvalidMutation);
+            const auto event_id = event_ids.allocate();
+            if (!event_id) return std::unexpected(event_id.error());
+            measure.voices.insert(
+                position,
+                Voice{index, {{*event_id, Beat::zero(), RestEvent{*duration, true}}}, {}});
+        }
+    }
+
+    std::optional<Score> before;
+    if (undo) before = score;
+    *part = std::move(widened);
+    identities.retain(score);
+    score.version += count;
+    push_snapshot(undo, std::move(before), "add_voices");
+    return MutationResult{{}};
+}
+
 Result<MutationResult> remove_voice(
     Score& score, std::uint32_t bar, PartId part_id, std::uint8_t voice_number, UndoStack* undo) {
     if (detail::score_version_exhausted(score))
@@ -3256,6 +3393,16 @@ scale_velocity_region(Score& score, const ScoreRegion& region, double factor, Un
     if (undo) before = score;
 
     MutationResult result;
+    const Part* tied_part = nullptr; // Scaling changes no tie, so that one reading per Part holds.
+    std::set<NoteRef> tied_notes;
+    const auto continues_tie = [&](const Part& part, NoteRef note) {
+        if (std::exchange(tied_part, &part) != &part) {
+            tied_notes.clear();
+            for (const auto& [source, target] : resolve_ties(score, part))
+                tied_notes.insert(target);
+        }
+        return tied_notes.contains(note);
+    };
     for_each_event_in_region(
         score, region, [&](Part& part, Measure& measure, Voice&, Event& event) {
             auto* ng = std::get_if<NoteGroup>(&event.payload);
@@ -3267,7 +3414,7 @@ scale_velocity_region(Score& score, const ScoreRegion& region, double factor, Un
                 const bool scales = is_valid_velocity(note.velocity.value) && !note.dynamic &&
                                     !note.velocity.written && !hairpin_at(part, position);
                 if (!scales && result.diagnostics.empty() &&
-                    !continues_tie(score, part, {event.id.value, index}))
+                    !continues_tie(part, {event.id.value, index}))
                     result.diagnostics.push_back(velocity_overridden(
                         "Notes that take their velocity from a dynamic or a hairpin do not scale",
                         position,

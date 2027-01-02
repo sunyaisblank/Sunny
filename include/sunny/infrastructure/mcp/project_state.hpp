@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <sunny/core/score/document.hpp>
 #include <vector>
 
 namespace sunny::infrastructure {
@@ -22,12 +23,16 @@ struct ProjectSnapshot {
     std::uint64_t score_id = 0;
     std::uint64_t mix_graph_id = 0;
     std::vector<std::uint64_t> profile_ids;
-    nlohmann::json documents;
+    nlohmann::json siblings; ///< mix, timbre_profiles and preset_library in their own schemas
 };
 
 struct ProjectHistoryEntry {
     std::shared_ptr<const ProjectSnapshot> before;
     std::shared_ptr<const ProjectSnapshot> after;
+    std::shared_ptr<const sunny::core::Score> score_before;
+    // Taken from the session when the edit is undone. Until then it is the live
+    // Score, or what a later entry holds as its score_before.
+    std::shared_ptr<const sunny::core::Score> score_after;
     std::string description;
     // Only these library entries belong to this edit. Undo must preserve
     // presets independently saved by other projects or scratch documents.

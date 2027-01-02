@@ -455,18 +455,24 @@ struct PitchRange {
     SpelledPitch absolute_high;
     SpelledPitch comfortable_low;
     SpelledPitch comfortable_high;
+
+    [[nodiscard]] bool operator==(const PitchRange&) const = default;
 };
 
 /// Rehearsal mark (§2.7)
 struct RehearsalMark {
     ScoreTime position;
     std::string label;
+
+    [[nodiscard]] bool operator==(const RehearsalMark&) const = default;
 };
 
 /// Velocity with semantic and numeric components (§4.5.3)
 struct VelocityValue {
     std::optional<DynamicLevel> written{}; ///< Semantic dynamic if marked
     std::uint8_t value{};                  ///< MIDI velocity 0–127
+
+    [[nodiscard]] bool operator==(const VelocityValue&) const = default;
 };
 
 /// Tempo event in the TempoMap (§2.3)
@@ -479,6 +485,8 @@ struct TempoEvent {
     Beat linear_duration;                  ///< Previous-position-to-this-position span for Linear
     BeatUnit old_unit = BeatUnit::Quarter; ///< Previous subdivision for MetricModulation
     BeatUnit new_unit = BeatUnit::Quarter; ///< This event's beat unit for MetricModulation
+
+    [[nodiscard]] bool operator==(const TempoEvent&) const = default;
 };
 
 /// Hairpin — gradual dynamic change (§4.5.5)
@@ -487,6 +495,8 @@ struct Hairpin {
     ScoreTime end;
     HairpinType type = HairpinType::Crescendo;
     std::optional<DynamicLevel> target;
+
+    [[nodiscard]] bool operator==(const Hairpin&) const = default;
 };
 
 /// Part directive — scoped performance instruction (§3.3)
@@ -495,6 +505,8 @@ struct PartDirective {
     ScoreTime end;
     DirectiveType directive = DirectiveType::Mute;
     std::uint8_t divisi_count = 0; ///< Only used when directive == Divisi
+
+    [[nodiscard]] bool operator==(const PartDirective&) const = default;
 };
 
 /// Ornament (§4.5.7)
@@ -503,6 +515,8 @@ struct Ornament {
     Interval trill_interval = 0;                                    ///< For Trill
     std::optional<std::int8_t> accidental;                          ///< For Trill accidental
     ArpeggioDirection arpeggio_direction = ArpeggioDirection::None; ///< For Arpeggio
+
+    [[nodiscard]] bool operator==(const Ornament&) const = default;
 };
 
 /// Validation diagnostic (§10)
@@ -538,6 +552,8 @@ struct TechnicalDirection {
     SlideDirection slide_direction = SlideDirection::Into; ///< For Slide
     std::int16_t bend_cents = 0;                           ///< For Bend
     VibratoSpeed vibrato_speed = VibratoSpeed::Normal;     ///< For Vibrato
+
+    [[nodiscard]] bool operator==(const TechnicalDirection&) const = default;
 };
 
 // =============================================================================

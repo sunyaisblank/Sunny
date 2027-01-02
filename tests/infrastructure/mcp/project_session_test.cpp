@@ -1,4 +1,6 @@
 /** Bound project workflows through the public MCP request seam. */
+#include "../../support/allocation_count.hpp"
+
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -7,6 +9,7 @@
 #include <sunny/core/mix/serialization.hpp>
 #include <sunny/core/mix/workflows.hpp>
 #include <sunny/core/score/serialization.hpp>
+#include <sunny/core/score/workflows.hpp>
 #include <sunny/core/timbre/serialization.hpp>
 #include <sunny/core/timbre/workflows.hpp>
 #include <sunny/infrastructure/mcp/mix_tools.hpp>
@@ -407,6 +410,35 @@ TEST_CASE("Bound handler errors and exceptions restore candidates before the nex
     CHECK(fixture.state() == before);
     CHECK(fixture.session.timbre->next_effect_id == counter);
     CHECK_FALSE(fixture.session.score->project_transaction_score.has_value());
+}
+
+TEST_CASE("A small edit of a large bound Score encodes only what it changes",
+          "[mcp][project][authoring][performance][regression]") {
+    ProjectFixture fixture;
+    REQUIRE(
+        !fixture.call("score_insert_measures", {{"score_id", 1}, {"after_bar", 1}, {"count", 998}})
+             .contains("error"));
+    auto& score = *fixture.session.score->find(1);
+    std::vector<MelodyEntry> melody;
+    for (std::uint32_t bar = 2; bar <= 1000; ++bar)
+        for (std::int64_t beat = 0; beat < 4; ++beat)
+            melody.push_back({{bar, Beat{beat, 4}}, {0, 0, 4}, Beat{1, 4}, {}, {}});
+    REQUIRE(write_melody(score, score.parts[0].id, 0, melody).has_value());
+    const auto encoding =
+        sunny::test::allocations_of([&] { static_cast<void>(score_to_json(score)); });
+
+    const json edit = {{"score_id", 1},
+                       {"part_id", score.parts[0].id.value},
+                       {"bar", 1},
+                       {"voice", 0},
+                       {"pitch", {{"letter", "C"}, {"accidental", 0}, {"octave", 4}}},
+                       {"duration", {{"n", 1}, {"d", 4}}}};
+    CHECK(sunny::test::allocations_of([&] {
+              CHECK(fixture.call("score_insert_note", edit).value("error", "") == "");
+          }) < encoding);
+    CHECK(sunny::test::allocations_of([&] {
+              CHECK(!fixture.call("score_undo", {{"score_id", 1}}).contains("error"));
+          }) < encoding);
 }
 
 TEST_CASE("Project membership is exclusive and identical local Part IDs do not imply ownership",

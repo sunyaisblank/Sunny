@@ -31,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <sunny/core/pitch/diatonic_interval.hpp>
 #include <sunny/core/score/document.hpp>
 #include <vector>
@@ -145,6 +146,30 @@ struct UndoGroup {
                                                  Note note,
                                                  Beat duration,
                                                  UndoStack* undo = nullptr);
+
+/// Where one note or chord goes; see insert_note.
+struct NoteInsertion {
+    PartId part;
+    std::uint32_t bar = 1;
+    std::uint8_t voice_index = 0;
+    Beat offset;
+    std::vector<Note> notes; ///< Non-empty
+    Beat duration;
+};
+
+/**
+ * @brief Insert notes and chords in order as one edit with one undo entry
+ *
+ * The result is that of one insert_note after another: the same identities,
+ * version, diagnostics and error, and every state on the way must be
+ * compilable. A failure leaves the Score as it was. The Score is copied at most
+ * once, for the undo entry, and validated as a whole once; each further
+ * insertion validates its own bar (see local_validation.hpp).
+ */
+[[nodiscard]] Result<MutationResult> insert_notes(Score& score,
+                                                  std::span<const NoteInsertion> insertions,
+                                                  UndoStack* undo = nullptr,
+                                                  std::string description = "insert_notes");
 
 /**
  * @brief Insert one zero-duration harmonic symbol at an exact voice offset
@@ -389,6 +414,15 @@ remove_part(Score& score, PartId part_id, UndoStack* undo = nullptr);
                                                std::uint8_t voice_number,
                                                std::uint8_t staff_index,
                                                UndoStack* undo = nullptr);
+
+/**
+ * @brief Add the Voices numbered first to last to every bar of a Part as one edit
+ *
+ * The result is that of one add_voice after another in bar order, on the first
+ * staff, with one undo entry.
+ */
+[[nodiscard]] Result<MutationResult> add_voices(
+    Score& score, PartId part_id, std::uint8_t first, std::uint8_t last, UndoStack* undo = nullptr);
 
 /**
  * @brief Remove a voice from a measure in a part

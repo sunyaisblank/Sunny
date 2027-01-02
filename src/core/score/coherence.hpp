@@ -22,6 +22,16 @@ namespace sunny::core::detail {
  */
 void clear_severed_ties(Score& score);
 
+/**
+ * @brief Set a note's articulation and clear the other end of a glissando it took part in
+ *
+ * @return Whether an end of a glissando came or went; if not, the pairing of glissandi is as before
+ */
+bool assign_articulation(Score& score,
+                         Event& event,
+                         std::uint8_t note_index,
+                         std::optional<ArticulationType> articulation);
+
 /// A closing Direction that moves with the music before it, with the Voice that states it.
 struct EndMark {
     std::uint8_t voice_index;

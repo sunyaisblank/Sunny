@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <limits>
 #include <set>
 #include <sunny/core/score/document.hpp>
@@ -33,6 +34,12 @@ template <typename Identifier> class FreshIdAllocator {
         used_.insert(value);
         if (candidate_ != std::numeric_limits<std::uint64_t>::max()) ++candidate_;
         return Identifier{value};
+    }
+
+    /// Give back an identifier that no state of the document came to hold.
+    void release(Identifier id) {
+        used_.erase(id.value);
+        candidate_ = std::min(candidate_, id.value);
     }
 
   private:

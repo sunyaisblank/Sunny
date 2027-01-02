@@ -3,6 +3,7 @@
  * @brief Versioned Score document ownership
  */
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <sunny/core/score/score_document.hpp>
@@ -23,21 +24,30 @@ void include_tuplet(ScoreIdentityReservations& ids, const TupletContext& context
     if (context.nested_in) ids.tuplets.insert(*context.nested_in);
 }
 
-} // namespace
+/// Add identifiers in ascending order with one pass over both, as most are already there.
+template <typename Identifier, typename Ascending>
+void merge_ids(std::set<Identifier>& ids, const Ascending& added) {
+    auto position = ids.begin();
+    for (const auto id : added) {
+        while (position != ids.end() && *position < id)
+            ++position;
+        if (position == ids.end() || id < *position) position = ids.insert(position, id);
+    }
+}
 
-ScoreIdentityReservations collect_score_identities(const Score& score) {
-    auto ids = score.identity_reservations;
+void include_represented(ScoreIdentityReservations& ids, const Score& score) {
     include_sections(ids, score.section_map);
+    std::vector<EventId> events;
     for (const auto& part : score.parts) {
         ids.parts.insert(part.id);
         for (const auto& measure : part.measures) {
             for (const auto& voice : measure.voices) {
                 for (const auto& beam : voice.beam_groups) {
                     ids.beams.insert(beam.id);
-                    ids.events.insert(beam.event_ids.begin(), beam.event_ids.end());
+                    events.insert(events.end(), beam.event_ids.begin(), beam.event_ids.end());
                 }
                 for (const auto& event : voice.events) {
-                    ids.events.insert(event.id);
+                    events.push_back(event.id);
                     if (const auto* group = event.as_note_group()) {
                         if (group->tuplet_context) include_tuplet(ids, *group->tuplet_context);
                         if (group->beam_group) ids.beams.insert(*group->beam_group);
@@ -48,17 +58,26 @@ ScoreIdentityReservations collect_score_identities(const Score& score) {
             }
         }
     }
+    std::ranges::sort(events);
+    merge_ids(ids.events, events);
+}
+
+} // namespace
+
+ScoreIdentityReservations collect_score_identities(const Score& score) {
+    auto ids = score.identity_reservations;
+    include_represented(ids, score);
     return ids;
 }
 
 void retain_score_identities(Score& score, const ScoreIdentityReservations& observed) {
-    auto combined = collect_score_identities(score);
-    combined.events.insert(observed.events.begin(), observed.events.end());
-    combined.parts.insert(observed.parts.begin(), observed.parts.end());
-    combined.sections.insert(observed.sections.begin(), observed.sections.end());
-    combined.tuplets.insert(observed.tuplets.begin(), observed.tuplets.end());
-    combined.beams.insert(observed.beams.begin(), observed.beams.end());
-    score.identity_reservations = std::move(combined);
+    auto& ids = score.identity_reservations;
+    include_represented(ids, score);
+    merge_ids(ids.events, observed.events);
+    merge_ids(ids.parts, observed.parts);
+    merge_ids(ids.sections, observed.sections);
+    merge_ids(ids.tuplets, observed.tuplets);
+    merge_ids(ids.beams, observed.beams);
 }
 
 void retain_score_identities(Score& restored, const Score& current) {

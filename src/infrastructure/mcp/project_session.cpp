@@ -134,22 +134,58 @@ struct ParsedProject {
     std::vector<TimbrePreset> presets;
 };
 
-Result<ParsedProject> parse_snapshot(const ProjectSnapshot& snapshot) {
-    auto score = score_from_json(snapshot.documents.at("score"));
-    auto mix = mix_from_json(snapshot.documents.at("mix"));
-    if (!score) return std::unexpected(score.error());
+/// The documents of a project beside its Score.
+Result<json> sibling_documents(const McpSession& session, const ProjectRecord& project) {
+    const auto* mix = session.mix->find(project.mix_graph_id);
+    if (!mix) return std::unexpected(ErrorCode::ProjectMissingComponent);
+    json documents = {{"mix", mix_to_json(*mix)},
+                      {"timbre_profiles", json::array()},
+                      {"preset_library", json::array()}};
+    for (const auto id : project.profile_ids) {
+        const auto* profile = session.timbre->find(id);
+        if (!profile) return std::unexpected(ErrorCode::ProjectMissingComponent);
+        documents["timbre_profiles"].push_back(timbre_to_json(*profile));
+    }
+    for (const auto& preset : session.timbre->preset_library)
+        documents["preset_library"].push_back(timbre_preset_to_json(preset));
+    return documents;
+}
+
+/// Throw if the codec cannot encode what an edit changed in a Score.
+///
+/// The bars that are equal before and after passed this when they came in, so that only the others
+/// are encoded: a small edit of a large Score stays cheap.
+void require_encodable_change(const Score& before, Score& after) {
+    std::vector<std::vector<Measure>> bars;
+    for (auto& part : after.parts)
+        bars.push_back(std::move(part.measures));
+    Score changed = after;
+    changed.identity_reservations = {};
+    for (std::size_t index = 0; index < bars.size(); ++index) {
+        static const std::vector<Measure> none;
+        const auto& old = index < before.parts.size() ? before.parts[index].measures : none;
+        for (std::size_t bar = 0; bar < bars[index].size(); ++bar)
+            if (bar >= old.size() || old[bar] != bars[index][bar])
+                changed.parts[index].measures.push_back(bars[index][bar]);
+        after.parts[index].measures = std::move(bars[index]);
+    }
+    static_cast<void>(score_to_json(changed).dump());
+}
+
+Result<ParsedProject> parse_project(Score score, const json& siblings) {
+    auto mix = mix_from_json(siblings.at("mix"));
     if (!mix) return std::unexpected(mix.error());
     ParsedProject parsed;
-    parsed.score = std::move(*score);
+    parsed.score = std::move(score);
     parsed.mix = std::move(*mix);
-    for (const auto& encoded : snapshot.documents.at("timbre_profiles")) {
+    for (const auto& encoded : siblings.at("timbre_profiles")) {
         auto profile = timbre_from_json(encoded);
         if (!profile) return std::unexpected(profile.error());
         const auto id = profile->id.value;
         if (!parsed.profiles.emplace(id, std::move(*profile)).second)
             return std::unexpected(ErrorCode::TimbreDuplicateId);
     }
-    for (const auto& encoded : snapshot.documents.at("preset_library")) {
+    for (const auto& encoded : siblings.at("preset_library")) {
         auto preset = timbre_preset_from_json(encoded);
         if (!preset) return std::unexpected(preset.error());
         parsed.presets.push_back(std::move(*preset));
@@ -233,7 +269,12 @@ class RequestStage {
         }
         allocations_.restore(session_);
     }
-    void commit() noexcept { committed_ = true; }
+    /// Keep the candidates. Returns the Score that they replace.
+    Score commit() noexcept {
+        committed_ = true;
+        return std::move(originals_.score);
+    }
+    const Score& original_score() const noexcept { return originals_.score; }
     bool counters_valid() const { return allocations_.advanced_without_wrap(session_); }
 
   private:
@@ -296,15 +337,15 @@ bool profile_references_part(const TimbreProfile& profile, PartId removed) {
 }
 
 std::optional<std::string> close_part_bindings(const McpSession& session,
-                                               const ProjectSnapshot& before,
+                                               const Score& before,
                                                ProjectRecord& project,
                                                const std::string& name,
                                                json& result) {
     auto& score = *session.score->find(project.score_id);
     auto& mix = *session.mix->find(project.mix_graph_id);
     std::set<std::uint64_t> before_parts;
-    for (const auto& part : before.documents.at("score").at("parts"))
-        before_parts.insert(part.at("id").get<std::uint64_t>());
+    for (const auto& part : before.parts)
+        before_parts.insert(part.id.value);
     std::set<std::uint64_t> after_parts;
     for (const auto& part : score.parts)
         after_parts.insert(part.id.value);
@@ -388,7 +429,7 @@ std::optional<std::string> close_part_bindings(const McpSession& session,
 
 std::map<std::uint64_t, json> preset_map(const ProjectSnapshot& snapshot) {
     std::map<std::uint64_t, json> presets;
-    for (const auto& preset : snapshot.documents.at("preset_library"))
+    for (const auto& preset : snapshot.siblings.at("preset_library"))
         presets.emplace(preset.at("id").get<std::uint64_t>(), preset);
     return presets;
 }
@@ -416,12 +457,14 @@ json history_step(const McpSession& session, std::uint64_t score_id, bool forwar
     if (live.revision == std::numeric_limits<std::uint64_t>::max() ||
         session.score->find(score_id)->version == std::numeric_limits<std::uint64_t>::max())
         return error("project version domain exhausted");
-    const auto entry = entries.back();
+    auto entry = entries.back();
     const auto& target = forward ? entry.after : entry.before;
-    auto current = snapshot_project(session, live);
+    const auto& target_score = forward ? entry.score_after : entry.score_before;
+    auto current = sibling_documents(session, live);
     if (!current) return error("Cannot snapshot bound project");
-    auto candidates = parse_snapshot(*current);
-    auto restored = parse_snapshot(*target);
+    // The stage holds the live Score while the restored one is in its place.
+    auto candidates = parse_project({}, *current);
+    auto restored = parse_project(*target_score, target->siblings);
     if (!candidates || !restored) return error("Cannot prepare project history snapshot");
     for (const auto id : target->profile_ids) {
         if (session.timbre->profiles.contains(id) &&
@@ -476,6 +519,8 @@ json history_step(const McpSession& session, std::uint64_t score_id, bool forwar
     auto& source_entries = forward ? next.redo_entries : next.undo_entries;
     auto& destination_entries = forward ? next.undo_entries : next.redo_entries;
     source_entries.pop_back();
+    const auto replaced = std::make_shared<Score>(); // Filled when the step is kept.
+    if (!forward) entry.score_after = replaced;
     destination_entries.push_back(entry);
     json response = {
         {"ok", true}, {"version", restored->score.version}, {"project", project_info(next)}};
@@ -499,14 +544,14 @@ json history_step(const McpSession& session, std::uint64_t score_id, bool forwar
     session.timbre->preset_library = std::move(desired_presets);
     const auto diagnostics = project_diagnostics(session, next);
     if (has_error(diagnostics)) return invalid_project(diagnostics);
-    // Encoding failures must happen while originals are still available.
-    // In-memory snapshots preserve the child codecs' existing scalar values.
-    auto prepared = snapshot_project(session, next);
+    // Encoding failures must happen while originals are still available. The
+    // restored Score passed this when the project first came to hold it.
+    auto prepared = sibling_documents(session, next);
     if (!prepared) return error("Cannot snapshot restored project");
-    static_cast<void>(prepared->documents.dump());
+    static_cast<void>(prepared->dump());
     static_cast<void>(response.dump());
     live = std::move(next);
-    stage.commit();
+    *replaced = stage.commit();
     return response;
 }
 
@@ -534,10 +579,13 @@ json execute_tool(const McpSession& session,
         return error("project version domain exhausted");
     const auto initial_diagnostics = project_diagnostics(session, live);
     if (has_error(initial_diagnostics)) return invalid_project(initial_diagnostics);
-    auto captured = snapshot_project(session, live);
+    auto captured = sibling_documents(session, live);
     if (!captured) return error("Cannot snapshot bound project");
-    auto before = std::make_shared<const ProjectSnapshot>(std::move(*captured));
-    auto candidates = parse_snapshot(*before);
+    // The stage gives up the original Score for the history once the edit is kept.
+    const auto original = std::make_shared<Score>();
+    const auto before = std::make_shared<const ProjectSnapshot>(
+        ProjectSnapshot{live.score_id, live.mix_graph_id, live.profile_ids, std::move(*captured)});
+    auto candidates = parse_project(*session.score->find(*owner), before->siblings);
     if (!candidates) return error("Cannot prepare bound project mutation");
     ProjectRecord next = live;
     RequestStage stage(session, live, std::move(*candidates));
@@ -546,19 +594,25 @@ json execute_tool(const McpSession& session,
     if (failed(result)) return result;
     auto relocation = relocate_project_controls(session, next, source_time_map, name, params);
     if (!relocation.empty()) result["control_relocation"] = std::move(relocation);
-    if (auto failure = close_part_bindings(session, *before, next, name, result))
+    if (auto failure = close_part_bindings(session, stage.original_score(), next, name, result))
         return error(*failure);
     const auto diagnostics = project_diagnostics(session, next);
     if (has_error(diagnostics)) return invalid_project(diagnostics);
     if (!stage.counters_valid()) return error("identity domain exhausted");
-    auto after_value = snapshot_project(session, next);
-    if (!after_value) return error("Cannot snapshot completed project mutation");
-    auto after = std::make_shared<const ProjectSnapshot>(std::move(*after_value));
-    if (before->documents != after->documents || before->profile_ids != after->profile_ids) {
+    auto siblings = sibling_documents(session, next);
+    if (!siblings) return error("Cannot snapshot completed project mutation");
+    static_cast<void>(siblings->dump());
+    auto& score = *session.score->find(*owner);
+    const bool score_changed = stage.original_score() != score;
+    if (score_changed) require_encodable_change(stage.original_score(), score);
+    if (score_changed || before->siblings != *siblings || before->profile_ids != next.profile_ids) {
         ++next.revision;
-        ProjectHistoryEntry entry{before, after, name, changed_presets(*before, *after)};
         next.redo_entries.clear();
         if (next.history_capacity != 0) {
+            const auto after = std::make_shared<const ProjectSnapshot>(ProjectSnapshot{
+                next.score_id, next.mix_graph_id, next.profile_ids, std::move(*siblings)});
+            ProjectHistoryEntry entry{
+                before, after, original, nullptr, name, changed_presets(*before, *after)};
             next.undo_entries.push_back(std::move(entry));
             if (next.undo_entries.size() > next.history_capacity)
                 next.undo_entries.erase(next.undo_entries.begin(),
@@ -570,10 +624,9 @@ json execute_tool(const McpSession& session,
         }
         result["project"] = project_info(next);
     }
-    static_cast<void>(after->documents.dump());
     static_cast<void>(result.dump());
     live = std::move(next);
-    stage.commit();
+    *original = stage.commit();
     return result;
 }
 
@@ -627,9 +680,10 @@ json bind_project(const McpSession& session,
     project.profile_ids = std::move(ordered);
     auto response = project_info(project);
     response["success"] = true;
-    auto prepared = snapshot_project(session, project);
+    auto prepared = sibling_documents(session, project);
     if (!prepared) return error("Cannot snapshot project components");
-    static_cast<void>(prepared->documents.dump());
+    static_cast<void>(prepared->dump());
+    static_cast<void>(score_to_json(*session.score->find(score_id)).dump());
     static_cast<void>(response.dump());
     session.project->projects.emplace(score_id, std::move(project));
     // Score-only history cannot be replayed after sibling documents are bound.
@@ -638,28 +692,6 @@ json bind_project(const McpSession& session,
 }
 
 } // namespace
-
-Result<ProjectSnapshot> snapshot_project(const McpSession& session, const ProjectRecord& project) {
-    const auto* score = session.score->find(project.score_id);
-    const auto* mix = session.mix->find(project.mix_graph_id);
-    if (!score || !mix) return std::unexpected(ErrorCode::ProjectMissingComponent);
-    ProjectSnapshot snapshot;
-    snapshot.score_id = project.score_id;
-    snapshot.mix_graph_id = project.mix_graph_id;
-    snapshot.profile_ids = project.profile_ids;
-    snapshot.documents = {{"score", score_to_json(*score)},
-                          {"mix", mix_to_json(*mix)},
-                          {"timbre_profiles", json::array()},
-                          {"preset_library", json::array()}};
-    for (const auto id : project.profile_ids) {
-        const auto* profile = session.timbre->find(id);
-        if (!profile) return std::unexpected(ErrorCode::ProjectMissingComponent);
-        snapshot.documents["timbre_profiles"].push_back(timbre_to_json(*profile));
-    }
-    for (const auto& preset : session.timbre->preset_library)
-        snapshot.documents["preset_library"].push_back(timbre_preset_to_json(preset));
-    return snapshot;
-}
 
 void register_project_authoring_tools(McpServer& server, const McpSession& session) {
     server.set_tool_executor([session](McpDocumentDomain domain,
@@ -768,11 +800,13 @@ void register_project_authoring_tools(McpServer& server, const McpSession& sessi
                              const auto found = session.project->projects.find(id);
                              if (found == session.project->projects.end())
                                  return error("Bound project not found");
-                             auto snapshot = snapshot_project(session, found->second);
-                             if (!snapshot) return error("Project component not found");
+                             const auto* score = session.score->find(id);
+                             auto documents = sibling_documents(session, found->second);
+                             if (!score || !documents) return error("Project component not found");
+                             (*documents)["score"] = score_to_json(*score);
                              return json{{"success", true},
                                          {"project", project_info(found->second)},
-                                         {"documents", std::move(snapshot->documents)}};
+                                         {"documents", std::move(*documents)}};
                          });
 }
 
