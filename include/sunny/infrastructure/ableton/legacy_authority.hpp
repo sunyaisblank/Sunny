@@ -36,6 +36,15 @@ struct LegacyOperationReceipt {
     std::optional<std::string> error = std::nullopt;
     LegacyOperationStage stage = LegacyOperationStage::Unsent;
 };
+/// Sizes of one command and of what Live can answer to it, as compact JSON.
+struct LegacyCommandSize {
+    std::size_t command = 0;
+    std::size_t notes = 0;
+    std::size_t result = 0; ///< upper bound
+    /// The same notes read back, each with its identity.
+    [[nodiscard]] std::size_t readback() const { return notes ? command + notes * 24 : 0; }
+};
+[[nodiscard]] LegacyCommandSize legacy_command_size(const nlohmann::json& command);
 [[nodiscard]] nlohmann::json legacy_command(const LomRequest& request);
 [[nodiscard]] sunny::core::Result<LomRequest> legacy_command_from_json(const nlohmann::json&);
 [[nodiscard]] bool legacy_request_valid(const std::string&, const nlohmann::json&) noexcept;

@@ -932,3 +932,76 @@ TEST_CASE("A suspended deployment continues only as the same one in the same pla
     REQUIRE(refusal);
     CHECK(refusal->find("partly written: 1 of 3 steps") != std::string::npos);
 }
+namespace {
+json note_command(unsigned notes) {
+    std::vector<LomNoteData> list(notes);
+    for (unsigned i = 0; i < notes; ++i) {
+        list[i].pitch = 60;
+        list[i].start_time = 0.25 * i;
+        list[i].duration = 0.25;
+        list[i].velocity = 80;
+    }
+    return legacy_command(
+        LomProtocol::add_new_notes(LomPath::parse("song/tracks/0/clip_slots/0/clip"), list));
+}
+} // namespace
+TEST_CASE("A deployment whose bytes cannot fit is refused before its fence and first write",
+          "[authority_transport][capacity]") {
+    Deployment deployment;
+    RequestControlScope request(control());
+    unsigned clips = 1, notes = 1;
+    std::string expected;
+    SECTION("A message longer than the bridge carries") {
+        notes = 200'000;
+        expected = "the bridge carries at most 16.0 MiB";
+    }
+    SECTION("A command whose identity cannot be computed") {
+        notes = 90'000;
+        expected = "more than the identity of one operation can cover";
+    }
+    SECTION("More answers than are retained between two calls") {
+        clips = 60;
+        notes = 3'000;
+        expected = "are retained";
+    }
+    SECTION("More operations than Live retains") {
+        clips = 60;
+        notes = 4'000;
+        expected = "Live would have to retain";
+    }
+    const auto authority = deployment.wrapper.capture_legacy_authority();
+    REQUIRE(authority);
+    LegacyWorkflowRecipe steps;
+    steps.kind = "project_deployment";
+    steps.authority = **authority;
+    steps.intent_fingerprint = std::string(64, 'a');
+    const auto command = note_command(notes);
+    for (unsigned i = 0; i < clips; ++i)
+        steps.commands.push_back({{"command", command}, {"phase", 0}});
+    const auto scopes = deployment.peer.scopes;
+    const auto refused = deployment.wrapper.activate_legacy_workflow(steps);
+    REQUIRE_FALSE(refused);
+    INFO(refused.error());
+    CHECK(refused.error().find(expected) != std::string::npos);
+    CHECK(refused.error().find("Nothing was written") != std::string::npos);
+    CHECK(deployment.peer.scopes == scopes);
+    CHECK(deployment.peer.journals.empty());
+    CHECK(deployment.peer.effects == 0);
+    CHECK(deployment.peer.store->legacy_workflows().empty());
+}
+TEST_CASE("The size of an orchestral deployment is admitted", "[authority_transport][capacity]") {
+    Deployment deployment;
+    RequestControlScope request(control());
+    const auto authority = deployment.wrapper.capture_legacy_authority();
+    REQUIRE(authority);
+    LegacyWorkflowRecipe steps;
+    steps.kind = "project_deployment";
+    steps.authority = **authority;
+    steps.intent_fingerprint = std::string(64, 'a');
+    const auto command = note_command(1'000);
+    for (unsigned i = 0; i < 40; ++i)
+        steps.commands.push_back({{"command", command}, {"phase", 0}});
+    const auto admitted = deployment.wrapper.activate_legacy_workflow(steps);
+    INFO((admitted ? std::string{} : admitted.error()));
+    CHECK(admitted);
+}

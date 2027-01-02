@@ -1237,7 +1237,7 @@ TEST_CASE("all public tools advertise object-shaped JSON Schemas", "[mcp][tools]
     auto response =
         server.process_request({{"jsonrpc", "2.0"}, {"method", "tools/list"}, {"id", 30}});
     const auto& tools = response["result"]["tools"];
-    REQUIRE(tools.size() == 199);
+    REQUIRE(tools.size() == 200);
     for (const auto& tool : tools) {
         CAPTURE(tool["name"]);
         const auto& schema = tool["inputSchema"];
@@ -1814,6 +1814,9 @@ TEST_CASE("a guard-refused undo retains the intended operation for fresh guarded
     CHECK(failed["can_redo"] == false);
     CHECK(transport.clips.at(SLOT_1).size() == 9);
     CHECK(failed["outcome"] == "not_applied");
+    const auto reason = failed["errors"][0].get<std::string>();
+    CHECK_FALSE(reason.empty());
+    CHECK(failed["message"].get<std::string>().starts_with("Undo was refused: " + reason));
     CHECK(transport.count("delete_clip") == 0);
     const auto refused_id = failed.at("operation_id").get<std::string>();
     CHECK(transport.journal(refused_id).at("outcome") == "declined");
@@ -2209,6 +2212,11 @@ TEST_CASE("session-state tool exposes live perception", "[mcp][integration][brid
 
 namespace {
 
+json full(json arguments) {
+    arguments["detail"] = "full";
+    return arguments;
+}
+
 // The guarded project tools are the one path that writes to Live, so the
 // per-document deployment evidence is asserted on their output. Every
 // document store is shared with the project tools.
@@ -2260,7 +2268,9 @@ struct ProjectServer {
                 {"mix_graph_id", graph_id}};
     }
 
-    json compile(const json& project, int id) {
+    /// Deploys a project and returns all its evidence.
+    json compile(json project, int id) {
+        project["detail"] = "full";
         auto compiled = call_tool(server, "project_compile_to_ableton", project, id);
         INFO(compiled.dump());
         REQUIRE(compiled["success"] == true);
@@ -2865,7 +2875,7 @@ TEST_CASE("Project MCP validates and deploys shared IR stores by PartId",
     const auto validation = call_tool(server, "project_validate", project_ids, 565);
     CHECK(validation["valid"] == true);
 
-    const auto compiled = call_tool(server, "project_compile_to_ableton", project_ids, 566);
+    const auto compiled = call_tool(server, "project_compile_to_ableton", full(project_ids), 566);
     REQUIRE(compiled["success"] == true);
     CHECK(compiled["score"]["tracks_created"] == 2);
     CHECK(compiled["score"]["notes_requested"] == 1);
@@ -3420,7 +3430,7 @@ TEST_CASE("Project MCP plan/apply is read-only until one guarded one-shot applic
           {"aux_returns", json::array()}}}};
 
     session.deployment->next_plan_id = std::numeric_limits<std::uint64_t>::max() - 1;
-    const auto plan = call_tool(server, "project_plan_to_ableton", project_ids, 573);
+    const auto plan = call_tool(server, "project_plan_to_ableton", full(project_ids), 573);
     REQUIRE(plan["success"] == true);
     CHECK(plan["plan_id"] == std::numeric_limits<std::uint64_t>::max() - 1);
     CHECK(session.deployment->next_plan_id == std::numeric_limits<std::uint64_t>::max());
@@ -3433,8 +3443,10 @@ TEST_CASE("Project MCP plan/apply is read-only until one guarded one-shot applic
           }) == 2);
     CHECK(transport.entries().empty());
 
-    const auto applied =
-        call_tool(server, "project_apply_ableton_plan", {{"plan_id", plan["plan_id"]}}, 574);
+    const auto applied = call_tool(server,
+                                   "project_apply_ableton_plan",
+                                   {{"plan_id", plan["plan_id"]}, {"detail", "full"}},
+                                   574);
     REQUIRE(applied["success"] == true);
     CHECK(applied["plan_consumed"] == true);
     CHECK(applied["deployment"]["status"] == "completed");
@@ -3512,7 +3524,8 @@ TEST_CASE("Project MCP immediate compilation honors and validates explicit outpu
                                     {{"score_id", score["score_id"]},
                                      {"timbre_profile_ids", {profile["profile_id"]}},
                                      {"mix_graph_id", mix["graph_id"]},
-                                     {"output_routing_bindings", bindings}},
+                                     {"output_routing_bindings", bindings},
+                                     {"detail", "full"}},
                                     5764);
     if (!valid) {
         CHECK(compiled.contains("error"));
@@ -3744,6 +3757,46 @@ TEST_CASE("IR deployment tools remain discoverable and decline while offline",
         CHECK(declined["connected"] == false);
         CHECK(declined["error"] == "Ableton transport unavailable");
     }
+}
+
+TEST_CASE("An interrupted repeat keeps the answer of a finished deployment",
+          "[mcp][integration][ableton]") {
+    ProjectServer fixture;
+    const auto score = fixture.create_score({"Piano"}, 50);
+    const auto project = ProjectServer::project(
+        score, fixture.default_profiles(score, 51), fixture.default_mix(score, 52));
+    // Copying this takes a while, so a request can end between its dispatch and its handler.
+    const json padding = std::vector<int>(4'000'000, 1);
+    const auto interrupted = [&](int id) {
+        const json request{{"jsonrpc", "2.0"},
+                           {"id", id},
+                           {"method", "tools/call"},
+                           {"params",
+                            {{"name", "project_compile_to_ableton"},
+                             {"arguments", project},
+                             {"padding", padding}}}};
+        // The shortest time with which the request is dispatched at all.
+        for (std::chrono::milliseconds time{10};; time += std::chrono::milliseconds(10)) {
+            const auto control = std::make_shared<RequestControl>(
+                std::to_string(id), "tools/call", std::chrono::steady_clock::now() + time);
+            RequestControlScope scope(control);
+            const auto response = fixture.server.process_request(request);
+            if (response.contains("result")) {
+                UNSCOPED_INFO(response.dump().substr(0, 600));
+                break;
+            }
+            REQUIRE(time < std::chrono::seconds(10));
+        }
+    };
+    interrupted(60);
+    const auto written = fixture.transport.entries().size();
+    REQUIRE(written > 0);
+    interrupted(61);
+    CHECK(fixture.transport.entries().size() == written);
+    const auto answer = call_tool(fixture.server, "project_compile_to_ableton", project, 62);
+    CHECK(answer["success"] == true);
+    CHECK(answer["already_finished"] == true);
+    CHECK(fixture.transport.entries().size() == written);
 }
 
 TEST_CASE("MCP discriminators decline unknown IR variants", "[mcp][validation]") {

@@ -4,6 +4,7 @@
  */
 
 #include "evidence_encoding.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -14,6 +15,7 @@
 #include <sunny/core/project/validation.hpp>
 #include <sunny/infrastructure/ableton/authority_transport.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
+#include <sunny/infrastructure/ableton/managed_realization.hpp>
 #include <sunny/infrastructure/ableton/native_units.hpp>
 #include <sunny/infrastructure/ableton/target_profile.hpp>
 #include <sunny/infrastructure/formats/ableton_project.hpp>
@@ -1324,7 +1326,7 @@ std::optional<json> retained_deployment_refusal(ProjectDeploymentSession& sessio
                                                 const std::string& tool,
                                                 const json& arguments) {
     auto& retained = session.retained;
-    if (retained && !retained->answer && !retained->plan.in_progress) retained.reset();
+    if (retained && !retained->plan.in_progress) retained.reset();
     if (!retained || (retained->tool == tool && retained->arguments == arguments))
         return std::nullopt;
     const auto progress = transport ? transport->suspended_legacy_workflow() : std::nullopt;
@@ -1345,6 +1347,20 @@ std::optional<json> retained_deployment_refusal(ProjectDeploymentSession& sessio
                      progress->workflow_id}};
 }
 
+/// Name the durable record of a deployment, as legacy_ableton_* tools take it.
+void name_workflow(json& output,
+                   const formats::AbletonProjectDeploymentAttempt& attempt,
+                   const std::string& workspace_namespace) {
+    output["workspace_namespace"] = workspace_namespace;
+    for (const auto& entry : attempt.mutation_journal) {
+        if (!entry.legacy_receipt) continue;
+        const auto& intent = entry.legacy_receipt->intent;
+        output["workflow_id"] = intent.at("workflow_id");
+        if (entry.outcome != AbletonMutationOutcome::Acknowledged)
+            output["unresolved_operation_id"] = intent.at("operation_id");
+    }
+}
+
 /// Apply the plan, or continue the retained one. A deployment that pauses stays retained.
 json deploy_project(
     ProjectDeploymentSession& session,
@@ -1353,12 +1369,13 @@ json deploy_project(
     std::optional<formats::AbletonProjectDeploymentPlan> fresh,
     const ProjectView& project,
     LomTransport& transport,
-    const std::shared_ptr<RealizationStore>& history,
+    const NativeRealizationSession& runtime,
     const std::function<void(json&, const formats::AbletonProjectDeploymentPlan&)>& describe,
     const std::string& failure) {
-    if (fresh) session.retained = {tool, arguments, std::move(*fresh), std::nullopt};
+    if (fresh) session.retained = {tool, arguments, std::move(*fresh)};
     auto& plan = session.retained->plan;
     auto attempt = formats::apply_project_ableton_plan(plan, project, transport, true);
+    const auto& workspace_namespace = runtime.metadata.workspace_namespace;
     if (plan.in_progress && attempt.progress) {
         auto output = deployment_in_progress_j(
             *attempt.progress,
@@ -1369,35 +1386,139 @@ json deploy_project(
                       "give the deployment up with legacy_ableton_dispose")
                 : attempt.refusal);
         output["connected"] = transport.is_connected();
+        output["workspace_namespace"] = workspace_namespace;
         return output;
     }
     json output = attempt.compilation ? compilation_j(*attempt.compilation) : json::object();
     const bool completed = attempt.status == formats::AbletonProjectDeploymentStatus::Completed;
     output["success"] = completed;
+    output["state"] = deployment_status_name(attempt.status);
     output["connected"] = transport.is_connected();
     output["deployment"] = deployment_attempt_j(attempt);
+    name_workflow(output, attempt, workspace_namespace);
     describe(output, plan);
     if (!completed) {
         output["error"] = failure;
+        if (attempt.refusal) output["message"] = *attempt.refusal;
         // Says how far the deployment came and what to do, when it left something behind.
-        if (history)
-            if (const auto refusal = history->native_write_refusal()) output["message"] = *refusal;
+        if (runtime.store)
+            if (const auto refusal = runtime.store->native_write_refusal())
+                output["message"] = *refusal;
     }
-    // Nobody receives this answer. Without it the repeated call would deploy a second time.
-    if (completed && request_stop_requested())
-        session.retained->answer = output;
-    else
-        session.retained.reset();
+    FinishedProjectDeployment finished;
+    finished.tool = tool;
+    finished.arguments = arguments;
+    finished.workspace_namespace = workspace_namespace;
+    if (plan.planning_authority)
+        finished.document_token =
+            plan.planning_authority->scope.at("document_token").get<std::string>();
+    finished.project_state = std::move(plan.project_state);
+    finished.report = output.dump();
+    finished.completed = completed;
+    // Nobody receives the answer of a cancelled request. Without it the repeated call would
+    // deploy a second time.
+    finished.delivered = !completed || !request_stop_requested();
+    session.finished = std::move(finished);
+    session.retained.reset();
     return output;
 }
 
-/// Hand over the answer that a cancelled request could not receive.
-std::optional<json> take_retained_answer(ProjectDeploymentSession& session) {
-    if (!session.retained || !session.retained->answer || request_stop_requested())
+/// Answer a call that repeats the last completed deployment, when its answer was never received or
+/// when all its evidence is asked for. Nothing is written. Empty when the call is another one:
+/// then it may deploy.
+std::optional<json> finished_deployment_answer(ProjectDeploymentSession& session,
+                                               const std::string& tool,
+                                               const json& arguments,
+                                               bool full,
+                                               const ProjectView& project,
+                                               const std::string& workspace_namespace,
+                                               LomTransport* transport) {
+    auto& finished = session.finished;
+    if (!finished || !finished->completed || (finished->delivered && !full) ||
+        finished->tool != tool || finished->arguments != arguments)
         return std::nullopt;
-    auto answer = std::move(session.retained->answer);
-    session.retained.reset();
+    const auto kept = [&](const std::string& reason) {
+        return json{{"success", false},
+                    {"connected", transport != nullptr && transport->is_connected()},
+                    {"error",
+                     reason + ". The deployment before this call is complete, its answer is kept "
+                              "and nothing was written. Repeat the call"}};
+    };
+    if (request_stop_requested()) return kept("The request ended");
+    const auto state = formats::canonical_project_state(project);
+    bool same = finished->workspace_namespace == workspace_namespace && state &&
+                *state == finished->project_state;
+    if (same && finished->document_token) {
+        if (transport == nullptr || !transport->ensure_connected())
+            return kept("Ableton transport unavailable");
+        const auto context = managed_bridge_context(*transport);
+        if (!context) return kept("Live did not answer");
+        same = context->document_token == *finished->document_token;
+    }
+    if (!same) {
+        finished->delivered = true;
+        return std::nullopt;
+    }
+    auto answer = json::parse(finished->report);
+    answer["already_finished"] = true;
+    answer["message"] = "This is the answer of the deployment that an earlier identical call "
+                        "completed. This call wrote nothing to Live";
+    finished->delivered = !request_stop_requested();
     return answer;
+}
+
+constexpr const char* DEPLOYMENT_EVIDENCE =
+    "Call project_deployment_evidence with detail \"full\", or with a path for one part. It reads "
+    "the finished deployment from memory and writes nothing to Live";
+
+/// One part of the last finished deployment, labelled as such.
+json deployment_evidence(const ProjectDeploymentSession& session, const json& params) {
+    if (!session.finished)
+        return json{{"success", false},
+                    {"error",
+                     "No project deployment has finished since this server started or opened this "
+                     "workspace. legacy_ableton_history lists the durable record of earlier ones"}};
+    const auto& finished = *session.finished;
+    const auto report = json::parse(finished.report);
+    json output{{"success", true},
+                {"past_attempt", true},
+                {"message",
+                 "Evidence of a deployment that has ended. Live and the project may have changed "
+                 "since"},
+                {"tool", finished.tool},
+                {"arguments", finished.arguments},
+                {"workspace_namespace", finished.workspace_namespace},
+                {"document_token",
+                 finished.document_token ? json(*finished.document_token) : json(nullptr)},
+                {"workflow_id", report.value("workflow_id", json(nullptr))},
+                {"deployment_success", finished.completed}};
+    const auto path = params.value("path", std::string{});
+    const json* part = nullptr;
+    try {
+        part = &report.at(json::json_pointer(path));
+    } catch (const json::exception&) {
+        return error_response("The evidence has no such path; take it from the names in the "
+                              "summary, for example /score/note_deployments");
+    }
+    if (!params.contains("offset") && !params.contains("limit")) {
+        output["evidence"] = *part;
+        return output;
+    }
+    if (!part->is_array()) return error_response("offset and limit need the path of a list");
+    const auto offset =
+        detail::checked_integer_or<std::size_t>(params, "offset", 0, "evidence offset");
+    const auto limit =
+        detail::checked_integer_or<std::size_t>(params, "limit", 32, "evidence limit");
+    const auto begin = std::min(offset, part->size());
+    const auto end = begin + std::min(limit, part->size() - begin);
+    output["total"] = part->size();
+    output["offset"] = begin;
+    output["next_offset"] = end;
+    output["has_more"] = end < part->size();
+    auto& items = output["evidence"] = json::array();
+    for (auto i = begin; i < end; ++i)
+        items.push_back((*part)[i]);
+    return output;
 }
 
 std::optional<ResolvedProject> resolve_stored_project(const StoredProjectDeploymentPlan& stored,
@@ -1538,18 +1659,23 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 output["error"] = "Native evidence retained; durable workflow finalization failed";
             return output;
         });
+    json history_schema{{"type", "object"},
+                        {"additionalProperties", false},
+                        {"required", json::array({"workspace_namespace"})},
+                        {"properties",
+                         {{"workspace_namespace", {{"type", "string"}}},
+                          {"workflow_id", {{"type", "string"}}},
+                          {"after_ordinal", {{"type", "integer"}, {"minimum", 0}}},
+                          {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 32}}}}}};
+    mcp_detail::add_report_detail(history_schema);
     server.register_tool(
         "legacy_ableton_history",
-        "Inspect current namespace workflow fences without issuing dispatch permits",
-        json{{"type", "object"},
-             {"additionalProperties", false},
-             {"required", json::array({"workspace_namespace"})},
-             {"properties",
-              {{"workspace_namespace", {{"type", "string"}}},
-               {"workflow_id", {{"type", "string"}}},
-               {"after_ordinal", {{"type", "integer"}, {"minimum", 0}}},
-               {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 32}}}}}},
-        [legacy_history](const json& p) -> json {
+        "Inspect current namespace workflow fences without issuing dispatch permits. With "
+        "workflow_id it returns the children in pages, otherwise the list of workflows",
+        std::move(history_schema),
+        [legacy_history](const json& supplied) -> json {
+            auto p = supplied;
+            const bool full = mcp_detail::take_report_detail(p);
             for (const auto& [key, value] : p.items()) {
                 static_cast<void>(value);
                 if (key != "workspace_namespace" && key != "workflow_id" &&
@@ -1567,10 +1693,13 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                                        {"intent_fingerprint", w.intent_fingerprint},
                                        {"state", w.state},
                                        {"child_count", w.operation_ids.size()}});
-                return json{{"success", true},
-                            {"workspace_namespace", store->workspace_namespace()},
-                            {"unresolved", store->has_unresolved_legacy_workflow()},
-                            {"workflows", records}};
+                return mcp_detail::present_report(
+                    json{{"success", true},
+                         {"workspace_namespace", store->workspace_namespace()},
+                         {"unresolved", store->has_unresolved_legacy_workflow()},
+                         {"workflows", records}},
+                    full,
+                    "Repeat this read-only call with detail \"full\"");
             }
             const auto found = store->find_legacy_workflow(p.at("workflow_id").get<std::string>());
             if (!found) return error_response("Original workflow is absent");
@@ -1602,7 +1731,8 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                         {"next_ordinal", after + records.size()},
                         {"has_more", after + records.size() < w.children.size()}};
         });
-    server.register_tool(
+    mcp_detail::register_read_report_tool(
+        server,
         "legacy_ableton_reconcile",
         "Query only one original durable workflow child; never prepare, execute, or resume",
         json{{"type", "object"},
@@ -1725,7 +1855,27 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                {"output_routing_bindings", mcp_detail::output_routing_bindings_schema()}}},
              {"required", json::array({"score_id", "timbre_profile_ids", "mix_graph_id"})}};
 
-    server.register_tool(
+    session.deployment->release_workflow = [transport] {
+        if (transport) transport->release_legacy_workflow();
+    };
+    mcp_detail::register_read_report_tool(
+        server,
+        "project_deployment_evidence",
+        "Return the complete evidence of the last finished project deployment, without touching "
+        "Live. Read a large one in parts: path names a part as in the summary, for example "
+        "/score/note_deployments, and offset and limit take entries of a list. A restart of this "
+        "server or another workspace discards it",
+        json{{"type", "object"},
+             {"properties",
+              {{"path",
+                {{"type", "string"}, {"description", "JSON Pointer to a part; default all of it"}}},
+               {"offset", {{"type", "integer"}, {"minimum", 0}}},
+               {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}}}}}},
+        [plans = session.deployment](const json& params) {
+            return deployment_evidence(*plans, params);
+        });
+    mcp_detail::register_read_report_tool(
+        server,
         "project_validate",
         "Validate Score, Timbre, and Mix documents plus exact PartId correspondence",
         schema,
@@ -1743,7 +1893,8 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                         {"diagnostics", mcp_detail::encode_diagnostics(diagnostics)}};
         });
 
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_plan_to_ableton",
         "Validate, snapshot Ableton, and dry-run an exact one-shot project deployment plan",
         schema,
@@ -1751,7 +1902,7 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
          timbres = session.timbre,
          mixes = session.mix,
          plans = session.deployment,
-         transport](const json& params) {
+         transport](const json& params, bool) {
             std::string error;
             auto project = resolve_project(params, scores, timbres, mixes, error);
             if (!project) return error_response(error);
@@ -1804,41 +1955,56 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 plans->plans.erase(retired_id);
             plans->next_plan_id = allocation->next;
             return response;
-        });
+        },
+        "Repeat this call with detail \"full\". It makes another plan and writes nothing to Live");
 
     const auto apply_schema =
         json{{"type", "object"},
              {"properties", {{"plan_id", {{"type", "integer"}, {"minimum", 1}}}}},
              {"required", json::array({"plan_id"})}};
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_apply_ableton_plan",
         "Apply an unconsumed project plan only if project and Ableton snapshots still match. A "
         "large one "
         "takes several calls: repeat the same call while continue_with_same_call is true, and do "
-        "not edit the Set in between",
+        "not edit the Set in between. A large answer is a summary; project_deployment_evidence "
+        "returns all evidence",
         apply_schema,
         [scores = session.score,
          timbres = session.timbre,
          mixes = session.mix,
          plans = session.deployment,
          runtime = session.realization,
-         transport](const json& params) {
+         transport](const json& params, bool full) {
             const auto plan_id =
                 detail::checked_integer<std::uint64_t>(params.at("plan_id"), "deployment plan id");
             const std::string tool = "project_apply_ableton_plan";
             if (auto refusal = retained_deployment_refusal(*plans, transport, tool, params))
                 return *refusal;
-            if (auto answer = take_retained_answer(*plans)) return *answer;
             const auto found = plans->plans.find(plan_id);
             if (found == plans->plans.end()) return error_response("Deployment plan not found");
             const bool continues = plans->retained.has_value();
-            if (!continues && (found->second.consumed || !found->second.plan))
+            std::string error;
+            auto project = resolve_stored_project(found->second, scores, timbres, mixes, error);
+            if (!continues && (found->second.consumed || !found->second.plan)) {
+                if (project)
+                    if (auto answer =
+                            finished_deployment_answer(*plans,
+                                                       tool,
+                                                       params,
+                                                       full,
+                                                       project->view(),
+                                                       runtime->metadata.workspace_namespace,
+                                                       transport))
+                        return *answer;
                 return json{{"success", false},
                             {"connected", transport != nullptr && transport->is_connected()},
                             {"plan_id", plan_id},
                             {"plan_consumed", true},
                             {"error_code", static_cast<int>(ErrorCode::ProjectPlanConsumed)},
                             {"error", "Deployment plan is one-shot and has already been consumed"}};
+            }
             if (transport == nullptr || !transport->ensure_connected())
                 return json{{"success", false},
                             {"connected", false},
@@ -1846,8 +2012,6 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                             {"plan_consumed", continues},
                             {"error", "Ableton transport unavailable"}};
 
-            std::string error;
-            auto project = resolve_stored_project(found->second, scores, timbres, mixes, error);
             found->second.consumed = true;
             auto plan = std::exchange(found->second.plan, std::nullopt);
             if (!project)
@@ -1865,33 +2029,44 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                 std::move(plan),
                 project->view(),
                 *transport,
-                runtime->store,
+                *runtime,
                 [plan_id](json& output, const auto&) {
                     output["plan_id"] = plan_id;
                     output["plan_consumed"] = true;
                 },
                 "Ableton plan apply failed");
-        });
+        },
+        DEPLOYMENT_EVIDENCE);
 
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_compile_to_ableton",
         "Plan and immediately apply a guarded correspondent project deployment. A large one "
         "takes several calls: repeat the same call while continue_with_same_call is true, and do "
-        "not edit the Set in between",
+        "not edit the Set in between. A large answer is a summary; project_deployment_evidence "
+        "returns all evidence",
         schema,
         [scores = session.score,
          timbres = session.timbre,
          mixes = session.mix,
          plans = session.deployment,
          runtime = session.realization,
-         transport](const json& params) {
+         transport](const json& params, bool full) {
             const std::string tool = "project_compile_to_ableton";
             if (auto refusal = retained_deployment_refusal(*plans, transport, tool, params))
                 return *refusal;
-            if (auto answer = take_retained_answer(*plans)) return *answer;
             std::string error;
             auto project = resolve_project(params, scores, timbres, mixes, error);
             if (!project) return error_response(error);
+            if (!plans->retained)
+                if (auto answer = finished_deployment_answer(*plans,
+                                                             tool,
+                                                             params,
+                                                             full,
+                                                             project->view(),
+                                                             runtime->metadata.workspace_namespace,
+                                                             transport))
+                    return *answer;
 
             const auto describe = [](json& output, const auto& plan) {
                 output["plan"] = {
@@ -1913,7 +2088,7 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                                       std::nullopt,
                                       project->view(),
                                       *transport,
-                                      runtime->store,
+                                      *runtime,
                                       describe,
                                       failure);
 
@@ -1956,10 +2131,11 @@ void register_project_tools(McpServer& server, const McpSession& session, LomTra
                                   std::move(*plan),
                                   project->view(),
                                   *transport,
-                                  runtime->store,
+                                  *runtime,
                                   describe,
                                   failure);
-        });
+        },
+        DEPLOYMENT_EVIDENCE);
 }
 
 } // namespace sunny::infrastructure

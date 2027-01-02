@@ -3,6 +3,7 @@
  * Aggregate phase execution and reply admission: realization_coordinator.
  */
 #include "realization_state.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1922,7 +1923,8 @@ void register_project_realization_tools(McpServer& server,
                                         const McpSession& session,
                                         LomTransport* transport) {
     auto domain = server.registration_scope(McpDocumentDomain::None);
-    server.register_tool(
+    mcp_detail::register_read_report_tool(
+        server,
         "ordinary_clip_history",
         "Inspect durable ordinary Clip attempts; restored records provide query authority only, "
         "without restoring undo stacks",
@@ -1955,7 +1957,8 @@ void register_project_realization_tools(McpServer& server,
                 return workflow_failure(failure);
             }
         });
-    server.register_tool(
+    mcp_detail::register_read_report_tool(
+        server,
         "ordinary_clip_reconcile",
         "Query the original fenced ordinary Clip operation without retrying preparation or any "
         "native setter",
@@ -2000,8 +2003,28 @@ void register_project_realization_tools(McpServer& server,
                                                               json schema,
                                                               McpToolHandler handler) {
         native_tools->emplace(name, handler);
-        server.register_tool(
-            std::move(name), std::move(description), std::move(schema), std::move(handler));
+        // A later call must be given a plan, a preview or a route identifier exactly as it is.
+        if (name.starts_with("project_realization_plan") ||
+            name.starts_with("project_realization_preview") ||
+            name == "project_realization_inspect_routing") {
+            server.register_tool(
+                std::move(name), std::move(description), std::move(schema), std::move(handler));
+            return;
+        }
+        if (name == "project_realization_inspect" || name == "project_realization_reconcile") {
+            mcp_detail::register_read_report_tool(
+                server, name, description, std::move(schema), std::move(handler));
+            return;
+        }
+        mcp_detail::register_report_tool(
+            server,
+            name,
+            description,
+            std::move(schema),
+            [handler = std::move(handler)](const json& arguments, bool) {
+                return handler(arguments);
+            },
+            mcp_detail::REALIZATION_EVIDENCE);
     };
     auto inspection_schema = revision_schema();
     inspection_schema["additionalProperties"] = false;

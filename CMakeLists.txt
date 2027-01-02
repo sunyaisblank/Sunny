@@ -306,6 +306,7 @@ target_sources(
         src/infrastructure/mcp/workspace_state.cpp
         src/infrastructure/mcp/workspace_tools.cpp
         src/infrastructure/mcp/evidence_encoding.cpp
+        src/infrastructure/mcp/report_summary.cpp
         src/infrastructure/mcp/score_tools.cpp
         src/infrastructure/mcp/score_notation_tools.cpp
         src/infrastructure/mcp/server.cpp

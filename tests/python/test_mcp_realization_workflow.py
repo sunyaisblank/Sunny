@@ -35,6 +35,25 @@ from test_live_end_to_end import (
 )
 
 
+class EvidenceClient(_McpClient):
+    """Ask for complete receipts, which these tests examine; the default answer is a summary."""
+
+    _reports: frozenset[str] | None = None
+
+    def call(self, tool, **arguments):
+        """Call one MCP tool with all its evidence unless the test chooses otherwise."""
+        if self._reports is None:
+            self._reports = frozenset(
+                entry["name"]
+                for entry in self._rpc("tools/list", {})["result"]["tools"]
+                if entry["name"].startswith("project_realization_")
+                and "detail" in entry["inputSchema"].get("properties", {})
+            )
+        if tool in self._reports:
+            arguments.setdefault("detail", "full")
+        return super().call(tool, **arguments)
+
+
 class NativeWorkflow:
     """Keep one real bridge while restarting the durable product process."""
 
@@ -168,7 +187,7 @@ class NativeWorkflow:
     @contextmanager
     def process(self):
         """Restart the actual stdio application against the same workspace and bridge."""
-        client = _McpClient(
+        client = EvidenceClient(
             None if self.command else _sunny_mcp_binary(),
             self.surface._server.bound_port,
             host=self.client_host,

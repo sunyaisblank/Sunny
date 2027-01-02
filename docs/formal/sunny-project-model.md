@@ -252,7 +252,12 @@ reported state.
 An MCP attempt made while its transport is unavailable does not enter the C++ apply operation and
 therefore leaves the plan unconsumed. `project_compile_to_ableton` is an
 immediate plan/apply convenience and therefore remains repeatable only in the operational sense:
-calling it again constructs a new creation plan. `score_create` returns allocated `part_ids`, so
+calling it again constructs a new creation plan. The exceptions write nothing: a call whose completed
+answer could not be delivered, and a repeat with `detail: "full"`, return the finished deployment
+while its namespace, Live document and project state are unchanged. The compared project state leaves
+out the revision counter of the Score and its reserved identities, which undo does not restore and
+no deployment reads. `detail` selects the presentation (`mcp/report_summary`) of the same evidence and
+is never part of the identity of a call. `score_create` returns allocated `part_ids`, so
 clients need not guess process-global identifiers.
 
 ## 6. Ableton/Max external contract

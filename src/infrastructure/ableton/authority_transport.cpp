@@ -37,9 +37,66 @@ std::optional<std::uint32_t> count(const LomResponse& r) {
         return std::nullopt;
     return v.get<std::uint32_t>();
 }
-/// Bound of the replies that a pausable workflow keeps, as JSON text. A deployment of 40 Parts
-/// with 20,000 notes needs a third of it.
+/// Bound of the replies that a pausable workflow keeps, as JSON text.
 constexpr std::size_t MAX_RETAINED_REPLY_BYTES = 64U * 1024U * 1024U;
+/// MAX_BYTES, MIN_JOURNAL_BYTES, the smallest result reserve and the reserve for a new device of
+/// remote_script/Sunny/legacy.py.
+constexpr std::size_t LIVE_RETAINED_BYTES = 64U * 1024U * 1024U;
+constexpr std::size_t LIVE_JOURNAL_RESERVE = 8192;
+constexpr std::size_t LIVE_RESULT_RESERVE = 16384;
+constexpr std::size_t LIVE_DEVICE_RESERVE = 4U * 1024U * 1024U;
+/// Identities and fixed fields around one command: its request, journal or receipt.
+constexpr std::size_t COMMAND_FRAME_BYTES = 2048;
+std::string mebibytes(std::size_t bytes) {
+    const auto tenths = (bytes * 10 + 1024 * 1024 - 1) / (1024 * 1024);
+    return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " MiB";
+}
+/// Why the bytes of this workflow cannot pass the bridge or be retained, found before its first
+/// write. Live retains an operation until it restarts; what earlier ones hold is not known here.
+std::optional<std::string> byte_capacity_refusal(const LegacyWorkflowRecipe& recipe) {
+    const auto refusal = [](const std::string& what) {
+        return what + ". Nothing was written. Deploy fewer notes at once: split the Part with the "
+                      "most notes, or the project";
+    };
+    std::size_t replies = 0, live = 0, live_peak = 0;
+    for (std::size_t index = 0; index < recipe.commands.size(); ++index) {
+        const auto& command = recipe.commands.at(index).at("command");
+        const auto size = legacy_command_size(command);
+        const auto step = "Step " + std::to_string(index + 1);
+        const auto frame = std::max(size.command, size.readback()) + COMMAND_FRAME_BYTES;
+        if (frame > SUNNY_BRIDGE_MAX_WIRE_PAYLOAD)
+            return refusal(step + " needs a message of " + mebibytes(frame) +
+                           ", and the bridge carries at most " +
+                           mebibytes(SUNNY_BRIDGE_MAX_WIRE_PAYLOAD));
+        // Canonical bytes are longer than JSON, by less than eight times.
+        if (frame > managed_detail::maximum_digest_bytes / 8) {
+            const auto canonical = managed_detail::canonical_managed_bytes(command);
+            if (!canonical ||
+                canonical->size() + COMMAND_FRAME_BYTES > managed_detail::maximum_digest_bytes)
+                return refusal(step + " has " + std::to_string(size.notes) +
+                               " notes, more than the identity of one operation can cover (" +
+                               mebibytes(managed_detail::maximum_digest_bytes) + ")");
+        }
+        // A receipt holds the command and its result, which the reply repeats; the notes are
+        // read once after they are written and once at the end.
+        replies += size.command + 2 * size.result + COMMAND_FRAME_BYTES + 2 * size.readback();
+        live_peak =
+            std::max(live_peak,
+                     live + size.command + LIVE_JOURNAL_RESERVE +
+                         std::max(LIVE_RESULT_RESERVE, 2 * size.command) + 2 * size.command +
+                         (command.at("name") == "insert_device" ? LIVE_DEVICE_RESERVE : 0));
+        live += size.command + size.readback(); // the request, and the notes of the Clip
+    }
+    if (recipe.kind != "project_deployment") return std::nullopt;
+    if (live_peak > LIVE_RETAINED_BYTES)
+        return refusal("Live would have to retain " + mebibytes(live_peak) +
+                       " for this deployment, and retains at most " +
+                       mebibytes(LIVE_RETAINED_BYTES));
+    if (replies > MAX_RETAINED_REPLY_BYTES)
+        return refusal("The answers of Live to this deployment need up to " + mebibytes(replies) +
+                       ", and at most " + mebibytes(MAX_RETAINED_REPLY_BYTES) + " are retained");
+    return std::nullopt;
+}
 struct Answered {
     std::string request; // digest
     LomResponse response;
@@ -277,6 +334,7 @@ AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflowRecipe& reci
             throw std::runtime_error(
                 "Saved durable current workspace or native history is unavailable");
         if (const auto refusal = store->native_write_refusal()) throw std::runtime_error(*refusal);
+        if (const auto refusal = byte_capacity_refusal(recipe)) throw std::runtime_error(*refusal);
         auto reply = payload(impl_->physical.send(LomProtocol::call_method(
             LomPaths::song(), "sunny_legacy_scope", {recipe.authority.scope})));
         const auto left = reply ? Impl::take_operations_left(*reply) : std::nullopt;

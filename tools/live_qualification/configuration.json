@@ -4,7 +4,7 @@
   "expected_release_manifest_sha256": null,
   "expected_commit": null,
   "expected_bridge_source_sha256": "REPLACE_WITH_EXPORTED_RELEASE_SOURCE_SHA256",
-  "expected_mcp_tool_count": 199,
+  "expected_mcp_tool_count": 200,
   "bridge_host": "REPLACE_WITH_APPROVED_FORWARD_OR_PROXY_HOST",
   "bridge_port": 9001,
   "diagnostic_host": "REPLACE_WITH_SEPARATELY_APPROVED_DIAGNOSTIC_FORWARD_HOST",

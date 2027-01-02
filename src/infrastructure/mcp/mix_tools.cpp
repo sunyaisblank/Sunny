@@ -9,6 +9,7 @@
  */
 
 #include "evidence_encoding.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1825,7 +1826,8 @@ void register_mix_tools(McpServer& server, std::shared_ptr<MixSession> session) 
     // =========================================================================
     // validate_mix
     // =========================================================================
-    server.register_tool(
+    mcp_detail::register_read_report_tool(
+        server,
         "validate_mix",
         "Run all validation rules on the mix graph",
         {{"type", "object"},

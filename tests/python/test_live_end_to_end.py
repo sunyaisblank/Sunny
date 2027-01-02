@@ -312,9 +312,9 @@ def test_score_compiles_to_exact_live_notes_with_a_tie_and_a_triplet(bridge):
         "timbre_profile_ids": profile_ids,
         "mix_graph_id": mix["graph_id"],
     }
-    plan = client.call("project_plan_to_ableton", **project)
+    plan = client.call("project_plan_to_ableton", **project, detail="full")
     assert plan.get("success") is True, plan
-    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"])
+    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"], detail="full")
     assert applied.get("success") is True, applied
     assert applied["deployment"]["status"] == "completed"
 
@@ -417,15 +417,15 @@ def test_project_plan_applies_score_timbre_and_mix_with_a_completed_journal(brid
             "aux_returns": [],
         },
     }
-    validation = client.call("project_validate", **project)
+    validation = client.call("project_validate", **project, detail="full")
     assert validation["valid"] is True, validation
 
-    plan = client.call("project_plan_to_ableton", **project)
+    plan = client.call("project_plan_to_ableton", **project, detail="full")
     assert plan.get("success") is True, plan
     assert [track.name for track in live.song.tracks] == ["User Track"]
 
     existing.set_meters(0.8)
-    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"])
+    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"], detail="full")
     assert applied.get("success") is True, applied
     deployment = applied["deployment"]
     assert deployment["status"] == "completed"
@@ -526,14 +526,14 @@ def test_project_plan_applies_against_live_11_with_unobserved_take_lanes(bridge)
         "mix_graph_id": mix["graph_id"],
     }
 
-    plan = client.call("project_plan_to_ableton", **project)
+    plan = client.call("project_plan_to_ableton", **project, detail="full")
     assert plan.get("success") is True, plan
     snapshot_tracks = plan["target_snapshot"]["song"]["tracks"]
     assert snapshot_tracks[0]["take_lane_count"] is None
     assert snapshot_tracks[0]["clips"][0]["is_take_lane_clip"] is None
     assert snapshot_tracks[0]["clips"][0]["is_session_clip"] is True
 
-    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"])
+    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"], detail="full")
     assert applied.get("success") is True, applied
     assert applied["deployment"]["status"] == "completed"
     assert {entry["outcome"] for entry in applied["deployment"]["mutation_journal"]} == {
@@ -610,7 +610,7 @@ def test_project_apply_declines_on_an_unreviewed_live_version(bridge):
         mix_graph_id=mix["graph_id"],
     )
     assert plan.get("success") is True, plan
-    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"])
+    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"], detail="full")
     assert applied.get("success") is not True, applied
     assert "reviewed for native writes up to Live 12.4.x" in json.dumps(applied), applied
     assert [track.name for track in live.song.tracks] == ["User Track"]

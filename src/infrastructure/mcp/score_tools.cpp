@@ -10,6 +10,7 @@
  */
 
 #include "evidence_encoding.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -1568,10 +1569,13 @@ void register_score_tools(McpServer& server, std::shared_ptr<ScoreSession> sessi
                     {"parts", session->scores[id].parts.size()}};
         });
 
-    server.register_tool(
+    mcp_detail::register_read_report_tool(
+        server,
         "score_validate",
         "Run all validation rules on the score",
-        {{"score_id", "integer"}},
+        {{"type", "object"},
+         {"properties", {{"score_id", {{"type", "integer"}}}}},
+         {"required", json::array({"score_id"})}},
         [session](const json& params) -> json {
             json err;
             auto* score = lookup_score(session, params, err);

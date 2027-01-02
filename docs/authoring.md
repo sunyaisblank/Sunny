@@ -110,7 +110,7 @@ native workflow.
 Documents reach Live only as a project: a Score, one Timbre profile for each of its parts, and a
 Mix graph. `project_plan_to_ableton` records a snapshot of the Live Set and the exact list of
 changes without musical mutation. `project_apply_ableton_plan` applies that plan once, refuses if
-the observed Set properties have changed in the meantime, and returns a journal of every change it attempted,
+the observed Set properties have changed in the meantime, and keeps a journal of every change it attempted,
 including after a partial failure. When Live has no room left for another plan's record of the Set,
 it lets go of the oldest plans that were not applied; applying one of those is refused, and the
 project can be planned again. `project_compile_to_ableton` does both in one call. Both place
@@ -120,7 +120,8 @@ Live cannot represent, such as a fader above +6 dB, are refused before anything 
 
 A large project takes [several calls](operations.md#project-deployments-that-take-several-calls):
 repeat the same call while the answer has `continue_with_same_call: true`, and do not edit the Set
-in between.
+in between. A [large answer is a summary](operations.md#large-answers) that still counts every
+failure, warning, residual and unverified item; read the rest with `project_deployment_evidence`.
 
 ## Managed notes and project plans
 

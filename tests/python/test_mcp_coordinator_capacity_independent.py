@@ -7,7 +7,13 @@ import json
 from ledger_records import read_ledger
 from test_mcp_native_device_workflow import _source
 from test_mcp_native_device_workflow import device_workflow as device_workflow
-from test_mcp_realization_workflow import _author, _literal_notes, _ok, _revision
+from test_mcp_realization_workflow import (
+    _author,
+    _literal_notes,
+    _ok,
+    _revision,
+)
+from test_mcp_realization_workflow import native_workflow as native_workflow
 
 
 def test_large_retained_descriptor_does_not_consume_compact_final_device_budget(request):
@@ -67,3 +73,55 @@ def test_large_retained_descriptor_does_not_consume_compact_final_device_budget(
             (1, 60, 0.0, 1.0, 80.0),
             (2, 67, 2.0, 0.5, 72.0),
         ]
+
+
+def test_the_default_answer_for_many_parts_is_small_and_names_every_attempt(native_workflow):
+    """Each attempt stays reachable, and its complete receipt needs no second write."""
+    workflow = native_workflow
+    with workflow.process() as client:
+        _author(client, workflow)
+        for number in range(2, 25):
+            part = client.call(
+                "score_add_part", score_id=1, name=f"Part {number}", instrument_type=47
+            )["part_id"]
+            _ok(
+                client,
+                "score_insert_note",
+                score_id=1,
+                part_id=part,
+                bar=1,
+                offset={"n": 0, "d": 1},
+                pitch={"letter": "C", "accidental": 0, "octave": 4},
+                duration={"n": 1, "d": 4},
+                velocity=80,
+            )
+        _ok(client, "workspace_save", path=workflow.server_workspace)
+        plan = _ok(
+            client,
+            "project_realization_plan",
+            score_id=1,
+            expected_project_revision=_revision(client),
+            parts=[{"part_id": part} for part in range(1, 25)],
+            routing=[],
+        )["plan"]
+        response = client._rpc(
+            "tools/call",
+            {
+                "name": "project_realization_apply",
+                "arguments": {"plan": plan, "explicit_plan_approval": True},
+            },
+        )
+        assert len(json.dumps(response, ensure_ascii=False, separators=(",", ":"))) < 30_000
+        applied = response["result"]["structuredContent"]
+        assert applied["success"] is True and applied["detail"] == "summary"
+        assert applied["selected_contract_completed"] is True
+        assert applied["final_native_observations"]["total"] == 24
+        calls = list(workflow.managed_calls)
+        attempts = read_ledger(workflow.history_ledger())["attempts"]
+        assert len(attempts) == len(set(applied["phase_attempt_ids"])) == 24
+        for attempt in applied["phase_attempt_ids"]:
+            full = _ok(client, "project_realization_inspect", attempt_id=attempt, detail="full")
+            assert full["receipt"]["outcome"] == "acknowledged"
+        assert {"sunny_managed_create_clip", "sunny_managed_update_notes"}.isdisjoint(
+            workflow.managed_calls[len(calls) :]
+        )

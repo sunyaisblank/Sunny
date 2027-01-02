@@ -208,6 +208,21 @@ observe(LegacyOperationReceipt r, const LomResponse& response, LegacyOperationSt
     return r;
 }
 } // namespace
+LegacyCommandSize legacy_command_size(const json& command) {
+    LegacyCommandSize size;
+    size.command = command.dump().size();
+    const auto& name = command.at("name").get_ref<const std::string&>();
+    if (name == "add_new_notes") {
+        size.notes = command.at("args").at(0).at("notes").size();
+        size.result = 1024 + size.notes * 11; // the identity of each note
+    } else if (name.starts_with("create_") || name == "insert_device" ||
+               name.find("cue") != std::string::npos) {
+        size.result = 1024 + 16384; // everything that it made is listed, up to 16 KiB
+    } else {
+        size.result = 1024 + 2 * size.command; // the requested and the observed value
+    }
+    return size;
+}
 json legacy_command(const LomRequest& r) {
     auto v = json::parse(LomProtocol::serialize_request(r));
     v.erase("bridge_protocol_version");

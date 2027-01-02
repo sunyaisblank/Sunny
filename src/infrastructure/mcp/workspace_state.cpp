@@ -247,6 +247,15 @@ WorkspaceResult<std::filesystem::path> acquire_workspace_writer(const McpSession
     }
 }
 
+void ProjectDeploymentSession::leave_workspace() noexcept {
+    try {
+        if (retained && release_workflow) release_workflow();
+    } catch (...) { // Live keeps its copy until it restarts
+    }
+    retained.reset();
+    finished.reset();
+}
+
 std::string new_workspace_namespace() {
     std::random_device entropy;
     constexpr char hexadecimal[] = "0123456789abcdef";
@@ -1055,6 +1064,7 @@ void guard_native_namespace_transition(const McpSession& session, const Workspac
 void publish(const McpSession& session, WorkspaceState& state) noexcept {
     const bool same_native_namespace = session.realization->metadata.workspace_namespace ==
                                        state.native_realization.workspace_namespace;
+    if (!same_native_namespace) session.deployment->leave_workspace(); // while its store is open
     session.realization->metadata.workspace_namespace.swap(
         state.native_realization.workspace_namespace);
     session.realization->metadata.history_base_directory.swap(

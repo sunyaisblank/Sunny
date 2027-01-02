@@ -1873,32 +1873,6 @@ evaluate_postcondition_intent(AbletonProjectPostconditionEvidence result,
     return result;
 }
 
-Result<json> canonical_project_state(const ProjectView& project) {
-    auto score = score_from_json(score_to_json(project.score));
-    auto mix = mix_from_json(mix_to_json(project.mix));
-    if (!score) return std::unexpected(score.error());
-    if (!mix) return std::unexpected(mix.error());
-
-    std::vector<const TimbreProfile*> profiles(project.timbre_profiles.begin(),
-                                               project.timbre_profiles.end());
-    std::sort(profiles.begin(), profiles.end(), [](const auto* lhs, const auto* rhs) {
-        if (lhs == nullptr || rhs == nullptr) return lhs == nullptr && rhs != nullptr;
-        if (lhs->part_id != rhs->part_id) return lhs->part_id < rhs->part_id;
-        return lhs->id < rhs->id;
-    });
-
-    json timbre = json::array();
-    for (const auto* profile : profiles) {
-        if (profile == nullptr) return std::unexpected(ErrorCode::ProjectMissingComponent);
-        auto normalized = timbre_from_json(timbre_to_json(*profile));
-        if (!normalized) return std::unexpected(normalized.error());
-        timbre.push_back(timbre_to_json(*normalized));
-    }
-    return json{{"score", score_to_json(*score)},
-                {"timbre", std::move(timbre)},
-                {"mix", mix_to_json(*mix)}};
-}
-
 json canonical_output_routing_binding_state(const AbletonOutputRoutingBindings& bindings) {
     const auto encode_binding = [](std::uint64_t id, const AbletonOutputRouteBinding& binding) {
         return json{{"id", id},
@@ -2008,6 +1982,34 @@ bool first_scene_is_in_use(const AbletonTargetSnapshot& target, const std::strin
 }
 
 } // namespace
+
+Result<json> canonical_project_state(const ProjectView& project) {
+    auto score = score_from_json(score_to_json(project.score));
+    auto mix = mix_from_json(mix_to_json(project.mix));
+    if (!score) return std::unexpected(score.error());
+    if (!mix) return std::unexpected(mix.error());
+
+    std::vector<const TimbreProfile*> profiles(project.timbre_profiles.begin(),
+                                               project.timbre_profiles.end());
+    std::sort(profiles.begin(), profiles.end(), [](const auto* lhs, const auto* rhs) {
+        if (lhs == nullptr || rhs == nullptr) return lhs == nullptr && rhs != nullptr;
+        if (lhs->part_id != rhs->part_id) return lhs->part_id < rhs->part_id;
+        return lhs->id < rhs->id;
+    });
+
+    json timbre = json::array();
+    for (const auto* profile : profiles) {
+        if (profile == nullptr) return std::unexpected(ErrorCode::ProjectMissingComponent);
+        auto normalized = timbre_from_json(timbre_to_json(*profile));
+        if (!normalized) return std::unexpected(normalized.error());
+        timbre.push_back(timbre_to_json(*normalized));
+    }
+    auto music = score_to_json(*score);
+    music.erase("version");
+    music.erase("identity_reservations");
+    return json{
+        {"score", std::move(music)}, {"timbre", std::move(timbre)}, {"mix", mix_to_json(*mix)}};
+}
 
 bool AbletonProjectDeploymentAttempt::target_may_be_partially_modified() const {
     return std::any_of(mutation_journal.begin(), mutation_journal.end(), [](const auto& mutation) {
@@ -2131,6 +2133,9 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
                            {"routing", plan.output_routing_binding_state}});
         if (!digest) {
             attempt.error = ErrorCode::ProtocolError;
+            attempt.refusal = "The project is too large to identify its deployment, which covers "
+                              "at most 16 MiB of it. Nothing was written. Deploy fewer notes at "
+                              "once: split the project";
             return attempt;
         }
         recipe.intent_fingerprint = *digest;

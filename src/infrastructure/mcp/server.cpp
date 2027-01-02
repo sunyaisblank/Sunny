@@ -440,7 +440,7 @@ bool validate_schema_value(nlohmann::json& value,
 
     if (schema.contains("enum") && schema["enum"].is_array() &&
         std::ranges::find(schema["enum"], value) == schema["enum"].end()) {
-        error = path + " must be one of the advertised enum values";
+        error = path + " must be one of the advertised enum values " + schema["enum"].dump();
         return false;
     }
 

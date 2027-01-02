@@ -356,6 +356,7 @@ def apply(client, selected, config):
         allow_unsampled_selected_state_overwrite=True,
         explicit_mute_retirement=True,
         explicit_set_wide_approval=True,
+        detail="full",
     )
     if (
         result.get("selected_contract_completed") is not True
@@ -982,7 +983,7 @@ def main():
         if args.action == "reconcile":
             if not args.attempt:
                 raise ValueError("Select the original retained attempt token explicitly")
-            ok(client, "project_realization_reconcile", attempt_id=args.attempt)
+            ok(client, "project_realization_reconcile", attempt_id=args.attempt, detail="full")
             return
         if args.action == "author":
             if state_path.exists() or Path(config["host_workspace"]).exists():
@@ -1092,7 +1093,9 @@ def main():
                 recover(client, state, config)
             else:
                 for token in state["phase_attempt_ids"]:
-                    result = ok(client, "project_realization_inspect", attempt_id=token)
+                    result = ok(
+                        client, "project_realization_inspect", attempt_id=token, detail="full"
+                    )
                     record(log, "historical_attempt_readonly", token=token, evidence=result)
                 diagnostic(
                     config,

@@ -1180,10 +1180,35 @@ struct RealizationStore::Impl {
                  std::to_string(REALIZATION_STORE_MAX_ATTEMPTS) + " operations and this needs " +
                  std::to_string(operations) + " more. " + capacity_advice);
     }
-    void require_capacity(const Candidate& candidate, std::size_t frames = 0) const {
+    /// What the children of a workflow will add to its record.
+    struct Growth {
+        std::size_t text = 0;    // as stored, where equal content is stored once
+        std::uint64_t bytes = 0; // expanded
+        std::uint64_t values = 0;
+    };
+    /// Found before the record is encoded: a fence and its evidence each repeat the command.
+    [[nodiscard]] static Growth admitted_growth(const LegacyWorkflowRecipe& recipe) {
+        Growth growth;
+        std::uint64_t commands = 0;
+        for (const auto& entry : recipe.commands) {
+            const auto size = legacy_command_size(entry.at("command"));
+            commands += size.command;
+            growth.text += 2 * receipt_frame_bytes + size.result;
+            growth.bytes += 2 * (receipt_frame_bytes + size.command) + size.result;
+            // Commands and results have less than one value per five bytes.
+            growth.values += 256 + (2 * size.command + size.result) / 5;
+        }
+        if (commands + growth.bytes > ledger_content::MAXIMUM_RECORD_BYTES)
+            deny("This deployment is too large for one record of the native history, which holds "
+                 "at most " +
+                 std::to_string(ledger_content::MAXIMUM_RECORD_BYTES >> 20) +
+                 " MiB when expanded. Nothing was written. Deploy fewer notes at once");
+        return growth;
+    }
+    void require_capacity(const Candidate& candidate, const Growth& growth) const {
         const auto size =
             document_text(ns, content, candidate.content.added(), candidate.history).size();
-        const auto reserve = realization_store_evidence_reserve() + frames * receipt_frame_bytes;
+        const auto reserve = realization_store_evidence_reserve() + growth.text;
         // Expanded, evidence repeats its request twice, and its binding the result. A JSON value
         // takes at least two bytes with its separator.
         constexpr std::uint64_t expanded = 4ULL * SUNNY_BRIDGE_MAX_WIRE_PAYLOAD;
@@ -1200,8 +1225,8 @@ struct RealizationStore::Impl {
                  mebibytes(size) + " of at most " + mebibytes(REALIZATION_STORE_MAX_BYTES) +
                  ", and " + mebibytes(reserve) +
                  " must stay free for the result of this operation. " + capacity_advice);
-        if (extent.bytes + expanded > ledger_content::MAXIMUM_TOTAL_BYTES ||
-            extent.values + expanded / 2 > ledger_content::MAXIMUM_TOTAL_VALUES)
+        if (extent.bytes + growth.bytes + expanded > ledger_content::MAXIMUM_TOTAL_BYTES ||
+            extent.values + growth.values + expanded / 2 > ledger_content::MAXIMUM_TOTAL_VALUES)
             deny("Native history is full, so this operation was not sent to Live. Its records "
                  "hold " +
                  mebibytes(extent.bytes) + " and " + std::to_string(extent.values) +
@@ -1523,7 +1548,7 @@ RealizationStore::fence(const RealizationAttemptIntent& intent,
                            pack_attempt(candidate.content,
                                         fenced_attempt_json(
                                             intent, impl_->history.attempts.summaries.size() + 1)));
-        impl_->require_capacity(candidate);
+        impl_->require_capacity(candidate, {});
         // Prepare the one-shot value before any file publication; allocation can fail here.
         RealizationDispatchPermit permit(intent.prepared);
         const auto written = impl_->write(std::move(candidate), fault);
@@ -1626,7 +1651,7 @@ RealizationStore::fence_ordinary(const OrdinaryClipReceipt& prepared,
             pack_ordinary(
                 candidate.content,
                 fenced_ordinary_json(prepared, impl_->history.ordinary.summaries.size() + 1)));
-        impl_->require_capacity(candidate);
+        impl_->require_capacity(candidate, {});
         OrdinaryDispatchPermit permit(prepared);
         const auto written = impl_->write(std::move(candidate), fault);
         if (!written) return std::unexpected(written.error());
@@ -1696,11 +1721,11 @@ RealizationStore::fence_legacy_workflow(const std::string& id,
                  std::to_string(REALIZATION_STORE_MAX_ATTEMPTS) +
                  " workflows, the most it admits. " + capacity_advice);
         impl_->require_capacity(recipe.commands.size());
+        const auto growth = Impl::admitted_growth(recipe);
         auto candidate = impl_->candidate();
         impl_->put_new_workflow(candidate,
                                 pack_workflow(candidate.content, fenced_workflow_json(id, recipe)));
-        // Every child still to come adds a fence and its evidence.
-        impl_->require_capacity(candidate, 2 * recipe.commands.size());
+        impl_->require_capacity(candidate, growth);
         const auto written = impl_->write(std::move(candidate), fault);
         if (!written) return std::unexpected(written.error());
         impl_->open_workflow = impl_->load_workflow(id);
@@ -1726,7 +1751,7 @@ RealizationStore::fence_legacy_child(const std::string& id,
         if (preceding) static_cast<void>(impl_->add_evidence(candidate, *held, edit, *preceding));
         Impl::add_child(candidate, *held, r);
         Impl::put_workflow(candidate, *held);
-        impl_->require_capacity(candidate);
+        impl_->require_capacity(candidate, {});
         LegacyDispatchPermit permit(r);
         const auto written = impl_->write(std::move(candidate), fault);
         if (!written) return std::unexpected(written.error());

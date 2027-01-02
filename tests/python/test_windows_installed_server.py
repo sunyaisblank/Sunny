@@ -19,8 +19,14 @@ from pathlib import Path
 
 import pytest
 from native_package import Operators, make_package
-from test_live_end_to_end import _McpClient
-from test_mcp_realization_workflow import NativeWorkflow, _author, _literal_notes, _ok, _realize
+from test_mcp_realization_workflow import (
+    EvidenceClient,
+    NativeWorkflow,
+    _author,
+    _literal_notes,
+    _ok,
+    _realize,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Native Windows installation")
 
@@ -50,7 +56,7 @@ def installed(tmp_path, monkeypatch):
 @contextmanager
 def server(operators: Operators):
     """Run the MCP entry over real pipes and pin native authority with the doctor tool."""
-    client = _McpClient(None, 0, host=None, command=operators.entry())
+    client = EvidenceClient(None, 0, host=None, command=operators.entry())
     try:
         deadline = time.monotonic() + 10.0
         while not (readiness := client.call("doctor_ableton")).get("read_only_ready"):

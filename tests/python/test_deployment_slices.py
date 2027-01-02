@@ -40,6 +40,7 @@ class Project:
             parts=[{"name": name, "instrument_type": 47} for name in self.names],
         )
         self.score_id = score["score_id"]
+        self.part_ids = score["part_ids"]
         self.notes: dict[str, list[tuple[int, float, float]]] = {}
         profiles = []
         for index, (part_id, name) in enumerate(zip(score["part_ids"], self.names)):
@@ -193,7 +194,7 @@ def test_a_cancelled_deployment_pauses_and_the_same_call_completes_it(
         assert all(
             child["evidence"][-1]["outcome"] == "acknowledged" for child in workflow["children"]
         )
-    done = client.call(COMPILE, **project.arguments)
+    done = client.call(COMPILE, **project.arguments, detail="full")
     assert done["success"] is True, done.get("error")
     assert done["deployment"]["status"] == "completed"
     project.check(live.song.tracks)
@@ -413,6 +414,10 @@ def test_forty_parts_over_several_calls_reach_live_note_by_note(slices, tmp_path
         assert answer["completed_steps"] == len(steps.operations)
     assert answer["success"] is True, answer.get("message")
     assert calls >= 4
+    assert answer["detail"] == "summary"
+    assert answer["part_tracks"] == [
+        {"part_id": part, "track_index": index} for index, part in enumerate(project.part_ids)
+    ]
     project.check(live.song.tracks)
     workflow = only_workflow(tmp_path)
     assert workflow["state"] == "completed"
@@ -477,3 +482,316 @@ def test_forty_parts_with_a_killed_server_between_two_calls(slices, tmp_path):
 def client_port(steps: Steps) -> int:
     """Return the port on which the Remote Script listens."""
     return steps.authority.owner._surface._server.bound_port
+
+
+def insert_note(client, project) -> dict:
+    """Add a note, and so an Event identity that an undo keeps reserved."""
+    return client.call(
+        "score_insert_note",
+        score_id=project.score_id,
+        part_id=project.part_ids[3],
+        bar=1,
+        offset={"n": 0, "d": 1},
+        pitch={"letter": "C", "accidental": 0, "octave": 6},
+        duration={"n": 1, "d": 16},
+    )
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_an_undone_score_edit_lets_the_deployment_continue(slices, bound):
+    """Undo restores the music, not the revision counter or the identities in use."""
+    live, client, steps = slices
+    project = Project(client, parts=4, bars=1)
+    if bound:
+        owner = client.call("bind_project", **project.arguments)
+        assert owner.get("success") is True or owner.get("ok") is True, owner
+    steps.slice(project, count=10)
+    edited = insert_note(client, project)
+    assert edited.get("ok") is True, edited
+    waiting = client.call(COMPILE, **project.arguments)
+    assert waiting["state"] == "in_progress" and "project was changed" in waiting["message"]
+    assert len(steps.operations) == 10
+    undone = client.call("score_undo", score_id=project.score_id)
+    assert undone.get("ok") is True, undone
+    done = client.call(COMPILE, **project.arguments)
+    assert done["success"] is True, done.get("message")
+    project.check(live.song.tracks)
+    assert len(steps.operations) == len(set(steps.operations))
+
+
+def test_an_undone_mix_edit_lets_the_deployment_continue(slices):
+    """The same for a level that is set back."""
+    live, client, steps = slices
+    project = Project(client, parts=1, bars=1)
+    graph = project.arguments["mix_graph_id"]
+    channel = client.call("get_mix_json", graph_id=graph)["mix_ir"]["channels"][0]["id"]
+    level = {"graph_id": graph, "channel_id": channel}
+    assert client.call("set_channel_level", **level, level_db=-6.0)["success"] is True
+    steps.slice(project, count=10)
+    assert client.call("set_channel_level", **level, level_db=-7.0)["success"] is True
+    assert client.call(COMPILE, **project.arguments)["state"] == "in_progress"
+    assert client.call("set_channel_level", **level, level_db=-6.0)["success"] is True
+    done = client.call(COMPILE, **project.arguments)
+    assert done["success"] is True, done.get("message")
+    project.check(live.song.tracks)
+
+
+@pytest.fixture
+def other_workspace(slices, tmp_path):
+    """Yield the path of a saved workspace with other music and the same document numbers."""
+    author = _McpClient(_sunny_mcp_binary(), 1)
+    try:
+        project = Project(author, parts=2, bars=2)
+        path = tmp_path / "other" / "workspace.json"
+        path.parent.mkdir()
+        assert author.call("workspace_save", path=str(path))["durability_confirmed"] is True
+    finally:
+        author.close()
+    return path, project
+
+
+def open_workspace(client, path) -> None:
+    """Replace the authored documents."""
+    opened = client.call("workspace_open", path=str(path))
+    assert opened.get("success") is True, opened
+
+
+def test_another_workspace_releases_the_paused_deployment(slices, other_workspace, tmp_path):
+    """The new workspace deploys; the first one still owns its unfinished record."""
+    live, client, steps = slices
+    first = tmp_path / "workspace.json"
+    project = Project(client, parts=1, bars=1)
+    assert client.call("workspace_save", path=str(first))["durability_confirmed"] is True
+    steps.slice(project, count=10)
+    before = only_workflow(tmp_path)
+    path, other = other_workspace
+    open_workspace(client, path)
+    done = client.call(COMPILE, **{**other.arguments, "ppq": 960})
+    assert done["success"] is True, done
+    other.check(live.song.tracks[: len(other.names)])
+    assert read_ledger(next(tmp_path.glob("*/ledger.json")))["legacy_workflows"] == [before]
+
+    open_workspace(client, first)
+    written = len(steps.operations)
+    refused = client.call(COMPILE, **project.arguments)
+    assert refused["success"] is False and "continue_with_same_call" not in refused
+    assert "partly written: 10 of " in refused["message"], refused
+    namespace = ledger(tmp_path)["workspace_namespace"]
+    workflow = {"workspace_namespace": namespace, "workflow_id": before["workflow_id"]}
+    last = client.call("legacy_ableton_reconcile", **workflow, operation_id=steps.operations[9])
+    assert last["receipt"]["outcome"] == "acknowledged", last
+    disposed = client.call("legacy_ableton_dispose", **workflow, retained_state="Ten steps stay")
+    assert disposed["success"] is True, disposed
+    assert len(steps.operations) == written
+    done = client.call(COMPILE, **project.arguments)
+    assert done["success"] is True, done.get("message")
+    project.check(live.song.tracks[: len(project.names)])
+
+
+def complete_unheard(monkeypatch, steps, project) -> int:
+    """Deploy, and cancel the call when Live has finished; return the number of steps."""
+    dispatch = LegacyAuthority.dispatch
+
+    def late(authority, name, request):
+        if name == "sunny_legacy_finish" and steps.cancel_at is not None:
+            steps.cancel()
+            steps.cancel_at = None
+        return dispatch(authority, name, request)
+
+    monkeypatch.setattr(LegacyAuthority, "dispatch", late)
+    steps.slice(project, count=10_000)
+    monkeypatch.setattr(LegacyAuthority, "dispatch", dispatch)
+    return len(steps.operations)
+
+
+def test_a_kept_answer_is_not_given_for_another_workspace(slices, monkeypatch, other_workspace):
+    """The other workspace has a project with the same numbers."""
+    live, client, steps = slices
+    project = Project(client, parts=2, bars=1)
+    written = complete_unheard(monkeypatch, steps, project)
+    path, other = other_workspace
+    assert other.arguments == project.arguments
+    open_workspace(client, path)
+    done = client.call(COMPILE, **other.arguments)
+    assert done["success"] is True, done
+    assert len(steps.operations) > written
+    other.check(live.song.tracks[: len(other.names)])
+
+
+def test_a_kept_answer_is_not_given_for_a_changed_project(slices, monkeypatch):
+    """The answer would claim that the new level is in Live."""
+    live, client, steps = slices
+    project = Project(client, parts=1, bars=1)
+    written = complete_unheard(monkeypatch, steps, project)
+    graph = project.arguments["mix_graph_id"]
+    channel = client.call("get_mix_json", graph_id=graph)["mix_ir"]["channels"][0]["id"]
+    client.call("set_channel_level", graph_id=graph, channel_id=channel, level_db=-20.0)
+    done = client.call(COMPILE, **project.arguments)
+    assert done["success"] is True, done
+    assert len(steps.operations) > written
+
+
+def test_a_kept_answer_is_not_given_for_another_set(slices, monkeypatch):
+    """Live shows another document after the deployment."""
+    live, client, steps = slices
+    project = Project(client, parts=1, bars=1)
+    written = complete_unheard(monkeypatch, steps, project)
+    steps.authority.owner._document_token = "e" * 32
+    assert client.call("doctor_ableton")["success"] is True
+    done = client.call(COMPILE, **project.arguments)
+    assert done["success"] is True, done
+    assert len(steps.operations) > written
+
+
+LINE_LIMIT = 30_000
+EVIDENCE = "project_deployment_evidence"
+
+
+def line_size(client, tool: str, **arguments) -> tuple[int, dict]:
+    """Return the size of the reply as a client receives it, and the answer."""
+    response = client._rpc("tools/call", {"name": tool, "arguments": arguments})
+    line = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+    return len(line.encode()) + 1, response["result"]["structuredContent"]
+
+
+@pytest.mark.parametrize(("parts", "bars"), [(1, 1), (4, 8), (20, 4)])
+def test_the_default_answers_stay_small_and_keep_every_class(slices, parts, bars):
+    """The bound does not depend on the project, and nothing unverified disappears."""
+    live, client, steps = slices
+    project = Project(client, parts=parts, bars=bars)
+    for tool in ("project_validate", "project_plan_to_ableton", COMPILE):
+        size, answer = line_size(client, tool, **project.arguments)
+        assert size < LINE_LIMIT, tool
+    notes = sum(len(part) for part in project.notes.values())
+    assert answer["success"] is True and answer["complete"] is False
+    assert answer["score"]["notes_verified"] == notes
+    assert answer["detail"] == "summary" and EVIDENCE in answer["full_evidence"]
+    full = client.call(EVIDENCE, detail="full")["evidence"]
+    # Every kind of warning, and every flag that is not true for some Clip, is in the summary.
+    kinds = {re.sub(r"\d+|'[^']*'", "#", text) for text in full["warnings"]}
+    shown = {
+        re.sub(r"\d+|'[^']*'", "#", text)
+        for kind in answer["warnings"]["kinds"]
+        for text in kind["examples"]
+    }
+    assert answer["warnings"]["total"] == len(full["warnings"])
+    assert answer["warnings"]["kinds_omitted"] == 0
+    assert len(shown) == len(kinds) == answer["warnings"]["kinds_total"]
+    unverified = {
+        name
+        for clip in full["postconditions"]["clips"]
+        for name, value in clip.items()
+        if name.endswith("_verified") and value is not True
+    }
+    counted = {
+        name: group["count"]
+        for group in answer["postconditions"]["clips"]["not_verified"]
+        for name in group["flags"]
+    }
+    assert unverified and unverified <= counted.keys()
+    assert all(counted[name] == parts for name in unverified)
+
+
+def test_detail_may_change_between_the_calls_of_one_deployment(slices, tmp_path):
+    """It is no part of what identifies the deployment."""
+    live, client, steps = slices
+    project = Project(client, parts=2, bars=4)
+    steps.slice(project, count=10, arguments={**project.arguments, "detail": "summary"})
+    steps.slice(project, count=10, arguments={**project.arguments, "detail": "full"})
+    steps.slice(project, count=10)
+    assert len(steps.operations) == 30
+    done = client.call(COMPILE, **project.arguments, detail="full")
+    assert done["success"] is True and len(done["deployment"]["mutation_journal"]) == len(
+        steps.operations
+    )
+    assert only_workflow(tmp_path)["workflow_id"] == done["workflow_id"]
+    project.check(live.song.tracks)
+
+
+@pytest.mark.parametrize("detail", ["everything", "", 1, None])
+def test_an_unknown_detail_is_refused_before_any_effect(slices, tmp_path, detail):
+    """The refusal names the values that exist."""
+    live, client, steps = slices
+    project = Project(client, parts=1, bars=1)
+    plan = client.call("project_plan_to_ableton", **project.arguments)["plan_id"]
+    for tool, arguments in (
+        (COMPILE, project.arguments),
+        ("project_apply_ableton_plan", {"plan_id": plan}),
+    ):
+        refused = client.call(tool, **arguments, detail=detail)
+        assert "detail" in refused["error"], refused
+        if isinstance(detail, str):
+            assert '"summary"' in refused["error"] and '"full"' in refused["error"]
+    assert steps.operations == [] and len(live.song.tracks) == 0
+    assert client.call("project_apply_ableton_plan", plan_id=plan)["success"] is True
+
+
+@pytest.mark.parametrize("by_plan", [False, True])
+def test_all_evidence_of_a_finished_deployment_costs_no_second_one(slices, tmp_path, by_plan):
+    """Both the evidence tool and the repeated call with full detail only read."""
+    live, client, steps = slices
+    project = Project(client, parts=2, bars=4)
+    tool, arguments = COMPILE, project.arguments
+    if by_plan:
+        plan = client.call("project_plan_to_ableton", **project.arguments)["plan_id"]
+        tool, arguments = "project_apply_ableton_plan", {"plan_id": plan}
+    nothing = client.call(EVIDENCE)
+    assert nothing["success"] is False and "No project deployment has finished" in nothing["error"]
+    done = client.call(tool, **arguments)
+    assert done["success"] is True and done["detail"] == "summary"
+    written = list(steps.operations)
+    evidence = client.call(EVIDENCE, detail="full")
+    assert evidence["past_attempt"] is True and evidence["deployment_success"] is True
+    assert evidence["tool"] == tool and evidence["arguments"] == arguments
+    assert evidence["workflow_id"] == done["workflow_id"] == only_workflow(tmp_path)["workflow_id"]
+    journal = evidence["evidence"]["deployment"]["mutation_journal"]
+    assert [entry["legacy_receipt"]["intent"]["operation_id"] for entry in journal] == written
+    repeated = client.call(tool, **arguments, detail="full")
+    assert repeated["already_finished"] is True and "wrote nothing" in repeated["message"]
+    assert repeated["deployment"] == evidence["evidence"]["deployment"]
+    path = "/deployment/mutation_journal"
+    pages, offset = [], 0
+    while True:
+        page = client.call(EVIDENCE, path=path, offset=offset, limit=7, detail="full")
+        pages += page["evidence"]
+        offset = page["next_offset"]
+        if not page["has_more"]:
+            break
+    assert pages == journal and page["total"] == len(journal)
+    assert "no such path" in client.call(EVIDENCE, path="/nothing")["error"]
+    assert steps.operations == written and len(live.song.tracks) == len(project.names)
+    assert only_workflow(tmp_path)["state"] == "completed"
+
+
+def test_the_summary_of_a_failed_deployment_says_what_failed_and_where(slices, monkeypatch):
+    """Live refuses one step; the answer leads to its record."""
+    live, client, steps = slices
+    project = Project(client, parts=4, bars=4)
+    execute = LegacyAuthority._execute
+
+    def failing(authority, record):
+        if len(steps.operations) == 100:
+            raise RuntimeError("Live has no room for this")
+        return (yield from execute(authority, record))
+
+    monkeypatch.setattr(LegacyAuthority, "_execute", failing)
+    size, failed = line_size(client, COMPILE, **project.arguments)
+    assert size < LINE_LIMIT and failed["detail"] == "summary"
+    assert failed["success"] is False and failed["state"] == "apply_failed"
+    assert "partly written: 100 of " in failed["message"]
+    assert failed["unresolved_operation_id"] == steps.operations[-1]
+    journal = failed["deployment"]["mutation_journal"]
+    assert journal["total"] == 100
+    assert journal["counts"]["outcome"]["acknowledged"] == 99
+    assert journal["problems"]["total"] == 1
+    assert journal["problems"]["examples"][0]["sequence"] == 99
+    receipt = client.call(
+        "legacy_ableton_reconcile",
+        workspace_namespace=failed["workspace_namespace"],
+        workflow_id=failed["workflow_id"],
+        operation_id=failed["unresolved_operation_id"],
+    )
+    assert receipt["success"] is True, receipt
+    evidence = client.call(EVIDENCE)
+    assert evidence["deployment_success"] is False and evidence["evidence"]["success"] is False
+    assert len(steps.operations) == 100

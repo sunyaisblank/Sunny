@@ -110,11 +110,11 @@ def run_live_smoke(client: McpClient) -> dict[str, Any]:
         "timbre_profile_ids": profiles,
         "mix_graph_id": mix["graph_id"],
     }
-    validation = client.call("project_validate", **project)
+    validation = client.call("project_validate", **project, detail="full")
     assert validation["valid"] is True, validation
-    plan = client.call("project_plan_to_ableton", **project)
+    plan = client.call("project_plan_to_ableton", **project, detail="full")
     assert plan.get("success") is True, plan
-    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"])
+    applied = client.call("project_apply_ableton_plan", plan_id=plan["plan_id"], detail="full")
     assert applied.get("success") is True, applied
     deployment = applied["deployment"]
     assert deployment["status"] == "completed", deployment

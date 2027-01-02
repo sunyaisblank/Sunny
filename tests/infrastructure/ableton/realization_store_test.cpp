@@ -1812,3 +1812,32 @@ TEST_CASE("A refused fence publishes no evidence and leaves the workflow usable"
         workflow_id, second, {}, ledger_fixture::workflow_acknowledgement(first, 1)));
     CHECK(store->find_legacy_workflow(workflow_id)->children.size() == 2);
 }
+
+TEST_CASE("A workflow whose finished record would be too large is refused at its fence",
+          "[realization_store][capacity]") {
+    Directory directory;
+    auto store = RealizationStore::open(directory.path, ns, RealizationStoreMode::InitializeNew);
+    REQUIRE(store);
+    auto recipe = ledger_fixture::workflow_recipe(ns);
+    std::vector<LomNoteData> notes(60'000);
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        notes[i].pitch = 60;
+        notes[i].start_time = 0.25 * static_cast<double>(i);
+        notes[i].duration = 0.25;
+        notes[i].velocity = 80;
+    }
+    const auto command = legacy_command(
+        LomProtocol::add_new_notes(LomPath::parse("song/tracks/0/clip_slots/0/clip"), notes));
+    const auto fits = 256ULL * 1024 * 1024 / command.dump().size();
+    // The recipe itself fits; the fence and the evidence of every step repeat its commands.
+    recipe.commands = json::array();
+    for (unsigned i = 0; i < fits / 2; ++i)
+        recipe.commands.push_back({{"command", command}, {"phase", 0}});
+    const auto before = read(directory.path / ns / "ledger.json");
+    const auto refused = (*store)->fence_legacy_workflow(workflow_id, recipe);
+    REQUIRE_FALSE(refused);
+    INFO(refused.error().message);
+    CHECK(refused.error().message.find("too large for one record") != std::string::npos);
+    CHECK(refused.error().message.find("Nothing was written") != std::string::npos);
+    CHECK(read(directory.path / ns / "ledger.json") == before);
+}

@@ -430,6 +430,25 @@ OrchestratorResult Orchestrator::record_clip_operation(BridgeDelivery& delivery,
     return result;
 }
 
+namespace {
+
+/// Why an undo or redo failed, in the words of what refused it, and what to do about it.
+std::string history_failure(const std::string& action, const OrchestratorResult& result) {
+    auto reason =
+        result.errors.empty() ? std::string("no reason was given") : result.errors.front();
+    while (reason.ends_with('.'))
+        reason.pop_back();
+    if (result.outcome == OperationOutcome::Indeterminate)
+        return action + " was not acknowledged: " + reason +
+               ". Calling it again queries this attempt by its original token.";
+    if (result.outcome == OperationOutcome::PartiallyApplied)
+        return action + " was only partly applied: " + reason +
+               ". Calling it again queries this attempt by its original token.";
+    return action + " was refused: " + reason + ". The operation remains in the history.";
+}
+
+} // namespace
+
 OrchestratorResult Orchestrator::undo(BridgeDelivery& delivery) {
     std::lock_guard lock(mutex_);
     if (auto recovered = recover_pending_create(delivery)) return *recovered;
@@ -456,8 +475,7 @@ OrchestratorResult Orchestrator::undo(BridgeDelivery& delivery) {
                                  ? OperationOutcome::PartiallyApplied
                              : report.indeterminate ? OperationOutcome::Indeterminate
                                                     : OperationOutcome::NotApplied;
-            result.message = "Native undo was not acknowledged; uncertain attempts are queried "
-                             "using their original token.";
+            result.message = history_failure("Undo", result);
             if (report.ordinary_receipt &&
                 (report.indeterminate ||
                  report.ordinary_receipt->outcome == OrdinaryClipOutcome::Partial))
@@ -487,7 +505,7 @@ OrchestratorResult Orchestrator::undo(BridgeDelivery& delivery) {
         result.message = report.indeterminate
                              ? "The bridge lost the response to the undo; inspect " +
                                    entry.inverse.path + " before retrying."
-                             : "Undo was refused; the operation remains in the undo history.";
+                             : history_failure("Undo", result);
         return result;
     }
 
@@ -524,8 +542,7 @@ OrchestratorResult Orchestrator::redo(BridgeDelivery& delivery) {
                                  ? OperationOutcome::PartiallyApplied
                              : report.indeterminate ? OperationOutcome::Indeterminate
                                                     : OperationOutcome::NotApplied;
-            result.message = "Native redo was not acknowledged; uncertain attempts are queried "
-                             "using their original token.";
+            result.message = history_failure("Redo", result);
             if (report.ordinary_receipt &&
                 (report.indeterminate ||
                  report.ordinary_receipt->outcome == OrdinaryClipOutcome::Partial))

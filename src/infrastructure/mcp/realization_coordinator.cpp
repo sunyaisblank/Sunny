@@ -1,3 +1,5 @@
+#include "report_summary.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <set>
@@ -512,14 +514,15 @@ void register_project_realization_coordinator_tools(
                              "explicit_mute_retirement",
                              "explicit_set_wide_approval"})
         apply_schema["properties"][name] = {{"type", "boolean"}, {"const", true}};
-    server.register_tool(
+    mcp_detail::register_report_tool(
+        server,
         "project_realization_apply",
         "Apply the exact approved selected project using existing durable "
         "per-operation fences; "
         "stop at uncertain original tokens and freshly verify final finite "
         "cohorts",
         std::move(apply_schema),
-        [tools, prepare, verify](const json& arguments) -> json {
+        [tools, prepare, verify](const json& arguments, bool) -> json {
             json phases = json::array(), attempts = json::array();
             const auto finish = [&](json output) {
                 if (!output.value("success", false)) output = compact_stopped_result(output);
@@ -745,6 +748,7 @@ void register_project_realization_coordinator_tools(
             } catch (const std::exception& e) {
                 return finish(failure(e.what()));
             }
-        });
+        },
+        mcp_detail::REALIZATION_EVIDENCE);
 }
 } // namespace sunny::infrastructure

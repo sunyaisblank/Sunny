@@ -287,7 +287,8 @@ struct ProjectFixture {
                          "project_compile_to_ableton",
                          {{"score_id", score_id},
                           {"timbre_profile_ids", json::array({profile_id})},
-                          {"mix_graph_id", graph_id}},
+                          {"mix_graph_id", graph_id},
+                          {"detail", "full"}},
                          id);
     }
 };

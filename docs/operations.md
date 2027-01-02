@@ -38,7 +38,7 @@ reparse types are refused. UNC installation trees, shared-network project volume
 ARM release images and future Live versions are outside this production profile. Paths may contain
 spaces and Unicode; Docker bind-mount paths in these examples must not contain commas.
 
-Current source exposes 199 MCP tools, bridge protocol 47 and target snapshot schema 36. Treat
+Current source exposes 200 MCP tools, bridge protocol 47 and target snapshot schema 36. Treat
 `release.json`, its bridge contract and actual `tools/list` as the selected artifact's authority.
 A version-floor capability claim is not proof of edition, licensing, installed devices, native
 acceptance or sound. No exact host/version combination has completed all final qualification gates.
@@ -578,17 +578,22 @@ means that everything is written and verified. A smaller project answers `succes
 
 Cancelling the call has the same effect as the 45 seconds: the write under way ends, no other one
 starts, and the same call continues. If the answer of one call is lost, make the call again. If
-the client gave up on the very last answer without cancelling the call, look at the Set first:
-once a deployment is complete, the same call starts a new one.
+the client gave up on the very last answer without cancelling the call, call
+`project_deployment_evidence` first: once a deployment is complete, the same call starts a new one.
+After a cancelled last call, the repeated call returns the missed answer with
+`already_finished: true` instead, as long as the workspace, the project and the Live Set are the
+same. Otherwise it is a new deployment.
 
 Do not edit the Set until the deployment is complete. Each call first compares the Set with what
 the previous one left. After an edit of a Track, Clip, note, route or value, or after a lost
 connection, a restart of Live or another Set, the deployment ends: nothing more is written, and the
 Set stays partly written. A changed project is different: Sunny waits, so undo that change in the
-project and make the call again.
+project (`score_undo` is enough for a Score edit) and make the call again.
 
 Only one deployment can be in progress. Until it is complete, other calls that write to Live are
-refused. To give it up, close its workflow with `legacy_ableton_dispose`.
+refused. To give it up, close its workflow with `legacy_ableton_dispose`. Opening another workspace
+also ends it, and the other workspace can deploy at once. The first workspace still records the
+deployment as unfinished: open it again and follow the steps below.
 
 A deployment also ends when Sunny stops or crashes. It is never continued then, because a new
 process has no authority over the objects that the old one created. The Set is partly written. The
@@ -603,6 +608,37 @@ next call that writes names the workflow and how many steps were sent. Then:
 Live keeps a record of every write until it restarts, and has room for 4,096. A deployment that
 does not fit in what is left is refused before its first write. Save the Set, restart Live and open
 the Set again.
+
+A deployment is also refused before its first write when its own size cannot fit: one Clip's notes
+in a bridge message and its identity (16 MiB each), the whole project in the identity of the
+deployment (16 MiB), all answers of Live (64 MiB), the record in the history (256 MiB expanded) or
+the space left in the history. The message names the limit. One Clip reaches it at about 80,000
+notes, a project at more than 100,000. Live's own record of earlier writes also has a limit of
+64 MiB, and its remaining room is not known before the first write; restart Live after many large
+deployments.
+
+### Large answers
+
+A report that would be larger than about 12 KiB is returned as a summary with `detail: "summary"`.
+Identities, states and single counts stay as they are. A long list becomes an object with its
+`total`, the flags that are not true (`not_verified`), counted outcomes, and every kind of message
+with its count and examples. `omitted` and `kinds_omitted` say what is not shown. Counts that are all
+zero and empty lists are only counted.
+
+`detail: "full"` returns everything. It changes the answer and nothing else: it may differ between
+the calls of one deployment. To see all evidence of a deployment that has finished:
+
+- `project_deployment_evidence` returns it from memory and never writes. Take a large one in parts:
+  `path` is a JSON Pointer such as `/score/note_deployments`, and `offset` and `limit` take entries
+  of a list. Opening another workspace or stopping Sunny discards it; `legacy_ableton_history` and
+  `legacy_ableton_reconcile` still read the durable record of each write.
+- The same call with `detail: "full"` returns the same evidence with `already_finished: true` and
+  writes nothing, as long as the workspace, the project and the Set are unchanged. To deploy the
+  project a second time, leave `detail` out.
+
+For one managed Part, `project_realization_inspect` with the `attempt_id` and `detail: "full"`
+returns the retained receipt. The plans and previews of managed realization,
+which a later call takes unchanged, and exported documents are always complete.
 
 Sunny publishes one durable record before each write to Live. It holds the result of the write
 before and the announcement of the next one.

@@ -9,6 +9,7 @@
  */
 
 #include "evidence_encoding.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1099,29 +1100,31 @@ void register_corpus_tools(McpServer& server, std::shared_ptr<CorpusSession> ses
     // Corpus-Level
     // =========================================================================
 
-    server.register_tool("validate_corpus",
-                         "Validate the entire corpus and return diagnostics",
-                         {},
-                         [session](const json& /*params*/) -> json {
-                             auto diags = validate_corpus(session->corpus);
-                             json arr = json::array();
-                             for (const auto& d : diags)
-                                 arr.push_back(mcp_detail::encode_diagnostic(d));
+    mcp_detail::register_read_report_tool(server,
+                                          "validate_corpus",
+                                          "Validate the entire corpus and return diagnostics",
+                                          {{"type", "object"}, {"properties", json::object()}},
+                                          [session](const json& /*params*/) -> json {
+                                              auto diags = validate_corpus(session->corpus);
+                                              json arr = json::array();
+                                              for (const auto& d : diags)
+                                                  arr.push_back(mcp_detail::encode_diagnostic(d));
 
-                             bool valid = true;
-                             bool loadable = true;
-                             for (const auto& d : diags) {
-                                 if (d.severity == ValidationSeverity::Error) valid = false;
-                                 if (blocks_corpus_load(d)) loadable = false;
-                             }
+                                              bool valid = true;
+                                              bool loadable = true;
+                                              for (const auto& d : diags) {
+                                                  if (d.severity == ValidationSeverity::Error)
+                                                      valid = false;
+                                                  if (blocks_corpus_load(d)) loadable = false;
+                                              }
 
-                             // valid: no Error diagnostic of any kind. loadable:
-                             // no structural error, so the saved corpus reloads.
-                             return {{"valid", valid},
-                                     {"loadable", loadable},
-                                     {"diagnostics", arr},
-                                     {"count", diags.size()}};
-                         });
+                                              // valid: no Error diagnostic of any kind. loadable:
+                                              // no structural error, so the saved corpus reloads.
+                                              return {{"valid", valid},
+                                                      {"loadable", loadable},
+                                                      {"diagnostics", arr},
+                                                      {"count", diags.size()}};
+                                          });
 
     server.register_tool(
         "list_composer_profiles",

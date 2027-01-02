@@ -662,6 +662,15 @@ struct AbletonProjectDeploymentAttempt {
     [[nodiscard]] bool target_may_be_partially_modified() const;
 };
 
+/**
+ * What a deployment takes from a project, for comparison.
+ *
+ * It leaves out the revision counter of the Score and the identities that it keeps reserved, which
+ * an undo does not take back; neither reaches Ableton Live.
+ */
+[[nodiscard]] sunny::core::Result<nlohmann::json>
+canonical_project_state(const sunny::core::ProjectView& project);
+
 /** Validate, snapshot the target, and dry-run the exact mutation sequence. */
 [[nodiscard]] sunny::core::Result<AbletonProjectDeploymentPlan> plan_project_to_ableton(
     const sunny::core::ProjectView& project, LomTransport& transport, int ppq = 480);

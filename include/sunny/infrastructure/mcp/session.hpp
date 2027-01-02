@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -103,14 +104,31 @@ struct RetainedProjectDeployment {
     std::string tool;
     nlohmann::json arguments;
     formats::AbletonProjectDeploymentPlan plan;
-    /// The answer of a completed deployment whose request was cancelled before it could be sent.
-    std::optional<nlohmann::json> answer;
+};
+
+/** The last project deployment that ended, and everything that makes a later call the same one. */
+struct FinishedProjectDeployment {
+    std::string tool;
+    nlohmann::json arguments;
+    std::string workspace_namespace;
+    std::optional<std::string> document_token; ///< empty for a transport that only records
+    nlohmann::json project_state;
+    std::string report; ///< the complete answer, as JSON text
+    bool completed = false;
+    /// False while nobody received the answer, so that a repeated call is given it.
+    bool delivered = true;
 };
 
 struct ProjectDeploymentSession {
     std::map<std::uint64_t, StoredProjectDeploymentPlan> plans;
     std::uint64_t next_plan_id = 1;
     std::optional<RetainedProjectDeployment> retained;
+    std::optional<FinishedProjectDeployment> finished;
+    /// Lets go of the workflow that the transport keeps for `retained`.
+    std::function<void()> release_workflow;
+
+    /// Another workspace takes over. The durable record of a paused deployment stays unfinished.
+    void leave_workspace() noexcept;
 };
 
 /** Retired local identities and publication floors survive absence from active stores. */

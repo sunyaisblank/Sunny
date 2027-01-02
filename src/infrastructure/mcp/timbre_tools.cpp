@@ -9,6 +9,7 @@
  */
 
 #include "evidence_encoding.hpp"
+#include "report_summary.hpp"
 
 #include <algorithm>
 #include <map>
@@ -1260,7 +1261,8 @@ void register_timbre_tools(McpServer& server, std::shared_ptr<TimbreSession> ses
     // =========================================================================
     // validate_timbre
     // =========================================================================
-    server.register_tool(
+    mcp_detail::register_read_report_tool(
+        server,
         "validate_timbre",
         "Run validation on a TimbreProfile",
         {{"type", "object"},
