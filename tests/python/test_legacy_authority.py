@@ -761,6 +761,31 @@ def test_combined_capture_capacity_stops_before_unreserved_target_getters(
     assert (authority.used_nodes, authority.used_bytes, len(authority.scopes)) == used
 
 
+@pytest.mark.parametrize("limit", ["nodes", "bytes"])
+def test_the_room_that_is_reported_is_there_for_an_operation(target, monkeypatch, limit):
+    """Plans that were not applied give way to the operation that needs their room."""
+    authority = target.registry._legacy
+    fresh = {**target.scope, "scope_id": None}
+    others = [call(target, "sunny_legacy_scope", fresh)["scope_id"] for _ in range(3)]
+    command = {"type": "call", "path": "song", "name": "create_midi_track", "args": [0]}
+    request = intent(target, command=command)
+    graph = authority.scopes[target.scope["scope_id"]]["graph"]
+    if limit == "nodes":
+        need = authority._node_budget(command, graph)
+        monkeypatch.setattr(legacy, "MAX_NODES", authority.used_nodes + need - 1)
+    else:
+        need = authority._graph_budget(command, graph) + 8192 + 16384
+        need += len(legacy._bytes(request))
+        monkeypatch.setattr(legacy, "MAX_BYTES", authority.used_bytes + need - 1)
+    left = call(target, "sunny_legacy_scope", target.scope)[f"{limit}_left"]
+    used = graph.identity_count if limit == "nodes" else graph.encoded_bytes
+    assert left == getattr(legacy, f"MAX_{limit.upper()}") - used
+    assert left >= need
+    assert call(target, "sunny_legacy_prepare", request)["outcome"] == "prepared"
+    assert target.scope["scope_id"] in authority.scopes
+    assert len([scope for scope in others if scope in authority.scopes]) < 3
+
+
 @pytest.mark.parametrize("limit", ["scopes", "nodes", "bytes"])
 def test_plans_that_are_never_applied_do_not_block_new_ones(target, monkeypatch, limit):
     """The oldest scopes that no operation has used make room for the next."""
@@ -1681,6 +1706,110 @@ def test_insert_readback_listener_drift_cannot_be_erased_as_the_owned_event(
     assert tuple(note.note_id for note in original_by_id((1, 2, 3, 4, 5))) == (1, 2, 3, 4, 5)
 
 
+def test_a_scope_whose_client_is_gone_is_released_and_its_receipts_stay(target):
+    """A client that died without finish leaves no listeners and uses up no room."""
+    authority = target.registry._legacy
+    clip_command = {
+        "type": "call",
+        "path": "song/tracks/0/clip_slots/0",
+        "name": "create_clip",
+        "args": [4.0],
+    }
+    done = intent(target, command=clip_command)
+    receipt = execute(target, done)
+    assert receipt["outcome"] == "acknowledged", receipt
+    waiting = intent(target, 2)
+    assert call(target, "sunny_legacy_prepare", waiting)["outcome"] == "prepared"
+    clip = target.live.song.tracks[0].clip_slots[0].clip
+    assert len(clip._note_listeners) == 1
+    assert target.registry.workflow_open is True
+    target.remote.close()
+    assert target.peer.check() is False
+    assert target.registry.workflow_open is False
+    left, right = socket.socketpair()
+    peer = PeerControl(left)
+    peer.phase("native")
+    try:
+        with peer_scope(peer):
+            # Questions about the workflow itself still find it.
+            assert call(target, "sunny_legacy_operation", token(done)) == receipt
+            assert len(authority.scopes) == 1
+            fresh = call(target, "sunny_legacy_scope", {**target.scope, "scope_id": None})
+            assert fresh["outcome"] == "ready", fresh
+            assert set(authority.scopes) == {fresh["scope_id"]}
+            graph = authority.scopes[fresh["scope_id"]]["graph"]
+            assert authority.used_nodes == graph.identity_count
+            assert authority.reserved_nodes == 0
+            assert len(clip._note_listeners) == 1  # of the new scope
+            assert call(target, "sunny_legacy_operation", token(done)) == receipt
+            ended = call(target, "sunny_legacy_operation", token(waiting))
+            assert ended["outcome"] == "declined" and ended["started_calls"] == 0
+            assert call(target, "sunny_legacy_scope", target.scope)["outcome"] == "unknown_scope"
+    finally:
+        peer.close()
+        left.close()
+        right.close()
+
+
+def test_a_client_that_lost_its_connection_is_told_why_it_cannot_continue(target):
+    """The scope that a request names is answered before it is released."""
+    assert execute(target, intent(target))["outcome"] == "acknowledged"
+    target.remote.close()
+    assert target.peer.check() is False
+    left, right = socket.socketpair()
+    peer = PeerControl(left)
+    peer.phase("native")
+    try:
+        with peer_scope(peer):
+            reply = call(target, "sunny_legacy_scope", target.scope)
+            assert reply["outcome"] == "declined" and "peer" in reply["error"], reply
+            assert not target.registry._legacy.scopes
+    finally:
+        peer.close()
+        left.close()
+        right.close()
+
+
+@pytest.mark.parametrize("limit", ["operations", "nodes", "bytes", "token"])
+@pytest.mark.parametrize("family", ["legacy", "ordinary"])
+def test_an_expected_refusal_writes_no_traceback(target, monkeypatch, caplog, family, limit):
+    """Live's log keeps tracebacks for faults."""
+    request = intent(
+        target, command={"type": "call", "path": "song", "name": "create_scene", "args": [0]}
+    )
+    if family == "ordinary":
+        if limit in ("nodes", "bytes"):
+            pytest.skip("Only the legacy operations have this limit")
+        request = {
+            **{key: value for key, value in target.scope.items() if key != "scope_id"},
+            "operation_id": "e" * 32,
+            "action": "create",
+            "payload": {"track_index": 0, "slot_index": 0, "clip_end": 4.0, "notes": []},
+        }
+    authority = target.registry._legacy
+    if limit == "operations":
+        monkeypatch.setattr(legacy, "MAX_OPERATIONS", 0)
+        for number in range(4096):
+            target.registry._operations[str(number)] = {}
+    elif limit == "nodes":
+        monkeypatch.setattr(legacy, "MAX_NODES", authority.used_nodes)
+    elif limit == "bytes":
+        monkeypatch.setattr(legacy, "MAX_BYTES", authority.used_bytes)
+    else:
+        target.registry._operations[request["operation_id"]] = {"journal": {}}
+    response = target.handler.handle(
+        {
+            "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
+            "type": "call",
+            "path": "song",
+            "name": f"sunny_{family}_prepare",
+            "args": [request],
+        }
+    )
+    assert response["success"] is False, response
+    assert not [record for record in caplog.records if record.exc_info], caplog.text
+
+
 def _author_part(index, name="Part"):
     """A Track, its name, a Clip and notes, then one more write in the same workflow."""
     slot = f"song/tracks/{index}/clip_slots/0"
@@ -1746,6 +1875,77 @@ def test_an_edit_while_live_settles_is_not_taken_as_sunnys_own(target, monkeypat
     result = execute(target, intent(target, 4, command))
     assert result["outcome"] == "partial", result
     assert result["started_calls"] == result["returned_calls"] == 1
+
+
+def _edit_in_the_next_turn(target, monkeypatch, edit):
+    """Let the user change something in the first turn after the next native call."""
+    song = type(target.live.song)
+    advance = song.advance_turn
+    edits = [edit]
+
+    def advance_with_edit(self):
+        advance(self)
+        if edits:
+            edits.pop()()
+
+    monkeypatch.setattr(song, "advance_turn", advance_with_edit)
+
+
+@pytest.mark.parametrize("path", ["song/tracks/0", "song/return_tracks/0"])
+def test_a_user_name_given_while_live_settles_is_not_taken_as_sunnys_own(target, monkeypatch, path):
+    """The name that was just written belongs to the user again, also for the next write."""
+    song = target.live.song
+    obj = song.tracks[0] if "/tracks/" in path else song.return_tracks[0]
+    _edit_in_the_next_turn(target, monkeypatch, lambda: setattr(obj, "name", "Mine"))
+    command = {"type": "set", "path": path, "name": "name", "args": ["Sunny"]}
+    result = execute(target, intent(target, command=command))
+    assert result["outcome"] == "partial" and "'name' was changed" in result["error"], result
+    again = call(target, "sunny_legacy_prepare", intent(target, 2, {**command, "args": ["Next"]}))
+    assert again["outcome"] == "declined" and "Mine" in obj.name, again
+
+
+@pytest.mark.parametrize("name", ["type", "channel"])
+def test_a_user_route_chosen_while_live_settles_is_not_taken_as_sunnys_own(
+    target, monkeypatch, name
+):
+    """The output that was just written is compared with what it read at once."""
+    track = target.live.song.tracks[0]
+    handler = target.handler
+    attribute = f"available_output_routing_{name}s"
+    if name == "channel":
+        track.insert_device("Operator", 0)
+        external = next(
+            item for item in track.available_output_routing_types if item.display_name == "Ext. Out"
+        )
+        track.output_routing_type = external
+        target.scope["scope_id"] = call(
+            target, "sunny_legacy_scope", {**target.scope, "scope_id": None}
+        )["scope_id"]
+    options = getattr(track, attribute)
+    assert len(options) > 1
+    current = getattr(track, f"output_routing_{name}")
+    wanted = next(option for option in options if option != current)
+    _edit_in_the_next_turn(
+        target, monkeypatch, lambda: setattr(track, f"output_routing_{name}", current)
+    )
+    args = [handler._routing_dictionary(wanted, attribute)]
+    if name == "channel":
+        args.insert(
+            0,
+            handler._routing_dictionary(
+                track.output_routing_type, "available_output_routing_types"
+            ),
+        )
+    command = {
+        "type": "call",
+        "path": "song/tracks/0",
+        "name": f"sunny_set_output_routing_{name}",
+        "args": args,
+    }
+    result = execute(target, intent(target, command=command))
+    assert result["outcome"] == "partial", result
+    assert f"routing {name} was changed" in result["error"]
+    assert getattr(track, f"output_routing_{name}") == current
 
 
 @pytest.mark.parametrize("step", [0, 1, 3])
@@ -1911,3 +2111,15 @@ def test_a_scope_with_an_open_workflow_answers_only_its_own_peer(target):
     other.close()
     left.close()
     right.close()
+
+
+def test_a_clip_that_the_user_coloured_is_not_deleted(target):
+    """Every property that the user can see guards a Clip against its deletion."""
+    slot = "song/tracks/0/clip_slots/0"
+    create = {"type": "call", "path": slot, "name": "create_clip", "args": [4.0]}
+    assert execute(target, intent(target, 1, create))["outcome"] == "acknowledged"
+    native = target.live.song.tracks[0].clip_slots[0]
+    native.clip.color = 16711680
+    delete = {"type": "call", "path": slot, "name": "delete_clip", "args": []}
+    refused = call(target, "sunny_legacy_prepare", intent(target, 2, delete))
+    assert refused["outcome"] == "declined" and native.has_clip, refused

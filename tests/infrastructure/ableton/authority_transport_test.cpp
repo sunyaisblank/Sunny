@@ -37,6 +37,7 @@ class GatewayPeer final : public LomTransport {
     std::function<void()> during_effect = [] {};
     unsigned effects = 0, scopes = 0, reads = 0, context_reads = 0, family_frames = 0;
     std::map<std::string, json> journals;
+    std::size_t operations_left = 4096, bytes_left = 64U * 1024U * 1024U, nodes_left = 65536;
     json scoped_value = 120.0;
     json effect_value = {{"property", "tempo"}, {"requested", 140.0}, {"observed", 140.0}};
     bool is_connected() const override { return true; }
@@ -79,6 +80,9 @@ class GatewayPeer final : public LomTransport {
             result["graph_revision"] = name == "sunny_legacy_finish" ? json{} : json(0);
             result["workflow_id"] = name == "sunny_legacy_finish" ? json{} : active_workflow;
             if (name == "sunny_legacy_finish") active_workflow = nullptr;
+            result["operations_left"] = operations_left;
+            result["bytes_left"] = bytes_left;
+            result["nodes_left"] = nodes_left;
             result["error"] = nullptr;
             return {true, result, std::nullopt};
         }
@@ -986,6 +990,51 @@ TEST_CASE("A deployment whose bytes cannot fit is refused before its fence and f
     CHECK(refused.error().find("Nothing was written") != std::string::npos);
     CHECK(deployment.peer.scopes == scopes);
     CHECK(deployment.peer.journals.empty());
+    CHECK(deployment.peer.effects == 0);
+    CHECK(deployment.peer.store->legacy_workflows().empty());
+}
+TEST_CASE("A deployment that exceeds what Live has left is refused before its first write",
+          "[authority_transport][capacity]") {
+    Deployment deployment;
+    RequestControlScope request(control());
+    const auto authority = deployment.wrapper.capture_legacy_authority();
+    REQUIRE(authority);
+    LegacyWorkflowRecipe steps;
+    steps.kind = "project_deployment";
+    steps.authority = **authority;
+    steps.intent_fingerprint = std::string(64, 'a');
+    steps.set_size = {10, 8, 2};
+    for (int i = 0; i < 4; ++i) {
+        steps.commands.push_back({{"command",
+                                   legacy_command(LomProtocol::call_method(
+                                       LomPaths::song(), "create_midi_track", {10 + i}))},
+                                  {"phase", 0}});
+        steps.commands.push_back({{"command", note_command(1'000)}, {"phase", 0}});
+    }
+    std::string expected;
+    SECTION("Operations") {
+        deployment.peer.operations_left = 7;
+        expected = "This needs 8 writes, and Live has room for 7 more until it restarts";
+    }
+    SECTION("Bytes") {
+        deployment.peer.bytes_left = 1024 * 1024;
+        expected = "in Live's record of writes, and Live has room for 1.0 MiB more";
+    }
+    SECTION("Objects") {
+        deployment.peer.nodes_left = 1100;
+        expected = "more objects under observation, and Live has room for 1100 beside";
+    }
+    SECTION("It fits") {
+        deployment.peer.operations_left = 8;
+        deployment.peer.bytes_left = 4 * 1024 * 1024;
+        deployment.peer.nodes_left = 1400;
+    }
+    const auto admitted = deployment.wrapper.activate_legacy_workflow(steps);
+    INFO((admitted ? std::string{} : admitted.error()));
+    CHECK(admitted.has_value() == expected.empty());
+    if (admitted) return;
+    CHECK(admitted.error().find(expected) != std::string::npos);
+    CHECK(admitted.error().find("Nothing was written") != std::string::npos);
     CHECK(deployment.peer.effects == 0);
     CHECK(deployment.peer.store->legacy_workflows().empty());
 }

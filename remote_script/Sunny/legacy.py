@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Generator
 from typing import Any
 
-from .native_control import require_peer
+from .native_control import Refusal, require_peer
 
 logger = logging.getLogger("sunny.remote_script.legacy")
 
@@ -98,6 +98,7 @@ _PROPERTIES = {
         "is_overdubbing",
         "is_triggered",
         "will_record_on_start",
+        "color",
     ),
     "mixer": ("crossfade_assign", "panning_mode"),
     "parameter": (
@@ -741,7 +742,7 @@ class NativeGraph:
         return {node["binding"]: self._node_size(node) for node in nodes}
 
 
-class ScopeCapacityError(RuntimeError):
+class ScopeCapacityError(Refusal):
     """The retained scopes leave no room for another."""
 
 
@@ -848,7 +849,8 @@ class LegacyAuthority:
         graph.encoded_bytes += delta
         graph.sizes.update(sizes)
 
-    def _update_owned_routing(self, record: Any, graph: NativeGraph) -> None:
+    def _update_owned_routing(self, record: Any, graph: NativeGraph, written: Any) -> None:
+        """Retain the outputs that Live changed; ``written`` was read right after the call."""
         command = record["request"]["command"]
         changed_path = command["path"]
 
@@ -878,7 +880,18 @@ class LegacyAuthority:
             graph.routing[path] = after
 
         if command["name"] in {"sunny_set_output_routing_type", "sunny_set_output_routing_channel"}:
-            retain(changed_path, graph.routing_state(graph.node(changed_path)["object"]))
+            after = graph.routing_state(graph.node(changed_path)["object"])
+            # Whether Live itself chooses another channel in the turns after a new type is not
+            # measured, so only the written part must still read as it did.
+            parts = ("type", "channel") if command["name"].endswith("_channel") else ("type",)
+            for part in parts:
+                field = f"output_routing_{part}"
+                if after["snapshot"][field] != written[field]:
+                    raise RuntimeError(
+                        f"The output routing {part} was changed after Sunny set it; "
+                        "the change is kept"
+                    )
+            retain(changed_path, after)
         elif (
             command["type"] == "set"
             and command["name"] == "name"
@@ -916,7 +929,7 @@ class LegacyAuthority:
             "kind"
         ] != "return_track":
             return sends
-        index, name = command["path"].rsplit("/", 1)[1], target["object"].name
+        index, name = command["path"].rsplit("/", 1)[1], target["before"]["name"]
         for path, node in graph.nodes.items():
             if not path.endswith(f"/mixer_device/sends/{index}"):
                 continue
@@ -944,8 +957,19 @@ class LegacyAuthority:
             "scope_id": scope["id"] if scope and outcome == "ready" else request["scope_id"],
             "graph_revision": scope["revision"] if scope and outcome == "ready" else None,
             "workflow_id": scope["workflow"] if scope and outcome == "ready" else None,
-            "operations_left": max(0, MAX_OPERATIONS - len(self.owner._operations)),
+            **self._room(request["scope_id"]),
             "error": _error(error) if error is not None else None,
+        }
+
+    def _room(self, scope_id: Any) -> dict[str, int]:
+        """What later operations can still use; the scopes of unapplied plans make room."""
+        idle = self._idle_scopes(scope_id)
+        used_bytes = self.used_bytes - sum(scope["graph"].encoded_bytes for scope in idle)
+        used_nodes = self.used_nodes - sum(scope["graph"].identity_count for scope in idle)
+        return {
+            "operations_left": max(0, MAX_OPERATIONS - len(self.owner._operations)),
+            "bytes_left": max(0, MAX_BYTES - used_bytes),
+            "nodes_left": max(0, MAX_NODES - used_nodes - self.reserved_nodes),
         }
 
     def _close_scope(self, scope: Any) -> None:
@@ -1003,6 +1027,7 @@ class LegacyAuthority:
         self, name: str, request: Any
     ) -> dict[str, Any] | Generator[None, None, dict[str, Any]]:
         """Answer one request, or return the started steps that later turns must resume."""
+        self._release_abandoned_scopes(request["scope_id"])
         if not self._epoch(request):
             if name in {"sunny_legacy_scope", "sunny_legacy_finish"}:
                 return self._scope_reply(request, "unknown_epoch")
@@ -1032,7 +1057,7 @@ class LegacyAuthority:
             if not existing.get("legacy") or any(
                 existing["journal"][key] != journal[key] for key in TOKEN_KEYS
             ):
-                raise RuntimeError("Operation token belongs to another immutable intent or family")
+                raise Refusal("Operation token belongs to another immutable intent or family")
             if name == "sunny_legacy_execute" and existing["journal"]["outcome"] == "prepared":
                 steps = self._execute(existing)
                 try:
@@ -1044,7 +1069,7 @@ class LegacyAuthority:
         if name != "sunny_legacy_prepare":
             return journal
         if len(self.owner._operations) >= MAX_OPERATIONS:
-            raise RuntimeError("Shared retained operation capacity exhausted")
+            raise Refusal("Shared retained operation capacity exhausted")
         intent_size = len(_bytes(request))
         # Note-ID results scale with the known request; other closed helper
         # results have a finite bounded reserve. A minimal Partial record is
@@ -1053,10 +1078,16 @@ class LegacyAuthority:
         original_graph = self.scopes.get(request["scope_id"], {}).get("graph")
         graph_budget = self._graph_budget(request["command"], original_graph)
         node_budget = self._node_budget(request["command"], original_graph)
-        if self.used_nodes + self.reserved_nodes + node_budget > MAX_NODES:
-            raise RuntimeError("Combined pre-entry native identity capacity exhausted")
         reservation = intent_size + result_budget + MIN_JOURNAL_BYTES + graph_budget
-        self._reserve(reservation)
+        while True:
+            try:
+                if self.used_nodes + self.reserved_nodes + node_budget > MAX_NODES:
+                    raise ScopeCapacityError("Combined native identity capacity exhausted")
+                self._reserve(reservation)
+                break
+            except ScopeCapacityError:
+                if not self._release_idle_scopes(request["scope_id"]):
+                    raise
         self.reserved_nodes += node_budget
         journal = self._journal(request, "prepared")
         record = {
@@ -1120,21 +1151,39 @@ class LegacyAuthority:
             try:
                 return self._scope_reply(request, "ready", self._new_scope())
             except ScopeCapacityError as error:
-                if not self._release_idle_scopes():
+                if not self._release_idle_scopes(None):
                     return self._scope_reply(request, "declined", error=error)
             except Exception as error:
                 return self._scope_reply(request, "declined", error=error)
 
-    def _release_idle_scopes(self) -> bool:
+    def _idle_scopes(self, requested: Any) -> list[dict[str, Any]]:
+        """The scopes that no operation has used, except the one that a request names."""
+        return [
+            scope
+            for scope in self.scopes.values()
+            if scope["workflow"] is None and scope["id"] != requested
+        ]
+
+    def _release_idle_scopes(self, requested: Any) -> bool:
         """Close the older half of the scopes that no operation has used.
 
         Each belongs to a plan that was not applied, or not yet. Applying one of these
         plans afterwards is declined, and the project can be planned again.
         """
-        idle = [scope for scope in self.scopes.values() if scope["workflow"] is None]
+        idle = self._idle_scopes(requested)
         for scope in idle[: (len(idle) + 1) // 2]:
             self._close_scope(scope)
         return bool(idle)
+
+    def _release_abandoned_scopes(self, requested: Any) -> None:
+        """Close the scopes of workflows whose client is gone: no other client can continue one.
+
+        Their receipts stay. The scope that the request itself names is answered first.
+        """
+        for scope in tuple(self.scopes.values()):
+            peer = scope.get("peer")
+            if peer is not None and scope["id"] != requested and not peer.check():
+                self._close_scope(scope)
 
     def _new_scope(self) -> dict[str, Any]:
         if len(self.scopes) >= MAX_SCOPES:
@@ -1672,14 +1721,11 @@ class LegacyAuthority:
                 node = graph.node(command["path"])
                 if node["kind"] == "parameter" and command["name"] in {"value", "display_value"}:
                     self._retain_parameter_pair(node)
-                else:
-                    node["before"][command["name"]] = getattr(
-                        record["target"]["object"], command["name"]
+                elif getattr(node["object"], command["name"]) != node["before"][command["name"]]:
+                    # The call itself retained what the object read right after it.
+                    raise RuntimeError(
+                        f"'{command['name']}' was changed after Sunny set it; the change is kept"
                     )
-                if node["kind"] == "clip" and command["name"] == "looping":
-                    # Live exchanges the loop points and the markers.
-                    for field in ("start_marker", "end_marker", "loop_start", "loop_end"):
-                        node["before"][field] = getattr(node["object"], field)
             elif command["name"] == "sunny_set_device_parameter":
                 node = graph.parameter(command["path"], command["args"][0])
                 self._retain_parameter_pair(node)
@@ -1717,7 +1763,7 @@ class LegacyAuthority:
                 graph.node(command["path"])["before"]["has_envelopes"] = record["target"][
                     "object"
                 ].has_envelopes
-            self._update_owned_routing(record, graph)
+            self._update_owned_routing(record, graph, value)
             changed.extend(self._update_send_names(record, graph))
             self._update_graph_bytes(record, graph, changed)
             # A returned effect can still be observed after its peer leaves.

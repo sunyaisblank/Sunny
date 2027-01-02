@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import struct
 from itertools import count
 from types import SimpleNamespace
 from typing import Any
@@ -144,6 +145,27 @@ def test_explicit_current_grant_then_four_literal_native_targets_preserves_ids(s
     # Exact repeated token queries never repeat a native setter.
     assert state.registry.dispatch(UPDATE_METHOD, [result["request"]]) == result
     assert state.volume.writes == [0.5]
+
+
+def test_a_pan_that_live_keeps_in_single_precision_matches_its_request(
+    state: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live's nearest value counts as the requested one, and is what the evidence records."""
+    parameter = type(state.track.mixer_device.panning)
+    setter = parameter.value._setter
+
+    def rounded(target: Any, value: Any) -> None:
+        setter(target, struct.unpack("f", struct.pack("f", value))[0])
+
+    monkeypatch.setattr(parameter, "value", parameter.value.setter(rounded))
+    grant(state, {"pan": 0.3})
+    actual = update(state, {"pan": 0.3})
+    assert actual["outcome"] == "acknowledged", actual
+    readback = actual["result"]["mixer_update"]["readback"]["pan"]
+    assert readback == {"internal_value": 0.30000001192092896, "matches": True}
+    again = update(state, {"pan": 0.3}, "again")
+    assert again["outcome"] == "acknowledged", again
+    assert again["result"]["mixer_update"]["started_fields"] == []
 
 
 def test_closed_selected_domain_adoption_cannot_escalate(state: Any) -> None:
@@ -566,8 +588,8 @@ def test_readonly_static_mixer_inspection_has_fresh_after_write_evidence(state: 
 
 def test_readonly_static_mixer_inspection_preserves_selected_existing_envelope(state: Any) -> None:
     """Write prerequisites still apply; this read cannot approve clearing native automation."""
-    state.track._clip_slots[0]._clip.automation_envelope = (
-        lambda parameter: object() if parameter is state.track.mixer_device.panning else None
+    state.track._clip_slots[0]._clip.automation_envelope = lambda parameter: (
+        object() if parameter is state.track.mixer_device.panning else None
     )
     payload = preview_request(state, {"pan": -0.25}, purpose="inspect")
     count = len(state.registry._operations)

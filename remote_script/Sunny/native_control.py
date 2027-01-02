@@ -9,7 +9,16 @@ import threading
 import uuid
 from typing import Any
 
+# Live keeps some parameter and envelope values in single precision, so the value read back
+# can be the nearest one that it has. Evidence always records the value that was observed.
+INTERNAL_VALUE_TOLERANCE = 1.0e-6
+
 _local = threading.local()
+
+
+def internal_value_matches(observed: float, requested: float) -> bool:
+    """Whether a value read from Live is the requested one, in the parameter's own unit."""
+    return abs(observed - requested) <= INTERNAL_VALUE_TOLERANCE
 
 
 def current_peer() -> PeerControl | None:
@@ -85,11 +94,15 @@ class PeerControl:
         self._observer.join()
 
 
+class Refusal(RuntimeError):
+    """Sunny declines a request on purpose; the message is the whole explanation."""
+
+
 def require_peer(expected: PeerControl | None = None) -> PeerControl:
     """Require the same live admitted generation before authority or effect."""
     peer = current_peer()
     if peer is None or (expected is not None and peer is not expected) or not peer.check():
-        raise RuntimeError("Native peer generation is unavailable or revoked")
+        raise Refusal("Native peer generation is unavailable or revoked")
     return peer
 
 
@@ -97,11 +110,7 @@ def check_native_peer() -> None:
     """Check effect admission while keeping offline source models usable."""
     peer = current_peer()
     if peer is not None and not peer.check():
-        raise RuntimeError("Native peer generation was revoked before effect entry")
-
-
-class Refusal(RuntimeError):
-    """Sunny declines a request on purpose; the message is the whole explanation."""
+        raise Refusal("Native peer generation was revoked before effect entry")
 
 
 class GrooveUnavailable(Refusal):

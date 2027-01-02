@@ -9,12 +9,19 @@ struct LegacyPlanningAuthority {
     std::uint32_t graph_revision = 0;
     std::string workspace_namespace;
 };
+/// How many objects the Set of a plan has; Live's record of a workflow grows with them.
+struct LegacySetSize {
+    std::size_t tracks = 0;
+    std::size_t scenes = 0;
+    std::size_t return_tracks = 0;
+};
 struct LegacyWorkflowRecipe {
     std::string kind;
     std::string intent_fingerprint;
     LegacyPlanningAuthority authority;
     // Exact {command:Command,phase:0..2} entries, mutations only.
     nlohmann::json commands = nlohmann::json::array();
+    LegacySetSize set_size = {}; ///< for the capacity check only; not retained
 };
 enum class LegacyOperationOutcome {
     Prepared,

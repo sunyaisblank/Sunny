@@ -587,7 +587,8 @@ same. Otherwise it is a new deployment.
 Do not edit the Set until the deployment is complete. Each call first compares the Set with what
 the previous one left. After an edit of a Track, Clip, note, route or value, or after a lost
 connection, a restart of Live or another Set, the deployment ends: nothing more is written, and the
-Set stays partly written. A changed project is different: Sunny waits, so undo that change in the
+Set stays partly written. A name or output that you change just after Sunny wrote it is also such an
+edit, and Sunny does not write over it. A changed project is different: Sunny waits, so undo that change in the
 project (`score_undo` is enough for a Score edit) and make the call again.
 
 Only one deployment can be in progress. Until it is complete, other calls that write to Live are
@@ -605,17 +606,18 @@ next call that writes names the workflow and how many steps were sent. Then:
 4. Deploy again if you want the whole project. This creates new Tracks and does not complete the
    existing ones.
 
-Live keeps a record of every write until it restarts, and has room for 4,096. A deployment that
-does not fit in what is left is refused before its first write. Save the Set, restart Live and open
-the Set again.
+Live keeps a record of every write until it restarts, and has room for 4,096 writes and 64 MiB. It
+says what is left, and a deployment that does not fit is refused before its first write. Save the
+Set, restart Live and open the Set again. Live can also observe at most 65,536 objects at once:
+Tracks, slots, Scenes, Clips, controls and outputs of the Set and of the deployment. Deploy fewer
+Parts at once, or to a smaller Set. The need is an estimate, because Live creates the parameters of
+a device only during the deployment.
 
 A deployment is also refused before its first write when its own size cannot fit: one Clip's notes
 in a bridge message and its identity (16 MiB each), the whole project in the identity of the
 deployment (16 MiB), all answers of Live (64 MiB), the record in the history (256 MiB expanded) or
 the space left in the history. The message names the limit. One Clip reaches it at about 80,000
-notes, a project at more than 100,000. Live's own record of earlier writes also has a limit of
-64 MiB, and its remaining room is not known before the first write; restart Live after many large
-deployments.
+notes, a project at more than 100,000.
 
 ### Large answers
 

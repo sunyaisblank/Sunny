@@ -270,6 +270,47 @@ def test_a_deployment_that_live_cannot_retain_is_refused_before_the_first_write(
     assert client.call(COMPILE, **project.arguments)["success"] is True
 
 
+@pytest.mark.parametrize(
+    ("limit", "left", "needs", "unit"),
+    [
+        ("MAX_BYTES", "bytes_left", r"about ([\d.]+) MiB in Live's record", 1024 * 1024),
+        ("MAX_NODES", "nodes_left", r"about (\d+) more objects", 1),
+    ],
+)
+def test_a_deployment_is_refused_by_what_live_still_has_to_retain_for_it(
+    slices, monkeypatch, limit, left, needs, unit
+):
+    """The estimate covers what Live really uses, and is not much more than that."""
+    live, client, steps = slices
+    project = Project(client, parts=3, bars=2)
+    assert client.call(COMPILE, **project.arguments)["success"] is True
+    written, tracks = len(steps.operations), len(live.song.tracks)
+    with monkeypatch.context() as patch:
+        patch.setattr(f"Sunny.legacy.{limit}", 2_000 * (1 if unit == 1 else 400))
+        refusal = client.call(COMPILE, **project.arguments)["deployment"]["refusal"]
+    assert len(steps.operations) == written and len(live.song.tracks) == tracks
+    estimate = float(re.search(needs, refusal).group(1)) * unit
+    free = []
+    settle_record = LegacyAuthority._settle_record
+
+    def measured(authority, record):
+        free.append(authority._room(record["request"]["scope_id"])[left])
+        settle_record(authority, record)
+
+    def remembered(authority, *arguments):
+        reply = scope_reply(authority, *arguments)
+        if reply["outcome"] == "ready":
+            free[:] = [reply[left]]
+        return reply
+
+    scope_reply = LegacyAuthority._scope_reply
+    monkeypatch.setattr(LegacyAuthority, "_scope_reply", remembered)
+    monkeypatch.setattr(LegacyAuthority, "_settle_record", measured)
+    assert client.call(COMPILE, **project.arguments)["success"] is True
+    needed = free[0] - min(free)
+    assert needed <= estimate <= 1.5 * needed, (needed, estimate)
+
+
 def test_another_deployment_never_replaces_the_one_in_progress(slices):
     """A refusal names the deployment in progress, which then continues."""
     live, client, steps = slices

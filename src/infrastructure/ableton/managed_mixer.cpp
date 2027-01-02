@@ -3,6 +3,7 @@
 #include <sunny/infrastructure/ableton/detail/managed_capacity.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_mixer.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_recovery.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_sample.hpp>
 #include <sunny/infrastructure/ableton/detail/native_unit_decimal.hpp>
 namespace sunny::infrastructure {
 using nlohmann::json;
@@ -85,7 +86,8 @@ json changed(const json& p) {
                 change = m.at("mixer").at("volume").at("value") !=
                          p.at("candidates").at("volume").at("internal_value");
             else if (n == "pan")
-                change = m.at("mixer").at("panning").at("value") != d.at(n);
+                change = !managed_detail::internal_value_matches(
+                    m.at("mixer").at("panning").at("value"), d.at(n));
             else
                 change = m.at("track").at(n) != d.at(n);
             if (change) result.push_back(n);
@@ -129,7 +131,7 @@ bool readback_valid(const json& v, const json& p, const json& after) {
             } else if (n == "pan") {
                 if (!recovery_fields(item, {"internal_value", "matches"}) ||
                     !finite(item.at("internal_value"), true) ||
-                    item.at("internal_value") != d.at(n) ||
+                    !managed_detail::internal_value_matches(item.at("internal_value"), d.at(n)) ||
                     item.at("internal_value") != m.at("mixer").at("panning").at("value") ||
                     item.at("matches") != true)
                     return false;

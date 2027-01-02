@@ -1,6 +1,7 @@
 #pragma once
 #include <sunny/infrastructure/ableton/detail/managed_capacity.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_recovery.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_sample.hpp>
 #include <sunny/infrastructure/ableton/managed_envelope_revision.hpp>
 
 namespace sunny::infrastructure::managed_envelope_detail {
@@ -57,7 +58,7 @@ inline std::optional<std::vector<Step>> steps(const json& lane) {
         const auto duration = end - start;
         const auto interior = start + duration / 2.0;
         if (!std::isfinite(end) || !std::isfinite(duration) || !std::isfinite(interior) ||
-            duration <= 0.0 || !(start < interior && interior < end) || start + duration != end)
+            duration <= 0.0 || !(start < interior && interior < end))
             return std::nullopt;
         result.push_back({start, duration, value, interior});
         previous = start;
@@ -268,7 +269,8 @@ inline bool result_matches_request(const json& request, const json& result) {
             samples[i].at("value").get<double>() < -1.0 ||
             samples[i].at("value").get<double>() > 1.0)
             return false;
-        matched = matched && samples[i].at("value").get<double>() == admitted->at(i).value;
+        matched = matched && managed_detail::internal_value_matches(
+                                 samples[i].at("value").get<double>(), admitted->at(i).value);
     }
     if (!update.at("observed_step_samples_match_request").is_boolean() ||
         update.at("observed_step_samples_match_request").get<bool>() != matched)

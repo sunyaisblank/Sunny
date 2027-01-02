@@ -17,7 +17,12 @@ from .managed_capacity import (
     note_array_bound,
     require_response_capacity,
 )
-from .native_control import Refusal, check_native_peer, native_call
+from .native_control import (
+    Refusal,
+    check_native_peer,
+    internal_value_matches,
+    native_call,
+)
 
 PREVIEW_METHOD = "sunny_managed_preview_envelope_replacement"
 REPLACE_METHOD = "sunny_managed_replace_envelope"
@@ -74,7 +79,7 @@ def valid_revision_request(name: str, args: Any) -> bool:
 
 
 def lane_steps(lane: dict[str, Any]) -> list[tuple[float, float, float, float]]:
-    """Require representable positive intervals and strictly interior sample times."""
+    """Require positive intervals with a sample time strictly inside each."""
     from .managed import _finite_number
 
     result = []
@@ -86,11 +91,36 @@ def lane_steps(lane: dict[str, Any]) -> list[tuple[float, float, float, float]]:
         duration = end - start
         interior = start + duration / 2.0
         if not all(_finite_number(x) for x in (start, end, duration, interior)) or not (
-            start < interior < end and duration > 0.0 and start + duration == end
+            start < interior < end and duration > 0.0
         ):
             raise Refusal("EnvelopeReplacementUnavailable: interval has no exact finite interior")
         result.append((start, duration, float(point["value"]), interior))
     return result
+
+
+def lane_mismatch(playback_end: float, domain: dict[str, Any], lane: dict[str, Any]) -> Any:
+    """Say why this lane does not fit the Clip and parameter as they are now, or None."""
+    if playback_end != float(lane["clip_end"]):
+        return (
+            f"the Clip ends at beat {playback_end} and the lane at beat "
+            f"{float(lane['clip_end'])}; revise the Clip to the Score's length first"
+        )
+    if domain["automation_state"] == 2:
+        return (
+            f"the automation of '{domain['original_name']}' is overridden; use Re-Enable "
+            "Automation in Live first"
+        )
+    outside = [
+        float(point["value"])
+        for point in lane["points"]
+        if not domain["minimum"] <= float(point["value"]) <= domain["maximum"]
+    ]
+    if outside:
+        return (
+            f"the lane value {outside[0]} is outside the range {domain['minimum']} to "
+            f"{domain['maximum']} of '{domain['original_name']}'; change that value in the Mix"
+        )
+    return None
 
 
 def revision_flags(before: dict[str, Any], after: dict[str, Any]) -> dict[str, bool]:
@@ -180,19 +210,26 @@ class ManagedEnvelopeRevision:
         )
         domain["state"] = int(domain["state"])
         domain["automation_state"] = int(domain["automation_state"])
-        if (
-            registry._handler._step_clip_playback_end(record["clip"]) != float(lane["clip_end"])
-            or record["track"].mixer_device.panning_mode != 0
-            or domain["original_name"] != "Track Panning"
-            or domain["minimum"] != -1.0
-            or domain["maximum"] != 1.0
-            or domain["automation_state"] == 2
-            or any(
-                not domain["minimum"] <= float(p["value"]) <= domain["maximum"]
-                for p in lane["points"]
+        if record["track"].mixer_device.panning_mode != 0:
+            raise Refusal(
+                "EnvelopeReplacementUnavailable: the Track uses Split Stereo Pan; switch it to "
+                "Stereo Pan in Live first"
             )
+        if (domain["original_name"], domain["minimum"], domain["maximum"]) != (
+            "Track Panning",
+            -1.0,
+            1.0,
         ):
-            raise Refusal("EnvelopeReplacementUnavailable: current Pan domain or marker differs")
+            raise Refusal(
+                "EnvelopeReplacementUnavailable: Live describes the Pan control as "
+                f"'{domain['original_name']}' from {domain['minimum']} to {domain['maximum']}, "
+                "not the reviewed -1 to +1; use a reviewed Live version"
+            )
+        mismatch = lane_mismatch(
+            registry._handler._step_clip_playback_end(record["clip"]), domain, lane
+        )
+        if mismatch:
+            raise Refusal(f"EnvelopeReplacementUnavailable: {mismatch}")
         if any(
             not callable(getattr(record["clip"], name, None))
             for name in ("clear_envelope", "automation_envelope", "create_automation_envelope")
@@ -378,12 +415,10 @@ class ManagedEnvelopeRevision:
                     "EnvelopeReplacementPhaseMismatch: selected envelope identity changed"
                 )
             native("insert_step", envelope.insert_step, start, duration, value)
-            if (
-                registry._handler._lom_float(
-                    envelope.value_at_time(time), "replacement step readback"
-                )
-                != value
-            ):
+            observed = registry._handler._lom_float(
+                envelope.value_at_time(time), "replacement step readback"
+            )
+            if not internal_value_matches(observed, value):
                 raise Refusal("EnvelopeReplacementPhaseMismatch: independent step sample differs")
         result: dict[str, Any] = registry._seal(record)
         actual_samples = self._samples(parameter, envelope, domain, steps)["samples"]
@@ -396,7 +431,7 @@ class ManagedEnvelopeRevision:
             "actual_samples": actual_samples,
             "observed_step_samples_match_request": len(actual_samples) == len(steps)
             and all(
-                s["time"] == step[3] and s["value"] == step[2]
+                s["time"] == step[3] and internal_value_matches(s["value"], step[2])
                 for s, step in zip(actual_samples, steps)
             ),
             **revision_flags(before, result),

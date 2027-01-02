@@ -14,7 +14,7 @@ from .managed_capacity import (
     make_room,
     require_response_capacity,
 )
-from .native_control import Refusal, check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, internal_value_matches, native_call
 from .native_mixer_units import _MixerObservation, resolve_native_mixer_display_value
 from .native_units import _parse
 
@@ -666,7 +666,7 @@ class ManagedMixer:
         if "pan" in desired:
             result["pan"] = {
                 "internal_value": mixer.panning.value,
-                "matches": mixer.panning.value == float(desired["pan"]),
+                "matches": internal_value_matches(mixer.panning.value, float(desired["pan"])),
             }
         for name in ("mute", "solo"):
             if name in desired:
@@ -716,7 +716,14 @@ class ManagedMixer:
             for name in desired
         }
         changed = [
-            name for name in DOMAINS if name in desired and targets[name] != actual_values[name]
+            name
+            for name in DOMAINS
+            if name in desired
+            and not (
+                internal_value_matches(actual_values[name], targets[name])
+                if name == "pan"
+                else actual_values[name] == targets[name]
+            )
         ]
         progress: dict[str, list[str]] = {"started_fields": [], "returned_fields": []}
         operation["mixer_progress"] = progress

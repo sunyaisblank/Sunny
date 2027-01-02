@@ -149,7 +149,8 @@ def test_reorder_uses_original_track_instead_of_new_index(target):
 
 
 @pytest.mark.parametrize(
-    "change", ["replacement", "notes", "control", "listener", "notes_reverted", "outside_notes"]
+    "change",
+    ["replacement", "notes", "control", "colour", "listener", "notes_reverted", "outside_notes"],
 )
 def test_undo_preserves_substitution_and_user_content(target, change):
     """Preserve substitute Clips and changed content when destructive authority expires."""
@@ -164,6 +165,8 @@ def test_undo_preserves_substitution_and_user_content(target, change):
         clip._notes.clear()
     elif change == "control":
         clip.name = "User title"
+    elif change == "colour":
+        clip.color = 16711680
     elif change == "listener":
         clip._note_listeners.clear()
     elif change == "outside_notes":
@@ -193,6 +196,68 @@ def test_prepared_undo_rechecks_content_before_delete(target):
     slot.clip.name = "Later edit"
     assert call(target, "sunny_ordinary_execute", token(undo))["outcome"] == "declined"
     assert slot.has_clip
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [("name", "User title"), ("loop_end", 2.0), ("color", 16711680), ("muted", True)],
+)
+@pytest.mark.parametrize("action", ["create", "redo"])
+def test_an_edit_while_live_reports_the_new_notes_is_never_undone(
+    target, monkeypatch, action, name, value
+):
+    """A Clip that the user changed during the wait is partial, and undo leaves it alone."""
+    song = target.live.song
+    slot = song.tracks[0].clip_slots[0]
+    request = intent(target)
+    if action == "redo":
+        created = execute(target, request)
+        keys = ("binding_token", "generation")
+        undone = execute(
+            target, intent(target, 2, "undo", {key: created["result"][key] for key in keys})
+        )
+        request = intent(target, 3, "redo", {key: undone["result"][key] for key in keys})
+    advance = type(song).advance_turn
+
+    def advance_with_edit(self):
+        advance(self)
+        setattr(slot.clip, name, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(song), "advance_turn", advance_with_edit)
+        result = execute(target, request)
+    assert result["outcome"] == "partial" and "changed while" in result["error"], result
+    binding = next(iter(target.registry._ordinary.bindings.values()))
+    undo = intent(
+        target,
+        4,
+        "undo",
+        {"binding_token": binding["token"], "generation": binding["generation"]},
+    )
+    refused = execute(target, undo)
+    assert refused["outcome"] == "declined" and refused["started_calls"] == 0, refused
+    assert "did not complete" in refused["error"]
+    assert getattr(slot.clip, name) == value
+
+
+@pytest.mark.parametrize("action", ["undo", "redo"])
+def test_a_prepared_operation_never_acts_on_a_later_generation(target, action):
+    """Another operation may replace the Clip between preparation and execution."""
+    slot = target.live.song.tracks[0].clip_slots[0]
+    keys = ("binding_token", "generation")
+    state = execute(target, intent(target))["result"]
+    if action == "redo":
+        state = execute(target, intent(target, 2, "undo", {k: state[k] for k in keys}))["result"]
+    stale = intent(target, 3, action, {key: state[key] for key in keys})
+    assert call(target, "sunny_ordinary_prepare", stale)["outcome"] == "prepared"
+    for number, step in enumerate(("redo", "undo") if action == "redo" else ("undo", "redo"), 4):
+        reply = execute(target, intent(target, number, step, {key: state[key] for key in keys}))
+        assert reply["outcome"] == "acknowledged", reply
+        state = reply["result"]
+    current = slot.clip
+    result = call(target, "sunny_ordinary_execute", token(stale))
+    assert result["outcome"] == "declined" and result["started_calls"] == 0, result
+    assert slot.clip is current
 
 
 def test_query_and_duplicate_execute_never_repeat_setters(target, monkeypatch):

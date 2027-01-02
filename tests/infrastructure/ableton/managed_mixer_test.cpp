@@ -120,6 +120,22 @@ TEST_CASE("Managed static Mixer rejects rehashed malformed descriptors masks "
         CHECK_FALSE(parse_managed_static_mixer_preview(*request, context, bad));
     }
 }
+TEST_CASE("Managed static Mixer accepts the nearest pan value that Live keeps",
+          "[ableton][managed_mixer]") {
+    const auto fixture = test::managed_mixer_fixture();
+    const auto& journal = fixture.at("update_journal");
+    for (const auto& [error, accepted] : {std::pair{5.0e-7, true}, std::pair{2.0e-6, false}}) {
+        auto result = journal.at("result");
+        auto& item = result.at("mixer_update");
+        const double observed = item["readback"]["pan"]["internal_value"].get<double>() + error;
+        item["readback"]["pan"]["internal_value"] = observed;
+        item["after"]["binding_observation"]["manifest"]["mixer"]["panning"]["value"] = observed;
+        item["after"]["mixer_capture"]["parameters"][1]["descriptor"]["value"] = observed;
+        rehash_after(result);
+        CHECK(managed_mixer_detail::result_matches_request(
+                  managed_mixer_detail::update_method, journal.at("request"), result) == accepted);
+    }
+}
 TEST_CASE("Managed static Mixer closes untouched controls native notes and "
           "physical readback",
           "[ableton][managed_mixer]") {

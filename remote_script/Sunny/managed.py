@@ -33,6 +33,7 @@ from .managed_capacity import (
     guard_note_response_capacity,
     guard_operation_reservation_capacity,
 )
+from .managed_envelope_revision import lane_mismatch
 from .native_control import (
     GrooveUnavailable,
     Refusal,
@@ -108,7 +109,12 @@ _PART_READS = MANAGED_READS - {
 }
 # Operations that do not start from a Part's retained objects, or that check them themselves.
 _SELF_CHECKED = frozenset(
-    {"sunny_managed_adopt_clip", "sunny_managed_rebind", "sunny_managed_apply_routing"}
+    {
+        "sunny_managed_adopt_clip",
+        "sunny_managed_apply_routing",
+        "sunny_managed_create_clip",
+        "sunny_managed_rebind",
+    }
 )
 
 
@@ -577,6 +583,9 @@ TRACK_DELETED = (
     "this Part's Track was deleted from the Live Set. Undo the deletion in Live, then preview "
     "and adopt the Part again"
 )
+PARTIAL_TRACK_DELETED = (
+    "writing this Part stopped halfway, and its Track was deleted since. Create the Part again"
+)
 
 
 class ManagedRegistry:
@@ -630,7 +639,18 @@ class ManagedRegistry:
         """Refuse work on a retained Part whose Track is gone, before touching its dead handles."""
         record = self._bindings.get((request.get("project_key"), request.get("binding_key")))
         if record is not None and not self._has_track(record):
-            raise Refusal(f"RecoveryUnavailable: {TRACK_DELETED}")
+            complete = "content_fingerprint" in record
+            raise Refusal(
+                f"RecoveryUnavailable: {TRACK_DELETED if complete else PARTIAL_TRACK_DELETED}"
+            )
+
+    @staticmethod
+    def _partial_remedy(record: dict[str, Any]) -> str:
+        """How to go on after a creation that stopped halfway."""
+        return (
+            "writing this Part stopped halfway. Delete the Track "
+            f"'{str(record['track'].name)[:200]}' in Live, then create the Part again"
+        )
 
     def _is_complete(self, record: dict[str, Any]) -> bool:
         """Whether the Part was created or adopted in full and its Track is still in the Set."""
@@ -655,8 +675,9 @@ class ManagedRegistry:
 
     @property
     def workflow_open(self) -> bool:
-        """Whether a client is between two steps of a legacy workflow."""
-        return any(scope["workflow"] is not None for scope in self._legacy.scopes.values())
+        """Whether a connected client is between two steps of a legacy workflow."""
+        peers = [scope.get("peer") for scope in self._legacy.scopes.values()]
+        return any(peer is not None and not peer.revoked.is_set() for peer in peers)
 
     def dispatch_ordinary(
         self, name: str, args: list[Any]
@@ -1188,8 +1209,12 @@ class ManagedRegistry:
         guard_operation_reservation_capacity(operation)
         self._operations[operation_id] = operation
         try:
+            self._handler.require_managed_live()
             if name not in _SELF_CHECKED:
                 self._require_track(request)
+                retained = self._bindings.get(binding)
+                if retained is not None and retained["clip"] is None:
+                    raise Refusal(f"RecoveryUnavailable: {self._partial_remedy(retained)}")
             if name == "sunny_managed_adopt_clip":
                 result = self._recovery.adopt(binding, request, operation)
             elif name == "sunny_managed_apply_routing":
@@ -1262,15 +1287,11 @@ class ManagedRegistry:
                     path, record["clip"], request["lane"]["parameter"]
                 )
                 lane = request["lane"]
-                if (
-                    float(lane["clip_end"]) != self._handler._step_clip_playback_end(record["clip"])
-                    or domain["automation_state"] == 2
-                    or any(
-                        not domain["minimum"] <= float(point["value"]) <= domain["maximum"]
-                        for point in lane["points"]
-                    )
-                ):
-                    raise Refusal("Managed lane differs from the actual marker/internal domain")
+                mismatch = lane_mismatch(
+                    self._handler._step_clip_playback_end(record["clip"]), domain, lane
+                )
+                if mismatch:
+                    raise Refusal(f"EnvelopeAuthoringUnavailable: {mismatch}")
                 if any(
                     not callable(getattr(record["clip"], method, None))
                     for method in ("automation_envelope", "create_automation_envelope")
@@ -1299,12 +1320,21 @@ class ManagedRegistry:
             guard_managed_response_capacity(operation, result)
             operation.update({"outcome": "acknowledged", "result": result})
         except Exception as error:
+            message = str(error)
+            partial = self._bindings.get(binding)
+            if (
+                operation["native_mutation_started"]
+                and partial is not None
+                and "content_fingerprint" not in partial
+                and self._has_track(partial)
+            ):
+                message = f"{message[:700]}. {self._partial_remedy(partial)}"
             operation.update(
                 {
                     "outcome": "indeterminate"
                     if operation["native_mutation_started"]
                     else "declined",
-                    "error": str(error)[:1024],
+                    "error": message[:1024],
                     "partial_binding_retained": binding in self._bindings,
                 }
             )
@@ -1634,8 +1664,14 @@ class ManagedRegistry:
         request: dict[str, Any],
         operation: dict[str, Any],
     ) -> dict[str, Any]:
-        if binding in self._bindings:
+        retained = self._bindings.get(binding)
+        if retained is not None and "content_fingerprint" in retained:
+            self._require_track(request)
             raise Refusal("Managed binding already exists; observe/update rather than create again")
+        if retained is not None:
+            if self._has_track(retained):
+                raise Refusal(f"RecoveryUnavailable: {self._partial_remedy(retained)}")
+            del self._bindings[binding]
         track_tag, clip_tag = self._tags(*binding)
         if any(
             track.name == track_tag
@@ -1643,7 +1679,8 @@ class ManagedRegistry:
             for track in song.tracks
         ):
             raise Refusal(
-                "RecoveryUnavailable: persisted logical tags exist but native ownership handles are missing"
+                "RecoveryUnavailable: persisted logical tags exist but native ownership handles are "
+                f"missing; adopt the Part, or delete its Track '{track_tag}' and create it again"
             )
         if not song.scenes:
             raise Refusal(

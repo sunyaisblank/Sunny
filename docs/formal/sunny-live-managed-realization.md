@@ -126,7 +126,11 @@ compensating deletion, with one exception: Live 12.4.5 gives new Clips a groove 
 Load Groove is on and refuses to clear it. A create call that meets such a groove deletes the
 Track it has just made, and reports `declined` only if the exact earlier Track list returns;
 otherwise the partial state is retained as `indeterminate`. An identical failed token reports that failure and never reruns
-the mutation; a different create token for an already retained binding also declines.
+the mutation; a different create token for an already retained binding also declines. A creation that stopped
+before its final readback is the exception: once the user has deleted its Track in Live, a new
+create token replaces the partial binding. Until then create and the other writes decline and name
+that Track. Every mutating operation first requires Live 12.3.x or 12.4.x and otherwise records
+`declined`; reads and the operation query do not.
 Partial binding observation reports known current native locators when available,
 without claiming a complete Clip or recovery authority.
 
@@ -243,7 +247,10 @@ of history for retired authored Parts. No tool claims whole-project realization 
 domain. Score whole-note rational positions convert explicitly to Live quarter-note time by
 multiplication by four. At the exact time of a step Live 12.4.5 returns the value before it, so
 readback compares the times 1/1024 quarter note inside both ends of each Step interval, and its
-midpoint, with the authored value at absolute tolerance `1e-6`. This proves only those samples; it never
+midpoint, with the authored value at absolute tolerance `1e-6`. Replacement of a lane and the
+static Pan control use the same tolerance, because Live may keep single precision; the evidence
+records the observed value. Every interval needs a positive duration and a representable time
+strictly inside it. This proves only those samples; it never
 claims complete envelope population. A repeat preserves any existing selected envelope, including
 unsampled user edits. Linear/curve interpolation remains unavailable; selected Step-lane
 replacement requires separate approval of overwriting unsampled state.

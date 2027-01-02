@@ -14,7 +14,7 @@ from typing import Any
 
 from .handler import _finite_number, _valid_note_dictionary
 from .managed import _digest, _semantic_note
-from .native_control import check_native_peer, native_call
+from .native_control import Refusal, check_native_peer, native_call
 
 CALLS = frozenset({"sunny_ordinary_prepare", "sunny_ordinary_execute", "sunny_ordinary_operation"})
 # Live 12.4.5 calls a note listener one turn after the change; this is the longest wait.
@@ -40,6 +40,7 @@ _BOOLS = frozenset(
 )
 _PROPERTIES = _BOOLS | {
     "name",
+    "color",
     "signature_numerator",
     "signature_denominator",
     "start_marker",
@@ -194,6 +195,7 @@ class OrdinaryClips:
             elif name == "name":
                 valid = type(value) is str
             elif name in (
+                "color",
                 "signature_numerator",
                 "signature_denominator",
                 "launch_mode",
@@ -228,10 +230,16 @@ class OrdinaryClips:
             raise RuntimeError("Ordinary complete note population is invalid or excessive")
         return {"properties": properties, "notes": sorted(notes, key=lambda note: note["note_id"])}
 
-    def _guard(self, binding: dict[str, Any], action: str) -> None:
+    def _guard(self, binding: dict[str, Any], request: dict[str, Any]) -> None:
+        """Check before preparation, and again before the first native call."""
+        action, payload = request["action"], request["payload"]
+        if action != "create" and binding["generation"] != payload["generation"]:
+            raise RuntimeError("Ordinary binding or generation is unavailable")
         if action == "undo":
             if binding["state"] != "clip" or binding["dirty"]:
                 raise RuntimeError("Ordinary Clip was edited or is no longer retained")
+            if binding["content_fingerprint"] is None:
+                raise RuntimeError("Ordinary Clip creation did not complete; refusing undo")
             if _digest(self._capture(binding)) != binding["content_fingerprint"]:
                 raise RuntimeError("Ordinary Clip content changed; refusing destructive undo")
             callback = binding.get("listener")
@@ -260,7 +268,7 @@ class OrdinaryClips:
             existing.get("ordinary") is not True
             or existing["journal"]["fingerprint"] != fingerprint
         ):
-            raise RuntimeError("Operation token is already retained for another immutable intent")
+            raise Refusal("Operation token is already retained for another immutable intent")
         if name == "sunny_ordinary_operation":
             return copy.deepcopy(
                 existing["journal"]
@@ -282,7 +290,7 @@ class OrdinaryClips:
         if existing is not None:
             return copy.deepcopy(existing["journal"])
         if len(self.owner._operations) >= 4096:
-            raise RuntimeError("Retained operation capacity exhausted")
+            raise Refusal("Retained operation capacity exhausted")
         journal = self._journal(request, fingerprint, action, "prepared")
         record = {"ordinary": True, "request": copy.deepcopy(request), "journal": journal}
         # Reserve the shared token before any read which might throw; refusals
@@ -310,6 +318,7 @@ class OrdinaryClips:
                     "generation": 0,
                     "dirty": False,
                     "listener": None,
+                    "content_fingerprint": None,
                     "projection": copy.deepcopy(payload),
                     "token": uuid.uuid4().hex,
                 }
@@ -317,9 +326,9 @@ class OrdinaryClips:
                 record["binding"] = binding
             else:
                 binding = self.bindings.get(payload["binding_token"])
-                if binding is None or binding["generation"] != payload["generation"]:
+                if binding is None:
                     raise RuntimeError("Ordinary binding or generation is unavailable")
-                self._guard(binding, action)
+                self._guard(binding, request)
                 record["binding"] = binding
         except Exception as error:
             journal["outcome"], journal["error"] = "declined", str(error)
@@ -338,7 +347,7 @@ class OrdinaryClips:
             return result
 
         try:
-            self._guard(binding, "redo" if action == "create" else action)
+            self._guard(binding, record["request"])
             if action == "undo":
                 call(binding["slot"].delete_clip)
                 self._membership(binding, False)
@@ -346,6 +355,7 @@ class OrdinaryClips:
                 binding["clip"], binding["state"] = None, "empty"
             else:
                 payload = binding["projection"]
+                binding["content_fingerprint"] = None
                 call(binding["slot"].create_clip, payload["clip_end"])
                 # Keep a partial native handle even if later observation fails.
                 binding["clip"] = binding["slot"].clip
@@ -364,6 +374,8 @@ class OrdinaryClips:
                 binding["dirty"] = False
                 if payload["notes"]:
                     call(self.owner._handler._add_new_notes, binding["clip"], payload["notes"])
+                captured = self._capture(binding)
+                if payload["notes"]:
                     # Live calls the listener for these notes after the call has returned.
                     for _ in range(NOTE_TURNS):
                         yield
@@ -371,9 +383,11 @@ class OrdinaryClips:
                             raise RuntimeError("The Live Set was closed during this operation")
                         if binding["dirty"]:
                             break
-                    # An edit made meanwhile shows in the content that is read back now.
                     binding["dirty"] = False
-                captured = self._capture(binding)
+                    if self._capture(binding) != captured:
+                        raise RuntimeError(
+                            "The new Clip was changed while Live reported its notes; it is kept"
+                        )
                 actual = [
                     {key: value for key, value in note.items() if key != "note_id"}
                     for note in captured["notes"]
@@ -387,7 +401,7 @@ class OrdinaryClips:
                 "binding_token": binding["token"],
                 "generation": binding["generation"],
                 "state": binding["state"],
-                "content_fingerprint": binding.get("content_fingerprint"),
+                "content_fingerprint": binding["content_fingerprint"],
             }
             journal["outcome"] = "acknowledged"
         except Exception as error:

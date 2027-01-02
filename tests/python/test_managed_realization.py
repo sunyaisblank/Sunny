@@ -423,6 +423,80 @@ def test_fault_after_native_mutation_retains_partial_objects_and_never_reruns(
     assert len(target.live.song.tracks) == 2
 
 
+@pytest.mark.parametrize("call_name", ["create_midi_track", "create_clip"])
+def test_a_creation_that_stopped_can_be_repeated_once_its_track_is_deleted(
+    target: Any, monkeypatch: pytest.MonkeyPatch, call_name: str
+) -> None:
+    """The partial record of a deleted Track is given up, and every message says how to go on."""
+    song = target.live.song
+    owner = Song if call_name == "create_midi_track" else ClipSlot
+    native = getattr(owner, call_name)
+
+    def fail(*args: Any) -> None:
+        if call_name == "create_midi_track":
+            native(*args)
+        raise RuntimeError("Live failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, call_name, fail)
+        result = call(target, "sunny_managed_create_clip", intent(target))
+    assert result["outcome"] == "indeterminate" and "Live failed" in result["error"], result
+    name = song.tracks[-1].name
+    remedy = f"Delete the Track '{name}' in Live"
+    assert remedy in result["error"]
+    again = call(target, "sunny_managed_create_clip", intent(target, "second"))
+    assert again["outcome"] == "declined" and remedy in again["error"], again
+    revised = replace(target, {"result": {"content_fingerprint": "a" * 64}}, "revise")
+    stuck = call(target, "sunny_managed_replace_clip", revised)
+    assert stuck["outcome"] == "declined" and remedy in stuck["error"], stuck
+    song.delete_track(len(song.tracks) - 1)
+    revised = replace(target, {"result": {"content_fingerprint": "a" * 64}}, "third")
+    refused = call(target, "sunny_managed_replace_clip", revised)
+    assert refused["outcome"] == "declined" and "Create the Part again" in refused["error"]
+    created = call(target, "sunny_managed_create_clip", intent(target, "fourth"))
+    assert created["outcome"] == "acknowledged", created
+    # A complete Part keeps its record also without its Track.
+    song.delete_track(len(song.tracks) - 1)
+    lost = call(target, "sunny_managed_create_clip", intent(target, "fifth"))
+    assert lost["outcome"] == "declined" and "Undo the deletion" in lost["error"], lost
+
+
+@pytest.mark.parametrize(
+    "version,admitted",
+    [
+        ((11, 3, 0), False),
+        ((12, 2, 7), False),
+        ((12, 3, 0), True),
+        ((12, 4, 9), True),
+        ((12, 5, 0), False),
+        ((13, 0, 0), False),
+    ],
+)
+def test_the_bridge_itself_declines_managed_writes_outside_the_reviewed_versions(
+    target: Any, version: tuple[int, int, int], admitted: bool
+) -> None:
+    """A client that does not check the version reaches no native call; reads go on."""
+    created = call(target, "sunny_managed_create_clip", intent(target))
+    target.live.application._version = version
+    tracks = len(target.live.song.tracks)
+    requests = {
+        "sunny_managed_create_clip": {**intent(target, "other"), "binding_key": "part_b"},
+        "sunny_managed_replace_clip": replace(target, created),
+        "sunny_managed_rebind": rebind(target, created),
+    }
+    for name, request in requests.items():
+        result = call(target, name, request)
+        if admitted:
+            assert "reviewed Live" not in result.get("error", ""), result
+            continue
+        assert result["outcome"] == "declined" and "reviewed Live 12.3.x" in result["error"]
+        assert result["native_mutation_started"] is False
+    assert (len(target.live.song.tracks) == tracks) is not admitted
+    assert observe(target)["outcome"] == "observed"
+    query = {"document_token": target.context["document_token"], "operation_id": "create"}
+    assert call(target, "sunny_managed_operation", query) == created
+
+
 def test_a_groove_forced_by_live_is_declined_and_leaves_the_set_as_it_was(target: Any) -> None:
     """Auto Load Groove must not strand a Track or block the Part once it is off."""
     before = tuple(target.live.song.tracks)
@@ -536,6 +610,8 @@ def test_live11_0_create_retains_finite_evidence_without_claiming_whole_populati
     monkeypatch: Any,
 ) -> None:
     """Retain useful legacy creation evidence without permitting destructive recovery."""
+    # The bridge declines managed writes here; this is what the readers keep without that check.
+    monkeypatch.setattr("Sunny.handler.MANAGED_LIVE", ((11, 0),))
     live = LiveSet((11, 0, 0), midi_tracks=1).install(monkeypatch)
     surface = live.surface
     registry = ManagedRegistry(surface)

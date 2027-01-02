@@ -14,6 +14,7 @@
 #include <sunny/core/rhythm/meter.hpp>
 #include <sunny/core/score/time.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_routing.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_sample.hpp>
 #include <sunny/infrastructure/ableton/detail/native_unit_decimal.hpp>
 #include <sunny/infrastructure/ableton/detail/realization_history.hpp>
 #include <sunny/infrastructure/ableton/managed_clip_revision.hpp>
@@ -1011,7 +1012,8 @@ json inspect_current_mixer(const ManagedBridgeContext& context,
                     "Final actual Mixer volume differs from the owning dB target");
         }
         const auto& parameters = before.at("mixer_capture").at("parameters");
-        if ((desired.pan && parameters.at(1).at("descriptor").at("value") != *desired.pan) ||
+        if ((desired.pan && !managed_detail::internal_value_matches(
+                                parameters.at(1).at("descriptor").at("value"), *desired.pan)) ||
             (desired.mute && before.at("track_context").at("mute") != *desired.mute) ||
             (desired.solo && before.at("track_context").at("solo") != *desired.solo))
             throw std::runtime_error(
@@ -1855,7 +1857,8 @@ json verify_project_realization(const McpSession& session,
                     throw std::runtime_error("Final selected pan lane sample population differs");
                 for (std::size_t i = 0; i < expected.size(); ++i)
                     if (samples[i].at("time") != times[i] ||
-                        std::abs(samples[i].at("value").get<double>() - expected[i]) > 1.0e-6)
+                        !managed_detail::internal_value_matches(samples[i].at("value"),
+                                                                expected[i]))
                         throw std::runtime_error("Final actual selected pan lane differs near "
                                                  "a boundary or at an interval midpoint");
                 proof["pan_lane_observation"] = {
@@ -1908,7 +1911,7 @@ json verify_project_realization(const McpSession& session,
             {"final_send_inspections", sends},
             {"final_song_settings_inspection", song},
             {"final_current_cohorts_verified", true},
-            {"sample_tolerance_internal", 1.0e-6},
+            {"sample_tolerance_internal", managed_detail::internal_value_tolerance},
             {"physical_readback_scope",
              "fresh selected active Device, static Mixer, Send and Song intent, typed bypass "
              "configuration before disable, typed routing history, retained current cohorts "
@@ -3633,12 +3636,12 @@ void register_project_realization_tools(McpServer& server,
                     verified = samples.size() == expected.size();
                     for (std::size_t index = 0; verified && index < expected.size(); ++index)
                         verified = samples.at(index).at("time") == times.at(index) &&
-                                   std::abs(samples.at(index).at("value").get<double>() -
-                                            expected.at(index)) <= 1.0e-6;
+                                   managed_detail::internal_value_matches(
+                                       samples.at(index).at("value"), expected.at(index));
                 }
                 output["native_calls_acknowledged"] = true;
                 output["native_lane_samples_verified"] = verified;
-                output["sample_tolerance_internal"] = 1.0e-6;
+                output["sample_tolerance_internal"] = managed_detail::internal_value_tolerance;
                 output["sample_coverage"] = "inside_both_interval_ends_and_midpoints";
                 output["success"] = output.at("history_saved") == true && verified;
                 output["state"] = output.at("history_saved") != true ? "history_write_failed"

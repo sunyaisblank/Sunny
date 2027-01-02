@@ -14,6 +14,7 @@ Path navigation:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -46,6 +47,7 @@ def _load_bridge_contract() -> tuple[int, int]:
 BRIDGE_PROTOCOL_VERSION, TARGET_SNAPSHOT_SCHEMA_VERSION = _load_bridge_contract()
 # Later versions can still be inspected; writes wait for a review of their API.
 NEWEST_REVIEWED_LIVE = (12, 4)
+MANAGED_LIVE = ((12, 3), (12, 4))
 
 _SONG_GETS = frozenset(
     {
@@ -235,6 +237,20 @@ _NOTE_FIELDS = (
 _STRUCTURAL_CALLS = frozenset(
     {"create_midi_track", "create_return_track", "create_scene", "create_clip", "delete_clip"}
 )
+
+
+@contextlib.contextmanager
+def _naming(place: str, obj: Any) -> Any:
+    """Say in an error which object of the Set it is about, by its place and name."""
+    try:
+        yield
+    except Exception as error:
+        try:
+            name = obj.name
+        except Exception:
+            name = None
+        named = f" ({name[:80]!r})" if isinstance(name, str) else ""
+        raise RuntimeError(f"{place}{named}: {error}") from error
 
 
 def _lom_sequence(value: Any) -> tuple[Any, ...] | None:
@@ -1013,9 +1029,22 @@ class LomHandler:
     def require_reviewed_live(version: Any) -> None:
         """Refuse native writes in a Live version newer than Sunny has been reviewed for."""
         if tuple(version[:2]) > NEWEST_REVIEWED_LIVE:
-            raise RuntimeError(
+            raise Refusal(
                 "Sunny is reviewed for native writes up to Live {}.{}.x and this is Live {}.{}; "
                 "use a reviewed version".format(*NEWEST_REVIEWED_LIVE, *version[:2])
+            )
+
+    def require_managed_live(self) -> None:
+        """Refuse managed writes outside the versions whose behaviour they were reviewed for."""
+        application = self._get_application()
+        version = tuple(
+            self._lom_integer(getattr(application, name)(), "Application version")
+            for name in ("get_major_version", "get_minor_version")
+        )
+        if version not in MANAGED_LIVE:
+            raise Refusal(
+                "Managed writes require reviewed Live 12.3.x or 12.4.x, and this is Live "
+                "{}.{}; reads and reconciliation remain available".format(*version)
             )
 
     @classmethod
@@ -1601,6 +1630,147 @@ class LomHandler:
         return {"slot": slot_index, **state, "playing_status": playing_status}
 
     @classmethod
+    def _clip_snapshot(
+        cls,
+        slot: Any,
+        slot_index: int,
+        live_11_content_state_available: bool,
+        take_lane_state_available: bool,
+    ) -> dict[str, Any]:
+        clip = slot.clip
+        has_envelopes = clip.has_envelopes
+        if not isinstance(has_envelopes, bool):
+            raise RuntimeError("Clip returned invalid has_envelopes state")
+        clip_state = {}
+        for property_name in (
+            "is_audio_clip",
+            "is_midi_clip",
+            "is_arrangement_clip",
+            "looping",
+            "muted",
+        ):
+            value = getattr(clip, property_name)
+            if not isinstance(value, bool):
+                raise RuntimeError(f"Clip returned invalid {property_name} state")
+            clip_state[property_name] = value
+        if clip_state["is_audio_clip"] == clip_state["is_midi_clip"]:
+            raise RuntimeError("Clip returned incoherent audio/MIDI identity")
+        if clip_state["is_arrangement_clip"]:
+            raise RuntimeError("ClipSlot returned an Arrangement Clip")
+        runtime_state = {}
+        for property_name in (
+            "is_playing",
+            "is_recording",
+            "is_overdubbing",
+            "is_triggered",
+            "will_record_on_start",
+        ):
+            value = getattr(clip, property_name)
+            if not isinstance(value, bool):
+                raise RuntimeError(f"Clip returned invalid {property_name} state")
+            runtime_state[property_name] = value
+        has_groove = None
+        launch_mode = None
+        launch_quantization = None
+        legato = None
+        velocity_amount = None
+        is_session_clip = None
+        is_take_lane_clip = None
+        if take_lane_state_available:
+            is_take_lane_clip = clip.is_take_lane_clip
+            if not isinstance(is_take_lane_clip, bool):
+                raise RuntimeError("Clip returned invalid Live 12+ take-lane identity")
+            if is_take_lane_clip:
+                raise RuntimeError("ClipSlot returned a Take Lane Clip")
+        if live_11_content_state_available:
+            is_session_clip = clip.is_session_clip
+            if not isinstance(is_session_clip, bool):
+                raise RuntimeError("Clip returned invalid Live 11+ location identity")
+            if not is_session_clip:
+                raise RuntimeError("ClipSlot returned a non-Session Clip")
+            has_groove = clip.has_groove
+            if not isinstance(has_groove, bool):
+                raise RuntimeError("Clip returned invalid has_groove state")
+            launch_mode = clip.launch_mode
+            launch_quantization = clip.launch_quantization
+            legato = clip.legato
+            velocity_amount = clip.velocity_amount
+            if (
+                isinstance(launch_mode, bool)
+                or not isinstance(launch_mode, int)
+                or not 0 <= launch_mode <= 3
+            ):
+                raise RuntimeError("Clip returned invalid launch_mode")
+            if (
+                isinstance(launch_quantization, bool)
+                or not isinstance(launch_quantization, int)
+                or not 0 <= launch_quantization <= 14
+            ):
+                raise RuntimeError("Clip returned invalid launch_quantization")
+            if not isinstance(legato, bool):
+                raise RuntimeError("Clip returned invalid legato state")
+            if (
+                not isinstance(velocity_amount, float)
+                or not math.isfinite(velocity_amount)
+                or not 0.0 <= velocity_amount <= 1.0
+            ):
+                raise RuntimeError("Clip returned invalid velocity_amount")
+        start_marker = cls._lom_float(clip.start_marker, "Clip start_marker")
+        end_marker = cls._lom_float(clip.end_marker, "Clip end_marker")
+        end_time = cls._lom_float(clip.end_time, "Clip end_time")
+        loop_start = cls._lom_float(clip.loop_start, "Clip loop_start")
+        loop_end = cls._lom_float(clip.loop_end, "Clip loop_end")
+        length = cls._lom_float(clip.length, "Clip length")
+        # Live lets an unlooped Clip start past its end_marker, which it does not play to.
+        if clip_state["looping"] and end_marker < start_marker:
+            raise RuntimeError("Clip returned inverted start/end markers")
+        if loop_end <= loop_start:
+            raise RuntimeError("Clip returned inverted loop points")
+        # An unlooped MIDI Clip plays from loop_start to loop_end, whatever its
+        # end_marker. Unwarped audio states its markers in seconds but its length in beats,
+        # so audio is exempt.
+        if (
+            clip_state["is_midi_clip"]
+            and not clip_state["looping"]
+            and not (
+                start_marker == loop_start
+                and cls._same_beats(length, loop_end - loop_start)
+                and cls._same_beats(end_time, loop_end - loop_start)
+            )
+        ):
+            raise RuntimeError("Clip returned incoherent unlooped extent")
+        return {
+            "slot": slot_index,
+            "name": cls._lom_string(clip.name, "Clip name"),
+            "is_audio_clip": clip_state["is_audio_clip"],
+            "is_midi_clip": clip_state["is_midi_clip"],
+            "is_arrangement_clip": clip_state["is_arrangement_clip"],
+            "is_session_clip": is_session_clip,
+            "is_take_lane_clip": is_take_lane_clip,
+            "length": length,
+            "signature_numerator": cls._lom_integer(
+                clip.signature_numerator, "Clip signature_numerator"
+            ),
+            "signature_denominator": cls._lom_integer(
+                clip.signature_denominator, "Clip signature_denominator"
+            ),
+            "start_marker": start_marker,
+            "end_marker": end_marker,
+            "loop_start": loop_start,
+            "loop_end": loop_end,
+            "end_time": end_time,
+            "looping": clip_state["looping"],
+            "muted": clip_state["muted"],
+            "has_envelopes": has_envelopes,
+            **runtime_state,
+            "launch_mode": launch_mode,
+            "launch_quantization": launch_quantization,
+            "legato": legato,
+            "velocity_amount": velocity_amount,
+            "has_groove": has_groove,
+        }
+
+    @classmethod
     def _track_snapshot(
         cls,
         track: Any,
@@ -1627,149 +1797,20 @@ class LomHandler:
             if take_lanes is None:
                 raise RuntimeError("Track returned invalid take_lanes collection")
             take_lane_count = len(take_lanes)
-        clip_slots = [
-            cls._clip_slot_snapshot(slot, slot_index)
-            for slot_index, slot in enumerate(track.clip_slots)
-        ]
+        clip_slots = []
         clips = []
-        for slot_state, slot in zip(clip_slots, track.clip_slots):
-            if not slot_state["has_clip"]:
-                continue
-            slot_index = slot_state["slot"]
-            clip = slot.clip
-            has_envelopes = clip.has_envelopes
-            if not isinstance(has_envelopes, bool):
-                raise RuntimeError("Clip returned invalid has_envelopes state")
-            clip_state = {}
-            for property_name in (
-                "is_audio_clip",
-                "is_midi_clip",
-                "is_arrangement_clip",
-                "looping",
-                "muted",
-            ):
-                value = getattr(clip, property_name)
-                if not isinstance(value, bool):
-                    raise RuntimeError(f"Clip returned invalid {property_name} state")
-                clip_state[property_name] = value
-            if clip_state["is_audio_clip"] == clip_state["is_midi_clip"]:
-                raise RuntimeError("Clip returned incoherent audio/MIDI identity")
-            if clip_state["is_arrangement_clip"]:
-                raise RuntimeError("ClipSlot returned an Arrangement Clip")
-            runtime_state = {}
-            for property_name in (
-                "is_playing",
-                "is_recording",
-                "is_overdubbing",
-                "is_triggered",
-                "will_record_on_start",
-            ):
-                value = getattr(clip, property_name)
-                if not isinstance(value, bool):
-                    raise RuntimeError(f"Clip returned invalid {property_name} state")
-                runtime_state[property_name] = value
-            has_groove = None
-            launch_mode = None
-            launch_quantization = None
-            legato = None
-            velocity_amount = None
-            is_session_clip = None
-            is_take_lane_clip = None
-            if take_lane_state_available:
-                is_take_lane_clip = clip.is_take_lane_clip
-                if not isinstance(is_take_lane_clip, bool):
-                    raise RuntimeError("Clip returned invalid Live 12+ take-lane identity")
-                if is_take_lane_clip:
-                    raise RuntimeError("ClipSlot returned a Take Lane Clip")
-            if live_11_content_state_available:
-                is_session_clip = clip.is_session_clip
-                if not isinstance(is_session_clip, bool):
-                    raise RuntimeError("Clip returned invalid Live 11+ location identity")
-                if not is_session_clip:
-                    raise RuntimeError("ClipSlot returned a non-Session Clip")
-                has_groove = clip.has_groove
-                if not isinstance(has_groove, bool):
-                    raise RuntimeError("Clip returned invalid has_groove state")
-                launch_mode = clip.launch_mode
-                launch_quantization = clip.launch_quantization
-                legato = clip.legato
-                velocity_amount = clip.velocity_amount
-                if (
-                    isinstance(launch_mode, bool)
-                    or not isinstance(launch_mode, int)
-                    or not 0 <= launch_mode <= 3
-                ):
-                    raise RuntimeError("Clip returned invalid launch_mode")
-                if (
-                    isinstance(launch_quantization, bool)
-                    or not isinstance(launch_quantization, int)
-                    or not 0 <= launch_quantization <= 14
-                ):
-                    raise RuntimeError("Clip returned invalid launch_quantization")
-                if not isinstance(legato, bool):
-                    raise RuntimeError("Clip returned invalid legato state")
-                if (
-                    not isinstance(velocity_amount, float)
-                    or not math.isfinite(velocity_amount)
-                    or not 0.0 <= velocity_amount <= 1.0
-                ):
-                    raise RuntimeError("Clip returned invalid velocity_amount")
-            start_marker = cls._lom_float(clip.start_marker, "Clip start_marker")
-            end_marker = cls._lom_float(clip.end_marker, "Clip end_marker")
-            end_time = cls._lom_float(clip.end_time, "Clip end_time")
-            loop_start = cls._lom_float(clip.loop_start, "Clip loop_start")
-            loop_end = cls._lom_float(clip.loop_end, "Clip loop_end")
-            length = cls._lom_float(clip.length, "Clip length")
-            # Live lets an unlooped Clip start past its end_marker, which it does not play to.
-            if clip_state["looping"] and end_marker < start_marker:
-                raise RuntimeError("Clip returned inverted start/end markers")
-            if loop_end <= loop_start:
-                raise RuntimeError("Clip returned inverted loop points")
-            # An unlooped MIDI Clip plays from loop_start to loop_end, whatever its
-            # end_marker. Unwarped audio states its markers in seconds but its length in beats,
-            # so audio is exempt.
-            if (
-                clip_state["is_midi_clip"]
-                and not clip_state["looping"]
-                and not (
-                    start_marker == loop_start
-                    and cls._same_beats(length, loop_end - loop_start)
-                    and cls._same_beats(end_time, loop_end - loop_start)
-                )
-            ):
-                raise RuntimeError("Clip returned incoherent unlooped extent")
-            clips.append(
-                {
-                    "slot": slot_index,
-                    "name": cls._lom_string(clip.name, "Clip name"),
-                    "is_audio_clip": clip_state["is_audio_clip"],
-                    "is_midi_clip": clip_state["is_midi_clip"],
-                    "is_arrangement_clip": clip_state["is_arrangement_clip"],
-                    "is_session_clip": is_session_clip,
-                    "is_take_lane_clip": is_take_lane_clip,
-                    "length": length,
-                    "signature_numerator": cls._lom_integer(
-                        clip.signature_numerator, "Clip signature_numerator"
-                    ),
-                    "signature_denominator": cls._lom_integer(
-                        clip.signature_denominator, "Clip signature_denominator"
-                    ),
-                    "start_marker": start_marker,
-                    "end_marker": end_marker,
-                    "loop_start": loop_start,
-                    "loop_end": loop_end,
-                    "end_time": end_time,
-                    "looping": clip_state["looping"],
-                    "muted": clip_state["muted"],
-                    "has_envelopes": has_envelopes,
-                    **runtime_state,
-                    "launch_mode": launch_mode,
-                    "launch_quantization": launch_quantization,
-                    "legato": legato,
-                    "velocity_amount": velocity_amount,
-                    "has_groove": has_groove,
-                }
-            )
+        for slot_index, slot in enumerate(track.clip_slots):
+            with _naming(f"slot index {slot_index}", slot):
+                clip_slots.append(cls._clip_slot_snapshot(slot, slot_index))
+                if clip_slots[-1]["has_clip"]:
+                    clips.append(
+                        cls._clip_snapshot(
+                            slot,
+                            slot_index,
+                            live_11_content_state_available,
+                            take_lane_state_available,
+                        )
+                    )
         group_index = None
         is_grouped = track.is_grouped
         if not isinstance(is_grouped, bool):
@@ -2008,6 +2049,24 @@ class LomHandler:
             if not isinstance(value, bool):
                 raise RuntimeError(f"Song returned invalid {property_name} state")
             runtime_state[property_name] = value
+        scenes, track_states, return_tracks = [], [], []
+        for index, scene in enumerate(song.scenes):
+            with _naming(f"Scene index {index}", scene):
+                scenes.append(self._scene_snapshot(scene))
+        for index, track in enumerate(tracks):
+            with _naming(f"Track index {index}", track):
+                track_states.append(
+                    self._track_snapshot(
+                        track, tracks, live_version >= (11, 0, 0), live_version >= (12, 0, 0)
+                    )
+                )
+        for index, track in enumerate(song.return_tracks):
+            with _naming(f"Return Track index {index}", track):
+                return_tracks.append(self._return_track_snapshot(track))
+        with _naming("Main Track", song.master_track):
+            master_track = self._track_like_snapshot(
+                song.master_track, crossfade_assign_available=False
+            )
         return {
             "schema_version": TARGET_SNAPSHOT_SCHEMA_VERSION,
             "target_profile": profile,
@@ -2025,19 +2084,10 @@ class LomHandler:
                     self._tuning_snapshot(song) if live_version >= (12, 1, 0) else None
                 ),
                 "scene_count": len(song.scenes),
-                "scenes": [self._scene_snapshot(scene) for scene in song.scenes],
-                "tracks": [
-                    self._track_snapshot(
-                        track, tracks, live_version >= (11, 0, 0), live_version >= (12, 0, 0)
-                    )
-                    for track in tracks
-                ],
-                "return_tracks": [
-                    self._return_track_snapshot(track) for track in song.return_tracks
-                ],
-                "master_track": self._track_like_snapshot(
-                    song.master_track, crossfade_assign_available=False
-                ),
+                "scenes": scenes,
+                "tracks": track_states,
+                "return_tracks": return_tracks,
+                "master_track": master_track,
                 "cue_points": [
                     {
                         "name": self._lom_string(cue.name, "CuePoint name"),

@@ -1,6 +1,7 @@
 #include "managed_envelope_revision_fixture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <cmath>
 #include <sunny/infrastructure/ableton/detail/managed_envelope_revision.hpp>
 
 using namespace sunny::infrastructure;
@@ -129,6 +130,36 @@ TEST_CASE("Managed envelope receipt refuses echoed contradictions but retains tr
     value = envelope_fixture().at("journal");
     value["request"]["allow_unsampled_selected_state_overwrite"] = false;
     CHECK(envelope_execute(value).outcome == ManagedOperationOutcome::Indeterminate);
+}
+TEST_CASE("Managed envelope samples match at the tolerance of initial authoring",
+          "[managed][envelope-revision]") {
+    auto value = envelope_fixture().at("journal");
+    auto& update = value["result"]["envelope_replacement"];
+    const double requested = update["actual_samples"][0]["value"];
+    update["actual_samples"][0]["value"] = requested + 5.0e-7;
+    const auto rounded = envelope_execute(value);
+    CHECK(rounded.outcome == ManagedOperationOutcome::Acknowledged);
+    REQUIRE(rounded.journal);
+    CHECK(*rounded.journal == value); // the observed value is retained
+    update["actual_samples"][0]["value"] = requested + 2.0e-6;
+    CHECK(envelope_execute(value).outcome == ManagedOperationOutcome::Indeterminate);
+}
+TEST_CASE("Managed envelope lanes may start at a triplet", "[managed][envelope-revision]") {
+    const double first = 2.0 / 3.0, second = 5.0 / 3.0;
+    REQUIRE(first + (second - first) != second);
+    const json lane{{"parameter", {{"kind", "panning"}}},
+                    {"interpolation", "step"},
+                    {"clip_end", 4.0},
+                    {"points",
+                     {{{"time", 0.0}, {"value", -0.5}},
+                      {{"time", first}, {"value", 0.0}},
+                      {{"time", second}, {"value", 0.5}}}}};
+    const auto admitted = managed_envelope_detail::steps(lane);
+    REQUIRE(admitted);
+    CHECK(admitted->size() == 3);
+    auto narrow = lane;
+    narrow["points"][2]["time"] = std::nextafter(4.0, 0.0);
+    CHECK_FALSE(managed_envelope_detail::steps(narrow));
 }
 TEST_CASE("Managed envelope factory bounds complete known reply before fence",
           "[managed][envelope-revision]") {

@@ -39,26 +39,80 @@ std::optional<std::uint32_t> count(const LomResponse& r) {
 }
 /// Bound of the replies that a pausable workflow keeps, as JSON text.
 constexpr std::size_t MAX_RETAINED_REPLY_BYTES = 64U * 1024U * 1024U;
-/// MAX_BYTES, MIN_JOURNAL_BYTES, the smallest result reserve and the reserve for a new device of
-/// remote_script/Sunny/legacy.py.
+/// MAX_BYTES, MIN_JOURNAL_BYTES and the smallest result reserve of remote_script/Sunny/legacy.py.
 constexpr std::size_t LIVE_RETAINED_BYTES = 64U * 1024U * 1024U;
 constexpr std::size_t LIVE_JOURNAL_RESERVE = 8192;
 constexpr std::size_t LIVE_RESULT_RESERVE = 16384;
-constexpr std::size_t LIVE_DEVICE_RESERVE = 4U * 1024U * 1024U;
+/// What an operation leaves there beside its command, measured on tests/python/live_model.py: the
+/// request and journal around it, each object that it made, and each retained object itself.
+constexpr std::size_t LIVE_RECORD_BYTES = 1100;
+constexpr std::size_t LIVE_CREATED_BYTES = 110;
+constexpr std::size_t LIVE_NODE_BYTES = 300;
+/// Parameters of a new device, unknown before it is made; few native devices have more.
+constexpr std::size_t LIVE_DEVICE_NODES = 200;
 /// Identities and fixed fields around one command: its request, journal or receipt.
 constexpr std::size_t COMMAND_FRAME_BYTES = 2048;
 std::string mebibytes(std::size_t bytes) {
     const auto tenths = (bytes * 10 + 1024 * 1024 - 1) / (1024 * 1024);
     return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " MiB";
 }
-/// Why the bytes of this workflow cannot pass the bridge or be retained, found before its first
-/// write. Live retains an operation until it restarts; what earlier ones hold is not known here.
+/// The most that Live's record of a workflow needs at one time: what is retained by then, and the
+/// reserve of the next operation. Follows _graph_budget and _node_budget of
+/// remote_script/Sunny/legacy.py.
+struct LiveNeed {
+    std::size_t bytes = 0;
+    std::size_t nodes = 0;
+};
+LiveNeed live_need(const LegacyWorkflowRecipe& recipe) {
+    constexpr std::size_t kib = 1024, mib = 1024 * kib;
+    auto [tracks, scenes, returns] = recipe.set_size;
+    LiveNeed need, held;
+    for (const auto& entry : recipe.commands) {
+        const auto& command = entry.at("command");
+        const auto& name = command.at("name").get_ref<const std::string&>();
+        const auto size = legacy_command_size(command);
+        LiveNeed reserve, made;
+        if (name == "create_midi_track") {
+            reserve = {mib + scenes * 4 * kib, 1030 + scenes + 2 * returns + tracks};
+            // Itself, its mixer and three controls, Sends, slots and outputs, and one more output
+            // on each other Track.
+            made.nodes = 10 + returns + scenes + 2 * tracks++;
+        } else if (name == "create_return_track") {
+            reserve = {mib + (tracks + returns) * 4 * kib, 1030 + 2 * (tracks + returns)};
+            made.nodes = 10 + tracks + 2 * returns++;
+        } else if (name == "create_scene") {
+            reserve = {64 * kib + tracks * 4 * kib, 1 + tracks};
+            made.nodes = 1 + tracks;
+            ++scenes;
+        } else if (name == "insert_device") {
+            reserve = {4 * mib, 1537 + tracks + returns};
+            made.nodes = 1 + LIVE_DEVICE_NODES;
+        } else if (name == "create_clip" || name == "sunny_set_cue") {
+            reserve = {64 * kib, 1};
+            made.nodes = 1;
+        } else if (name == "sunny_set_output_routing_type") {
+            reserve = {64 * kib, 1024};
+        }
+        const auto record = size.command + LIVE_RECORD_BYTES;
+        reserve.bytes += record + LIVE_JOURNAL_RESERVE +
+                         std::max(LIVE_RESULT_RESERVE, 2 * size.command) + 2 * size.command;
+        need.bytes = std::max(need.bytes, held.bytes + reserve.bytes);
+        need.nodes = std::max(need.nodes, held.nodes + reserve.nodes);
+        held.nodes += made.nodes;
+        held.bytes += record + size.notes * 11 + size.readback() + // the notes of the Clip
+                      made.nodes * LIVE_NODE_BYTES +
+                      std::min(made.nodes * LIVE_CREATED_BYTES, LIVE_RESULT_RESERVE);
+    }
+    return need;
+}
+/// Why the bytes of this workflow cannot pass the bridge or be retained at all, found before its
+/// first write. What earlier operations hold in Live is checked with its answer.
 std::optional<std::string> byte_capacity_refusal(const LegacyWorkflowRecipe& recipe) {
     const auto refusal = [](const std::string& what) {
         return what + ". Nothing was written. Deploy fewer notes at once: split the Part with the "
                       "most notes, or the project";
     };
-    std::size_t replies = 0, live = 0, live_peak = 0;
+    std::size_t replies = 0;
     for (std::size_t index = 0; index < recipe.commands.size(); ++index) {
         const auto& command = recipe.commands.at(index).at("command");
         const auto size = legacy_command_size(command);
@@ -80,21 +134,45 @@ std::optional<std::string> byte_capacity_refusal(const LegacyWorkflowRecipe& rec
         // A receipt holds the command and its result, which the reply repeats; the notes are
         // read once after they are written and once at the end.
         replies += size.command + 2 * size.result + COMMAND_FRAME_BYTES + 2 * size.readback();
-        live_peak =
-            std::max(live_peak,
-                     live + size.command + LIVE_JOURNAL_RESERVE +
-                         std::max(LIVE_RESULT_RESERVE, 2 * size.command) + 2 * size.command +
-                         (command.at("name") == "insert_device" ? LIVE_DEVICE_RESERVE : 0));
-        live += size.command + size.readback(); // the request, and the notes of the Clip
     }
     if (recipe.kind != "project_deployment") return std::nullopt;
-    if (live_peak > LIVE_RETAINED_BYTES)
-        return refusal("Live would have to retain " + mebibytes(live_peak) +
+    if (const auto live = live_need(recipe).bytes; live > LIVE_RETAINED_BYTES)
+        return refusal("Live would have to retain " + mebibytes(live) +
                        " for this deployment, and retains at most " +
                        mebibytes(LIVE_RETAINED_BYTES));
     if (replies > MAX_RETAINED_REPLY_BYTES)
         return refusal("The answers of Live to this deployment need up to " + mebibytes(replies) +
                        ", and at most " + mebibytes(MAX_RETAINED_REPLY_BYTES) + " are retained");
+    return std::nullopt;
+}
+/// What Live can still record before it restarts or opens another Set. Objects are released when
+/// their workflow ends; operations and bytes are not.
+struct LiveRoom {
+    std::size_t operations = 0;
+    std::size_t bytes = 0;
+    std::size_t nodes = 0;
+};
+std::optional<std::string> live_room_refusal(const LiveRoom& room,
+                                             const LegacyWorkflowRecipe& recipe) {
+    const auto need = live_need(recipe);
+    const auto refusal =
+        [](const std::string& needed, const std::string& left, const std::string& remedy) {
+            return "This needs " + needed + ", and Live has room for " + left +
+                   ". Nothing was written. " + remedy;
+        };
+    const std::string restart = "Save the Set, restart Live, open the Set and try again";
+    if (room.operations < recipe.commands.size())
+        return refusal(std::to_string(recipe.commands.size()) + " writes",
+                       std::to_string(room.operations) + " more until it restarts",
+                       restart);
+    if (room.bytes < need.bytes)
+        return refusal("about " + mebibytes(need.bytes) + " in Live's record of writes",
+                       mebibytes(room.bytes) + " more until it restarts",
+                       restart);
+    if (room.nodes < need.nodes)
+        return refusal("about " + std::to_string(need.nodes) + " more objects under observation",
+                       std::to_string(room.nodes) + " beside those of this Set",
+                       "Deploy fewer Parts at once, or to a Set with fewer Tracks and Scenes");
     return std::nullopt;
 }
 struct Answered {
@@ -242,15 +320,11 @@ struct AuthorityLomTransport::Impl {
              suspended->epoch->document_token != context.document_token))
             release();
     }
-    /// How many more operations Live retains before it restarts or opens another Set. Empty from
-    /// a Remote Script that does not say.
-    static std::optional<std::size_t> take_operations_left(json& reply) {
-        const auto found = reply.find("operations_left");
-        if (found == reply.end()) return std::nullopt;
-        if (!found->is_number_unsigned()) throw std::runtime_error("Malformed operation capacity");
-        const auto left = found->get<std::size_t>();
-        reply.erase(found);
-        return left;
+    /// Of a reply that scope_ready accepted.
+    static LiveRoom room(const json& reply) {
+        return {reply.at("operations_left").get<std::size_t>(),
+                reply.at("bytes_left").get<std::size_t>(),
+                reply.at("nodes_left").get<std::size_t>()};
     }
     static bool scope_ready(const json& reply,
                             const LegacyPlanningAuthority& a,
@@ -263,7 +337,13 @@ struct AuthorityLomTransport::Impl {
                     "outcome",
                     "graph_revision",
                     "workflow_id",
+                    "operations_left",
+                    "bytes_left",
+                    "nodes_left",
                     "error"}) ||
+            !reply.at("operations_left").is_number_unsigned() ||
+            !reply.at("bytes_left").is_number_unsigned() ||
+            !reply.at("nodes_left").is_number_unsigned() ||
             !reply.at("schema_version").is_number_integer() || reply.at("schema_version") != 1 ||
             reply.at("outcome") != "ready" || !reply.at("error").is_null() ||
             !reply.at("graph_revision").is_number_integer() ||
@@ -302,7 +382,6 @@ Result<std::optional<LegacyPlanningAuthority>> AuthorityLomTransport::capture_le
         auto reply = payload(impl_->physical.send(
             LomProtocol::call_method(LomPaths::song(), "sunny_legacy_scope", {request})));
         if (!reply) throw std::runtime_error("Original native graph capture unavailable");
-        static_cast<void>(Impl::take_operations_left(*reply));
         auto candidate = request;
         candidate["scope_id"] = reply->value("scope_id", json{});
         LegacyPlanningAuthority a{candidate, 0, impl_->ns()};
@@ -337,14 +416,10 @@ AuthorityLomTransport::activate_legacy_workflow(const LegacyWorkflowRecipe& reci
         if (const auto refusal = byte_capacity_refusal(recipe)) throw std::runtime_error(*refusal);
         auto reply = payload(impl_->physical.send(LomProtocol::call_method(
             LomPaths::song(), "sunny_legacy_scope", {recipe.authority.scope})));
-        const auto left = reply ? Impl::take_operations_left(*reply) : std::nullopt;
         if (!reply || !impl_->scope_ready(*reply, recipe.authority))
             throw std::runtime_error("Original planning graph or before-state changed");
-        if (left && *left < recipe.commands.size())
-            throw std::runtime_error("This needs " + std::to_string(recipe.commands.size()) +
-                                     " writes, and Live has room for " + std::to_string(*left) +
-                                     " more until it restarts. Nothing was written. Save the Set, "
-                                     "restart Live, open the Set and try again");
+        if (const auto refusal = live_room_refusal(Impl::room(*reply), recipe))
+            throw std::runtime_error(*refusal);
         auto id = store->new_attempt_id();
         if (!id) throw std::runtime_error(id.error().message);
         const auto fence = store->fence_legacy_workflow(*id, recipe);
@@ -436,7 +511,6 @@ std::expected<void, LegacyResumeRefusal> AuthorityLomTransport::resume_legacy_wo
             LomPaths::song(), "sunny_legacy_scope", {held.authority->scope}));
         auto reply = payload(response);
         if (!reply) return std::unexpected(LegacyResumeRefusal{"Live did not answer"});
-        static_cast<void>(Impl::take_operations_left(*reply));
         if (!Impl::scope_ready(*reply, *held.authority, held.workflow)) {
             const auto reason = reply->value("error", json{});
             return ended("Live's Set is no longer as the deployment left it" +

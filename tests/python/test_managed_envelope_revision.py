@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import struct
 from typing import Any
 
 import pytest
-from live_model import AutomationEnvelope, Clip
+from live_model import AutomationEnvelope, Clip, inject
 from Sunny.managed_envelope_revision import PREVIEW_METHOD, REPLACE_METHOD, valid_revision_request
 from test_managed_realization import call, intent, observe
 from test_managed_realization import target as managed_target
@@ -303,3 +304,74 @@ def test_track_reorder_resolves_retained_native_handles_without_index_authority(
     assert result["result"]["envelope_replacement"]["before_observation"]["track_index"] == 1
     assert target.live.song.tracks[0] is target.record["track"]
     assert target.clip.automation_envelope(target.send) is target.send_env
+
+
+@pytest.mark.parametrize("error", ["float32", "above_tolerance"])
+def test_samples_are_compared_at_the_tolerance_of_initial_authoring(
+    target: Any, monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    """A value that Live stores in single precision matches, and is recorded as observed."""
+    original = AutomationEnvelope.value_at_time
+
+    def rounded(envelope: Any, time: float) -> float:
+        value = original(envelope, time)
+        if error == "float32":
+            return float(struct.unpack("f", struct.pack("f", value))[0])
+        return value + 2.0e-6 if envelope._parameter is target.pan and value else value
+
+    monkeypatch.setattr(AutomationEnvelope, "value_at_time", rounded)
+    request = preview_request(target)
+    request["lane"]["points"] = [{"time": 0.0, "value": 0.3}, {"time": 2.0, "value": -0.7}]
+    result = call(target, REPLACE_METHOD, approval(target, call(target, PREVIEW_METHOD, request)))
+    if error == "above_tolerance":
+        assert result["outcome"] == "indeterminate" and "sample differs" in result["error"]
+        return
+    assert result["outcome"] == "acknowledged", result
+    update = result["result"]["envelope_replacement"]
+    assert update["observed_step_samples_match_request"] is True
+    assert [item["value"] for item in update["actual_samples"]] == [
+        0.30000001192092896,
+        -0.699999988079071,
+    ]
+
+
+def test_a_triplet_lane_is_admitted(target: Any) -> None:
+    """2/3 + (5/3 - 2/3) is not 5/3 in binary, and nothing depends on that."""
+    request = preview_request(target)
+    times = [0.0, 2.0 / 3.0, 5.0 / 3.0]
+    assert times[1] + (times[2] - times[1]) != times[2]
+    request["lane"]["points"] = [
+        {"time": time, "value": value} for time, value in zip(times, (-0.5, 0.0, 0.5))
+    ]
+    result = call(target, REPLACE_METHOD, approval(target, call(target, PREVIEW_METHOD, request)))
+    assert result["outcome"] == "acknowledged", result
+
+
+@pytest.mark.parametrize(
+    ("cause", "message"),
+    [
+        ("marker", "ends at beat 8.0"),
+        ("split", "Stereo Pan"),
+        ("range", "not the reviewed -1 to \\+1"),
+        ("override", "Re-Enable Automation"),
+    ],
+)
+def test_each_cause_of_an_unsuitable_pan_target_has_its_own_message(
+    target: Any, cause: str, message: str
+) -> None:
+    """The refusal names what differs and what to do about it."""
+    request = preview_request(target)
+    if cause == "marker":
+        target.clip.end_marker = target.clip.loop_end = 8.0
+    elif cause == "split":
+        target.record["track"].mixer_device._panning_mode = 1
+        del target.record["_managed_mixer"]
+    elif cause == "range":
+        inject(target.pan, "max", 2.0)
+    else:
+        target.pan._automation_state = 2
+    target.registry._seal(target.record)
+    request["expected_content_fingerprint"] = observe(target)["observation"]["content_fingerprint"]
+    with pytest.raises(AssertionError, match=message):
+        call(target, PREVIEW_METHOD, request)
+    assert target.calls == []

@@ -6,7 +6,8 @@ This is the final stage after independent software work. The kit preserves every
 
 ## Native capability limits
 
-Managed authoring admits Live 12.3/12.4 only. On a later version the bridge can inspect the Set but
+Managed authoring admits Live 12.3/12.4 only; both the server and the bridge check this before a
+write, and reads and reconciliation stay available on other versions. On a later version the bridge can inspect the Set but
 declines every native write until that version has been reviewed. The bridge
 retains Python 3.7 syntax compatibility and limited Live 11 behaviour inside Live's own Python.
 Operation choices follow the official [Live Object Model reference](https://docs.cycling74.com/apiref/lom/):

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 from live_model import (
+    ABSENT,
     ArgumentError,
     AutomationState,
     ClipSlotPlayingStatus,
@@ -2307,6 +2308,50 @@ def test_target_snapshot_rejects_malformed_host_pitch_context(live, owner, name,
     response = _call(LomHandler(live.surface), "song", "sunny_get_target_snapshot")
     assert response["success"] is False
     assert "invalid" in response["error"].lower()
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "malformed", "place"),
+    [
+        ("track", "is_frozen", 0, "Track index 1 ('Bass'): Track returned invalid is_frozen"),
+        ("track", "is_frozen", ABSENT, "Track index 1 ('Bass'): is_frozen"),
+        ("track", "name", 7, "Track index 1: "),
+        ("slot", "has_clip", 1, "Track index 1 ('Bass'): slot index 2: ClipSlot returned invalid"),
+        ("clip", "muted", 1, "Track index 1 ('Bass'): slot index 2: Clip returned invalid muted"),
+        ("scene", "is_triggered", 1, "Scene index 1 ('Verse'): Scene returned invalid"),
+        ("return", "mute", 1, "Return Track index 0 ('A-Hall'): Return Track returned invalid"),
+        ("main", "name", 7, "Main Track: "),
+    ],
+)
+def test_target_snapshot_says_which_object_has_an_invalid_property(
+    monkeypatch, owner, name, malformed, place
+):
+    """A Set has many Tracks and slots, so the property alone does not help."""
+    live = LiveSet(midi_tracks=2, return_tracks=1, scenes=3).install(monkeypatch)
+    song = live.song
+    song.tracks[1].name, song.scenes[1].name = "Bass", "Verse"
+    song.return_tracks[0].name = "Hall"
+    slot = song.tracks[1].clip_slots[2]
+    slot.create_clip(4.0)
+    objects = {
+        "track": song.tracks[1],
+        "slot": slot,
+        "clip": slot.clip,
+        "scene": song.scenes[1],
+        "return": song.return_tracks[0],
+        "main": song.master_track,
+    }
+    inject(objects[owner], name, malformed)
+    response = LomHandler(live.surface).handle(
+        {
+            "bridge_protocol_version": BRIDGE_PROTOCOL_VERSION,
+            "type": "call",
+            "path": "song",
+            "name": "sunny_get_target_snapshot",
+            "args": [],
+        }
+    )
+    assert response["success"] is False and place in response["error"], response
 
 
 def test_target_snapshot_of_a_set_without_a_loaded_tuning_system(live):

@@ -2139,6 +2139,9 @@ AbletonProjectDeploymentAttempt apply_project_ableton_plan(AbletonProjectDeploym
             return attempt;
         }
         recipe.intent_fingerprint = *digest;
+        const auto& song = plan.target_snapshot.song_state;
+        recipe.set_size = {
+            song.at("tracks").size(), song.at("scenes").size(), song.at("return_tracks").size()};
         for (const auto& mutation : plan.mutations)
             recipe.commands.push_back({{"command", legacy_command(mutation.request)},
                                        {"phase", static_cast<int>(mutation.phase)}});

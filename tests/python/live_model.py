@@ -807,6 +807,7 @@ class Clip:
         self._canonical_parent: Any = None
         self._live_major_version = live_version[0]
         self._name = ""
+        self._color = 2490280
         self._notes: dict[int, MidiNote] = {}
         # An explicit provider event model, not evidence about actual Live event
         # coverage for MPE/Follow Actions or an embedded Python ABI.
@@ -947,6 +948,15 @@ class Clip:
     @name.setter
     def name(self, value: Any) -> None:
         self._name = _string(value)
+
+    @live_property
+    def color(self) -> int:
+        return self._color
+
+    @color.setter
+    def color(self, value: Any) -> None:
+        # Live also takes the nearest colour of its palette; the model keeps the value.
+        self._color = int(value)
 
     @live_property
     def is_audio_clip(self) -> bool:
