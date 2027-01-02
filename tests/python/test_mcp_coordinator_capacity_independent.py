@@ -75,7 +75,9 @@ def test_large_retained_descriptor_does_not_consume_compact_final_device_budget(
         ]
 
 
-def test_the_default_answer_for_many_parts_is_small_and_names_every_attempt(native_workflow):
+def test_the_default_answer_for_many_parts_is_small_and_names_every_attempt(
+    native_workflow,  # noqa: F811
+):
     """Each attempt stays reachable, and its complete receipt needs no second write."""
     workflow = native_workflow
     with workflow.process() as client:
