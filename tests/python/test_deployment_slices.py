@@ -703,8 +703,13 @@ def test_the_default_answers_stay_small_and_keep_every_class(slices, parts, bars
     for tool in ("project_validate", "project_plan_to_ableton", COMPILE):
         size, answer = line_size(client, tool, **project.arguments)
         assert size < LINE_LIMIT, tool
+        # A slow machine needs more than one call.
+        while answer.get("continue_with_same_call"):
+            assert answer["state"] == "in_progress", answer
+            size, answer = line_size(client, tool, **project.arguments)
+            assert size < LINE_LIMIT, tool
     notes = sum(len(part) for part in project.notes.values())
-    assert answer["success"] is True and answer["complete"] is False
+    assert answer["success"] is True and answer["complete"] is False, answer
     assert answer["score"]["notes_verified"] == notes
     assert answer["detail"] == "summary" and EVIDENCE in answer["full_evidence"]
     full = client.call(EVIDENCE, detail="full")["evidence"]
