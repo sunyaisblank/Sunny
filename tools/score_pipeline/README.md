@@ -72,18 +72,47 @@ The review page shows the original page beside the rendered reading, doubtful ba
 or replace the MusicXML, accept or reject, record rights, correct a page's class or turn a page (then `run`
 again). A decision records who, when and the hash of the score. Changing the score withdraws the acceptance.
 
+## Part books
+
+Give each part file the same `part_of`, its `part` name and its `order` in the sources file. The parts become one
+score, cut into stretches at marks that every part shows at a barline: repeats, double and final bars, changes of
+time or key, rehearsal marks and words. A mark that could be either of two in another part is not used.
+
+A stretch is **joined** only if no part has an unread page in it, every part has the same number of bars there, no
+two parts show the same mark a few bars apart, and no part fits the harmony of the others better when moved by one
+or two bars. From a scan, a stretch with a sounding part in fewer than four comparable bars is not joined either.
+Every other stretch is listed for a person with each part's pages and bars, the parts with fewer bars
+are padded with empty bars, and the bars are marked `doubtful`. A rest written once is counted as the bars it
+stands for and listed as inferred. Without any mark in common, the whole piece is one stretch. Joined means that
+nothing was found against it, not that it is right: a person still reviews every scan.
+
+**Held from the corpus.** No score with a bar holding neither a note nor a rest is accepted, whatever was recorded
+before. A set with any stretch not joined is not accepted as read either. The usual way out is the review page:
+correct the score against the parts and upload it (**Replace**). A file with the same notes as the reading is not a
+correction. Where empty bars were put in, every silent bar of the corrected file must be a written rest and be
+stated: the refusal gives the list to paste into **Bars that are rests**.
+
+A stretch can be left unjoined although nothing in it is wrong. Where no bar was put in and every page of every
+part was read, the review page lists the unjoined stretches, each with a box. Ticking every box and choosing
+**State as checked** records who checked which stretches (`in_step` in the ledger), for exactly the score shown:
+a changed score needs a new statement. The score can then be accepted in the usual way. Saving or uploading the
+file again states nothing. Where bars were put in or a page was not read, no statement is offered or counted.
+Joined stretches are not offered as excerpts of their own.
+
 ## Stages
 
 1. **Admit**: hash, duplicates, damaged PDFs repaired where possible, encrypted, empty, wrong extension,
    multi-page TIFF.
 2. **Classify** each page: printed, uncertain, handwritten, other notation, text, blank; vector or scan; resolution.
-3. **Prepare**: turn upright, split two facing pages, level (2.5° and over), cut scanner edges, stretch faint pages.
+3. **Prepare**: turn upright (see below), split two facing pages, level (2.5° and over), cut scanner edges, stretch faint pages.
    Faintness is judged from ink against paper, the stretch never darkens paper, and a page with too little ink to
    judge is left as it is. Light-on-dark scans are not inverted.
    Each step is recorded so that a bar maps back to a place on the original page.
+   With a page model, the turn comes from both the model and the rule (which weighs the staves). The rule's turn is
+   taken unless the rule is in doubt and the model is sure. Without five-line staves only a sure model turns a page.
+   The page is flagged when the two differ or when neither is sure.
 4. **Group**: pages joined in order; a text page starts a new item, as does a movement start that the source record
-   or a reviewer names. Parts are joined where bar counts agree and are flagged if rehearsal marks, keys, metres or
-   multi-bar rests do not line up, or if there is nothing to check them by.
+   or a reviewer names. Separate parts are joined stretch by stretch (see Part books).
 5. **Read**: at most 3 attempts per page, one engine at a time, success judged by the file written.
    A read lost to a passing fault (graphics memory) is tried again after a wait, a set number of times. Any other
    page that gave nothing is not; to read it afresh, turn it by 0° on the review page.
@@ -142,8 +171,19 @@ also occurs in training. The model **warns on about 40% of printed pages** as un
 other sets), far more than the rules. Zero in 122 does not show a rate under 2%. The rules' figures in this table come
 from that set, not from the one in the table above.
 
-**Orientation** (upright printed pages turned by us): 130 of 132 held-out pages kept upright; found again after a
-turn of 90° 124, 180° 109, 270° 125 of 132. Of 528 trials, 13 were wrong without an "uncertain" flag. The held-out figures were seen once while this rule was being set, so they are not strictly blind.
+**Orientation**, measured on 2 January 2027 on **development** pages: the 164 pages of the five part sets below, each
+turned in software. These five editions of one publisher are not a sample of scans in general.
+
+| page arrives turned | rule alone | page model alone | both, as now decided | flagged |
+|---|---|---|---|---|
+| not at all | 164 | 89 | 164 | 75 |
+| 90° | 164 | 143 | 164 | 24 |
+| 180° | 139 | 122 | 139 | 64 |
+| 270° | 164 | 94 | 164 | 70 |
+
+Every wrong page was flagged. The model adds nothing to the rule on these pages and causes most of the flags. An
+earlier decision, which took an unsure "upright" from the model without asking the rule, righted 113 of the turned-over
+pages. The "wrong turns" in the table of sealed figures above are the model's alone, not this decision's.
 
 **Movements are not split automatically.** A score is split only where the source record names movements or a
 reviewer records a start. A fitted score over the page layout lists places that may be one. On 19 printed works not
@@ -157,6 +197,15 @@ build the rule, 321 of 356 systems had the right number of staves (90%, 95% 83�
 throughout. One rater counted the systems; a second count of 54 pages by the same rater changed one system. Most errors are pages where a line down the margin joins every system, and large orchestral scores.
 
 **Parts.** Agreement of marks is evidence that bars line up, not proof.
+Measured on 2 January 2027 on **development** sets that chose the harmony check's settings (Beethoven Op. 18
+Nos. 2-6, Breitkopf part scans, 164 pages, homr, a page model): all five sets made one score, each in review. Of
+4094 reference bars, about 1,600 (40%) were in joined stretches and the rest were listed for a person (51 stretches).
+No bar was found wrongly joined: 0 of 35 stretches (95% upper limit 8%). The automatic comparison flagged three
+stretches, which by hand were bars read an octave high or a choice between identical neighbouring bars. Without the
+harmony check 145 bars were wrongly joined. On errors constructed in 13 long
+in-step stretches, one part a bar off throughout was caught 104 of 104 times, but a lost and a gained bar that cancel
+were caught 1 of 104 times when 2 bars apart, 24 when 10 apart, 66 when 20 apart and 92 when 30 apart. The check also
+refused 10 of 41 stretches that were in step. These figures do not show how it does on other works.
 
 **Queue size.** 10,000 ready-made files with 1,000 decisions, on a desktop PC: first run 385 s, `status` with nothing
 changed 16 s, review page start 12 s, one decision 0.5 s.

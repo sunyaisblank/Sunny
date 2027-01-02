@@ -3,6 +3,7 @@ import json
 import numpy as np
 import pytest
 
+import fixtures
 from score_pipeline import page_model, pages
 from score_pipeline.config import Config
 
@@ -61,3 +62,64 @@ def test_a_card_that_lacks_a_value_stops_the_run(tmp_path, missing):
     path.write_text(json.dumps(card), encoding="utf-8")
     with pytest.raises(page_model.ModelProblem, match=f"does not state '{missing}'"):
         page_model.PageModel(path)
+
+
+class Turning:
+    """A model that gives one answer for every page: by default, turn it over."""
+
+    def __init__(self, unsure, degrees=180):
+        self.unsure, self.degrees = unsure, degrees
+
+    def orientation(self, grey):
+        return self.degrees, self.unsure
+
+
+@pytest.mark.parametrize("unsure", [True, False])
+def test_a_doubted_turn_of_an_upright_page_of_music_is_not_taken(unsure):
+    grey = np.array(fixtures.printed())
+    degrees, flagged = pages._model_turn(Turning(unsure), grey, pages.binary(grey))
+    assert (degrees, flagged) == (0, True)
+
+
+def test_a_sure_turn_is_taken_where_there_are_no_staves_to_speak_against_it():
+    grey = np.array(fixtures.text())
+    assert pages._model_turn(Turning(False), grey, pages.binary(grey)) == (180, False)
+
+
+def test_a_sure_turn_is_taken_when_the_staves_agree():
+    grey = np.array(fixtures.printed().rotate(180))
+    assert pages._model_turn(Turning(False), grey, pages.binary(grey)) == (180, False)
+
+
+@pytest.mark.parametrize("unsure", [True, False])
+def test_the_rule_is_consulted_when_the_model_says_upright(unsure):
+    grey = np.array(fixtures.printed().rotate(180))
+    assert pages._model_turn(Turning(unsure, 0), grey, pages.binary(grey)) == (180, True)
+
+
+@pytest.mark.parametrize(
+    "rule, model, unsure, expected",
+    [
+        # the rule is sure of itself: it stands, and a model that differs leaves a flag
+        ((180, False), 0, True, (180, True)),
+        ((0, False), 180, False, (0, True)),
+        ((180, False), 180, True, (180, False)),
+        # the rule is in doubt: only a sure model moves the page
+        ((0, True), 180, False, (180, True)),
+        ((180, True), 0, False, (0, True)),
+        ((0, True), 180, True, (0, True)),
+        ((180, True), 0, True, (180, True)),
+        ((0, True), 0, False, (0, False)),
+        # agreement of two doubtful answers stays doubtful
+        ((180, True), 180, True, (180, True)),
+    ],
+)
+def test_the_turn_taken_from_the_two_sources(monkeypatch, rule, model, unsure, expected):
+    grey = np.array(fixtures.printed())  # a page with staves
+    monkeypatch.setattr(pages, "orientation", lambda ink: rule)
+    assert pages._model_turn(Turning(unsure, model), grey, pages.binary(grey)) == expected
+
+
+def test_without_staves_an_unsure_model_turns_nothing():
+    grey = np.array(fixtures.text())
+    assert pages._model_turn(Turning(True), grey, pages.binary(grey)) == (0, True)

@@ -13,7 +13,20 @@ import shutil
 import time
 from pathlib import Path
 
-from . import VERSION, admit, check, engines, movements, mxml, page_model, pages, repair, rights
+from . import (
+    VERSION,
+    admit,
+    check,
+    engines,
+    hold,
+    joining,
+    movements,
+    mxml,
+    page_model,
+    pages,
+    repair,
+    rights,
+)
 from .common import (
     dumps,
     file_lock,
@@ -608,6 +621,11 @@ class Pipeline:
                         f"page {r['page']}{r['half']}: {r['note']}. No reading is claimed for "
                         "handwriting: treat this one as unverified"
                     )
+            if g["cls"] == "handwritten" and not self.cfg["page_model"]:
+                unit["flags"].append(
+                    "no page model is set: the rules alone can take an engraved page for "
+                    "handwriting (see the README, Page model)"
+                )
             if g["kind"] == "scan" and g["movement"] is None and len(examined) > 1:
                 unit["flags"].append(
                     "movements are not split automatically: suggestions miss some and can be wrong, "
@@ -619,57 +637,66 @@ class Pipeline:
             for r in g["rows"]:
                 r["disposition"] = uid
 
+    def _span(self, sha, index, half, seg) -> dict:
+        """One page (or movement part of a page) as read: its score, bar records and flags, or why not."""
+        folder = self.object_dir(sha)
+        segment = tuple(int(v) for v in seg.split("-")) if seg else None
+        read = folder / "read" / _read_name(index, half, segment)
+        result = read_json(read / "result.json")
+        label = f"page {index + 1}{half}"
+        if result is None:
+            why = read_json(read / "unavailable.json", {}).get("reason", "not read yet")
+            again = read_json(read / "transient.json")
+            if again:
+                why = (
+                    f"the engine failed for a passing reason ({again['reason']}), try "
+                    f"{again['count']} of {self.cfg['transient_retries']}: run again"
+                )
+            return dict(status="pending", why=why, label=label)
+        if not result["ok"]:
+            why = result["attempts"][-1]["reason"] if result["attempts"] else "no attempt"
+            why = f"nothing read after {len(result['attempts'])} attempts ({why})"
+            return dict(status="failed", why=why, label=label)
+        root = mxml.parse((read / "repaired.musicxml").read_bytes())
+        report = read_json(read / "repair.json")
+        part = next(
+            p
+            for p in read_json(folder / "pages" / f"{index + 1:04d}.json")["parts"]
+            if p["half"] == half
+        )
+        second = result.get("second_reader") or {}
+        agrees = second.get("agrees") or []
+        regions = _regions(root, part, segment)
+        flags = [f"{label}: {t}" for t in report["structure"] + report["page_flags"]]
+        if second and not second["ok"]:
+            flags.append(f"{label}: the second reader gave nothing ({second['reason']})")
+        bars = [
+            dict(
+                state=b["state"],
+                notes=b["changes"] + b["doubts"],
+                page=index + 1,
+                half=half,
+                file=sha,
+                region=regions[i] if i < len(regions) else None,
+                second=agrees[i] if i < len(agrees) else None,
+            )
+            for i, b in enumerate(report["bars"])
+        ]
+        return dict(status="ok", label=label, root=root, bars=bars, flags=flags)
+
     def _reading(self, uid, unit) -> tuple[object | None, list[dict], list[str], str]:
         """The unit's score as read: (root, bars, flags, state). State: ok, unreadable, pending, partial."""
         roots, bars, flags, failed, pending = [], [], [], [], []
-        for sha, index, half, seg in unit["spans"]:
-            folder = self.object_dir(sha)
-            segment = tuple(int(v) for v in seg.split("-")) if seg else None
-            read = folder / "read" / _read_name(index, half, segment)
-            result = read_json(read / "result.json")
-            label = f"page {index + 1}{half}"
-            if result is None:
-                why = read_json(read / "unavailable.json", {}).get("reason", "not read yet")
-                again = read_json(read / "transient.json")
-                if again:
-                    why = (
-                        f"the engine failed for a passing reason ({again['reason']}), try "
-                        f"{again['count']} of {self.cfg['transient_retries']}: run again"
-                    )
-                pending.append(f"{label}: {why}")
-                continue
-            if not result["ok"]:
-                why = result["attempts"][-1]["reason"] if result["attempts"] else "no attempt"
-                failed.append(
-                    f"{label}: nothing read after {len(result['attempts'])} attempts ({why})"
+        for span in unit["spans"]:
+            got = self._span(*span)
+            if got["status"] != "ok":
+                (pending if got["status"] == "pending" else failed).append(
+                    f"{got['label']}: {got['why']}"
                 )
                 continue
-            root = mxml.parse((read / "repaired.musicxml").read_bytes())
-            report = read_json(read / "repair.json")
-            part = next(
-                p
-                for p in read_json(folder / "pages" / f"{index + 1:04d}.json")["parts"]
-                if p["half"] == half
-            )
-            second = result.get("second_reader") or {}
-            agrees = second.get("agrees") or []
-            regions = _regions(root, part, segment)
-            flags += [f"{label}: {t}" for t in report["structure"] + report["page_flags"]]
-            if second and not second["ok"]:
-                flags.append(f"{label}: the second reader gave nothing ({second['reason']})")
-            for i, b in enumerate(report["bars"]):
-                bars.append(
-                    dict(
-                        state=b["state"],
-                        notes=b["changes"] + b["doubts"],
-                        page=index + 1,
-                        half=half,
-                        file=sha,
-                        region=regions[i] if i < len(regions) else None,
-                        second=agrees[i] if i < len(agrees) else None,
-                    )
-                )
-            roots.append(root)
+            flags += got["flags"]
+            bars += got["bars"]
+            roots.append(got["root"])
         if roots and len({len(r.findall("part")) for r in roots}) > 1:
             flags.append("pages have different numbers of parts: check that the parts line up")
         flags = pending + failed + flags
@@ -677,8 +704,46 @@ class Pipeline:
             return None, [], flags, "pending" if pending else "unreadable"
         return mxml.join(roots), bars, flags, "partial" if failed or pending else "ok"
 
+    def _part_reading(self, members) -> tuple[list, list[str], bool]:
+        """One part's units in page order -> (bars and unread pages, flags, whether all was read)."""
+        items, flags, whole = [], [], True
+        for uid, unit in members:
+            replaced = any(d["action"] == "replace" for d in self.store.about_unit(uid))
+            if unit["kind"] == "ready" or replaced:
+                root, bars = self.current(uid, unit)[:2]
+                page = str(unit["spans"][0][1] + 1) if unit["spans"] else "1"
+                items += joining.page_bars(root, page, bars)
+                flags += unit["flags"]
+                continue
+            for span in unit["spans"]:
+                page = f"{span[1] + 1}{span[2]}"
+                if unit["kind"] != "scan":
+                    items.append(joining.Gap(page, f"no reading is claimed: {unit['cls']}"))
+                    whole = False
+                    continue
+                got = self._span(*span)
+                if got["status"] != "ok":
+                    items.append(joining.Gap(page, got["why"]))
+                    flags.append(f"{got['label']}: {got['why']}")
+                    whole = False
+                    continue
+                flags += got["flags"]
+                items += joining.page_bars(got["root"], page, got["bars"])
+            flags += [f for f in unit["flags"] if f not in flags]
+        return items, flags, whole
+
+    def _joined(self, unit) -> tuple[dict, list[str], str]:
+        """(the join, the parts' own flags, state) of an assembly."""
+        readings, flags, state = [], [], "ok"
+        for name, uids in zip(unit["names"], unit["members"], strict=True):
+            items, own, whole = self._part_reading([(u, unit["parts"][u]) for u in uids])
+            readings.append(items)
+            flags += [f"{name}: {t}" for t in own]
+            state = state if whole else "partial"
+        return joining.join(readings, unit["names"], unit["scanned"]), flags, state
+
     def _assemble(self, q, files, units, first):
-        """Join separately read parts of one work where their bar counts agree."""
+        """Make one score of the separately read parts of a work: see joining.py."""
         groups: dict[str, list] = {}
         for sha, path in first.items():
             record = self._record(sha, [q["files"][path]])
@@ -688,66 +753,66 @@ class Pipeline:
                 )
         for name, members in sorted(groups.items()):
             members.sort()
-            uids = [files[m[3]]["units"] for m in members]
+            uids = [
+                sorted(
+                    files[m[3]]["units"],
+                    key=lambda u: min(((x[1], x[2], x[3]) for x in units[u]["spans"]), default=()),
+                )
+                for m in members
+            ]
+            every = [u for part in uids for u in part]
             problem = None
-            roots = []
             if len(members) < 2:
                 problem = "only one part of this set was found"
-            elif any(len(u) != 1 or units[u[0]]["kind"] not in ("scan", "ready") for u in uids):
-                problem = "a part is not a single readable movement"
-            elif any(units[u[0]].get("format") == "midi" for u in uids):
+            elif any(units[u].get("format") == "midi" for u in every):
                 problem = "MIDI parts are not assembled"
             else:
-                for u in uids:
-                    root = self.current(u[0], units[u[0]])[0]
-                    if root is None:
-                        problem = "a part has no reading"
+                for m, part in zip(members, uids, strict=True):
+                    if not any(
+                        units[u]["kind"] in ("scan", "ready")
+                        and self.current(u, units[u])[0] is not None
+                        for u in part
+                    ):
+                        problem = f"{m[1]} has no reading"
                         break
-                    roots.append(root)
-            if roots and not problem:
-                counts = [max(mxml.bar_counts(r)) for r in roots]
-                if len(set(counts)) > 1:
-                    problem = "bar counts differ: " + ", ".join(
-                        f"{m[1]} {c}" for m, c in zip(members, counts)
-                    )
             if problem:
-                for u in uids:
-                    for uid in u:
-                        units[uid]["flags"].append(f"parts of '{name}' not assembled: {problem}")
-                        units[uid]["needs_review"] = True
+                for uid in every:
+                    units[uid]["flags"].append(f"parts of '{name}' not assembled: {problem}")
+                    units[uid]["needs_review"] = True
                 continue
-            old = [u[0] for u in uids]
-            found, agreed = check.alignment(
-                [p for r in roots for p in r.findall("part")[:1]], [m[1] for m in members]
-            )
-            doubts = [f"parts may not line up: {t}" for t in found[:20]]
-            if not found and not agreed:
-                doubts.append(
-                    "only the bar counts agree: no rehearsal mark, change of key or metre, or "
-                    "repeat to check the parts against each other"
-                )
-            uid = key_of("parts", old)
+            uid = key_of("parts", every)
             unit = dict(
                 kind="assembly",
                 format="musicxml",
                 title=name,
-                members=old,
+                members=uids,
                 files=[m[2] for m in members],
                 names=[m[1] for m in members],
-                spans=[s for u in old for s in units[u]["spans"]],
-                flags=doubts
-                + [f"{m[1]}: {t}" for m, u in zip(members, old) for t in units[u]["flags"]],
-                landmarks_agreed=agreed,
-                needs_review=bool(doubts),
-                parts={u: units[u] for u in old},
-                scanned=any(units[u]["kind"] == "scan" for u in old),
+                spans=[s for u in every for s in units[u]["spans"]],
+                parts={u: units[u] for u in every},
+                scanned=any(units[u]["kind"] != "ready" for u in every),
             )
-            for u, m in zip(old, members):
+            got = self._joined(unit)[0]
+            doubts = [f"to check: {t}" for t in got["points"]]
+            if not doubts and not got["anchors"]:
+                doubts.append(
+                    "only the bar counts agree: no rehearsal mark, change of key or metre, or "
+                    "repeat to check the parts against each other"
+                )
+            unit.update(
+                flags=doubts + [f"inferred: {t}" for t in got["inferred"]],
+                needs_review=bool(doubts),
+                anchors=got["anchors"],
+                points=len(got["points"]),
+                held=hold.of_join(got),
+            )
+            for u in every:
                 del units[u]
-                files[m[3]]["units"] = [uid]
+            for m in members:
                 for row in files[m[3]]["pages"]:
-                    if row["disposition"] == u:
+                    if row["disposition"] in files[m[3]]["units"]:
                         row["disposition"] = uid
+                files[m[3]]["units"] = [uid]
             units[uid] = unit
 
     def _as_read(self, uid, unit):
@@ -755,13 +820,8 @@ class Pipeline:
         if unit["kind"] == "scan":
             return self._reading(uid, unit)
         if unit["kind"] == "assembly":
-            got = [self.current(u, unit["parts"][u]) for u in unit["members"]]
-            if any(g[0] is None for g in got):
-                return None, [], [], "unreadable"
-            bars = max((g[1] for g in got), key=len)
-            flags = [f for g in got for f in g[2]]
-            state = "ok" if all(g[3] == "ok" for g in got) else "partial"
-            return mxml.combine_parts([g[0] for g in got], unit["names"]), bars, flags, state
+            got, flags, state = self._joined(unit)
+            return got["root"], [_score_bar(b, unit["names"]) for b in got["bars"]], flags, state
         if unit["kind"] == "ready":
             folder = self.object_dir(unit["files"][0])
             if unit["format"] == "midi":
@@ -829,7 +889,36 @@ class Pipeline:
             write_bytes(
                 self.store.path("readings", uid + (".mid" if root is None else ".musicxml")), data
             )
+        replacement = next(
+            (d for d in reversed(self.store.about_unit(uid)) if d["action"] == "replace"), None
+        )
+        statement = next(
+            (d for d in reversed(self.store.about_unit(uid)) if d["action"] == "in_step"), None
+        )
+        unit["blocked"] = (
+            "" if root is None else hold.reason(unit.get("held"), root, replacement, sha, statement)
+        )
         unit["outcome"], unit["reason"] = decide(unit, self.store.about_unit(uid), uid)
+
+
+def _score_bar(bar, names) -> dict:
+    """The record of one bar of a score joined from parts."""
+    seen = [(n, b.info) for n, b in zip(names, bar["sources"], strict=True) if b and b.info]
+    worst = next(
+        (s for s in ("doubtful", "repaired") if any(i["state"] == s for _, i in seen)), "consistent"
+    )
+    where = seen[0][1] if seen else dict(page=None, half="", file=None, region=None, second=None)
+    return dict(
+        where,
+        state=worst if bar["joined"] else "doubtful",
+        notes=[f"{n}: {t}" for n, i in seen for t in i["notes"]]
+        + [
+            f"{n}: no bar here, left empty"
+            for n, b in zip(names, bar["sources"], strict=True)
+            if not b
+        ]
+        + ([] if bar["joined"] else ["the parts are not shown to be in step here"]),
+    )
 
 
 def _declared(record, measured) -> str:
@@ -876,6 +965,8 @@ def decide(unit, decisions, uid) -> tuple[str, str]:
             "REFUSED",
             f"rejected by {mine[-1]['reviewer']}: {mine[-1].get('note') or 'no reason given'}",
         )
+    if unit.get("blocked"):  # whatever was recorded before: see hold.py
+        return "REVIEW", unit["blocked"]
     approval = accepted_by(unit, decisions, uid)
     state = unit["read_state"]
     if unit["kind"] == "nomusic":

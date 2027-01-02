@@ -1,6 +1,6 @@
 [project]
 name = "sunny-score-pipeline"
-version = "0.5.2"
+version = "0.6.0"
 description = "One queue that brings PDF, page images, MusicXML and MIDI to Sunny corpus ingestion, review or a recorded refusal."
 readme = "README.md"
 license = "MIT"

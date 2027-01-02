@@ -502,6 +502,22 @@ def analyse(ink) -> dict:
     return out
 
 
+def _model_turn(model, grey, ink) -> tuple[int, bool]:
+    """Which turn to take when there is a model as well as the rule, and whether it is doubtful.
+
+    Both are always asked. The rule's turn is taken unless the rule is in doubt and the model is sure:
+    turning an upright page loses everything on it, and the model's unsure answers are often wrong.
+    Without five-line staves the rule has seen nothing, and only a sure model turns the page.
+    The page is flagged when the two differ, or when neither is sure.
+    """
+    turned, model_unsure = model.orientation(grey)
+    rule, rule_unsure = orientation(ink)
+    if not (rule or five_line(find_staves(turn(ink, skew_angle(ink))[0]))):
+        return (0, True) if model_unsure else (turned, False)
+    degrees = turned if rule_unsure and not model_unsure else rule
+    return degrees, turned != rule or (rule_unsure and model_unsure)
+
+
 def _judge(model, grey, result: dict):
     """Let the trained model decide the class; the rules' measurements stay for the record."""
     by_rule = result["class"]
@@ -531,7 +547,7 @@ def examine(
     if forced is not None:
         degrees, unsure = forced % 360, False
     elif model:
-        degrees, unsure = model.orientation(grey)
+        degrees, unsure = _model_turn(model, grey, ink)
     else:
         degrees, unsure = orientation(ink)
     if degrees:

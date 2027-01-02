@@ -52,7 +52,7 @@ def test_parts_assemble_when_their_landmarks_agree(env):
     report = duo(env, changing(3, step="E"), changing(3, step="C"))
     (unit,) = report["units"].values()
     assert unit["kind"] == "assembly" and unit["outcome"] == "ACCEPTED" and len(unit["files"]) == 2
-    assert unit["landmarks_agreed"] == 1
+    assert unit["anchors"] == 1
     assert {f["outcome"] for f in report["files"].values()} == {"ACCEPTED"}
 
 
@@ -65,24 +65,7 @@ def test_an_equal_count_alone_is_flagged(env):
 def test_a_landmark_at_another_bar_is_flagged(env):
     (unit,) = duo(env, changing(3, step="E"), changing(4))["units"].values()
     assert unit["outcome"] == "REVIEW"
-    assert any("bar 3: violin has a metre there, cello not" in t for t in unit["flags"])
-
-
-def test_a_multi_bar_rest_counts_as_its_bars():
-    from lxml import etree
-
-    from score_pipeline import check
-
-    rest = "<measure><note><rest/><duration>4</duration></note></measure>"
-    opened = (
-        "<measure><attributes><measure-style><multiple-rest>3</multiple-rest></measure-style>"
-        "</attributes><note><rest/><duration>4</duration></note></measure>"
-    )
-    last = "<measure><attributes><key><fifths>1</fifths></key></attributes></measure>"
-    first = "<measure><attributes><key><fifths>0</fifths></key></attributes></measure>"
-    written_out = etree.fromstring(f"<part>{first}{opened}{rest}{rest}{last}</part>")
-    written_once = etree.fromstring(f"<part>{first}{opened}{last}</part>")
-    assert check.alignment([written_out, written_once], ["a", "b"]) == ([], 1)
+    assert any("bar counts differ" in t for t in unit["flags"])
 
 
 def test_parts_that_disagree_go_to_review(env):

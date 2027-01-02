@@ -16,7 +16,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import mxml, pages
+from . import hold, mxml, pages
 
 MAX_UPLOAD = 32 * 1024 * 1024
 PER_PAGE = 100
@@ -208,7 +208,11 @@ class Review:
             "Your name <input name='reviewer' required maxlength='100'> "
         )
         out = []
-        if u["sha"]:
+        if u.get("blocked"):
+            out.append(f"<p><b>{esc(u['blocked'])}</b></p>")
+            if u["sha"] and hold.may_state(u.get("held")):
+                out.append(head + self._in_step_fields(u["held"]) + "</form>")
+        elif u["sha"]:
             out.append(
                 head + "<input type='hidden' name='action' value='accept'>"
                 "<label><input type='checkbox' name='checked' required> I have checked this score against "
@@ -222,7 +226,8 @@ class Review:
         out.append(
             head + "<input type='hidden' name='action' value='replace'>Corrected MusicXML "
             "<input type='file' name='file' accept='.musicxml,.xml,.mxl' required> "
-            "<button>Replace</button></form>"
+            + ("Bars that are rests <input name='rests' size='60'> " if u.get("held") else "")
+            + "<button>Replace</button></form>"
         )
         for sha in u["files"]:
             out.append(
@@ -252,6 +257,19 @@ class Review:
                 "degrees clockwise <button>Turn</button> (then run the queue again)</form>"
             )
         return "".join(out)
+
+    @staticmethod
+    def _in_step_fields(held) -> str:
+        """One box for each stretch that was not joined, all of which must be ticked."""
+        boxes = "".join(
+            f"<br><label><input type='checkbox' name='stretch{n}' required> {esc(text)}</label>"
+            for n, text in enumerate(held["stretches"])
+        )
+        return (
+            "<input type='hidden' name='action' value='in_step'><br>I have checked each of these "
+            "stretches against the parts; the parts are in step there and nothing needs changing:"
+            f"{boxes}<br><button>State as checked</button>"
+        )
 
     def toolkit(self, uid):
         import verovio
@@ -316,7 +334,22 @@ class Review:
                 raise ValueError(
                     "the score changed since this page was shown: reload and check it again"
                 )
+            if unit.get("blocked"):
+                raise ValueError(unit["blocked"])
             store.record("accept", who, unit=uid, sha=unit["sha"])
+        elif action == "in_step":
+            held = unit.get("held")
+            if not unit["sha"] or fields.get("sha") != unit["sha"]:
+                raise ValueError(
+                    "the score changed since this page was shown: reload and check it again"
+                )
+            if not hold.may_state(held):
+                raise ValueError(
+                    "no statement can stand here: bars were put in or pages were not read"
+                )
+            if not all(fields.get(f"stretch{n}") for n in range(len(held["stretches"]))):
+                raise ValueError("every stretch listed must be ticked as checked")
+            store.record("in_step", who, unit=uid, sha=unit["sha"], stretches=held["stretches"])
         elif action == "reject":
             store.record("reject", who, unit=uid, note=fields.get("note", "")[:500])
         elif action == "replace":
@@ -325,7 +358,9 @@ class Review:
             data = mxml.dump(mxml.parse(upload))
             if not who.strip():
                 raise ValueError("a decision needs the name of the person making it")
-            store.record("replace", who, unit=uid, sha=store.keep_replacement(uid, data))
+            rests = fields.get("rests", "")[:20000]
+            sha = store.keep_replacement(uid, data)
+            store.record("replace", who, unit=uid, sha=sha, rests=rests)
         elif action in ("rights", "page_class", "turn", "boundary"):
             sha = fields.get("file_sha", "")
             if sha not in unit["files"]:

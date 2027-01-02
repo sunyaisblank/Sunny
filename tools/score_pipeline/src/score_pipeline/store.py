@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .common import append_line, read_json, read_lines, sha256_bytes, write_bytes, write_json
 
-ACTIONS = ("accept", "reject", "replace", "page_class", "turn", "rights", "boundary")
+ACTIONS = ("accept", "reject", "replace", "page_class", "turn", "rights", "boundary", "in_step")
 
 
 class Store:
