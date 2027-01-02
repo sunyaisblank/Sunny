@@ -15,6 +15,7 @@
 #include <sunny/infrastructure/ableton/detail/managed_routing.hpp>
 #include <sunny/infrastructure/ableton/managed_realization.hpp>
 #include <sunny/infrastructure/ableton/managed_recovery.hpp>
+#include <sunny/infrastructure/ableton/managed_release.hpp>
 #include <sunny/infrastructure/ableton/managed_song_settings.hpp>
 
 namespace sunny::infrastructure {
@@ -58,6 +59,7 @@ bool mutation(const LomRequest& request) {
             request.property_or_method == "sunny_managed_revise_note_population" ||
             request.property_or_method == "sunny_managed_update_clip_geometry" ||
             request.property_or_method == "sunny_managed_adopt_clip" ||
+            request.property_or_method == SUNNY_MANAGED_RELEASE_METHOD ||
             request.property_or_method == "sunny_managed_insert_device" ||
             request.property_or_method == "sunny_managed_update_device_parameters" ||
             request.property_or_method == "sunny_managed_update_device_modes" ||
@@ -739,7 +741,13 @@ judge_journal(const ManagedBridgeContext& context, const LomRequest& request, co
         !managed_mixer_detail::partial_valid(*intent, journal))
         return std::nullopt;
     JudgedJournal judged{ManagedOperationOutcome::Indeterminate, std::nullopt};
-    if (outcome == "acknowledged") {
+    if (outcome == "acknowledged" && request.property_or_method == SUNNY_MANAGED_RELEASE_METHOD) {
+        // A release writes nothing and observes no Clip of its own.
+        if (journal.at("native_mutation_started") != false || !journal.contains("result") ||
+            !managed_detail::release_acknowledgement_valid(*intent, journal.at("result")))
+            return std::nullopt;
+        judged.outcome = ManagedOperationOutcome::Acknowledged;
+    } else if (outcome == "acknowledged") {
         const bool native_mutation = request.property_or_method != "sunny_managed_rebind" &&
                                      request.property_or_method != "sunny_managed_adopt_clip" &&
                                      request.property_or_method != "sunny_managed_adopt_devices";
@@ -1189,8 +1197,9 @@ managed_binding_receipt(const ManagedOperationReceipt& acknowledgement) {
     if (!judged || judged->outcome != ManagedOperationOutcome::Acknowledged)
         return std::unexpected(ErrorCode::ProtocolError);
     const auto& request = *payload(acknowledgement.request);
-    if (acknowledgement.request.property_or_method == managed_routing_detail::apply_method &&
-        request.at("intent").at("kind") == "adopt_group")
+    if (acknowledgement.request.property_or_method == SUNNY_MANAGED_RELEASE_METHOD ||
+        (acknowledgement.request.property_or_method == managed_routing_detail::apply_method &&
+         request.at("intent").at("kind") == "adopt_group"))
         return std::unexpected(ErrorCode::ProtocolError);
     const auto& observation = acknowledgement.journal->at("result");
     if (!managed_detail::binding_closed(acknowledgement.context,

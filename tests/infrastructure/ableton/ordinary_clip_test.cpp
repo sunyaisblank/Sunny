@@ -184,7 +184,7 @@ TEST_CASE("Ordinary durable permits are consumed once and restored fences never 
     CHECK_FALSE((*reopened)->fence_ordinary(*prepared));
 }
 
-TEST_CASE("Schema1 managed history remains unchanged until deliberate schema4 publication",
+TEST_CASE("Schema1 managed history remains unchanged until deliberate schema5 publication",
           "[bridge][ordinary][store]") {
     Directory directory;
     auto history = store(directory);
@@ -213,7 +213,7 @@ TEST_CASE("Schema1 managed history remains unchanged until deliberate schema4 pu
         std::ifstream file(path);
         json upgraded;
         file >> upgraded;
-        CHECK(upgraded.at("schema_version") == 4);
+        CHECK(upgraded.at("schema_version") == 5);
         CHECK(upgraded.at("attempts") == legacy.at("attempts"));
     }
 }

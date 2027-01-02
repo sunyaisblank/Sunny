@@ -38,7 +38,7 @@ reparse types are refused. UNC installation trees, shared-network project volume
 ARM release images and future Live versions are outside this production profile. Paths may contain
 spaces and Unicode; Docker bind-mount paths in these examples must not contain commas.
 
-Current source exposes 200 MCP tools, bridge protocol 47 and target snapshot schema 36. Treat
+Current source exposes 202 MCP tools, bridge protocol 47 and target snapshot schema 36. Treat
 `release.json`, its bridge contract and actual `tools/list` as the selected artifact's authority.
 A version-floor capability claim is not proof of edition, licensing, installed devices, native
 acceptance or sound. No exact host/version combination has completed all final qualification gates.
@@ -550,7 +550,42 @@ To continue after that answer:
 If you delete a Sunny Track in Live, its Part can no longer be revised or routed; the other Parts
 are not affected. To go on with it, undo the deletion in Live. Then preview the Part with
 `project_realization_preview_adoption` and adopt it again: Live gives an undeleted Track a new
-identity.
+identity. If the deletion cannot be undone, release the Part as described next.
+
+#### When a Part's Track is gone for good
+
+Live was closed without saving the Set, a deleted Track can no longer be restored, or a creation
+failed and left nothing in Live. History still says that the Part was created, or that the outcome
+is unknown, so `project_realization_create` refuses. The refusal names the next step that works. If
+nothing of the Part is left in the open Set, that step is a release:
+
+1. Call `project_realization_preview_release` for the Part. It changes nothing. It examines every
+   Track and every Session, Arrangement and take-lane Clip of the open Set.
+2. Look at `look_alikes`: Tracks and Clips with a similar name, or Clips that hold at least half of
+   the Part's notes. They do not prevent the release. If one of them is the Part, do not release.
+   Give the Track and its Clip the returned `sunny_track_name` and `sunny_clip_name`, then preview
+   and adopt the Part.
+3. Call `project_realization_release` with that exact `preview` and `explicit_release: true`. It is
+   refused if the Live Set, the Live session, the project or the Part's history changed; preview
+   again then.
+4. Call `project_realization_create`, or plan and apply the project.
+
+A release is refused while a better remedy exists: an operation that can still be reconciled, a
+Track of the Part that is still in the Set, or an incomplete Track to delete first. A release writes
+nothing to Live and adds one permanent record with its evidence. Earlier attempts stay readable. If
+the answer to a release is lost, reconcile that attempt; an unconfirmed release gives up nothing.
+
+A release covers only the Set that is open. Another saved copy can still hold the old Track. When
+such a copy is open, Sunny refuses to create or revise the Part, and asks for a decision: adopt the
+old Track, which requires that its notes match the Score or the last verified history, or delete it.
+If a Set holds two Tracks with the Part's Sunny name, adoption is refused until one is deleted or
+renamed. Within one Live session Sunny writes only to the Track that it created or adopted.
+
+If tempo and meter or a Return Track were approved in the lost session, `project_realization_plan`
+answers `set_wide_reconciliation_required`. Release and create one Part first. Then approve the Song
+settings again with that Part, or adopt a Return Track of the open Set, and plan the rest.
+
+A Part that was removed from the Score needs no release. Leave it out of `retire_part_ids`.
 
 An `attempt_id` from the old history is unknown to the new one. Inspect such an operation with the
 old workspace.
@@ -651,14 +686,16 @@ before and the announcement of the next one.
 |---|---|
 | Production configuration | Schema 1; explicit legacy-environment migration into a new file |
 | Authored workspace | Reads versions 1–3; saves version 3 |
-| Realization ledger | Reads schemas 1/2/3/4; publishes schema 4 |
+| Realization ledger | Reads schemas 1/2/3/4/5; publishes schema 5 |
 | Bridge / target snapshot | Protocol 47 / schema 36; paired build required |
 | Managed installer and Confirm report | Independent schema 1 contracts |
 
 Opening an older supported ledger reads it without rewriting. A later publication migrates its
 stored representation while preserving managed, ordinary and legacy workflow records and original
 tokens. Schema 1 holds managed records, schema 2 adds ordinary records and schema 3 adds legacy
-workflows. Schema 4 holds all three and stores each repeated value once. Never edit a schema number
+workflows. Schema 4 holds all three and stores each repeated value once. Schema 5 has the same form
+and can also hold the release of a Part, so an older Sunny refuses the file instead of reading it
+without the release. Never edit a schema number
 backward or drop fields to placate an older binary. Before upgrading, stop the writer, retain the
 original workspace snapshot and complete native namespace together, and test migration on a copied
 volume. An older image may not read newer history. For software rollback, pair that old image and

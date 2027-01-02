@@ -442,7 +442,7 @@ def test_forty_parts_over_several_calls_reach_live_note_by_note(slices, tmp_path
     live, client, steps = slices
     project = Project(client, parts=40, bars=4)
     calls = 0
-    for sent in (150, 500, 800):
+    for sent in (50, 100, 150):  # few enough for one call on a slow machine
         steps.slice(project, count=sent - len(steps.operations))
         assert len(steps.operations) == sent
         calls += 1

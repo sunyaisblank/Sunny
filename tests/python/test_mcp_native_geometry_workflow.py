@@ -277,7 +277,8 @@ def test_provider_document_replacement_requires_four_domain_adoption_before_exte
         attempts_before = read_ledger(workflow.history_ledger())["attempts"]
         refused = _realize(restarted, "project_realization_update_geometry")
         assert refused["success"] is False and refused["mutation_dispatched"] is False, refused
-        assert refused["state"] == "native_drift_or_observation_unavailable"
+        assert refused["state"] == "native_context_changed"
+        assert "adopt" in refused["error"] and refused["release_available"] is False
         assert setters == [] and current_clip.end_marker == 4.0
         assert "sunny_managed_update_clip_geometry" not in workflow.managed_calls
         assert read_ledger(workflow.history_ledger())["attempts"] == attempts_before

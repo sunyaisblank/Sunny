@@ -486,7 +486,7 @@ TEST_CASE("Legacy store preserves old bytes until deliberate family publication"
     std::ifstream upgraded(path);
     json value;
     upgraded >> value;
-    REQUIRE(value.at("schema_version") == 4);
+    REQUIRE(value.at("schema_version") == 5);
     REQUIRE(value.contains("ordinary_attempts"));
     REQUIRE(value.at("legacy_workflows").size() == 1);
 }

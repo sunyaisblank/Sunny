@@ -78,6 +78,8 @@ validators before dispatch.
 | `sunny_managed_revise_note_population` | `expected_content_fingerprint`, `changes`, `deletions`, `additions` | Selectively delete/add attacks and revise retained IDs without reconstruction |
 | `sunny_managed_preview_adoption` | `document_token`, `project_key`, `binding_key`, `selector` only | Read-only exact current Clip/Track/IDs preview; no authority |
 | `sunny_managed_adopt_clip` | `preview_token`, `preview_fingerprint`, `explicit_adoption:true` | Fenced fresh current-object Clip/note authority; no native setters |
+| `sunny_managed_preview_release` | `document_token`, `project_key`, `binding_key`, `names`, `notes`, `operation_ids`, `state_fingerprint` only | Read-only search of the open Set for anything left of the Part; refuses with the remedy when its objects or an unsettled operation exist |
+| `sunny_managed_release_binding` | `preview_token`, `preview_fingerprint`, `explicit_release:true` | Fenced end of the Part's lost binding after an equal second search; no native setters |
 | `sunny_managed_insert_device` / `sunny_managed_update_device_parameters` | `expected_content_fingerprint`, `expected_device_identity_fingerprint`, `device_key`, `device`, `physical_intents` | Resolve all selected actual native controls before setters; retain native devices on partial failure |
 | `sunny_managed_preview_devices` | `document_token`, `project_key`, `binding_key`, `expected_content_fingerprint`, `devices` only | Read-only full finite current device-chain preview; empty-chain insertion grant requires separate approval |
 | `sunny_managed_adopt_devices` | `preview_token`, `approved_preview` | Fenced fresh current-device controls/append authority; no native setters |
@@ -128,7 +130,8 @@ Track it has just made, and reports `declined` only if the exact earlier Track l
 otherwise the partial state is retained as `indeterminate`. An identical failed token reports that failure and never reruns
 the mutation; a different create token for an already retained binding also declines. A creation that stopped
 before its final readback is the exception: once the user has deleted its Track in Live, a new
-create token replaces the partial binding. Until then create and the other writes decline and name
+create token replaces the partial binding. The product also requires a release of the unresolved
+attempt first (section 5). Until then create and the other writes decline and name
 that Track. Every mutating operation first requires Live 12.3.x or 12.4.x and otherwise records
 `declined`; reads and the operation query do not.
 Partial binding observation reports known current native locators when available,
@@ -161,7 +164,8 @@ Persisted binding receipts retain tags, logical keys and the actual observed man
 they do not contain usable native pointers or transfer ownership by index.
 
 Successful native mutations require `native_mutation_started=true`;
-rebind and the two explicit current-object adoption operations require false. Result logical tags must match the original request.
+rebind, release and the two explicit current-object adoption operations require false. A release
+result holds only its approved preview and yields no binding receipt. Result logical tags must match the original request.
 Request and actual-content fingerprints use shared bounded typed SHA256 encoding,
 preserving JSON scalar types, IEEE754 signed zero and UTF8 text independently of
 JSON float spelling. Native receipt validation recomputes note and Clip match flags
@@ -315,6 +319,38 @@ mixer Step lanes while preserving unknown MPE, Follow Actions, envelopes and dev
 current-state/epoch/handle changes decline. A successful fenced adoption establishes a new
 current authority boundary for that Part: earlier uncertainty stays saved/queryable and is never
 an absence or retry proof; uncertainty after the new boundary still blocks dependent writes.
+Adoption requires that exactly one Track of the Set has the Part's Track tag.
+
+`project_realization_preview_release` and `project_realization_release` are the second authority
+boundary, for a Part with no objects left in the open Set. They state only what a search of that
+Set found. Let `H` be the Part's retained attempts, `R` its authored revision and `E` the bridge
+instance and document token. The release is admitted only if:
+
+- no Track has the Part's Track tag, no Session, Arrangement or take-lane Clip has its Clip tag,
+  and no retained handle of the Part refers to a Track in the Set;
+- every attempt of `H` in `E` without a final outcome is either unknown to the bridge journal or
+  `indeterminate` in it. An `acknowledged`, `declined` or `pending` journal must be reconciled. The
+  same holds for an unresolved Set-wide operation in `E`, which would also block creation;
+- the approval repeats one unused preview; `H`, `R` and `E` are unchanged, which a fingerprint of
+  the preview request proves; and a second search of the Set gives equal evidence.
+
+Objects with a similar name, a Sunny name of another project for the same Part number, or at least
+half of the last intended notes are evidence for the user, not conditions. On acknowledgement the
+bridge drops the dead handles and closes the listed operation tokens: a request with such a token
+that arrives later is refused and never executed. Attempts of other epochs cannot execute because
+their document token differs. The durable record is an ordinary fenced attempt whose journal result
+is `{"approved_release": preview}`.
+
+After the release the Part has no binding, and only `project_realization_create` or an adoption
+gives it one. Attempts before the boundary stay saved and queryable. They no longer supply a
+binding, authored envelopes or device intents. Creation of the released Part is also admitted when
+an earlier Set-wide operation has no approval in `E`, because that approval can only be renewed
+with a bound Part; every other native setter still waits for it. An unacknowledged release is no
+boundary.
+
+Release never proves the old Track absent from another saved copy of the Set. In such a copy `E`
+differs, so no retained binding can be written; the tagged Track makes creation and release refuse;
+and only an explicit adoption with matching music gives authority over it.
 
 `project_realization_preview_device_adoption` and `project_realization_adopt_devices` grant
 separate current-device authority. Existing selected controls must already match the owning

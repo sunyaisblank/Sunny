@@ -470,7 +470,7 @@ class ManagedRouting:
             raise Refusal(
                 "RoutingUnavailable: this Part's Track is no longer in the Live Set, or its "
                 "creation did not finish. If the Track was deleted, undo the deletion in Live, "
-                "then preview and adopt the Part again"
+                "then preview and adopt the Part again; otherwise preview and approve its release"
             )
         values, private = [], []
         for (project, key), record in self.registry._bindings.items():

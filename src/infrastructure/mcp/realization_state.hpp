@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <sunny/infrastructure/ableton/managed_clip_revision.hpp>
+#include <sunny/infrastructure/ableton/managed_release.hpp>
 #include <sunny/infrastructure/ableton/realization_store.hpp>
 #include <sunny/infrastructure/mcp/session.hpp>
 #include <vector>
@@ -30,16 +31,24 @@ std::shared_ptr<const RealizationStoredAttempt>
 latest(const RealizationStore& store, std::uint64_t score, std::uint64_t part);
 const ManagedOperationReceipt& last_receipt(const RealizationStoredAttempt& attempt);
 
-// Explicit adoption establishes a new authority boundary while earlier uncertainty
-// stays queryable.
+// Explicit adoption and explicit release each establish a new authority boundary while
+// earlier uncertainty stays queryable. After a release the Part has no native binding.
 struct BindingHistory {
     std::shared_ptr<const RealizationStoredAttempt> acknowledged;
     std::shared_ptr<const RealizationStoredAttempt> unresolved;
+    std::shared_ptr<const RealizationStoredAttempt> released; // set only when the boundary is one
 };
 BindingHistory
 binding_history(const RealizationStore& store, std::uint64_t score, std::uint64_t part);
 ManagedBindingReceipt current_binding(const RealizationStore& store,
                                       const RealizationStoredAttempt& prior);
+/// The current binding, if it belongs to the Live session and Set that are open now;
+/// otherwise throws NativeContextChanged.
+ManagedBindingReceipt usable_binding(const RealizationStore& store,
+                                     const RealizationStoredAttempt& prior,
+                                     LomTransport& transport);
+/// How to renew a Set-wide approval that stops every native write.
+std::string set_wide_remedy(const RealizationStoredAttempt& blocked);
 std::shared_ptr<const RealizationStoredAttempt>
 global_settings_blocker(const RealizationStore& store, const ManagedBridgeContext& context);
 
@@ -106,6 +115,23 @@ class ReconciliationRequired final : public std::runtime_error {
     json response;
     explicit ReconciliationRequired(const RealizationStoredAttempt& attempt);
 };
+/// The Part's saved Live objects belong to an earlier Live session or to another Set.
+class NativeContextChanged final : public std::runtime_error {
+  public:
+    json response;
+    explicit NativeContextChanged(const RealizationStoredAttempt& prior);
+};
 json workflow_failure(const std::exception& failure);
+
+/// What a release of this Part would be compared with and bound to.
+ManagedReleaseSubject release_subject(const McpSession& session,
+                                      const RealizationStore& store,
+                                      const ManagedBridgeContext& context,
+                                      const BindingHistory& retained,
+                                      std::uint64_t score,
+                                      std::uint64_t part);
+/// Adds to a refusal, or to an unsuccessful reconciliation, the way out that the open Live Set
+/// allows: release when nothing of the Part is left in it, otherwise what the bridge names.
+void advise_recovery(const McpSession& session, LomTransport* transport, json& output);
 
 } // namespace sunny::infrastructure::mcp_realization

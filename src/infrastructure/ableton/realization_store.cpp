@@ -708,7 +708,7 @@ LoadedLedger decode(const std::string& bytes, const std::string& ns) {
                "ordinary_attempts",
                "legacy_workflows"},
               "ledger");
-    else if (schema == REALIZATION_STORE_SCHEMA_VERSION)
+    else if (schema == 4 || schema == REALIZATION_STORE_SCHEMA_VERSION)
         exact(document,
               {"format",
                "schema_version",
@@ -735,7 +735,7 @@ LoadedLedger decode(const std::string& bytes, const std::string& ns) {
         deny("legacy workflow capacity exhausted");
 
     LoadedLedger loaded;
-    const bool packed = schema == REALIZATION_STORE_SCHEMA_VERSION;
+    const bool packed = schema >= 4; // 5 adds the release of a Part and is otherwise the same
     const Content stored(reader.table());
     const auto measure = [&](const json& list, const auto& layout) {
         std::vector<Record> result;

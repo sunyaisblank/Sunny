@@ -66,6 +66,8 @@ MANAGED_CALLS = frozenset(
         "sunny_managed_revise_note_population",
         "sunny_managed_preview_adoption",
         "sunny_managed_adopt_clip",
+        "sunny_managed_preview_release",
+        "sunny_managed_release_binding",
         "sunny_managed_insert_device",
         "sunny_managed_update_device_parameters",
         "sunny_managed_preview_devices",
@@ -93,6 +95,7 @@ MANAGED_READS = frozenset(
         "sunny_managed_observe",
         "sunny_managed_sample_envelope",
         "sunny_managed_preview_adoption",
+        "sunny_managed_preview_release",
         "sunny_managed_preview_devices",
         "sunny_managed_inspect_devices",
         "sunny_managed_preview_song_settings",
@@ -106,6 +109,7 @@ _PART_READS = MANAGED_READS - {
     "sunny_managed_operation",
     "sunny_managed_preview_adoption",
     "sunny_managed_preview_group",
+    "sunny_managed_preview_release",
 }
 # Operations that do not start from a Part's retained objects, or that check them themselves.
 _SELF_CHECKED = frozenset(
@@ -114,6 +118,7 @@ _SELF_CHECKED = frozenset(
         "sunny_managed_apply_routing",
         "sunny_managed_create_clip",
         "sunny_managed_rebind",
+        "sunny_managed_release_binding",
     }
 )
 
@@ -498,6 +503,16 @@ def valid_managed_request(name: str, args: list[Any]) -> bool:
 
         device_accepted: bool = valid_managed_device_request(name, args)
         return device_accepted
+    if name in ("sunny_managed_preview_release", "sunny_managed_release_binding"):
+        from .managed_release import valid_preview_request as valid_release_preview
+        from .managed_release import valid_release_request
+
+        release_accepted: bool = (
+            valid_release_preview(value)
+            if name == "sunny_managed_preview_release"
+            else valid_release_request(value)
+        )
+        return release_accepted
     if name in ("sunny_managed_preview_adoption", "sunny_managed_adopt_clip"):
         from .managed_recovery import valid_adoption_request, valid_preview_request
 
@@ -581,10 +596,11 @@ def valid_managed_request(name: str, args: list[Any]) -> bool:
 
 TRACK_DELETED = (
     "this Part's Track was deleted from the Live Set. Undo the deletion in Live, then preview "
-    "and adopt the Part again"
+    "and adopt the Part again; or preview and approve the release of the Part, then create it again"
 )
 PARTIAL_TRACK_DELETED = (
-    "writing this Part stopped halfway, and its Track was deleted since. Create the Part again"
+    "writing this Part stopped halfway, and its Track was deleted since. "
+    "Preview and approve the release of the Part, then create it again"
 )
 
 
@@ -610,6 +626,7 @@ class ManagedRegistry:
         from .managed_geometry import ManagedGeometry
         from .managed_mixer import ManagedMixer
         from .managed_recovery import ManagedRecovery
+        from .managed_release import ManagedRelease
         from .managed_routing import ManagedRouting
         from .managed_song_settings import ManagedSongSettings
         from .ordinary_clip import OrdinaryClips
@@ -618,6 +635,7 @@ class ManagedRegistry:
         self._routing = ManagedRouting(self)
         self._mixer = ManagedMixer(self)
         self._recovery = ManagedRecovery(self, self._devices)
+        self._release = ManagedRelease(self)
         self._geometry = ManagedGeometry(self)
         self._song_settings = ManagedSongSettings(self)
         self._envelope_revision = ManagedEnvelopeRevision(self)
@@ -649,7 +667,8 @@ class ManagedRegistry:
         """How to go on after a creation that stopped halfway."""
         return (
             "writing this Part stopped halfway. Delete the Track "
-            f"'{str(record['track'].name)[:200]}' in Live, then create the Part again"
+            f"'{str(record['track'].name)[:200]}' in Live, then preview and approve the "
+            "release of the Part and create it again"
         )
 
     def _is_complete(self, record: dict[str, Any]) -> bool:
@@ -1140,6 +1159,9 @@ class ManagedRegistry:
         if name == "sunny_managed_preview_adoption":
             preview: dict[str, Any] = self._recovery.preview(request)
             return preview
+        if name == "sunny_managed_preview_release":
+            release_preview: dict[str, Any] = self._release.preview(song, request)
+            return release_preview
         if name in ("sunny_managed_preview_devices", "sunny_managed_inspect_devices"):
             record = self._bindings.get((request["project_key"], request["binding_key"]))
             if record is None:
@@ -1191,6 +1213,8 @@ class ManagedRegistry:
             if previous["request_fingerprint"] != fingerprint:
                 raise Refusal("Managed operation token was reused with different content")
             return copy.deepcopy(previous)
+        if operation_id in self._release.closed:
+            raise Refusal("This operation was given up when its Part was released; it cannot run")
         if len(self._operations) >= 4096:
             raise Refusal(
                 "Managed journal is full; records are never evicted to permit duplicate execution"
@@ -1217,6 +1241,8 @@ class ManagedRegistry:
                     raise Refusal(f"RecoveryUnavailable: {self._partial_remedy(retained)}")
             if name == "sunny_managed_adopt_clip":
                 result = self._recovery.adopt(binding, request, operation)
+            elif name == "sunny_managed_release_binding":
+                result = self._release.apply(song, binding, request, operation)
             elif name == "sunny_managed_apply_routing":
                 result = self._routing.apply(binding, request, operation)
             elif name in ("sunny_managed_adopt_static_mixer", "sunny_managed_update_static_mixer"):

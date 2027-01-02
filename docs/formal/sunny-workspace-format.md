@@ -179,12 +179,12 @@ proven pre-mutation declines retain evidence without permanently preventing late
 
 ### Ledger file
 
-`ledger.json` is compact UTF-8 JSON. Schema 4 has exactly these members, written in this order:
+`ledger.json` is compact UTF-8 JSON. Schema 5 has exactly these members, written in this order:
 
 | Member | Value |
 |---|---|
 | `format` | `sunny-realization-ledger` |
-| `schema_version` | `4` |
+| `schema_version` | `5` |
 | `workspace_namespace` | The namespace of the directory |
 | `content` | List of `[digest, value]` entries |
 | `attempts` | Managed records |
@@ -208,7 +208,8 @@ A reader refuses the file unless every rule holds:
 
 The records are then checked in their expanded form. Integers and floating-point numbers stay
 distinct. Schemas 1 to 3 hold complete records without `content`. They open unchanged, and the next
-publication writes schema 4.
+publication writes schema 5. Schema 4 has the same form as schema 5 but cannot hold the release of a
+Part (`sunny_managed_release_binding`); the new number makes an older reader refuse such a file.
 
 One publication validates each new or changed record in full, including the stored form that it
 writes. Other records were validated when the store opened, and the comparison with the bytes last

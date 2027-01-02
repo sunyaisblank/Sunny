@@ -15,7 +15,7 @@
 
 namespace sunny::infrastructure {
 
-inline constexpr int REALIZATION_STORE_SCHEMA_VERSION = 4;
+inline constexpr int REALIZATION_STORE_SCHEMA_VERSION = 5;
 inline constexpr std::size_t REALIZATION_STORE_MAX_BYTES = 128 * 1024 * 1024;
 /// Space that a fence leaves free, so that the largest admissible evidence of the operation it
 /// permits can still be saved: one complete bridge reply in its stored form, and the small

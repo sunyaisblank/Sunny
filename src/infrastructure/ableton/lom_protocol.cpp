@@ -28,6 +28,7 @@
 #include <sunny/infrastructure/ableton/legacy_authority.hpp>
 #include <sunny/infrastructure/ableton/lom_protocol.hpp>
 #include <sunny/infrastructure/ableton/managed_recovery.hpp>
+#include <sunny/infrastructure/ableton/managed_release.hpp>
 #include <sunny/infrastructure/ableton/managed_song_settings.hpp>
 #include <sunny/infrastructure/ableton/ordinary_clip.hpp>
 #include <sunny/infrastructure/ableton/target_profile.hpp>
@@ -491,6 +492,9 @@ bool valid_managed_request(std::string_view name, const ArgumentView& args) {
     if (name == "sunny_managed_preview_adoption")
         return managed_detail::adoption_preview_request_valid(value);
     if (name == "sunny_managed_adopt_clip") return managed_detail::adoption_request_valid(value);
+    if (name == "sunny_managed_preview_release")
+        return managed_detail::release_preview_request_valid(value);
+    if (name == SUNNY_MANAGED_RELEASE_METHOD) return managed_detail::release_request_valid(value);
     if (!value.contains("document_token") || !managed_key(value.at("document_token"))) return false;
     if (name == "sunny_managed_operation")
         return value.size() == 2 && value.contains("operation_id") &&
@@ -604,6 +608,8 @@ sunny::core::Result<void> LomProtocol::validate_request(const LomRequest& reques
                         "sunny_managed_revise_note_population",
                         "sunny_managed_preview_adoption",
                         "sunny_managed_adopt_clip",
+                        "sunny_managed_preview_release",
+                        "sunny_managed_release_binding",
                         "sunny_managed_insert_device",
                         "sunny_managed_update_device_parameters",
                         "sunny_managed_update_device_modes",
@@ -896,6 +902,7 @@ LomProtocol::classify_request(const LomRequest& request) {
                                       "sunny_managed_observe",
                                       "sunny_managed_sample_envelope",
                                       "sunny_managed_preview_adoption",
+                                      "sunny_managed_preview_release",
                                       "sunny_managed_preview_devices",
                                       "sunny_managed_inspect_devices",
                                       "sunny_managed_preview_song_settings",
@@ -914,6 +921,7 @@ LomProtocol::classify_request(const LomRequest& request) {
             !read || (request.type == LomRequestType::CallMethod &&
                       is_one_of(name,
                                 {"sunny_managed_preview_adoption",
+                                 "sunny_managed_preview_release",
                                  "sunny_managed_preview_devices",
                                  "sunny_managed_preview_song_settings",
                                  "sunny_managed_preview_envelope_replacement",

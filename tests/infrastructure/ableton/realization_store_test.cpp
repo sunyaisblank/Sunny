@@ -913,7 +913,7 @@ TEST_CASE("Strict realization codec blocks corrupt foreign duplicate and incompl
     value["workspace_namespace"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     invalid.push_back(value);
     value = valid;
-    value["schema_version"] = 5;
+    value["schema_version"] = 6;
     invalid.push_back(value);
     value = valid;
     value["unknown"] = 1;
@@ -1187,7 +1187,7 @@ TEST_CASE("Schema1 migration preserves complete existing managed records and sep
     REQUIRE(prepared);
     REQUIRE((*reopened)->fence_ordinary(*prepared));
     const auto migrated = ledger_fixture::plain(read(path));
-    CHECK(migrated.at("schema_version") == 4);
+    CHECK(migrated.at("schema_version") == 5);
     CHECK(migrated.at("attempts").dump() == legacy.at("attempts").dump());
     CHECK((*reopened)->find(token)->dispatch_ordinal == 1);
     CHECK((*reopened)->find_ordinary(std::string(32, '2'))->dispatch_ordinal == 1);
@@ -1264,7 +1264,7 @@ std::string rejection(const Directory& directory, const std::string& bytes) {
 }
 } // namespace
 
-TEST_CASE("Schema4 stores each repeated value once and returns every record kind exactly",
+TEST_CASE("Schema5 stores each repeated value once and returns every record kind exactly",
           "[realization-store][content]") {
     Directory directory;
     auto store = initialize(directory);
@@ -1273,7 +1273,7 @@ TEST_CASE("Schema4 stores each repeated value once and returns every record kind
     const auto bytes = read(path);
     store.reset();
     const auto document = json::parse(bytes);
-    REQUIRE(document.at("schema_version") == 4);
+    REQUIRE(document.at("schema_version") == 5);
     std::set<std::string> digests;
     for (const auto& entry : document.at("content")) {
         CHECK(json(managed_detail::sha256_text(entry.at(1).dump())) == entry.at(0));
@@ -1340,7 +1340,7 @@ TEST_CASE("Schema4 stores each repeated value once and returns every record kind
     CHECK(read(path) == bytes);
 }
 
-TEST_CASE("Schemas 1 to 3 open unchanged and migrate with the next publication",
+TEST_CASE("Schemas 1 to 4 open unchanged and migrate with the next publication",
           "[realization-store][content][migration]") {
     Directory directory;
     auto store = initialize(directory);
@@ -1348,13 +1348,13 @@ TEST_CASE("Schemas 1 to 3 open unchanged and migrate with the next publication",
     const auto path = store->directory() / "ledger.json";
     const auto complete = ledger_fixture::plain(read(path));
     store.reset();
-    for (const int schema : {1, 2, 3}) {
+    for (const int schema : {1, 2, 3, 4}) {
         INFO(schema);
         auto old = complete;
         old["schema_version"] = schema;
         if (schema < 3) old.erase("legacy_workflows");
         if (schema < 2) old.erase("ordinary_attempts");
-        const auto bytes = old.dump(2) + "\n";
+        const auto bytes = schema == 4 ? ledger_fixture::packed(old) : old.dump(2) + "\n";
         write(path, bytes);
         auto opened = reopen(directory);
         REQUIRE(opened);
@@ -1362,7 +1362,7 @@ TEST_CASE("Schemas 1 to 3 open unchanged and migrate with the next publication",
         const std::string added(32, '8');
         REQUIRE((*opened)->fence_ordinary(ordinary(added)));
         const auto migrated = ledger_fixture::plain(read(path));
-        CHECK(migrated.at("schema_version") == 4);
+        CHECK(migrated.at("schema_version") == 5);
         CHECK(migrated.at("attempts").dump() == old.at("attempts").dump());
         CHECK(migrated.at("legacy_workflows").dump() ==
               (schema < 3 ? json::array() : old.at("legacy_workflows")).dump());
@@ -1375,7 +1375,7 @@ TEST_CASE("Schemas 1 to 3 open unchanged and migrate with the next publication",
     }
 }
 
-TEST_CASE("Schema4 rejects every reference that is not exact",
+TEST_CASE("Schema5 rejects every reference that is not exact",
           "[realization-store][content][codec]") {
     Directory directory;
     auto store = initialize(directory);
@@ -1456,7 +1456,7 @@ TEST_CASE("Schema4 rejects every reference that is not exact",
     }
 }
 
-TEST_CASE("Schema4 bounds the expanded size depth and number of values of a small file",
+TEST_CASE("Schema5 bounds the expanded size depth and number of values of a small file",
           "[realization-store][content][codec]") {
     Directory directory;
     initialize(directory).reset();
@@ -1586,7 +1586,7 @@ TEST_CASE("Native history refuses a fence that leaves no room for its evidence",
     }
 }
 
-TEST_CASE("A fault in any phase leaves one complete schema4 history of every record kind",
+TEST_CASE("A fault in any phase leaves one complete schema5 history of every record kind",
           "[realization-store][content][fault]") {
     const auto recipe = ledger_fixture::workflow_recipe(ns);
     const auto child = ledger_fixture::workflow_child(recipe, workflow_id, child_id, 1);

@@ -629,7 +629,7 @@ owning_static_mixer(const McpSession& session, const json& arguments, LomTranspo
     auto desired = retired ? recovery_part(session, arguments, *transport)
                            : desired_part(session, arguments, std::move(owner), *transport);
     if (retired) plan["historical_projection_attempt"] = *desired.historical_projection_attempt;
-    auto binding = current_binding(*store, *retained.acknowledged);
+    auto binding = usable_binding(*store, *retained.acknowledged, *transport);
     if (!projection_matches(desired.encoded, binding.observation))
         throw std::runtime_error(
             "Revise native Score notes and geometry before static Mixer values");
@@ -683,7 +683,7 @@ OwningLane owning_lane(const McpSession& session, const json& arguments, LomTran
     if (!transport || transport->records_without_execution())
         throw std::runtime_error("An actual bridge connection is required");
     auto desired = desired_part(session, arguments, std::move(owner), *transport);
-    auto binding = current_binding(*store, *retained.acknowledged);
+    auto binding = usable_binding(*store, *retained.acknowledged, *transport);
     if (!projection_matches(desired.encoded, binding.observation))
         throw std::runtime_error(
             "Revise native Score notes and geometry before Mix lane replacement");
@@ -708,7 +708,7 @@ owning_song_settings(const McpSession& session, const json& arguments, LomTransp
     if (!transport || transport->records_without_execution())
         throw std::runtime_error("An actual bridge connection is required");
     auto desired = desired_part(session, arguments, std::move(owner), *transport);
-    const auto& binding = current_binding(*store, *retained.acknowledged);
+    const auto binding = usable_binding(*store, *retained.acknowledged, *transport);
     if (!note_changes(*retained.acknowledged, desired, binding).empty())
         throw std::runtime_error("Revise native Score notes before Set settings");
     static_cast<void>(native_note_associations(desired.keys, desired.encoded, binding.observation));
@@ -914,7 +914,7 @@ owning_routing(const McpSession& session, const json& arguments, LomTransport& t
         if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
         if (!retained.acknowledged)
             throw std::runtime_error("Create or explicitly adopt this native Part first");
-        const auto binding = current_binding(*store, *retained.acknowledged);
+        const auto binding = usable_binding(*store, *retained.acknowledged, transport);
         if (!projection_matches(desired.encoded, binding.observation))
             throw std::runtime_error("Revise native Score notes and geometry before routing");
         static_cast<void>(
@@ -954,6 +954,32 @@ json native_observation_fields(const json& observation) {
     return result;
 }
 
+// Adoption accepts only the notes of the Score or of the retained history.
+constexpr std::string_view native_edit_remedy =
+    "If notes or Clip length were edited, undo or redo the edit in Live until they are as before, "
+    "or make the same edit in the Score; then preview and adopt the Part";
+
+/// The Part's own authored envelope for this parameter since its last release, if any.
+std::shared_ptr<const RealizationStoredAttempt> authored_envelope(const RealizationStore& store,
+                                                                  const DesiredPart& desired,
+                                                                  const json& parameter) {
+    const auto released = binding_history(store, desired.score_id, desired.part_id).released;
+    for (const auto& id : realization_detail::latest_attempts(store, [&](const auto& attempt) {
+             return attempt.score_id.value == desired.score_id &&
+                    attempt.part_id.value == desired.part_id &&
+                    attempt.outcome == ManagedOperationOutcome::Acknowledged &&
+                    attempt.method == "sunny_managed_author_envelope" &&
+                    (!released || attempt.dispatch_ordinal > released->dispatch_ordinal);
+         })) {
+        auto attempt = store.find(id);
+        if (std::get<json>(attempt->intent.prepared.request.args.at(0))
+                .at("lane")
+                .at("parameter") == parameter)
+            return attempt;
+    }
+    return nullptr;
+}
+
 ManagedBindingReceipt current_native_baseline(const RealizationStore& store,
                                               const RealizationStoredAttempt& prior,
                                               const ManagedBridgeContext& context,
@@ -961,8 +987,7 @@ ManagedBindingReceipt current_native_baseline(const RealizationStore& store,
     const auto binding = current_binding(store, prior);
     if (binding.context.bridge_instance != context.bridge_instance ||
         binding.context.document_token != context.document_token)
-        throw std::runtime_error(
-            "Explicitly adopt current Clip and selected Device authority after reopening the Set");
+        throw NativeContextChanged(prior);
     std::optional<std::string> reason;
     const auto observed = observe_managed_binding(
         context, binding.project_key, binding.binding_key, transport, &reason);
@@ -974,8 +999,9 @@ ManagedBindingReceipt current_native_baseline(const RealizationStore& store,
                  : Result<ManagedBindingReceipt>{std::unexpected(ErrorCode::ProtocolError)};
     if (!actual || native_observation_fields(actual->observation) !=
                        native_observation_fields(binding.observation))
-        throw std::runtime_error("Actual current native cohort differs from retained history; "
-                                 "inspect and explicitly adopt it before planning");
+        throw std::runtime_error("This Part was changed in Live since Sunny last wrote or adopted "
+                                 "it. " +
+                                 std::string{native_edit_remedy});
     return binding;
 }
 
@@ -1077,8 +1103,13 @@ json prepare_project_realization(const McpSession& session,
     const auto context = managed_bridge_context(*transport);
     if (!context) throw std::runtime_error("Current native context is unavailable");
     auto store = history(session, true);
-    if (const auto blocked = global_settings_blocker(*store, *context))
-        throw ReconciliationRequired(*blocked);
+    if (const auto blocked = global_settings_blocker(*store, *context)) {
+        ReconciliationRequired pending(*blocked);
+        pending.response["state"] = "set_wide_reconciliation_required";
+        pending.response["error"] = "A Set-wide operation has no approval in the open Live Set. " +
+                                    set_wide_remedy(*blocked);
+        throw pending;
+    }
 
     json parts = json::array(), retired = json::array(), routes = json::array();
     std::map<std::uint64_t, DesiredPart> desired_parts;
@@ -1368,7 +1399,12 @@ json prepare_project_realization(const McpSession& session,
             if (selected.contains("pan_lane")) {
                 auto input = selected_part_arguments(selection, selected.at("part_id"));
                 input["lane_index"] = selected.at("pan_lane").at("lane_index");
-                static_cast<void>(owning_step_pan_lane(session, desired, binding, input));
+                const auto lane = owning_step_pan_lane(session, desired, binding, input);
+                if (selected.at("pan_lane").at("mode") == "absent" &&
+                    authored_envelope(*store, desired, lane.at("parameter")))
+                    throw std::runtime_error(
+                        "Sunny already wrote this Part's pan envelope, and it is gone from Live "
+                        "now. To write it again, select pan_lane mode \"replace\"");
             }
         }
         if (selected.contains("static_mixer")) {
@@ -2001,34 +2037,38 @@ void register_project_realization_tools(McpServer& server,
             }
         });
     auto native_tools = std::make_shared<NativeAuthoringTools>();
-    const auto register_native_tool = [&server, native_tools](std::string name,
-                                                              std::string description,
-                                                              json schema,
-                                                              McpToolHandler handler) {
-        native_tools->emplace(name, handler);
-        // A later call must be given a plan, a preview or a route identifier exactly as it is.
-        if (name.starts_with("project_realization_plan") ||
-            name.starts_with("project_realization_preview") ||
-            name == "project_realization_inspect_routing") {
-            server.register_tool(
-                std::move(name), std::move(description), std::move(schema), std::move(handler));
-            return;
-        }
-        if (name == "project_realization_inspect" || name == "project_realization_reconcile") {
-            mcp_detail::register_read_report_tool(
-                server, name, description, std::move(schema), std::move(handler));
-            return;
-        }
-        mcp_detail::register_report_tool(
-            server,
-            name,
-            description,
-            std::move(schema),
-            [handler = std::move(handler)](const json& arguments, bool) {
-                return handler(arguments);
-            },
-            mcp_detail::REALIZATION_EVIDENCE);
-    };
+    const auto register_native_tool =
+        [&server, native_tools, session, transport](
+            std::string name, std::string description, json schema, McpToolHandler handler) {
+            handler = [session, transport, handler = std::move(handler)](const json& arguments) {
+                auto output = handler(arguments);
+                advise_recovery(session, transport, output);
+                return output;
+            };
+            native_tools->emplace(name, handler);
+            // A later call must be given a plan, a preview or a route identifier exactly as it is.
+            if (name.starts_with("project_realization_plan") ||
+                name.starts_with("project_realization_preview") ||
+                name == "project_realization_inspect_routing") {
+                server.register_tool(
+                    std::move(name), std::move(description), std::move(schema), std::move(handler));
+                return;
+            }
+            if (name == "project_realization_inspect" || name == "project_realization_reconcile") {
+                mcp_detail::register_read_report_tool(
+                    server, name, description, std::move(schema), std::move(handler));
+                return;
+            }
+            mcp_detail::register_report_tool(
+                server,
+                name,
+                description,
+                std::move(schema),
+                [handler = std::move(handler)](const json& arguments, bool) {
+                    return handler(arguments);
+                },
+                mcp_detail::REALIZATION_EVIDENCE);
+        };
     auto inspection_schema = revision_schema();
     inspection_schema["additionalProperties"] = false;
     register_native_tool(
@@ -2049,7 +2089,7 @@ void register_project_realization_tools(McpServer& server,
                     return decline("Create or explicitly adopt this native Part first");
                 const auto context = managed_bridge_context(*transport);
                 if (!context) return decline("Current native context is unavailable");
-                const auto binding = current_binding(*store, *retained.acknowledged);
+                const auto binding = usable_binding(*store, *retained.acknowledged, *transport);
                 if (!projection_matches(desired.encoded, binding.observation))
                     return decline(
                         "Revise native Score notes and geometry before routing inspection");
@@ -2344,7 +2384,7 @@ void register_project_realization_tools(McpServer& server,
                 static_cast<void>(reviewed_native_target(*transport));
                 const auto& prior = *retained.acknowledged;
                 desired = historical_part(std::move(desired), prior);
-                const auto binding = current_binding(*store, prior);
+                const auto binding = usable_binding(*store, prior, *transport);
                 if (!projection_matches(desired.encoded, binding.observation))
                     return decline(
                         "Historical removed-Part projection is not verified; reconcile it first");
@@ -2428,19 +2468,13 @@ void register_project_realization_tools(McpServer& server,
                 const auto plan = part_effect_plan(session, owner, arguments);
                 auto store = history(session, false);
                 const auto retained = binding_history(*store, owner.score_id, owner.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 if (!retained.acknowledged)
                     return decline("Create or adopt the current native Part first");
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
-                auto binding = current_binding(*store, *retained.acknowledged);
+                auto binding = usable_binding(*store, *retained.acknowledged, *transport);
                 if (!projection_matches(desired.encoded, binding.observation))
                     return decline("Revise native Score notes and geometry before effect phases");
                 static_cast<void>(
@@ -2795,20 +2829,14 @@ void register_project_realization_tools(McpServer& server,
                 auto owner = owning_part(session, arguments);
                 auto store = history(session, false);
                 const auto retained = binding_history(*store, owner.score_id, owner.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 if (!retained.acknowledged)
                     return decline("This Part has no current native binding");
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
                 const auto prior = retained.acknowledged;
-                const auto& binding = current_binding(*store, *prior);
+                const auto binding = usable_binding(*store, *prior, *transport);
                 if (!(projection_matches(prior->intent.desired_projection, binding.observation) ||
                       played_end_needs_repair(prior->intent.desired_projection,
                                               binding.observation)) ||
@@ -2932,20 +2960,14 @@ void register_project_realization_tools(McpServer& server,
                 auto owner = owning_part(session, arguments);
                 auto store = history(session, false);
                 const auto retained = binding_history(*store, owner.score_id, owner.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 const auto plan = part_timbre_plan(session, owner, arguments);
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 auto desired = desired_part(session, arguments, std::move(owner), *transport);
                 const auto prior = retained.acknowledged;
                 if (!prior) return decline("This Part has no current native binding");
-                const auto& binding = current_binding(*store, *prior);
+                const auto binding = usable_binding(*store, *prior, *transport);
                 if (!note_changes(*prior, desired, binding).empty())
                     return decline("Revise native Score notes before authoring Timbre controls");
                 const auto key = source_device_key(plan);
@@ -3028,13 +3050,7 @@ void register_project_realization_tools(McpServer& server,
                 auto owner = owning_part(session, arguments);
                 auto store = history(session, false);
                 const auto retained = binding_history(*store, owner.score_id, owner.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 const auto plan = part_timbre_plan(session, owner, arguments);
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
@@ -3042,7 +3058,7 @@ void register_project_realization_tools(McpServer& server,
                 const auto prior = retained.acknowledged;
                 if (!prior)
                     return decline("Explicitly establish the current native Clip binding first");
-                const auto& binding = current_binding(*store, *prior);
+                const auto binding = usable_binding(*store, *prior, *transport);
                 if (!note_changes(*prior, desired, binding).empty())
                     return decline("Revise native Score notes before previewing device ownership");
                 auto context = managed_bridge_context(*transport);
@@ -3096,13 +3112,7 @@ void register_project_realization_tools(McpServer& server,
                         "Explicit approval of the exact current device preview is required");
                 auto store = history(session, false);
                 const auto retained = binding_history(*store, owner.score_id, owner.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 const auto plan = part_timbre_plan(session, owner, arguments);
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
@@ -3110,7 +3120,7 @@ void register_project_realization_tools(McpServer& server,
                 const auto prior = retained.acknowledged;
                 if (!prior)
                     return decline("Explicitly establish the current native Clip binding first");
-                const auto& binding = current_binding(*store, *prior);
+                const auto binding = usable_binding(*store, *prior, *transport);
                 if (!note_changes(*prior, desired, binding).empty())
                     return decline("Revise native Score notes before adopting device ownership");
                 auto context = managed_bridge_context(*transport);
@@ -3221,6 +3231,9 @@ void register_project_realization_tools(McpServer& server,
                     {"mutation_dispatched", false},
                     {"historical_native_identity_restored", false}};
                 recovery_provenance(output, session, desired);
+                if (binding_history(*history(session, false), desired.score_id, desired.part_id)
+                        .released)
+                    output["part_was_released"] = true;
                 if (desired.historical_projection_attempt)
                     output["historical_projection_matches"] = matches;
                 if (association_error) output["association_error"] = *association_error;
@@ -3277,8 +3290,10 @@ void register_project_realization_tools(McpServer& server,
                 const auto& approved = preview->evidence.at("observation");
                 const bool repair = played_end_needs_repair(desired.encoded, approved);
                 if (!repair && !projection_matches(desired.encoded, approved))
-                    return decline("Approved native Clip differs from authored Score or the "
-                                   "selected verified historical musical projection");
+                    return decline("The approved native Clip differs from the Score, or from the "
+                                   "selected verified history. Undo or redo the edit in Live until "
+                                   "they match, or make the same edit in the Score; then preview "
+                                   "again");
                 static_cast<void>(native_note_associations(
                     desired.keys, desired.encoded, preview->evidence.at("observation")));
                 auto store = history(session, true);
@@ -3302,6 +3317,113 @@ void register_project_realization_tools(McpServer& server,
                 return workflow_failure(failure);
             }
         });
+    const auto release_schema = [] {
+        auto schema = revision_schema();
+        schema["additionalProperties"] = false;
+        return schema;
+    };
+    constexpr const char* release_scope =
+        "Only the Live Set that is open now was examined. Another saved copy of the Set can still "
+        "contain the old Track. If that copy is opened later, Sunny refuses to create or write "
+        "this Part there until the user adopts one Track or deletes the unwanted one";
+    register_native_tool(
+        "project_realization_preview_release",
+        "Look for anything left of a Part whose Track no longer exists in the open Live Set, for "
+        "example because Live was closed without saving. Changes nothing. Use it when another tool "
+        "says that a release is possible. Show the user look_alikes: Tracks and Clips with a "
+        "similar name or the same notes. If one of them is the Part, do not release; restore its "
+        "Sunny names and adopt it. Otherwise pass the returned preview to "
+        "project_realization_release. Refuses, and names the way out, when the Part's objects or "
+        "an unfinished operation still exist",
+        release_schema(),
+        [session, transport, release_scope](const json& arguments) -> json {
+            try {
+                if (!transport || transport->records_without_execution())
+                    return decline("An actual bridge connection is required");
+                const auto desired = owning_part(session, arguments);
+                static_cast<void>(reviewed_native_target(*transport));
+                const auto store = history(session, false);
+                const auto retained = binding_history(*store, desired.score_id, desired.part_id);
+                if (!retained.acknowledged && !retained.unresolved)
+                    return decline("This Part has no native binding to release; create it");
+                const auto context = managed_bridge_context(*transport);
+                if (!context) return decline("Current native context is unavailable");
+                std::optional<std::string> reason;
+                const auto preview = preview_managed_release(
+                    *context,
+                    release_subject(
+                        session, *store, *context, retained, desired.score_id, desired.part_id),
+                    *transport,
+                    &reason);
+                if (!preview)
+                    return decline(with_native_reason("This Part cannot be released", reason));
+                const auto tags = project_key(session, desired.score_id) + "|" +
+                                  binding_key(desired.part_id) + "|";
+                return {{"success", true},
+                        {"preview", preview->evidence},
+                        {"score_id", desired.score_id},
+                        {"part_id", desired.part_id},
+                        {"project_revision", desired.revision},
+                        {"sunny_track_name", "Sunny|" + tags + "track"},
+                        {"sunny_clip_name", "Sunny|" + tags + "clip"},
+                        {"scope_limit", release_scope},
+                        {"authority_granted", false},
+                        {"mutation_dispatched", false}};
+            } catch (const std::exception& failure) {
+                return workflow_failure(failure);
+            }
+        });
+    auto release_approval = release_schema();
+    release_approval["properties"]["preview"] = {{"type", "object"}};
+    release_approval["properties"]["explicit_release"] = {{"type", "boolean"}, {"const", true}};
+    release_approval["required"].push_back("preview");
+    release_approval["required"].push_back("explicit_release");
+    register_native_tool(
+        "project_realization_release",
+        "Give up a Part's lost Live objects after the user approved the exact result of "
+        "project_realization_preview_release; project_realization_create then works again. Writes "
+        "nothing to Live and adds one permanent history record. Earlier attempts stay readable. "
+        "Refuses if the Live Set, the Live session, the project or the history changed since the "
+        "preview",
+        std::move(release_approval),
+        [session, transport, release_scope](const json& arguments) -> json {
+            try {
+                if (arguments.at("explicit_release") != true)
+                    return decline("Explicit approval of the exact release preview is required");
+                if (!transport || transport->records_without_execution())
+                    return decline("An actual bridge connection is required");
+                const auto desired =
+                    desired_part(session, arguments, owning_part(session, arguments), *transport);
+                const auto store = history(session, true);
+                const auto retained = binding_history(*store, desired.score_id, desired.part_id);
+                if (!retained.acknowledged && !retained.unresolved)
+                    return decline("This Part has no native binding to release; create it");
+                const auto context = managed_bridge_context(*transport);
+                const auto token = store->new_attempt_id();
+                if (!context || !token)
+                    return decline("Native context or operation identity unavailable");
+                const auto preview = managed_release_preview_from_json(arguments.at("preview"));
+                if (!preview) return decline("The release preview is incomplete or was altered");
+                const auto request = make_managed_release_request(
+                    *context,
+                    *token,
+                    release_subject(
+                        session, *store, *context, retained, desired.score_id, desired.part_id),
+                    *preview);
+                if (!request)
+                    return decline("The Live session or Set, the project or the Part's history "
+                                   "changed since this preview; preview the release again");
+                auto output = dispatch(store, desired, *context, *request, *transport);
+                output["scope"] = "explicit_part_release";
+                output["scope_limit"] = release_scope;
+                output["native_objects_written"] = false;
+                output["earlier_attempt_history_retained"] = true;
+                output["complete_project_realization"] = false;
+                return output;
+            } catch (const std::exception& failure) {
+                return workflow_failure(failure);
+            }
+        });
     register_native_tool(
         "project_realization_create",
         "Create one owning project's native Part clip once, with a durable dispatch fence",
@@ -3312,13 +3434,7 @@ void register_project_realization_tools(McpServer& server,
                 auto store = history(session, false);
                 const auto retained =
                     binding_history(*store, owning_input.score_id, owning_input.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 if (!transport || transport->records_without_execution()) {
                     if (const auto prior = retained.acknowledged) {
                         auto output = attempt_summary(*prior);
@@ -3339,10 +3455,7 @@ void register_project_realization_tools(McpServer& server,
                     output["state"] = prior->intent.desired_note_identity == desired.identity
                                           ? "existing_attempt"
                                           : "update_required";
-                    output["message"] = "Creation is already fenced; inspect or reconcile it, then "
-                                        "revise the retained binding. If the Part's Track "
-                                        "was deleted in Live, undo the deletion, then preview "
-                                        "and adopt the Part again";
+                    output["message"] = "This Part was created already";
                     return output;
                 }
                 store = history(session, true);
@@ -3377,13 +3490,7 @@ void register_project_realization_tools(McpServer& server,
                 auto store = history(session, false);
                 const auto retained =
                     binding_history(*store, owning_input.score_id, owning_input.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 store = history(session, true);
@@ -3396,7 +3503,7 @@ void register_project_realization_tools(McpServer& server,
                     return decline(
                         "Reconcile the latest fenced operation before dependent mutation",
                         "reconciliation_required");
-                auto binding = current_binding(*store, *prior);
+                auto binding = usable_binding(*store, *prior, *transport);
                 const bool repair =
                     played_end_needs_repair(prior->intent.desired_projection, binding.observation);
                 const auto& prior_method = last_receipt(*prior).request.property_or_method;
@@ -3414,8 +3521,9 @@ void register_project_realization_tools(McpServer& server,
                 }
                 if (!repair &&
                     !projection_matches(prior->intent.desired_projection, binding.observation))
-                    return decline("Retained native notes or geometry differ from verified intent; "
-                                   "inspect or explicitly adopt the current objects first");
+                    return decline(
+                        "Retained native notes or geometry differ from verified intent. " +
+                        std::string{native_edit_remedy});
                 static_cast<void>(native_note_associations(prior->intent.desired_note_keys,
                                                            prior->intent.desired_projection,
                                                            binding.observation));
@@ -3547,13 +3655,7 @@ void register_project_realization_tools(McpServer& server,
                 auto store = history(session, false);
                 const auto retained =
                     binding_history(*store, owning_input.score_id, owning_input.part_id);
-                if (retained.unresolved) {
-                    auto output = attempt_summary(*retained.unresolved);
-                    output["success"] = false;
-                    output["state"] = "reconciliation_required";
-                    output["mutation_dispatched"] = false;
-                    return output;
-                }
+                if (retained.unresolved) throw ReconciliationRequired(*retained.unresolved);
                 if (!transport || transport->records_without_execution())
                     return decline("An actual bridge connection is required");
                 store = history(session, true);
@@ -3562,7 +3664,7 @@ void register_project_realization_tools(McpServer& server,
                 const auto prior = retained.acknowledged;
                 if (!prior || prior->bindings.empty())
                     return decline("Create and inspect this Part's native clip first");
-                const auto binding = current_binding(*store, *prior);
+                const auto binding = usable_binding(*store, *prior, *transport);
                 if (!note_changes(*prior, desired, binding).empty())
                     return decline("Revise the native notes before authoring the current Mix lane");
                 const auto lane = owning_step_pan_lane(session, desired, binding, arguments);
@@ -3572,25 +3674,16 @@ void register_project_realization_tools(McpServer& server,
                 const auto& selector = lane.at("parameter");
                 const auto& points = lane.at("points");
                 const auto lane_index = arguments.at("lane_index").get<std::uint64_t>();
-                for (const auto& [id, summary] : store->attempts()) {
-                    if (summary.score_id != ScoreId{desired.score_id} ||
-                        summary.part_id != PartId{desired.part_id} ||
-                        summary.outcome != ManagedOperationOutcome::Acknowledged ||
-                        summary.method != "sunny_managed_author_envelope")
-                        continue;
-                    const auto attempt = store->find(id);
-                    const auto& payload =
-                        std::get<json>(attempt->intent.prepared.request.args.at(0));
-                    if (payload.at("lane").at("parameter") == selector) {
-                        auto output = attempt_summary(*attempt);
-                        output["success"] = false;
-                        output["state"] = "existing_envelope_preserved";
-                        output["message"] =
-                            "The existing native lane is retained; complete selected-envelope "
-                            "replacement requires project_realization_preview_mix_lane_replacement "
-                            "and explicit unsampled-state overwrite approval";
-                        return output;
-                    }
+                if (const auto attempt = authored_envelope(*store, desired, selector)) {
+                    auto output = attempt_summary(*attempt);
+                    output["success"] = false;
+                    output["state"] = "existing_envelope_preserved";
+                    output["message"] =
+                        "Sunny already wrote this envelope, and nothing was written now. To write "
+                        "it again, also when it is gone from Live, use "
+                        "project_realization_preview_mix_lane_replacement and "
+                        "project_realization_replace_mix_lane";
+                    return output;
                 }
                 auto context = managed_bridge_context(*transport);
                 auto token = store->new_attempt_id();
@@ -3770,7 +3863,9 @@ void register_project_realization_tools(McpServer& server,
             try {
                 return prepare_project_realization(session, input, transport);
             } catch (const std::exception& e) {
-                return workflow_failure(e);
+                auto output = workflow_failure(e);
+                advise_recovery(session, transport, output);
+                return output;
             }
         },
         [session, transport](const json& input) -> json {

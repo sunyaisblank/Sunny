@@ -223,6 +223,8 @@ json compact_stopped_result(const json& original) {
     for (const auto* field : {"success",
                               "state",
                               "error",
+                              "message",
+                              "release_available",
                               "attempt_id",
                               "dispatch_ordinal",
                               "dispatch_fenced",
@@ -257,6 +259,7 @@ json compact_capacity_failure(const json& original, const json& summaries, const
     for (auto& phase : phases) {
         auto& result = phase.at("result");
         result.erase("error");
+        result.erase("message");
         if (result.contains("state")) {
             const auto state = managed_detail::json_wire_bound(result.at("state"));
             if (!state || *state > 512) {
@@ -535,6 +538,7 @@ void register_project_realization_coordinator_tools(
                     for (const auto* field : {"success",
                                               "state",
                                               "error",
+                                              "message",
                                               "attempt_id",
                                               "dispatch_ordinal",
                                               "dispatch_fenced",

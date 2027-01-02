@@ -85,6 +85,11 @@ class LostReplyTransport final : public LomTransport {
                     "Reply lost after native dispatch",
                     LomDeliveryState::SentWithoutValidResponse};
         }
+        if (request.property_or_method == "sunny_managed_preview_release")
+            return {false,
+                    std::nullopt,
+                    "ReleaseUnavailable: reconcile the original operation first",
+                    LomDeliveryState::ResponseReceived};
         FAIL("Unexpected native request " << request.property_or_method);
         return {};
     }

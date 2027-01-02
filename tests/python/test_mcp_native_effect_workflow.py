@@ -496,7 +496,10 @@ def test_set_wide_barrier_never_attributes_older_song_token_to_effect_phase(effe
         assert blocked["phase_attempt_ids"] == []
         assert read_ledger(workflow.history_ledger())["attempts"] == attempts
         assert _native_writes(track) == writes
-        assert workflow.managed_calls == managed_calls + ["sunny_managed_context"]
+        assert set(workflow.managed_calls[len(managed_calls) :]) == {
+            "sunny_managed_context",
+            "sunny_managed_preview_release",
+        }
         assert len(track._devices) == 1 and len(workflow.native_device_insertions) == 1
         assert _literal_notes(track.clip_slots[0].clip) == [
             (1, 60, 0.0, 1.0, 80.0),

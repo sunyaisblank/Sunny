@@ -23,6 +23,7 @@ _REQUIRED_SOURCES = (
     "managed_envelope_revision.py",
     "managed_device_modes.py",
     "managed_recovery.py",
+    "managed_release.py",
     "managed_song_settings.py",
     "managed_mixer.py",
     "managed_routing.py",

@@ -10,7 +10,7 @@ from typing import Any
 def ledger_records(data: bytes | str) -> dict[str, Any]:
     """Return the ledger with every stored reference replaced by its value.
 
-    Schemas 1 to 3 hold complete records already. Schema 4 stores each large value once in
+    Schemas 1 to 3 hold complete records already. Schemas 4 and 5 store each large value once in
     ``content`` and refers to it as ``{"@": digest}``; an ordinary object whose only key consists
     of ``@`` has one more of them.
     """

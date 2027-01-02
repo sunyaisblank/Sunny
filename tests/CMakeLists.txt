@@ -145,6 +145,7 @@ target_sources(
         infrastructure/ableton/managed_devices_test.cpp
         infrastructure/ableton/managed_device_recovery_test.cpp
         infrastructure/ableton/managed_recovery_test.cpp
+        infrastructure/ableton/managed_release_test.cpp
         infrastructure/ableton/managed_clip_geometry_test.cpp
         infrastructure/ableton/managed_song_settings_test.cpp
         infrastructure/ableton/managed_envelope_revision_test.cpp

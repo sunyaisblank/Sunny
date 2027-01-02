@@ -347,6 +347,7 @@ MANAGED_FAMILIES = (
     "sunny_managed_update_device_modes",
     "sunny_managed_adopt_devices",
     "sunny_managed_adopt_clip",
+    "sunny_managed_release_binding",
     "sunny_managed_author_envelope",
     "sunny_managed_replace_envelope",
     "sunny_managed_adopt_static_mixer",
@@ -484,7 +485,7 @@ def content_entry(value):
 
 
 def stored_once(entry):
-    """Move the intent and a twice-used receipt of this record to schema 4 content."""
+    """Move the intent and a twice-used receipt of this record to the content table."""
     intent, intent_text = content_entry({**entry["intent"], "zz_padding": "p" * 600})
     receipt, receipt_text = content_entry({"padding": "p" * 600, "value": {"@@": {"@@@": 1e15}}})
     stored = {**entry, "intent": {"@": intent}, "evidence": [{"@": receipt}, {"@": receipt}]}
@@ -492,9 +493,9 @@ def stored_once(entry):
 
 
 def write_stored(ledger, content, entries):
-    """Write schema 4 text as the server lays it out."""
+    """Write schema 5 text as the server lays it out."""
     ledger.write_text(
-        '{"format":"sunny-realization-ledger","schema_version":4,'
+        '{"format":"sunny-realization-ledger","schema_version":5,'
         f'"workspace_namespace":"{"a" * 32}","content":[{",".join(content)}],'
         f'"attempts":{json.dumps(entries, separators=(",", ":"))},'
         '"ordinary_attempts":[],"legacy_workflows":[]}\n'
@@ -576,7 +577,7 @@ def test_shipped_ledger_reader_withholds_inexact_schema4_content(fault_proxy, tm
     elif fault == "duplicate_field":
         ledger.write_text(text.replace('"ordinary_attempts":[]', '"attempts":[]', 1))
     elif fault == "older_schema_number":
-        ledger.write_text(text.replace('"schema_version":4', '"schema_version":3', 1))
+        ledger.write_text(text.replace('"schema_version":5', '"schema_version":3', 1))
     observer = disk_observer(fault_proxy, tmp_path, workspace, tmp_path / "evidence.jsonl")
     with pytest.raises(RuntimeError, match="withheld"):
         fault_proxy.observe_fence(observer, request, observer.log, time.monotonic() + 10)

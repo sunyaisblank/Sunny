@@ -149,6 +149,12 @@ class ManagedRecovery:
         if slot.has_clip is not True or slot.clip is None:
             raise Refusal("AdoptionUnavailable: selected ClipSlot is empty")
         track_tag, clip_tag = self._registry._tags(request["project_key"], request["binding_key"])
+        claimants = sum(item.name == track_tag for item in tracks)
+        if claimants > 1:
+            raise Refusal(
+                f"AdoptionUnavailable: {claimants} Tracks have this Part's name '{track_tag}'; "
+                "delete or rename those that are not wanted, then preview again"
+            )
         # Discovery labels remain actual observed labels in this initial subset.
         # Identical tags on a replacement object still require a fresh adoption.
         if track.name != track_tag or slot.clip.name != clip_tag:

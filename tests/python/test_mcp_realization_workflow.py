@@ -80,6 +80,7 @@ class NativeWorkflow:
         self.native_apply_calls: list[tuple[int, ...]] = []
         self.managed_calls: list[str] = []
         self.drop_next_reply: str | None = None
+        self.drop_next_request: str | None = None
         self.main_thread = _LiveMainThread(self.live)
 
         def select(clip: Any, note_ids: Any) -> MidiNoteVector:
@@ -123,6 +124,12 @@ class NativeWorkflow:
             return surface._c_instance.song()
 
         monkeypatch.setattr(SunnyControlSurface.__mro__[1], "song", song, raising=False)
+        self._monkeypatch = monkeypatch
+        self.start_bridge()
+
+    def start_bridge(self) -> None:
+        """Load the Remote Script, as a starting Live does."""
+        monkeypatch = self._monkeypatch
         self.surface = self.main_thread.call(
             lambda: SunnyControlSurface(SimpleNamespace(song=lambda: self.live.song))
         )
@@ -149,6 +156,7 @@ class NativeWorkflow:
                 "sunny_managed_adopt_static_mixer",
                 "sunny_managed_update_static_mixer",
                 "sunny_managed_apply_routing",
+                "sunny_managed_release_binding",
             }:
                 records = read_ledger(self.history_ledger())["attempts"]
                 retained = [
@@ -162,6 +170,9 @@ class NativeWorkflow:
                 assert retained[0]["intent"]["prepared"]["outcome"] == "prepared"
                 assert retained[0]["intent"]["prepared"]["request"]["name"] == name
                 assert retained[0]["intent"]["prepared"]["request"]["args"] == args
+            if name == self.drop_next_request:
+                self.drop_next_request = None
+                raise RuntimeError("The request did not arrive")
             return dispatch(name, args)
 
         monkeypatch.setattr(self.surface._managed_registry, "dispatch", managed)
@@ -183,6 +194,13 @@ class NativeWorkflow:
             send(sock, payload)
 
         monkeypatch.setattr(self.surface._server, "_send_frame", send_frame)
+
+    def restart_live(self, song: Any) -> None:
+        """Quit Live and start it again with the given Set open."""
+        self.main_thread.call(self.surface.disconnect)
+        self.live.song = song
+        self.live.application._document = song
+        self.start_bridge()
 
     @contextmanager
     def process(self):

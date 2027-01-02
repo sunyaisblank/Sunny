@@ -9,6 +9,7 @@
 #include <sunny/core/detail/serialization_integer.hpp>
 #include <sunny/core/project/validation.hpp>
 #include <sunny/core/score/midi_compiler.hpp>
+#include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/detail/realization_history.hpp>
 #include <sunny/infrastructure/ableton/managed_routing.hpp>
 #include <sunny/infrastructure/formats/ableton_score.hpp>
@@ -85,6 +86,12 @@ binding_history(const RealizationStore& store, std::uint64_t score, std::uint64_
                     !attempt.group_only() && !attempt.no_effect();
          })) {
         const auto& attempt = store.attempts().at(id);
+        if (attempt.method == SUNNY_MANAGED_RELEASE_METHOD) {
+            // An unconfirmed release wrote nothing and gave up nothing.
+            if (attempt.outcome != ManagedOperationOutcome::Acknowledged) continue;
+            result.released = store.find(id);
+            break;
+        }
         if (acknowledged(attempt)) {
             if (!result.acknowledged) result.acknowledged = store.find(id);
             // Explicit current-object adoption establishes a new authority boundary.
@@ -148,6 +155,31 @@ ManagedBindingReceipt current_binding(const RealizationStore& store,
     return binding;
 }
 
+ManagedBindingReceipt usable_binding(const RealizationStore& store,
+                                     const RealizationStoredAttempt& prior,
+                                     LomTransport& transport) {
+    auto binding = current_binding(store, prior);
+    const auto context = managed_bridge_context(transport);
+    if (!context) throw std::runtime_error("Current native context is unavailable");
+    if (binding.context.bridge_instance != context->bridge_instance ||
+        binding.context.document_token != context->document_token)
+        throw NativeContextChanged(prior);
+    return binding;
+}
+
+std::string set_wide_remedy(const RealizationStoredAttempt& blocked) {
+    const auto& method = last_receipt(blocked).request.property_or_method;
+    const std::string renewal =
+        method == "sunny_managed_apply_song_settings"
+            ? "project_realization_preview_song_settings and then "
+              "project_realization_apply_song_settings"
+            : "project_realization_preview_routing and then project_realization_apply_routing with "
+              "kind adopt_return (if the Set has no suitable Return Track, add one in Live first)";
+    return "Reconcile that attempt first. If it belongs to an earlier Live session, give one Part "
+           "a current Track (adopt it, or release and create it), then renew the approval with " +
+           renewal;
+}
+
 json attempt_summary(const RealizationStoredAttempt& attempt) {
     json output = {{"attempt_id", attempt.intent.attempt_id},
                    {"dispatch_ordinal", attempt.dispatch_ordinal},
@@ -171,10 +203,140 @@ ReconciliationRequired::ReconciliationRequired(const RealizationStoredAttempt& a
     response["mutation_dispatched"] = false;
 }
 
+NativeContextChanged::NativeContextChanged(const RealizationStoredAttempt& prior)
+    : std::runtime_error("This Part's saved Live objects belong to an earlier Live session or to "
+                         "another Live Set, so nothing was written"),
+      response{{"success", false},
+               {"state", "native_context_changed"},
+               {"error", what()},
+               {"score_id", prior.intent.score_id.value},
+               {"part_id", prior.intent.part_id.value},
+               {"retained_attempt_id", prior.intent.attempt_id},
+               {"mutation_dispatched", false}} {}
+
 json workflow_failure(const std::exception& failure) {
+    if (const auto* changed = dynamic_cast<const NativeContextChanged*>(&failure))
+        return changed->response;
     if (const auto* pending = dynamic_cast<const ReconciliationRequired*>(&failure))
         return pending->response;
     return decline(failure.what());
+}
+
+ManagedReleaseSubject release_subject(const McpSession& session,
+                                      const RealizationStore& store,
+                                      const ManagedBridgeContext& context,
+                                      const BindingHistory& retained,
+                                      std::uint64_t score,
+                                      std::uint64_t part) {
+    ManagedReleaseSubject subject;
+    subject.project_key = project_key(session, score);
+    subject.binding_key = binding_key(part);
+    if (const auto* document = session.score->find(score))
+        for (const auto& candidate : document->parts)
+            if (candidate.id.value == part)
+                for (const auto* name :
+                     {&candidate.definition.name, &candidate.definition.abbreviation})
+                    if (!name->empty() && name->size() <= 1024) subject.names.push_back(*name);
+    const auto& prior = retained.acknowledged ? retained.acknowledged : retained.unresolved;
+    for (const auto& note : prior->intent.desired_projection.at("notes"))
+        subject.notes.push_back({{"pitch", note.at("pitch")},
+                                 {"start_time", note.at("start_time")},
+                                 {"duration", note.at("duration")}});
+    const auto current = [&](const RealizationAttemptSummary& attempt) {
+        return attempt.context.bridge_instance == context.bridge_instance &&
+               attempt.context.document_token == context.document_token;
+    };
+    const auto open = [&](const RealizationAttemptSummary& attempt) {
+        return current(attempt) && !attempt.no_effect() &&
+               attempt.outcome != ManagedOperationOutcome::Acknowledged;
+    };
+    json attempts = json::array();
+    for (const auto& id : realization_detail::latest_attempts(store, [&](const auto& attempt) {
+             return attempt.score_id.value == score && attempt.part_id.value == part;
+         })) {
+        const auto& attempt = store.attempts().at(id);
+        attempts.push_back({id, static_cast<int>(attempt.outcome), attempt.journal_retained});
+        // Nothing before the last release can still run.
+        const bool settled =
+            retained.released && attempt.dispatch_ordinal <= retained.released->dispatch_ordinal;
+        if (!settled && open(attempt)) subject.operation_ids.push_back(id);
+    }
+    // A Set-wide operation of another Part stops creation too, so it has to be settled as well.
+    if (const auto blocked = global_settings_blocker(store, context)) {
+        const auto& id = blocked->intent.attempt_id;
+        if (open(store.attempts().at(id)) &&
+            std::ranges::find(subject.operation_ids, json(id)) == subject.operation_ids.end())
+            subject.operation_ids.push_back(id);
+    }
+    const auto project = session.project->projects.find(score);
+    const auto state = managed_detail::managed_digest(
+        json{{"project_revision",
+              project == session.project->projects.end() ? json(nullptr)
+                                                         : json(project->second.revision)},
+             {"attempts", std::move(attempts)}});
+    if (!state) throw std::runtime_error("Retained Part history cannot be identified");
+    subject.state_fingerprint = *state;
+    return subject;
+}
+
+void advise_recovery(const McpSession& session, LomTransport* transport, json& output) {
+    const auto state = output.value("state", std::string{});
+    const bool refused = !output.value("success", false) &&
+                         (state == "reconciliation_required" || state == "existing_attempt" ||
+                          state == "update_required" || state == "native_context_changed" ||
+                          state == "set_wide_reconciliation_required");
+    const bool reconciled =
+        output.contains("mutation_retried") && output.value("query_succeeded", false);
+    if ((!refused && !reconciled) || !output.contains("part_id") || !output.contains("score_id"))
+        return;
+    std::string advice;
+    try {
+        if (!transport || transport->records_without_execution()) return;
+        const auto score = output.at("score_id").get<std::uint64_t>();
+        const auto part = output.at("part_id").get<std::uint64_t>();
+        const auto store = history(session, true); // A release needs a writable history.
+        const auto retained = binding_history(*store, score, part);
+        if (!retained.unresolved && (reconciled || !retained.acknowledged)) return;
+        const auto context = managed_bridge_context(*transport);
+        if (!context) return;
+        std::optional<std::string> reason;
+        const auto preview = preview_managed_release(
+            *context,
+            release_subject(session, *store, *context, retained, score, part),
+            *transport,
+            &reason);
+        if (!preview && !reason) return;
+        output["release_available"] = preview.has_value();
+        if (!preview) {
+            constexpr std::string_view prefix = "ReleaseUnavailable: ";
+            advice = reason->starts_with(prefix) ? reason->substr(prefix.size()) : *reason;
+        } else {
+            DesiredPart subject;
+            subject.score_id = score;
+            subject.part_id = part;
+            if (!session.score->find(score) || !active_part(session, subject)) {
+                output["release_available"] = false;
+                advice = "this removed Part has no Track with its Sunny names in the open Live "
+                         "Set; there is nothing to retire, so leave it out";
+            } else {
+                advice = "the open Live Set has no Track or Clip with this Part's Sunny names, so "
+                         "there is nothing to adopt. ";
+                if (preview->evidence.at("retained_binding") == "track_deleted")
+                    advice += "To keep the deleted Track, undo the deletion in Live, then preview "
+                              "and adopt the Part. Otherwise ";
+                else
+                    advice += "To make the Part anew, ";
+                advice += "call project_realization_preview_release, show the user what it found, "
+                          "and after approval call project_realization_release and "
+                          "project_realization_create";
+            }
+        }
+    } catch (const std::exception&) {
+        return; // The refusal itself stands; only the advice is missing.
+    }
+    const auto* field = output.contains("error") ? "error" : "message";
+    const auto stated = output.value(field, std::string{});
+    output[field] = stated.empty() ? advice : stated + ". Next: " + advice;
 }
 
 // Match compiled attacks to the full observed native note population.
@@ -265,6 +427,8 @@ bool verified_outcome(const ManagedOperationReceipt& receipt, const DesiredPart&
         return routing.at("desired_match") == true &&
                routing.at("untouched_observed_state_preserved") == true;
     }
+    // Its journal has been checked against the approved preview; a release has no Clip to compare.
+    if (receipt.request.property_or_method == SUNNY_MANAGED_RELEASE_METHOD) return true;
     if (receipt.request.property_or_method == "sunny_managed_adopt_clip")
         // Adoption writes nothing; a played end that needs repair stays for a revision.
         return (projection_matches(desired.encoded, actual) ||
@@ -543,6 +707,7 @@ json dispatch(const std::shared_ptr<RealizationStore>& store,
     // fresh Set-wide approval is the only operation that can renew this boundary.
     const auto& payload = std::get<json>(request.args.at(0));
     const bool current_adoption =
+        request.property_or_method == SUNNY_MANAGED_RELEASE_METHOD ||
         request.property_or_method == "sunny_managed_adopt_clip" ||
         request.property_or_method == "sunny_managed_adopt_devices" ||
         request.property_or_method == "sunny_managed_adopt_static_mixer" ||
@@ -553,13 +718,19 @@ json dispatch(const std::shared_ptr<RealizationStore>& store,
         const auto blocked = request.property_or_method == "sunny_managed_apply_song_settings"
                                  ? realization_detail::return_creation_blocker(*store, &context)
                                  : global_settings_blocker(*store, context);
-        if (blocked) {
+        // A release settles the Set-wide operations before it: they belong to another Live
+        // session, or the bridge will not run them any more. Without its Part no approval of
+        // the Set could ever be renewed.
+        const auto released =
+            request.property_or_method == "sunny_managed_create_clip"
+                ? binding_history(*store, desired.score_id, desired.part_id).released
+                : nullptr;
+        if (blocked && !(released && released->dispatch_ordinal > blocked->dispatch_ordinal)) {
             auto output = attempt_summary(*blocked);
             output["success"] = false;
             output["state"] = "set_wide_reconciliation_required";
-            output["error"] =
-                "Reconcile the original Set-wide token, or explicitly approve "
-                "fresh current authority for that Set-wide family before native setters";
+            output["error"] = "A Set-wide operation has no approval in the open Live Set. " +
+                              set_wide_remedy(*blocked);
             output["mutation_dispatched"] = false;
             return output;
         }

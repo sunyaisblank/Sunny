@@ -452,7 +452,7 @@ def test_a_creation_that_stopped_can_be_repeated_once_its_track_is_deleted(
     song.delete_track(len(song.tracks) - 1)
     revised = replace(target, {"result": {"content_fingerprint": "a" * 64}}, "third")
     refused = call(target, "sunny_managed_replace_clip", revised)
-    assert refused["outcome"] == "declined" and "Create the Part again" in refused["error"]
+    assert refused["outcome"] == "declined" and "create it again" in refused["error"]
     created = call(target, "sunny_managed_create_clip", intent(target, "fourth"))
     assert created["outcome"] == "acknowledged", created
     # A complete Part keeps its record also without its Track.

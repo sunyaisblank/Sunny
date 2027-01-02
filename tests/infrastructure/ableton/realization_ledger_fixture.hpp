@@ -1,4 +1,4 @@
-/** Reads and writes realization ledger schema 4 independently of the store under test. */
+/** Reads and writes realization ledger schemas 4 and 5 independently of the store under test. */
 #pragma once
 #include <algorithm>
 #include <fstream>
@@ -80,7 +80,7 @@ inline json packed_record(const json& record, json& content) {
     }
     return result;
 }
-/// Schema 4 text of a document that holds complete records.
+/// Schema 4 or 5 text of a document that holds complete records.
 inline std::string packed(json document) {
     auto content = json::array();
     for (const auto* section : {"attempts", "ordinary_attempts", "legacy_workflows"})
@@ -92,7 +92,7 @@ inline std::string packed(json document) {
 
 inline json document(const std::string& workspace_namespace) {
     return {{"format", "sunny-realization-ledger"},
-            {"schema_version", 4},
+            {"schema_version", 5},
             {"workspace_namespace", workspace_namespace},
             {"attempts", json::array()},
             {"ordinary_attempts", json::array()},

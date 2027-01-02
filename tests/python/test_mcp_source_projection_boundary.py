@@ -49,7 +49,7 @@ def test_source_requires_current_clip_geometry_before_noop_or_any_native_setter(
         calls = list(workflow.managed_calls)
         rejected = _timbre(client, source)
         assert rejected.get("success") is not True and rejected.get("error"), rejected
-        assert workflow.managed_calls == calls
+        assert workflow.managed_calls == calls + ["sunny_managed_context"]
         assert _attempts(workflow) == before and _native_writes(track) == writes
         assert track.clip_slots[0] is slot and slot.clip is clip
         assert track._devices == [native] and native.parameters[1].value == 0.5

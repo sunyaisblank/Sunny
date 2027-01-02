@@ -215,6 +215,12 @@ original tolerances from verified history, then checks them against current nati
 setters. The current owning source/effect writers apply the newly authored values after adoption.
 The current logical device keys, classes and order must still agree; historical receipts never
 restore old native identities.
+If notes were edited in Live, adoption accepts them only when they match the Score or that
+verified baseline: undo or redo the edit in Live, or make the same edit in the Score, then adopt.
+If nothing of a Part is left in the open Set, for example because Live was closed without saving,
+there is nothing to adopt. `project_realization_preview_release` shows what was found, and after
+the user's approval `project_realization_release` lets `project_realization_create` make the Part
+again. See [When a Part's Track is gone for good](operations.md#when-a-parts-track-is-gone-for-good).
 For removed Parts, Clip recovery uses the last verified historical note/geometry projection;
 separate mute-only Mixer adoption permits retirement without recreating the Score Part.
 

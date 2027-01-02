@@ -6,6 +6,7 @@
 #include <sunny/infrastructure/ableton/detail/managed_fingerprint.hpp>
 #include <sunny/infrastructure/ableton/detail/managed_notes.hpp>
 #include <sunny/infrastructure/ableton/managed_device_recovery.hpp>
+#include <sunny/infrastructure/ableton/managed_release.hpp>
 
 namespace sunny::infrastructure {
 namespace {
@@ -341,6 +342,16 @@ fold_managed_device_recovery(const std::map<std::string, RealizationAttemptSumma
             through->second.part_id != scope.part_id)
             deny("WrongScope",
                  "The selected musical history ceiling is absent or belongs elsewhere");
+        // A release ends the Part's earlier native history; releases themselves hold no devices.
+        const auto own = [&](const RealizationAttemptSummary& attempt) {
+            return attempt.score_id == scope.score_id && attempt.part_id == scope.part_id &&
+                   attempt.dispatch_ordinal <= through->second.dispatch_ordinal;
+        };
+        std::uint64_t released = 0;
+        for (const auto& [key, attempt] : history)
+            if (own(attempt) && attempt.method == SUNNY_MANAGED_RELEASE_METHOD &&
+                attempt.outcome == ManagedOperationOutcome::Acknowledged)
+                released = std::max(released, attempt.dispatch_ordinal);
         std::set<std::uint64_t> ordinals;
         std::vector<EntrySummary> entries;
         for (const auto& [key, attempt] : history) {
@@ -349,8 +360,8 @@ fold_managed_device_recovery(const std::map<std::string, RealizationAttemptSumma
                 deny("InvalidHistory",
                      "Dispatch ordinals must be distinct dense retained ordinals",
                      key);
-            if (attempt.score_id == scope.score_id && attempt.part_id == scope.part_id &&
-                attempt.dispatch_ordinal <= through->second.dispatch_ordinal)
+            if (own(attempt) && attempt.dispatch_ordinal > released &&
+                attempt.method != SUNNY_MANAGED_RELEASE_METHOD)
                 entries.push_back(summarize(validate(load, key, scope)));
         }
         std::ranges::sort(entries, {}, &EntrySummary::ordinal);

@@ -88,6 +88,8 @@ _SONG_CALLS = frozenset(
         "sunny_managed_revise_note_population",
         "sunny_managed_preview_adoption",
         "sunny_managed_adopt_clip",
+        "sunny_managed_preview_release",
+        "sunny_managed_release_binding",
         "sunny_managed_insert_device",
         "sunny_managed_update_device_parameters",
         "sunny_managed_preview_devices",

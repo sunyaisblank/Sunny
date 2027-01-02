@@ -28,7 +28,8 @@ from test_mcp_note_population_workflow import (
 from test_mcp_realization_workflow import _author, _literal_notes, _ok, _realize, _revision
 
 
-def _replace_provider_document(workflow):
+def copy_document(workflow):
+    """Return an independent copy of the open Set, as a saved file would hold it."""
     # Preinitialize external Clip copies: the source-contract model's version
     # gates run on every attribute read, including deepcopy's uninitialized
     # __dict__ lookup. This copies provider state; it invokes no bridge write
@@ -50,6 +51,11 @@ def _replace_provider_document(workflow):
     reopened = copy.deepcopy(workflow.live.song, memo)
     for original, replacement in clips:
         vars(replacement).update(copy.deepcopy(vars(original), memo))
+    return reopened
+
+
+def _replace_provider_document(workflow):
+    reopened = copy_document(workflow)
     workflow.live.song = reopened
     workflow.live.application._document = reopened
     current = reopened.tracks[1].clip_slots[0].clip
@@ -186,7 +192,7 @@ def test_same_epoch_native_note_drift_needs_authored_match_and_explicit_refresh(
         assert mismatch["success"] and mismatch["eligible_for_explicit_adoption"] is False
         before = read_ledger(workflow.history_ledger())["attempts"]
         declined = _adopt(client, mismatch["preview"])
-        assert declined["success"] is False and "authored Score" in declined["error"]
+        assert declined["success"] is False and "same edit in the Score" in declined["error"]
         assert read_ledger(workflow.history_ledger())["attempts"] == before
         c_event = _events(client)[0]
         _ok(client, "score_modify_note", score_id=1, event_id=c_event["id"], velocity=64)

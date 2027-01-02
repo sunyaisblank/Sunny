@@ -5,6 +5,7 @@ function(sunny_prepare_bridge_bundle source_root bundle_root identity_output)
             __init__.py build_identity.py diagnostics.py handler.py managed.py
             managed_capacity.py managed_devices.py managed_device_modes.py
             managed_geometry.py managed_envelope_revision.py managed_recovery.py
+            managed_release.py
             managed_song_settings.py
             managed_mixer.py native_mixer_units.py native_mixer_preview.py
             managed_routing.py

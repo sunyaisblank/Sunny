@@ -207,11 +207,12 @@ if (type(namespace) is not str or not re.fullmatch('[0-9a-f]{32}', namespace)
     raise ValueError("original namespace/mount mismatch")
 path = pathlib.Path(base) / namespace / 'ledger.json'
 source = text(path, LIMIT)
-stored_once = source.startswith('{"format":"sunny-realization-ledger","schema_version":4,')
+stored_once = source.startswith(tuple(
+    '{"format":"sunny-realization-ledger","schema_version":%d,' % schema for schema in (4, 5)))
 ledger = compact(source) if stored_once else decoder.decode(source)
 if (ledger.get('format') != 'sunny-realization-ledger'
     or type(ledger.get('schema_version')) is not int
-    or ledger['schema_version'] not in ((4,) if stored_once else (1, 2, 3))
+    or ledger['schema_version'] not in ((4, 5) if stored_once else (1, 2, 3))
     or ('content' in ledger) != stored_once
     or ledger.get('workspace_namespace') != namespace
     or not isinstance(ledger.get('attempts'), list)):
@@ -238,6 +239,7 @@ MANAGED_MUTATIONS = frozenset(
         "sunny_managed_update_device_modes",
         "sunny_managed_adopt_devices",
         "sunny_managed_adopt_clip",
+        "sunny_managed_release_binding",
         "sunny_managed_author_envelope",
         "sunny_managed_replace_envelope",
         "sunny_managed_adopt_static_mixer",
