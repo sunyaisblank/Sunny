@@ -78,9 +78,13 @@ Give each part file the same `part_of`, its `part` name and its `order` in the s
 score, cut into stretches at marks that every part shows at a barline: repeats, double and final bars, changes of
 time or key, rehearsal marks and words. A mark that could be either of two in another part is not used.
 
+**A joined stretch is a proposal which a person must check.** It has been measured wrong (see Limits).
+
 A stretch is **joined** only if no part has an unread page in it, every part has the same number of bars there, no
-two parts show the same mark a few bars apart, and no part fits the harmony of the others better when moved by one
-or two bars. From a scan, a stretch with a sounding part in fewer than four comparable bars is not joined either.
+two parts show the same mark a few bars apart, no part fits the harmony of the others better when moved by one
+or two bars, and no part's line had to be rebuilt when its page was read (a staff read as two, or bar lines cut
+again), because bars there may be split or missing however well the counts agree. From a scan, a stretch with a
+sounding part in fewer than four comparable bars is not joined either.
 Every other stretch is listed for a person with each part's pages and bars, the parts with fewer bars
 are padded with empty bars, and the bars are marked `doubtful`. A rest written once is counted as the bars it
 stands for and listed as inferred. Without any mark in common, the whole piece is one stretch. Joined means that
@@ -196,16 +200,25 @@ first; on the 46 works the score was fitted on, that changed one of 98 suggestio
 build the rule, 321 of 356 systems had the right number of staves (90%, 95% 83–96%) and 70 pages were right
 throughout. One rater counted the systems; a second count of 54 pages by the same rater changed one system. Most errors are pages where a line down the margin joins every system, and large orchestral scores.
 
-**Parts.** Agreement of marks is evidence that bars line up, not proof.
-Measured on 2 January 2027 on **development** sets that chose the harmony check's settings (Beethoven Op. 18
-Nos. 2-6, Breitkopf part scans, 164 pages, homr, a page model): all five sets made one score, each in review. Of
-4094 reference bars, about 1,600 (40%) were in joined stretches and the rest were listed for a person (51 stretches).
-No bar was found wrongly joined: 0 of 35 stretches (95% upper limit 8%). The automatic comparison flagged three
-stretches, which by hand were bars read an octave high or a choice between identical neighbouring bars. Without the
-harmony check 145 bars were wrongly joined. On errors constructed in 13 long
-in-step stretches, one part a bar off throughout was caught 104 of 104 times, but a lost and a gained bar that cancel
-were caught 1 of 104 times when 2 bars apart, 24 when 10 apart, 66 when 20 apart and 92 when 30 apart. The check also
-refused 10 of 41 stretches that were in step. These figures do not show how it does on other works.
+**Parts.** A joined stretch is a proposal which a person must check. Agreement of marks is evidence that bars line
+up, not proof.
+
+- **Unseen sets** (3 January 2027; five quartet part sets chosen by a written rule, run once with the code of that
+  day): 364 of 3,099 reference bars were correctly joined, and 1 of 23 joined stretches was wrong (one part a bar
+  off for two bars; exact one-sided 95% upper limit 19% per stretch). The target of no wrong join was missed.
+- **Since then** a stretch holding a line that had to be rebuilt is refused. The rule was written knowing that
+  error, so no figure below can confirm it. All ten sets are now development material: on the five that chose the
+  settings (Beethoven Op. 18 Nos. 2-6) 1,449 of 4,094 bars are correctly joined, on the other five 364 of 3,099.
+  The automatic comparison flags five joined stretches; on the scans each showed the same bar of the music in all
+  parts.
+- **Why so little is joined.** One part gains or loses bars at 227 places in the ten sets, and one such place
+  refuses its whole stretch. 6,544 of 7,193 bars were read as one bar in every part; no method tried can say
+  reliably which of them stand together near an error. Aligning the parts bar by bar on their content joined bars
+  wrongly at every strictness on the development sets.
+- **Cancelling errors are mostly missed.** In pairs put into the reference parts of the ten works (a bar split or
+  repeated, another merged or lost, in the same part), the join refused 79 of 240 when 1 bar apart, 33 when 2,
+  51 when 5, 110 when 10, 174 when 20 and 199 when 30. These made-up errors carry no reading doubts, so the
+  rebuilt-line rule cannot act on them.
 
 **Queue size.** 10,000 ready-made files with 1,000 decisions, on a desktop PC: first run 385 s, `status` with nothing
 changed 16 s, review page start 12 s, one decision 0.5 s.

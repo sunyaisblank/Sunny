@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from lxml import etree
 
 from . import mxml
+from .repair import REBUILT
 
 # the harmony check: values fixed on development data (Beethoven Op. 18 Nos. 2-6)
 SHIFTS = (-2, -1, 1, 2)
@@ -284,6 +285,11 @@ def unchecked(columns: list[list[Bar]]) -> list[int]:
     return out
 
 
+def rebuilt(bar: Bar) -> bool:
+    """Whether repair put together anew the staff or bar lines this bar stands on."""
+    return any(text in note for note in (bar.info or {}).get("notes", ()) for text in REBUILT)
+
+
 # ---- the join -------------------------------------------------------------------------------------
 def _span(items: list) -> str:
     """The pages and bars a person has to look at."""
@@ -357,6 +363,13 @@ def join(readings: list[list], names: list[str], scanned: bool = True) -> dict:
             for x in seg
             if isinstance(x, Bar) and x.doubt
         ]
+        for n, seg in zip(names, segments, strict=True):
+            anew = next((x for x in seg if isinstance(x, Bar) and rebuilt(x)), None)
+            if anew:
+                why.append(
+                    f"{n}: its staff or bar lines had to be rebuilt, so bars may be split or "
+                    f"missing (first at page {anew.page} bar {anew.number})"
+                )
         if not why:
             short = [names[p] for p in unchecked(segments)] if scanned else []
             if short:

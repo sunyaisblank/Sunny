@@ -23,6 +23,16 @@ CFG = dict(
     realign=True,  # where staves disagree on the number of bars, cut them again by horizontal position
 )
 DIV = 10080
+# what a bar's changes and doubts say when the lines or bar lines of its page were put together anew here: the
+# number of bars around it is then this stage's reconstruction, not the reading (see joining.py)
+REBUILT = (
+    "falsely split staff",
+    "cut again from its horizontal position",
+    "staves disagree on the number of bars",
+    "different numbers of systems",
+    "bar of double length",
+    "(false bar line)",
+)
 STEPS = "CDEFGAB"
 MIDDLE = {
     ("G", "2"): 4 * 7 + 6,

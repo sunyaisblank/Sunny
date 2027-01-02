@@ -4,9 +4,11 @@ The made-up quartet: in bar k every instrument plays the same major triad, and e
 semitone above the last, so a part moved by a bar or two clashes with the others.
 """
 
+from pathlib import Path
+
 from lxml import etree
 
-from score_pipeline import joining
+from score_pipeline import joining, repair
 
 NAMES = ["violin 1", "violin 2", "viola", "cello"]
 STEPS = [("C", 0), ("C", 1), ("D", 0), ("D", 1), ("E", 0), ("F", 0), ("F", 1), ("G", 0), ("G", 1)]
@@ -184,3 +186,28 @@ def test_a_rest_written_once_counts_as_its_bars_and_is_reported():
     result = joining.join([once, out], NAMES[:2])
     assert joined(result) == list(range(7))
     assert "violin 1: page 1 bar 3: a rest written once, counted as 3 bars" in result["inferred"]
+
+
+def test_a_stretch_on_a_staff_that_repair_rebuilt_is_not_joined():
+    # the cello part's fourteenth bar stands on a line that the repair had to put together again: however
+    # well the counts agree, a bar may have been split there and another lost
+    parts = [reading(music()) for _ in NAMES]
+    parts[3][13].info = {"notes": ["part 1: first staff of a falsely split staff"]}
+    result = joining.join(parts, NAMES)
+    assert joined(result) == list(range(8))  # only the stretch that holds the bar is refused
+    (point,) = result["points"]
+    assert "cello: its staff or bar lines had to be rebuilt" in point
+    assert "first at page 1 bar 14" in point
+
+
+def test_a_repaired_note_value_alone_does_not_refuse_a_stretch():
+    parts = [reading(music()) for _ in NAMES]
+    parts[3][13].info = {"notes": ["part 1: value halved on event 2 (1 to 1/2)"]}
+    assert joined(joining.join(parts, NAMES)) == list(range(24))
+
+
+def test_every_note_that_marks_a_rebuilt_line_is_still_written_by_the_repair():
+    # the join knows a rebuilt line by these words; reworded notes would switch the rule off in silence
+    source = Path(repair.__file__).read_text(encoding="utf-8")
+    written = source.replace(source[source.index("REBUILT = (") : source.index("STEPS = ")], "")
+    assert [text for text in repair.REBUILT if text not in written] == []
